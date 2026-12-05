@@ -163,6 +163,30 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn global_logical_context_cap_preserves_authored_metadata_and_request_fallback()
+    -> anyhow::Result<()> {
+        let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
+        engine.metadata.model = Some(onnx_genai_metadata::ModelCapabilities {
+            max_sequence_length: Some(32),
+            ..Default::default()
+        });
+        let request = GenerateOptions {
+            max_context: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(engine.effective_max_context(&request), Some(32));
+        engine.context_limit = std::num::NonZeroUsize::new(16);
+        assert_eq!(engine.effective_max_context(&request), Some(16));
+        assert_eq!(
+            engine.metadata.model.as_ref().unwrap().max_sequence_length,
+            Some(32)
+        );
+        engine.context_limit = std::num::NonZeroUsize::new(64);
+        assert_eq!(engine.effective_max_context(&request), Some(32));
+        Ok(())
+    }
+
+    #[test]
     fn paged_kv_fork_shares_prefix_then_diverges_copy_on_write() -> anyhow::Result<()> {
         let mut cache = PagedKvCache::new(4, 8);
         let parent = cache.create_sequence();
@@ -239,6 +263,7 @@ mod tests {
         )?;
 
         Ok(Engine {
+            context_limit: None,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]

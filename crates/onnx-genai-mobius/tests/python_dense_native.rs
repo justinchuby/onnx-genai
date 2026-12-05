@@ -95,6 +95,7 @@ fn assert_same_python_source(
         &index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: DataType::Float32,
             max_layers: 8,
             max_tensors: 256,

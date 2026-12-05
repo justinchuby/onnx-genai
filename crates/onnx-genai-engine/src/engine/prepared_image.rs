@@ -737,11 +737,12 @@ impl PreparedModel {
             .options
             .effective_context_limit(Some(bound), None)
             .context("prepared image decoder has no authoritative context bound")?;
-        anyhow::ensure!(
-            positions < maximum,
-            "structured image prompt executes {positions} positions ({} text + {patches} image), leaving no generation room in the {maximum}-position decoder context; shorten the text or select a compatible smaller-image profile",
-            ids.len()
-        );
+        if positions >= maximum {
+            return Err(anyhow::Error::new(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: positions,
+            }).context(format!("structured image prompt expands {} text positions plus {patches} actual image features to {positions} decoder positions", ids.len())));
+        }
         request.request.options.max_context = Some(maximum);
         Ok(())
     }

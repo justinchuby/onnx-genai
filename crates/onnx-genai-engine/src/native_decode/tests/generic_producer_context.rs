@@ -1,0 +1,265 @@
+#![cfg(feature = "native-backend")]
+use crate::{
+    EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
+    GenerationBoundary, GenerationControl, NativeDecodeDevice, PipelineGenerateRequest,
+};
+use onnx_genai_metadata::{
+    ComponentImplementation, DecoderAbi, SequenceInputKind,
+    decoder_workflow::{DecoderFacts, EmbeddingProducer, decoder_workflow_with_embedding_producer},
+};
+use onnx_genai_ort::Value;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+fn fixture() -> anyhow::Result<(tempfile::TempDir, DecoderAbi)> {
+    let root = tempfile::tempdir()?;
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
+        root.path().join("tokenizer.json"),
+    )?;
+    // Both are real Native graphs. The producer changes physical S independently
+    // from the prompt token count; decoder KV appends its actual produced rows.
+    std::fs::write(
+        root.path().join("producer.onnx.textproto"),
+        r#"ir_version: 10
+opset_import {domain:"" version:13}
+graph {name:"generic_embedding_producer"
+ node {input:"tokens" output:"floats" op_type:"Cast" attribute{name:"to" i:1 type:INT}}
+ node {input:"floats" input:"axis" output:"embedded" op_type:"Unsqueeze"}
+ node {input:"one" input:"copies" input:"one" output:"repeats" op_type:"Concat" attribute{name:"axis" i:0 type:INT}}
+ node {input:"embedded" input:"repeats" output:"hidden" op_type:"Tile"}
+ initializer {name:"axis" data_type:7 dims:1 int64_data:2}
+ initializer {name:"one" data_type:7 dims:1 int64_data:1}
+ input {name:"tokens" type{tensor_type{elem_type:7 shape{dim{dim_value:1} dim{dim_param:"tokens"}}}}}
+ input {name:"copies" type{tensor_type{elem_type:7 shape{dim{dim_value:1}}}}}
+ output {name:"hidden" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}
+}"#,
+    )?;
+    std::fs::write(
+        root.path().join("decoder.onnx.textproto"),
+        r#"ir_version: 10
+opset_import {domain:"" version:13}
+graph {name:"generic_embedding_decoder"
+ node {input:"embeddings" output:"logits" op_type:"Identity"}
+ node {input:"embeddings" input:"axis" output:"current" op_type:"Unsqueeze"}
+ node {input:"past" input:"current" output:"present" op_type:"Concat" attribute{name:"axis" i:2 type:INT}}
+ initializer {name:"axis" data_type:7 dims:1 int64_data:1}
+ input {name:"embeddings" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}
+ input {name:"past" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"past_sequence"} dim{dim_value:1}}}}}
+ output {name:"logits" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}
+ output {name:"present" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"total_sequence"} dim{dim_value:1}}}}}
+}"#,
+    )?;
+    let contract = |shape: serde_json::Value| -> onnx_genai_metadata::TensorContract {
+        serde_json::from_value(serde_json::json!({"dtype":"float32","shape":shape,"batch_layout":{"kind":"request_aligned","axis":0}})).unwrap()
+    };
+    let hidden = contract(serde_json::json!([1, "physical_sequence", 1]));
+    let abi = DecoderAbi {
+        sequence_source: Some(SequenceInputKind::InputsEmbeds),
+        inputs_embeds_input: Some("embeddings".into()),
+        logits_output: Some("logits".into()),
+        kv_inputs: Some(vec!["past".into()]),
+        kv_outputs: Some(vec!["present".into()]),
+        ..Default::default()
+    };
+    let facts = DecoderFacts {
+        max_sequence_length: Some(32),
+        port_contracts: BTreeMap::from([
+            ("embeddings".into(), hidden.clone()),
+            ("logits".into(), hidden),
+            (
+                "past".into(),
+                contract(serde_json::json!([1, 1, "past_sequence", 1])),
+            ),
+            (
+                "present".into(),
+                contract(serde_json::json!([1, 1, "total_sequence", 1])),
+            ),
+        ]),
+    };
+    let producer = EmbeddingProducer {
+        name: "producer".into(),
+        component: serde_json::from_value(
+            serde_json::json!({"implementation":{"kind":"onnx","artifact":"producer.onnx.textproto"},"contract":{"id":onnx_genai_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT,"version":"1.0","parameters":{"purpose":"input_preparation"}},"ports":{"inputs":{"tokens":{"dtype":"int64","shape":[1,"tokens"],"batch_layout":{"kind":"request_aligned","axis":0}},"copies":{"dtype":"int64","shape":[1]}},"outputs":{"hidden":{"dtype":"float32","shape":[1,"physical_sequence",1],"batch_layout":{"kind":"request_aligned","axis":0}}}}}),
+        )?,
+        token_input: "tokens".into(),
+        iteration_input: None,
+        embeddings_output: "hidden".into(),
+        inputs: BTreeMap::from([("copies".into(), "request.copies".into())]),
+        outputs: BTreeMap::from([("hidden".into(), "actual.embeddings".into())]),
+        decoder_inputs: BTreeMap::new(),
+    };
+    let mut workflow = decoder_workflow_with_embedding_producer(
+        &abi,
+        ComponentImplementation::Onnx {
+            artifact: "decoder.onnx.textproto".into(),
+        },
+        &facts,
+        producer,
+    )?;
+    workflow.publication_mode = onnx_genai_metadata::WorkflowPublicationMode::CommitOnly;
+    workflow.publication_mode_authored = true;
+    workflow.inputs.insert("request.copies".into(), serde_json::from_value(serde_json::json!({"contract":{"dtype":"int64","shape":[1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"copies"},"required":true}))?);
+    let metadata = serde_json::json!({"schema_version":onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}]}},"pipeline":{"workflow":workflow}});
+    std::fs::write(
+        root.path().join("inference_metadata.yaml"),
+        serde_json::to_vec_pretty(&metadata)?,
+    )?;
+    Ok((root, abi))
+}
+fn request(
+    tokens: usize,
+    copies: i64,
+    forward_count: Arc<AtomicUsize>,
+) -> anyhow::Result<PipelineGenerateRequest> {
+    let control = GenerationControl::new().with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward {
+            forward_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    Ok(PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![4; tokens]),
+        options: GenerateOptions {
+            max_new_tokens: 64,
+            max_context: Some(64),
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        },
+    })
+    .with_input("copies", Value::from_slice_i64(&[copies], &[1])?)
+    .with_generation_control(control))
+}
+#[test]
+fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_boundary_retries()
+-> anyhow::Result<()> {
+    let (root, io) = fixture()?;
+    let config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(NativeDecodeDevice::Cpu),
+        context_limit: std::num::NonZeroUsize::new(16),
+        ..Default::default()
+    };
+    let (runtime, _governor) = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
+        root.path(),
+        config,
+        onnx_genai_ort::SessionOptions::default(),
+    )?;
+    let mut decoder = crate::native_decode::NativeDecodeSession::load_with_io(
+        root.path().join("decoder.onnx.textproto"),
+        NativeDecodeDevice::Cpu,
+        Some(&io),
+        Some(32),
+    )?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.path().join("tokenizer.json"))?;
+    let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+        16 * 1024 * 1024,
+    ));
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let mut run = |tokens: usize, copies: i64| -> anyhow::Result<crate::GenerateResult> {
+        let mut req = request(tokens, copies, forwards.clone())?;
+        // GenerationRequest.max_context is the caller's authoritative effective
+        // bound; this test exercises its exact actual producer boundary.
+        req.request.options.max_context = Some(16);
+        let options = req.request.options.clone();
+        let control = req.generation_control.take();
+        decoder.generate_with_callback_and_staged_observer(
+            &vec![4; tokens],
+            &options,
+            &chain,
+            &tokenizer,
+            &runtime,
+            control.as_ref(),
+            None,
+            None,
+            Some(req),
+        )
+    };
+    for physical in [16, 20] {
+        let producers = runtime.native_component_run_count().unwrap();
+        let error = run(1, physical).unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::ContextLimitError>()),
+            "{error:#}"
+        );
+        assert_eq!(
+            forwards.load(Ordering::SeqCst),
+            0,
+            "oversized actual embeddings must not reach decoder"
+        );
+        assert!(
+            runtime.native_component_run_count().unwrap() > producers,
+            "actual Native producer executes before its extent is known"
+        );
+    }
+    let result = run(14, 1)?;
+    assert_eq!(
+        result.token_ids.len(),
+        2,
+        "prefill14 plus two selected outputs fills16"
+    );
+    assert_eq!(result.finish_reason, crate::FinishReason::Length);
+    assert_eq!(
+        forwards.load(Ordering::SeqCst),
+        2,
+        "cached producer row1 at physical15 is legal"
+    );
+    let result = run(15, 1)?;
+    assert_eq!(result.token_ids.len(), 1);
+    assert_eq!(result.finish_reason, crate::FinishReason::Length);
+    Ok(())
+}
+
+#[test]
+fn engine_interpreted_embedding_producer_requires_physical_context_lifecycle_before_any_forward()
+-> anyhow::Result<()> {
+    let (root, _) = fixture()?;
+    let mut engine = crate::Engine::from_dir(
+        root.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            context_limit: std::num::NonZeroUsize::new(16),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        !engine.has_native_decode_session(),
+        "authored auxiliary producer routes through the real interpreted Engine frontend"
+    );
+    let forwards = Arc::new(AtomicUsize::new(0));
+    for physical in [1, 16, 20] {
+        let before = engine.native_component_run_count();
+        assert!(
+            before.is_some(),
+            "the actual Native component execution witness must exist"
+        );
+        let error = engine
+            .generate_with_pipeline_request(request(1, physical, forwards.clone())?)
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<crate::ContextLimitError>(),
+                Some(crate::ContextLimitError::UnsupportedPolicy { .. })
+            )),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("InputsEmbeds"));
+        assert_eq!(
+            engine.native_component_run_count(),
+            before,
+            "unsupported context lifecycle refuses before producer as well as decoder"
+        );
+        assert_eq!(forwards.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}

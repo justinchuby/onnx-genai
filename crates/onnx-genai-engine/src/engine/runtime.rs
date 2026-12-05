@@ -1731,6 +1731,34 @@ impl Engine {
         self.max_context_for_request(options)
     }
 
+    /// One explicit global generation ceiling, checked against actual resolved
+    /// prompt positions before any prefill/forward or mutable turn admission.
+    pub(super) fn apply_generation_context_limit(
+        &self,
+        prompt_positions: usize,
+        options: &mut GenerateOptions,
+    ) -> anyhow::Result<()> {
+        if self.context_limit.is_none() {
+            return Ok(());
+        }
+        let maximum = self
+            .max_context_for_request(options)
+            .context("configured Engine context ceiling has no effective bound")?;
+        if prompt_positions >= maximum {
+            return Err(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: prompt_positions,
+            }
+            .into());
+        }
+        // No output beyond this actual context can be reached. Bound the
+        // owned request once before scheduler, processors and workflow planning;
+        // do not reserve the caller's unreachable token allowance.
+        options.max_context = Some(maximum);
+        options.max_new_tokens = options.max_new_tokens.min(maximum - prompt_positions);
+        Ok(())
+    }
+
     #[cfg(feature = "native-backend")]
     fn generate_native_cold_with_callback(
         &mut self,
@@ -1824,6 +1852,7 @@ impl Engine {
             None => prompt_tokens.len(),
         };
         options.max_context = self.max_context_for_request(&options);
+        self.apply_generation_context_limit(prompt_positions, &mut options)?;
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
@@ -2805,6 +2834,9 @@ impl Engine {
         chain: &crate::logits::ProcessorChain,
         tokenizer: &Tokenizer,
     ) -> anyhow::Result<GenerateResult> {
+        let mut effective_options = options.clone();
+        self.apply_generation_context_limit(prompt_tokens.len(), &mut effective_options)?;
+        let options = &effective_options;
         let runtime = &*self.workflow;
         let session = self
             .native_session
@@ -2945,7 +2977,8 @@ impl Engine {
         let carried = self
             .workflow
             .session_prepended_prompt_len(&session_id.to_string());
-        let prompt_tokens = self.interpreted_prompt_token_count(prompt)? + carried;
+        let prompt_tokens = self.interpreted_prompt_token_count(prompt)?.checked_add(carried)
+            .context("interpreted prompt plus carried conversation exceeds addressable token extent; shorten or reset the conversation")?;
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
             prompt_tokens,
@@ -3519,6 +3552,15 @@ impl Engine {
             anyhow::bail!("session {session_id} not found");
         }
 
+        let prompt_positions = match options.session_prompt_mode {
+            crate::SessionPromptMode::Full => prompt_tokens.len(),
+            crate::SessionPromptMode::Append => self.sessions[&session_id]
+                .tokens
+                .len()
+                .checked_add(prompt_tokens.len())
+                .context("Append session prompt token count overflows")?,
+        };
+        self.apply_generation_context_limit(prompt_positions, &mut options)?;
         let max_context = self.max_context_for_request(&options);
         let chain = self
             .build_governed_processor_chain(
@@ -4412,14 +4454,19 @@ impl Engine {
         Ok(options)
     }
 
-    fn max_context_for_request(&self, options: &GenerateOptions) -> Option<usize> {
-        options.effective_context_limit(
+    pub(super) fn max_context_for_request(&self, options: &GenerateOptions) -> Option<usize> {
+        let declared = options.effective_context_limit(
             self.metadata
                 .model
                 .as_ref()
                 .and_then(|model| model.max_sequence_length),
             self.decode_path_max_len(),
-        )
+        );
+        match (declared, self.context_limit) {
+            (Some(limit), Some(cap)) => Some(limit.min(cap.get())),
+            (limit, None) => limit,
+            (None, Some(cap)) => Some(cap.get()),
+        }
     }
 
     fn decode_path_max_len(&self) -> Option<usize> {
@@ -4797,6 +4844,15 @@ impl Engine {
             .into());
         }
 
+        let prompt_positions = match options.session_prompt_mode {
+            crate::SessionPromptMode::Full => prompt_tokens.len(),
+            crate::SessionPromptMode::Append => self.sessions[&request.session_id]
+                .tokens
+                .len()
+                .checked_add(prompt_tokens.len())
+                .context("Append session prompt token count overflows")?,
+        };
+        self.apply_generation_context_limit(prompt_positions, &mut options)?;
         let max_context = self.max_context_for_request(&options);
         let chain = self.build_governed_processor_chain(
             &mut options,
@@ -5901,6 +5957,7 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
+        self.apply_generation_context_limit(prompt_tokens.len(), &mut options)?;
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
@@ -9081,6 +9138,7 @@ mod tests {
             0,
         )?;
         let mut engine = Engine {
+            context_limit: None,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]
@@ -9718,6 +9776,7 @@ mod tests {
         // model. This is the honesty guarantee -- capability is not read off the
         // decode_path alone.
         let mut engine = Engine {
+            context_limit: None,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]

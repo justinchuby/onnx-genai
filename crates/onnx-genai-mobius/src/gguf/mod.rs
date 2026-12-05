@@ -13,6 +13,7 @@ use onnx_runtime_loader::{GgufIndex, GgufMetadataValue};
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
     pub sequence_source: onnx_genai_metadata::SequenceInputKind,
+    pub context_limit: Option<std::num::NonZeroUsize>,
     pub cache_dtype: DataType,
     pub max_layers: usize,
     pub max_tensors: usize,
@@ -34,6 +35,7 @@ pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel>
 /// A fully constructed topology, not a metadata-only architecture admission.
 pub struct ResolvedDecoder {
     model: ResolvedKind,
+    context_limit: Option<std::num::NonZeroUsize>,
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
@@ -43,20 +45,30 @@ enum ResolvedKind {
     },
 }
 impl ResolvedDecoder {
+    pub fn source_context(&self) -> usize {
+        match &self.model {
+            ResolvedKind::Dense(module) => module.source_context(),
+            ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
+        }
+    }
     pub fn build(
         &self,
         sequence_source: onnx_genai_metadata::SequenceInputKind,
         limits: crate::builder::Limits,
     ) -> Result<BuiltModel> {
+        let task = crate::models::decoder::TaskOptions {
+            sequence_source,
+            context_limit: self.context_limit,
+        };
         match &self.model {
             ResolvedKind::Dense(module) => {
-                model::CausalLMTask { sequence_source }.build(module, limits)
+                model::CausalLMTask { options: task }.build(module, limits)
             }
             ResolvedKind::Hybrid { facts, module } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
-                crate::models::hybrid_causal::HybridCausalLMTask.build(facts, module, limits)
+                crate::models::hybrid_causal::HybridCausalLMTask.build(facts, module, task, limits)
             }
         }
     }
@@ -79,6 +91,7 @@ pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedD
         )?;
         let module = qwen4exp::backbone(&facts)?;
         Ok(ResolvedDecoder {
+            context_limit: options.context_limit,
             model: ResolvedKind::Hybrid {
                 facts: Box::new(facts),
                 module: Box::new(module),
@@ -86,6 +99,7 @@ pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedD
         })
     } else {
         Ok(ResolvedDecoder {
+            context_limit: options.context_limit,
             model: ResolvedKind::Dense(Box::new(resolve_dense(index, options)?)),
         })
     }

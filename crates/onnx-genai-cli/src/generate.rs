@@ -55,12 +55,7 @@ fn generate_text(
     let options = args.sampling.to_options();
 
     let load_started = std::time::Instant::now();
-    let mut engine_config = args.engine.to_config()?;
-    engine_config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
-        mp4_packet_staging:
-            onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
-        max_decoded_bytes: args.max_decoded_audio_bytes,
-    };
+    let engine_config = load_config(&args)?;
     let mut backend = Backend::load(model_dir, engine_config)?;
     profile.execution_provider = backend.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(backend.decode_backend()).to_string());
@@ -356,6 +351,18 @@ fn emit_cuda_offload_counters(
             "ms",
         );
     }
+}
+
+/// Resolve all cold-load settings before opening the model source.
+pub(super) fn load_config(args: &GenerateArgs) -> anyhow::Result<onnx_genai::EngineConfig> {
+    let mut engine_config = args.engine.to_config()?;
+    engine_config.context_limit = args.sampling.max_context;
+    engine_config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
+        mp4_packet_staging:
+            onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
+        max_decoded_bytes: args.max_decoded_audio_bytes,
+    };
+    Ok(engine_config)
 }
 
 #[cfg(test)]

@@ -1029,27 +1029,7 @@ pub(crate) fn build_handle_with_authorities_and_control(
     authorities: Arc<ServerMemoryAuthorities>,
     control: onnx_genai_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
-    let mut selected_config = config.clone();
-    if let Some(preset) = &spec.preset {
-        tracing::debug!(model = %spec.id, origins = ?preset.origins, "apply startup model policy");
-        let args = crate::runtime_args::EngineArgs {
-            backend: preset
-                .backend
-                .unwrap_or(config.engine_config.decode_backend),
-            device: preset.device,
-            mmproj: preset.mmproj.clone(),
-            ..Default::default()
-        };
-        let selection = args.to_config().with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
-        selected_config.engine_config.decode_backend = selection.decode_backend;
-        selected_config.engine_config.mmproj = preset
-            .resolved_mmproj(config.engine_config.mmproj.as_ref())
-            .with_context(|| format!("resolve mmproj source for model {:?}", spec.id))?;
-        #[cfg(feature = "native-backend")]
-        if preset.device.is_some() {
-            selected_config.engine_config.native_device = selection.native_device;
-        }
-    }
+    let selected_config = selected_model_config(spec, config)?;
     let template = spec
         .preset
         .as_ref()
@@ -1067,7 +1047,11 @@ pub(crate) fn build_handle_with_authorities_and_control(
     handle.output_constraint = output_constraint;
     if let Some(preset) = &spec.preset {
         if let Some(context) = preset.context {
-            handle.model_max_context = Some(context);
+            handle.model_max_context = Some(
+                handle
+                    .model_max_context
+                    .map_or(context, |declared| declared.min(context)),
+            );
         }
         if preset.defaults.is_some() {
             handle.generation_defaults = preset.defaults.clone();
@@ -1083,8 +1067,59 @@ pub(crate) fn build_handle_with_authorities_and_control(
     Ok(handle)
 }
 
-fn validate_preset_context(spec: &ModelSpec, declared: Option<usize>) -> anyhow::Result<()> {
+/// Resolve the configuration that is passed to every local/Hub cold loader.
+fn selected_model_config(spec: &ModelSpec, config: &ServerConfig) -> anyhow::Result<ServerConfig> {
+    let mut selected_config = config.clone();
+    if let Some(preset) = &spec.preset {
+        tracing::debug!(model = %spec.id, origins = ?preset.origins, "apply startup model policy");
+        let args = crate::runtime_args::EngineArgs {
+            backend: preset
+                .backend
+                .unwrap_or(config.engine_config.decode_backend),
+            device: preset.device,
+            mmproj: preset.mmproj.clone(),
+            ..Default::default()
+        };
+        let selection = args.to_config().with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
+        selected_config.engine_config.decode_backend = selection.decode_backend;
+        if let Some(context) = preset.context.and_then(std::num::NonZeroUsize::new) {
+            selected_config.engine_config.context_limit = Some(
+                selected_config
+                    .engine_config
+                    .context_limit
+                    .map_or(context, |cap| cap.min(context)),
+            );
+        }
+        selected_config.engine_config.mmproj = preset
+            .resolved_mmproj(config.engine_config.mmproj.as_ref())
+            .with_context(|| format!("resolve mmproj source for model {:?}", spec.id))?;
+        #[cfg(feature = "native-backend")]
+        if preset.device.is_some() {
+            selected_config.engine_config.native_device = selection.native_device;
+        }
+    }
+    Ok(selected_config)
+}
+
+/// Capacity advertised by the loaded handle, separate from physical authored storage.
+fn effective_model_context(
+    declared: Option<usize>,
+    ceiling: Option<std::num::NonZeroUsize>,
+) -> Option<usize> {
+    match (declared, ceiling) {
+        (Some(declared), Some(cap)) => Some(declared.min(cap.get())),
+        (declared, None) => declared,
+        (None, Some(cap)) => Some(cap.get()),
+    }
+}
+
+fn validate_preset_context(
+    spec: &ModelSpec,
+    declared: Option<usize>,
+    ceiling: Option<std::num::NonZeroUsize>,
+) -> anyhow::Result<()> {
     if let Some(context) = spec.preset.as_ref().and_then(|preset| preset.context) {
+        let context = ceiling.map_or(context, |cap| context.min(cap.get()));
         anyhow::ensure!(
             declared.is_none_or(|limit| context <= limit),
             "preset ctx-size {context} exceeds model '{}' declared context {declared:?}; use a smaller context",
@@ -1213,7 +1248,9 @@ fn build_selected_handle(
             .as_ref()
             .and_then(|metadata| metadata.model.as_ref())
             .and_then(|model| model.max_sequence_length);
-        validate_preset_context(spec, model_max_context)?;
+        validate_preset_context(spec, model_max_context, config.engine_config.context_limit)?;
+        let model_max_context =
+            effective_model_context(model_max_context, config.engine_config.context_limit);
         anyhow::ensure!(
             spec.preset
                 .as_ref()
@@ -1246,7 +1283,9 @@ fn build_selected_handle(
             .and_then(|model| model.max_sequence_length),
         None => load_model_max_context(model_directory.metadata_path.as_deref())?,
     };
-    validate_preset_context(spec, model_max_context)?;
+    validate_preset_context(spec, model_max_context, config.engine_config.context_limit)?;
+    let model_max_context =
+        effective_model_context(model_max_context, config.engine_config.context_limit);
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;
     let prompt_contracts = bind_channel_prompt_contract(
@@ -1796,4 +1835,76 @@ mod replay_configuration_tests {
         let error = configuration.validate().err().unwrap().to_string();
         assert!(error.contains("max_replay_streams") && error.contains("reduce"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn per_model_context_is_resolved_before_any_local_or_hub_loader_and_global_min_wins() {
+    let spec = ModelSpec {
+        id: "not-opened".into(),
+        path: std::sync::Arc::from(std::path::Path::new("/missing/model.gguf")),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+        preset: Some(crate::ModelPresetRuntime {
+            context: Some(16),
+            ..Default::default()
+        }),
+    };
+    let mut global = ServerConfig::default();
+    let selected = selected_model_config(&spec, &global).unwrap();
+    assert_eq!(
+        selected
+            .engine_config
+            .context_limit
+            .map(std::num::NonZeroUsize::get),
+        Some(16)
+    );
+    global.engine_config.context_limit = std::num::NonZeroUsize::new(8);
+    let selected = selected_model_config(&spec, &global).unwrap();
+    assert_eq!(
+        selected
+            .engine_config
+            .context_limit
+            .map(std::num::NonZeroUsize::get),
+        Some(8)
+    );
+    validate_preset_context(&spec, Some(8), selected.engine_config.context_limit).unwrap();
+    assert!(validate_preset_context(&spec, Some(4), selected.engine_config.context_limit).is_err());
+    assert!(global.engine_config.mmproj.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn authored_capacity_advertisement_intersects_global_and_preset_before_handle_publication() {
+    let spec = ModelSpec {
+        id: "authored32".into(),
+        path: std::sync::Arc::from(std::path::Path::new("/missing/model")),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+        preset: Some(crate::ModelPresetRuntime {
+            context: Some(32),
+            ..Default::default()
+        }),
+    };
+    let mut global = ServerConfig::default();
+    global.engine_config.context_limit = std::num::NonZeroUsize::new(16);
+    let selected = selected_model_config(&spec, &global).unwrap();
+    // Both ordinary and composite handle construction validate the authored source
+    // capacity, then publish this effective result, never the raw preset32.
+    validate_preset_context(&spec, Some(32), selected.engine_config.context_limit).unwrap();
+    assert_eq!(
+        effective_model_context(Some(32), selected.engine_config.context_limit),
+        Some(16)
+    );
+    assert_eq!(
+        effective_model_context(None, selected.engine_config.context_limit),
+        Some(16)
+    );
+    assert_eq!(
+        effective_model_context(Some(8), selected.engine_config.context_limit),
+        Some(8)
+    );
+    assert!(validate_preset_context(&spec, Some(8), selected.engine_config.context_limit).is_err());
 }

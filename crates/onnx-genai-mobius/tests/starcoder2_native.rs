@@ -236,6 +236,7 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         &index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
@@ -388,6 +389,7 @@ fn session_graph(
         index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
@@ -427,6 +429,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     let options = BuildOptions {
         sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+        context_limit: None,
         cache_dtype: DataType::Float32,
         max_layers: 16,
         max_tensors: 1000,

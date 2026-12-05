@@ -298,6 +298,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         &index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
@@ -583,6 +584,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
             &index,
             BuildOptions {
                 sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
                 cache_dtype: DataType::Float32,
                 max_layers: 16,
                 max_tensors: 1000,
@@ -608,6 +610,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
         &unknown,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: DataType::Float32,
             max_layers: 16,
             max_tensors: 1000,

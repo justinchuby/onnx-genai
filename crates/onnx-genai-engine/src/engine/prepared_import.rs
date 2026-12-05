@@ -199,6 +199,16 @@ impl PreparedModel {
                         ),
                     "prepared GGUF capability requires its original Native CPU placement; leave the device unset or select CPU instead of changing backend/device after preparation"
                 );
+                let imported = self.imported.as_ref().unwrap();
+                let effective_context =
+                    config.context_limit.map_or(imported.source_context, |cap| {
+                        imported.source_context.min(cap.get())
+                    });
+                ensure!(
+                    effective_context == imported.effective_context,
+                    "prepared GGUF effective context {} differs from requested {effective_context}; prepare a fresh capability for the new context ceiling",
+                    imported.effective_context
+                );
                 ensure!(
                     self.imported.as_ref().unwrap().kv_storage == config.gguf_import.kv_storage,
                     "prepared GGUF KV storage differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
@@ -339,6 +349,8 @@ pub(crate) struct PreparedImport {
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
     kv_storage: super::ImportedKvStorage,
+    pub(super) source_context: usize,
+    pub(super) effective_context: usize,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
@@ -471,6 +483,7 @@ impl PreparedImport {
         };
         let options = gguf::BuildOptions {
             sequence_source,
+            context_limit: config.context_limit,
             cache_dtype: dtype,
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
@@ -479,6 +492,7 @@ impl PreparedImport {
         };
         let module =
             gguf::resolve(index, options).context("resolve original GGUF semantic roles once")?;
+        let source_context = module.source_context();
         let product = module
             .build(
                 sequence_source,
@@ -488,6 +502,7 @@ impl PreparedImport {
                 },
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
+        let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
@@ -596,6 +611,8 @@ impl PreparedImport {
             mapping,
             identity,
             kv_storage: policy.kv_storage,
+            source_context,
+            effective_context,
             device,
             graph,
         };

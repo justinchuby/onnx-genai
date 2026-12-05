@@ -301,6 +301,7 @@ impl Engine {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_generation_outputs")?;
         self.reject_dflash_raw_workflow_api("Engine::run_generation_outputs")?;
         let request = self.apply_pipeline_request_defaults(request)?;
+        let request = self.apply_interpreted_context_limit(request)?;
         let scope = self.processor_allocation_scope()?;
         crate::pipeline::token_policy::run_structured_generation(
             self.workflow_runtime(),
@@ -463,6 +464,7 @@ impl Engine {
             Some(session_id) if self.workflow_sessions.contains_key(&session_id) => session_id,
             _ => self.workflow_session_ids.mint(),
         };
+        let request = self.apply_interpreted_context_limit(request)?;
         let (budget_cap, max_new_tokens) = self.admit_interpreted_generate_request(
             scheduler_session_id,
             &request.request.prompt,
@@ -482,6 +484,21 @@ impl Engine {
         let mut result = result?;
         result.budget_cap = budget_cap;
         Ok(result)
+    }
+
+    fn apply_interpreted_context_limit(
+        &self,
+        mut request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineGenerateRequest> {
+        if self.context_limit.is_none() {
+            return Ok(request);
+        }
+        // Preserve existing per-request fallback semantics unless the Engine has
+        // an explicit global ceiling, then pass the resolved bound to the host.
+        let prompt =
+            crate::pipeline::token_policy::context_cap_prompt_len(&self.workflow, &request)?;
+        self.apply_generation_context_limit(prompt, &mut request.request.options)?;
+        Ok(request)
     }
 
     /// Tokenize a text prompt with the package's own tokenizer and run its
@@ -815,7 +832,7 @@ mod tests {
             ModelKvConfig::known(1, 1),
             0,
         )?;
-        Engine::from_workflow(runtime, governor)
+        Engine::from_workflow(runtime, governor, None)
     }
 
     fn request() -> PipelineGenerateRequest {

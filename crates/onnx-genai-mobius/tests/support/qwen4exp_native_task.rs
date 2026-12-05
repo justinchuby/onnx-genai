@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
+        context_limit: None,
         cache_dtype: DataType::Float32,
         max_layers: 8,
         max_tensors: 1024,

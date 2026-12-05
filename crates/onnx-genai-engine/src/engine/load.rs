@@ -227,6 +227,7 @@ impl OrtEngineWorkerFactory {
             &governor,
         )?;
         Ok(Engine {
+            context_limit: self.config.context_limit,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(self.workflow.build()),
             decode_backend: EngineDecodeBackend::Ort,
@@ -742,6 +743,7 @@ impl Engine {
 
         #[cfg(feature = "workflow-test-support")]
         let workflow_selection_test_gate = config.workflow_selection_test_gate.clone();
+        let context_limit = config.context_limit;
         let (runtime, governor) = match provider {
             Some(provider) => {
                 crate::pipeline::WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
@@ -757,7 +759,7 @@ impl Engine {
                 session_options,
             )?,
         };
-        let engine = Self::from_workflow(runtime, governor)?;
+        let engine = Self::from_workflow(runtime, governor, context_limit)?;
         #[cfg(feature = "workflow-test-support")]
         let engine = {
             let mut engine = engine;
@@ -1294,6 +1296,7 @@ impl Engine {
         )?;
         workflow.admit_named_programs()?;
         Ok(Self {
+            context_limit: config.context_limit,
             session_fork_origin: SessionForkOrigin::new(),
             workflow,
             decode_backend,
@@ -2335,6 +2338,7 @@ impl Engine {
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;
         Ok(Self {
+            context_limit: config.context_limit,
             session_fork_origin: SessionForkOrigin::new(),
             workflow,
             decode_backend: EngineDecodeBackend::Native,

@@ -339,6 +339,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         &index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: DataType::Float32,
             max_layers: 16,
             max_tensors: 1000,

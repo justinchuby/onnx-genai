@@ -157,9 +157,16 @@ impl HybridCausalLMTask {
         self,
         facts: &Qwen4ExpDefinition,
         module: &HybridBackbone,
+        task: crate::models::decoder::TaskOptions,
         limits: Limits,
     ) -> Result<BuiltModel> {
+        if task.sequence_source != SequenceInputKind::TokenIds {
+            return Err(invalid(
+                "hybrid text task requires true token IDs; declare lexical IDs before selecting InputsEmbeds",
+            ));
+        }
         let g = facts.geometry();
+        let context = task.effective_context(g.context);
         if g.context == 0 || i64::try_from(g.context).is_err() {
             return Err(invalid(
                 "declared maximum context must be positive and fit INT64 state bounds",
@@ -221,7 +228,7 @@ impl HybridCausalLMTask {
                         &[1, g.kv_heads as i64, 0, g.key_width as i64],
                         DataType::Float32,
                         PortMode::Append {
-                            max: g.context,
+                            max: context,
                             role: StatePortRole::Key,
                         },
                     )?;
@@ -232,7 +239,7 @@ impl HybridCausalLMTask {
                         &[1, g.kv_heads as i64, 0, g.value_width as i64],
                         DataType::Float32,
                         PortMode::Append {
-                            max: g.context,
+                            max: context,
                             role: StatePortRole::Value,
                         },
                     )?;
@@ -247,7 +254,7 @@ impl HybridCausalLMTask {
                         PortMode::Bounded {
                             axis: 1,
                             name: "pooled_groups",
-                            max: g.context.div_ceil(g.compression),
+                            max: context.div_ceil(g.compression),
                         },
                     )?;
                     groups.push(group(format!("hybrid.{i}.pooled"), vec![p], false));
@@ -454,7 +461,7 @@ impl HybridCausalLMTask {
                 .collect(),
             input_vocab: g.vocab,
             output_vocab: g.vocab,
-            max_sequence_length: g.context,
+            max_sequence_length: context,
         })
     }
 }

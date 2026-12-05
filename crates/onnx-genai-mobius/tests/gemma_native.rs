@@ -261,6 +261,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         &index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,

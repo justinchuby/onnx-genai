@@ -22,6 +22,7 @@ pub(crate) const MISSING_ORT_SESSION: &str = "ORT backend must own a decoder ses
 /// which kind of package they loaded, which is what the old
 /// `Engine` / `PipelineEngine` split forced them to do.
 pub struct Engine {
+    pub(crate) context_limit: Option<std::num::NonZeroUsize>,
     #[cfg(feature = "workflow-test-support")]
     pub(crate) workflow_selection_test_gate: Option<crate::config::WorkflowSelectionTestGate>,
     #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
@@ -172,6 +173,7 @@ impl Engine {
     pub(crate) fn from_workflow(
         workflow: crate::pipeline::WorkflowRuntime,
         governor: EngineResourceGovernor,
+        context_limit: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Self> {
         let decode_backend = workflow.decode_backend();
         let memory_strategy_plan = workflow.memory_strategy_plan().clone();
@@ -185,6 +187,7 @@ impl Engine {
         // tokenization for a workflow package is served from there rather than
         // duplicated into the decode core.
         Ok(Engine {
+            context_limit,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]

@@ -153,6 +153,7 @@ impl Engine {
             !prompt.is_empty(),
             "Native streaming requires a nonempty prompt; send text or at least one token ID"
         );
+        self.apply_generation_context_limit(prompt.len(), &mut options)?;
         let chain = self.build_governed_processor_chain(
             &mut options,
             false,

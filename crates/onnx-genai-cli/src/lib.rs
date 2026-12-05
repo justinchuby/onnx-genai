@@ -108,6 +108,7 @@ struct SamplingArgs {
     max_new_tokens: Option<usize>,
 
     /// Maximum total context length (prompt + generated tokens).
+    /// Applied before loading; original GGUF task state bounds use this ceiling.
     #[arg(long, value_name = "TOKENS")]
     max_context: Option<NonZeroUsize>,
 
@@ -945,6 +946,22 @@ mod tests {
             .to_string();
 
         assert!(error.contains("auto, ort, or native"), "{error}");
+    }
+
+    #[test]
+    fn generate_context_reaches_cold_load_configuration() {
+        let parsed =
+            Cli::try_parse_from(["nxrt", "generate", "./m", "hi", "--max-context", "16"]).unwrap();
+        let Commands::Generate(args) = parsed.command else {
+            panic!("expected generate");
+        };
+        assert_eq!(
+            super::generate::load_config(&args)
+                .unwrap()
+                .context_limit
+                .map(NonZeroUsize::get),
+            Some(16)
+        );
     }
 
     #[test]
