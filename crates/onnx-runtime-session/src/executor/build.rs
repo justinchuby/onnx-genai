@@ -2571,22 +2571,7 @@ impl Executor {
             let lazy_weight_delivery: Vec<_> = inputs
                 .iter()
                 .enumerate()
-                .map(|(i, _)| {
-                    let delivery = weight_deliveries[&node.id].input(i);
-                    if graph_kernel {
-                        delivery.boundary().map_or(
-                            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
-                            |boundary| {
-                                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
-                                    boundary,
-                                    prefetch: delivery.permits_prefetch(),
-                                }
-                            },
-                        )
-                    } else {
-                        delivery
-                    }
-                })
+                .map(|(i, _)| weight_deliveries[&node.id].input(i))
                 .collect();
             let has_lazy_bindings = inputs.iter().flatten().any(|value| {
                 weight_handles
