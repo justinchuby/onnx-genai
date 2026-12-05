@@ -53,6 +53,16 @@ pub trait OrtValueExt: Sized {
     fn raw_ptr_addr(&self) -> Result<usize> {
         Ok(self.as_ptr()? as usize)
     }
+    /// Take ownership of a tensor value returned by the selected ORT API.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null and point to a live tensor `OrtValue` created by
+    /// the currently selected ORT API, whose `ReleaseValue` callback can release
+    /// it. The caller transfers sole release ownership and must not release the
+    /// handle after this call, including when validation returns an error. Any
+    /// external storage borrowed by the ORT tensor must remain valid for the
+    /// returned value and all of its aliases; transferring the handle does not
+    /// transfer ownership of memory that ORT itself does not own.
     unsafe fn from_raw(ptr: *mut onnx_genai_ort_sys::OrtValue) -> Result<Self>;
     fn empty_in(shape: &[i64], dtype: DataType, allocator: &crate::Allocator<'_>) -> Result<Self>;
 }
