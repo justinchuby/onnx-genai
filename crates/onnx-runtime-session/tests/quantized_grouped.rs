@@ -1,11 +1,9 @@
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{
     Attribute, DataType as D, Graph, GraphAttribute, Node, NodeId, TensorData, quantized_grouped,
     static_shape,
 };
-use onnx_runtime_optimizer::{
-    OptimizationPass, PassContext,
-    quantized_grouped::{QuantizedGroupedFusion, explain_at},
-};
+use onnx_runtime_optimizer::quantized_grouped::{QuantizedGroupedFusion, explain_at};
 use onnx_runtime_session::{InferenceSession, Tensor};
 
 enum Spelling {
