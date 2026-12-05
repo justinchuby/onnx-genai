@@ -48,15 +48,29 @@ def validate_minijinja_pair(metadata, root):
                 and Path(edge.get("path", "")).resolve() == Path(core["manifest_path"]).parent.resolve()
                 and edge["req"] == "=" + core["version"],
                 "contrib normal/dev minijinja edge differs from the canonical versioned Value/State source")
-    for package in metadata["packages"]:
-        if package["name"] != "onnx-genai-ort":
-            continue
+    owners = [p for p in metadata["packages"] if p["name"] == "onnx-genai-model-io"]
+    adapters = [p for p in metadata["packages"] if p["name"] == "onnx-genai-ort"]
+    if owners or adapters:
+        require(len(owners) == 1, "maintained templates require exactly one canonical ModelIO owner")
+        owner = owners[0]
+        require(not owner.get("source") and Path(owner["manifest_path"]).resolve()
+                == (root / "crates" / "onnx-genai-model-io" / "Cargo.toml").resolve(),
+                "ModelIO template owner must use its exact workspace manifest/source")
         for alias, target in zip(("minijinja", "minijinja-contrib"), (core, contrib)):
-            deps = [d for d in package["dependencies"] if (d.get("rename") or d["name"]) == alias and d.get("kind") is None]
+            deps = [d for d in owner["dependencies"] if (d.get("rename") or d["name"]) == alias and d.get("kind") is None]
             require(len(deps) == 1 and deps[0]["name"] == target["name"] and not deps[0].get("source")
                     and Path(deps[0].get("path", "")).resolve() == Path(target["manifest_path"]).parent.resolve()
                     and deps[0]["req"] == "=" + target["version"],
-                    "ORT must resolve the same exact versioned maintained MiniJinja core/contrib aliases")
+                    "ModelIO must resolve the same exact versioned maintained MiniJinja core/contrib aliases")
+        require(len(adapters) <= 1, "maintained templates require at most one canonical ORT adapter")
+        for adapter in adapters:
+            deps = [d for d in adapter["dependencies"] if d["name"] == owner["name"] and d.get("kind") is None]
+            require(len(deps) == 1 and not deps[0].get("source")
+                    and Path(deps[0].get("path", "")).resolve() == Path(owner["manifest_path"]).parent.resolve()
+                    and deps[0]["req"] == "=" + owner["version"],
+                    "ORT must consume the exact versioned workspace ModelIO template owner")
+            require(not any(d["name"] in names for d in adapter["dependencies"]),
+                    "ORT must consume maintained templates through ModelIO, not duplicate direct template dependencies")
 
 
 
