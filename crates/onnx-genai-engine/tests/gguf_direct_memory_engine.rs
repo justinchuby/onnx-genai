@@ -1473,3 +1473,160 @@ fn starcoder2_prepared_native_owners_cancel_after_forward_and_retry_without_publ
     assert_eq!(tree(root.path())?, before);
     Ok(())
 }
+
+// Original mixed-storage Qwen4 source, separate from the tiny F32 cohort.
+#[allow(dead_code)] // Shared canonical fixture also includes split/wire controls.
+mod qwen4_mixed_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen4exp_mixed_fixture.rs"
+    ));
+}
+
+fn qwen4_mixed_source() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("synthetic-hybrid-original");
+    std::fs::write(
+        &path,
+        qwen4_mixed_fixture::MixedQwen4Fixture::new().single_file(),
+    )?;
+    Ok((root, path))
+}
+
+#[cfg(unix)]
+#[test]
+fn qwen4_mixed_prepared_native_engine_readonly_no_disk_whole_chunk_and_cached_probe()
+-> anyhow::Result<()> {
+    let (root, path) = qwen4_mixed_source()?;
+    let before = tree(root.path())?;
+    let _readonly = ReadOnlySource::new(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let metadata = prepared
+        .inference_metadata()
+        .context("actual authored hybrid metadata")?;
+    assert!(
+        metadata.pipeline.is_some(),
+        "real workflow metadata, not a fake ONNX path"
+    );
+    let mut whole = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut chunked = Engine::from_prepared(prepared, config)?;
+    let ids = qwen4_mixed_fixture::TOKENS
+        .iter()
+        .map(|&v| u32::try_from(v).unwrap())
+        .collect::<Vec<_>>();
+    let whole_logits = {
+        let native = whole
+            .native_decode_session_mut()
+            .context("real Native hybrid decoder")?;
+        let rows = native.decode(&ids, 0)?;
+        rows.iter().flatten().copied().collect::<Vec<_>>()
+    };
+    assert_eq!(whole_logits.len(), ids.len() * 7);
+    let mut chunk_logits = Vec::new();
+    let mut offset = 0;
+    for size in [2, 1, 2, 2] {
+        let native = chunked
+            .native_decode_session_mut()
+            .context("real cached hybrid decoder")?;
+        let rows = native.decode(&ids[offset..offset + size], offset)?;
+        chunk_logits.extend(rows.iter().flatten().copied());
+        drop(rows);
+        offset += size;
+        assert_eq!(native.current_len(), offset);
+    }
+    // Causal consistency of the actual Engine owners, not independent numerical
+    // proof. Existing Native + NumPy tests cover full arrays per execution.
+    near(&whole_logits, &chunk_logits);
+    let mut probes = Vec::new();
+    for engine in [&mut whole, &mut chunked] {
+        let native = engine.native_decode_session_mut().unwrap();
+        assert!(native.has_recurrent_state_public());
+        let rows = native.decode(&[0], ids.len())?;
+        probes.push(rows.iter().flatten().copied().collect::<Vec<_>>());
+        drop(rows);
+        assert_eq!(native.current_len(), ids.len() + 1);
+    }
+    near(&probes[0], &probes[1]);
+    assert_eq!(
+        tree(root.path())?,
+        before,
+        "no ONNX/metadata/cache publication or source mutation"
+    );
+    Ok(())
+}
+
+#[test]
+fn qwen4_mixed_prepared_native_public_text_after_forward_cancel_restores_then_retries()
+-> anyhow::Result<()> {
+    let (root, path) = qwen4_mixed_source()?;
+    let before = tree(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let rendered = prepared
+        .chat_template()
+        .context("saved actual GGUF template")?
+        .render(
+            &[onnx_genai_ort::ChatMessage::new("user", "abc")],
+            None,
+            true,
+        )?;
+    assert_eq!(rendered, "abc");
+    let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    assert_eq!(primary.tokenize(&rendered)?, vec![0, 1, 3]);
+    drop(prepared);
+    let mut text_request = request(&[0, 1, 3], 3);
+    text_request.prompt = GeneratePrompt::Text(rendered);
+    let other_session = other.create_session()?;
+    let expected = other.generate_in_session(other_session, text_request.clone())?;
+    assert_eq!(expected.token_ids.len(), 3);
+    let session = primary.create_session()?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&forwards);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    let mut callbacks = 0;
+    let error = primary
+        .generate_in_session_with_control_callbacks(
+            session,
+            text_request.clone(),
+            control,
+            None,
+            Some(&mut |_| {
+                callbacks += 1;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<onnx_genai_engine::pipeline::GenerationCancelled>()),
+        "{error:#}"
+    );
+    assert!(
+        forwards.load(Ordering::SeqCst) > 0,
+        "a cold-path refusal cannot masquerade as cancellation after execution"
+    );
+    assert_eq!(callbacks, 0);
+    assert_eq!(primary.session_token_count(session)?, 0);
+    assert_eq!(other.session_token_count(other_session)?, 6);
+    let retry = primary.generate_in_session(session, text_request)?;
+    assert_eq!(retry.token_ids, expected.token_ids);
+    assert_eq!(retry.text, expected.text);
+    assert_eq!(primary.session_token_count(session)?, 6);
+    assert_eq!(tree(root.path())?, before);
+    Ok(())
+}
