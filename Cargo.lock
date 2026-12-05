@@ -2787,6 +2787,7 @@ dependencies = [
  "onnx-model-package",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
  "onnx-std",
  "prost",
  "serde",
