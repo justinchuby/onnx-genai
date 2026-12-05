@@ -509,6 +509,28 @@ python_subs() { grep -o '\$(python[^)]*)' "$1" | sort -u; }
 # generator would skip that cell.
 misclassified_subs() {
     awk -v list="${2:-}" '
+        # Artifact paths are not cargo-args generators. Accept only a separate
+        # assignment; never let its value become a cargo positional/filter.
+        function artifact_assignment(body,   n, statements, i, token, at, before, after, variable, j, found) {
+            token = "$(python" body ")"
+            found = 0
+            n = split(block, statements, /(\|\||&&|;|@@NL@@)/)
+            for (i = 1; i <= n; i++) {
+                at = index(statements[i], token)
+                if (!at) continue
+                before = substr(statements[i], 1, at - 1)
+                after = substr(statements[i], at + length(token))
+                gsub(/^[ \t]+|[ \t]+$/, "", before)
+                gsub(/^[ \t]+|[ \t]+$/, "", after)
+                if (before !~ /^[A-Za-z_][A-Za-z0-9_]*=\"?$/ || after !~ /^\"?$/) return 0
+                variable = before
+                sub(/=.*/, "", variable)
+                for (j = 1; j <= n; j++)
+                    if (statements[j] ~ /cargo / && statements[j] ~ ("\\$\\{?" variable "([^A-Za-z0-9_]|$)")) return 0
+                found = 1
+            }
+            return found
+        }
         function flush(   i, n, parts, body) {
             if (block == "") return
             n = split(block, parts, /\$\(python/)
@@ -516,7 +538,10 @@ misclassified_subs() {
                 body = parts[i]
                 sub(/\).*/, "", body)
                 if (list) { print "$(python" body ")"; continue }
-                if (block ~ /cargo /) {
+                if (body ~ /^ \.github\/scripts\/test_with_cpu_plugin_artifact\.py( |$)/) {
+                    if (!artifact_assignment(body))
+                        print name ": artifact path must be assigned outside cargo arguments: $(python" body ")"
+                } else if (block ~ /cargo /) {
                     if (body !~ /workspace_test_packages\.py cargo-args /)
                         print name ": in a cargo step but not a generator: $(python" body ")"
                 } else if (body !~ /workspace_test_packages\.py (verify|verify-required-tier|self-test)( |$|\))/) {
@@ -531,7 +556,7 @@ misclassified_subs() {
             line = $0
             sub(/^[ \t]+/, "", line)
             if (line ~ /^#/) next
-            block = block " " line
+            block = block " @@NL@@ " line
         }
         END { flush() }
     ' "$1"
@@ -607,8 +632,43 @@ check "MUTATION: both a new subcommand and a misplaced checker are refused" \
     "$([ "$MUT_SUB" = "$MUT_WANT" ] && echo 0 || echo 1)" \
     "expected exactly the two offenders, got: [$MUT_SUB]"
 
+# A same-scope artifact locator returns a path for an environment variable,
+# not options for cargo. Cover that actual CI placement and both filter hazards.
+cat > "$WORK/artifact_sub.yml" <<'YAML'
+      - name: A separate artifact assignment
+        run: |
+          plugin_path="$(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)"
+          export NXRT_CPU_PLUGIN_PATH="$plugin_path"
+          cargo test --locked $packages
+YAML
+ARTIFACT_SUB="$(misclassified_subs "$WORK/artifact_sub.yml")"
+check "artifact path assignment outside cargo arguments is classified" \
+    "$([ -z "$ARTIFACT_SUB" ] && echo 0 || echo 1)" \
+    "valid same-scope artifact preparation was refused: $ARTIFACT_SUB"
+cat > "$WORK/artifact_filter_sub.yml" <<'YAML'
+      - name: An artifact path spliced into cargo
+        run: cargo test $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)
+      - name: An artifact variable spliced into cargo
+        run: |
+          plugin_path="$(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)"
+          cargo test "$plugin_path"
+      - name: A repeated artifact substitution spliced into cargo
+        run: |
+          plugin_path="$(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)"
+          cargo test $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)
+YAML
+ARTIFACT_BAD="$(misclassified_subs "$WORK/artifact_filter_sub.yml")"
+# shellcheck disable=SC2016  # literal substitutions, never execute the mutants
+ARTIFACT_WANT='An artifact path spliced into cargo: artifact path must be assigned outside cargo arguments: $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)
+An artifact variable spliced into cargo: artifact path must be assigned outside cargo arguments: $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)
+A repeated artifact substitution spliced into cargo: artifact path must be assigned outside cargo arguments: $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)
+A repeated artifact substitution spliced into cargo: artifact path must be assigned outside cargo arguments: $(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)'
+check "MUTATION: artifact paths cannot become cargo filters directly, via variables, or repetition" \
+    "$([ "$ARTIFACT_BAD" = "$ARTIFACT_WANT" ] && echo 0 || echo 1)" \
+    "expected both artifact-filter hazards to be refused, got [$ARTIFACT_BAD]"
+
 echo ""
-EXPECTED=38
+EXPECTED=40
 TOTAL=$((PASS + FAIL))
 if [ "$TOTAL" -ne "$EXPECTED" ]; then
     echo "✗ $TOTAL assertions ran, expected $EXPECTED — a cell was added or lost" >&2
