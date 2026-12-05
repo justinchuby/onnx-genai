@@ -28,7 +28,6 @@
 //! ```
 #![cfg(feature = "native-cuda")]
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
