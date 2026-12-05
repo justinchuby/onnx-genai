@@ -154,8 +154,8 @@ impl LazyWeightBoundary {
 
 /// An initializer the executor may expose as a lazy weight handle.
 ///
-/// Strategy inference and executor construction share this classifier so the
-/// reported pageable geometry cannot drift from the weights the runtime pages.
+/// Actual delivery is resolved from every consumer slot's selected factory.
+/// Geometry and early structural access estimates do not grant this permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LazyWeightCandidate {
     pub value: ValueId,
@@ -163,31 +163,50 @@ pub struct LazyWeightCandidate {
     pub first_consumer: NodeId,
 }
 
-pub fn lazy_weight_candidates(graph: &Graph) -> Vec<LazyWeightCandidate> {
+pub fn lazy_weight_candidates(
+    graph: &Graph,
+    mut delivery: impl FnMut(&onnx_runtime_ir::Node) -> NodeWeightDelivery,
+) -> Vec<LazyWeightCandidate> {
+    let declarations: std::collections::HashMap<_, _> = graph
+        .nodes
+        .iter()
+        .map(|(id, node)| (id, delivery(node)))
+        .collect();
     let mut candidates = Vec::new();
     for &value in graph.initializers.keys() {
         if !graph.is_constant_initializer(value) {
             continue;
         }
-        let graph_value = graph.value(value);
-        let consumers = graph.consumers(value);
+        let metadata = graph.value(value);
+        if metadata.producer.is_some() || graph.outputs.contains(&value) {
+            continue;
+        }
+        let mut consumers = graph.consumers(value);
+        consumers.sort_by_key(|id| id.0);
         let Some(&first_consumer) = consumers.first() else {
             continue;
         };
-        let mut boundary = None;
-        let lazy_only = graph_value.producer.is_none()
-            && !graph.outputs.contains(&value)
-            && consumers.into_iter().all(|consumer| {
-                let node = graph.node(consumer);
-                match LazyWeightBoundary::for_op(&node.domain, &node.op_type) {
-                    Some(found) => {
-                        boundary.get_or_insert(found);
-                        true
+        let mut agreed = None;
+        let compatible = consumers.into_iter().all(|consumer| {
+            let node = graph.node(consumer);
+            node.inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, input)| **input == Some(value))
+                .all(|(slot, _)| {
+                    let Some(boundary) = declarations[&consumer].input(slot).boundary() else {
+                        return false;
+                    };
+                    match agreed {
+                        Some(previous) => previous == boundary,
+                        None => {
+                            agreed = Some(boundary);
+                            true
+                        }
                     }
-                    None => false,
-                }
-            });
-        if let Some(boundary) = boundary.filter(|_| lazy_only) {
+                })
+        });
+        if compatible && let Some(boundary) = agreed {
             candidates.push(LazyWeightCandidate {
                 value,
                 boundary,
@@ -195,6 +214,23 @@ pub fn lazy_weight_candidates(graph: &Graph) -> Vec<LazyWeightCandidate> {
             });
         }
     }
+    let groups = expert_weight_groups(graph, |node| declarations[&node.id].clone());
+    let mut eligible: std::collections::HashSet<_> =
+        candidates.iter().map(|candidate| candidate.value).collect();
+    let by_value: std::collections::HashMap<_, _> = candidates
+        .iter()
+        .map(|candidate| (candidate.value, candidate.boundary))
+        .collect();
+    for group in &groups {
+        for value in &group.members {
+            if by_value.get(value).copied() != group.boundary {
+                eligible.remove(value);
+            }
+        }
+    }
+    retain_complete_expert_groups(&groups, &mut eligible);
+    candidates.retain(|candidate| eligible.contains(&candidate.value));
+    candidates.sort_by_key(|candidate| candidate.value.0);
     candidates
 }
 
@@ -212,13 +248,14 @@ pub fn lazy_weight_candidates(graph: &Graph) -> Vec<LazyWeightCandidate> {
 /// this type exists to make structurally visible and preventable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertWeightGroup {
-    /// The node whose inputs define this group (the `QMoE`/`BlockQuantizedMoE`
-    /// call site).
+    /// The selected factory's atomic call site.
     pub node: NodeId,
-    /// The offload boundary this node binds at.
-    pub boundary: LazyWeightBoundary,
-    /// Every initializer `ValueId` consumed as an input to `node`, in input
-    /// order, deduplicated. All members must transition atomically: either
+    /// Actual backend protocol, if the factory permits lazy delivery. None
+    /// retains a complete logical Resident bank, never an incomplete lazy one.
+    pub boundary: Option<LazyWeightBoundary>,
+    /// Every weight operand declared by the selected factory's input contract,
+    /// in slot order, deduplicated. Dynamic/mutable sources force resident
+    /// delivery for the group. All members must transition atomically: either
     /// every member's residency decision is honored, or the whole group
     /// falls back to whole-bank-resident before any physical mutation.
     pub members: Vec<ValueId>,
@@ -246,49 +283,140 @@ pub struct FinalizedExpertWeight {
 /// may back it.
 #[derive(Clone, Debug)]
 pub struct FinalizedExpertBank {
-    pub group: ExpertWeightGroup,
-    pub members: Vec<FinalizedExpertWeight>,
+    group: ExpertWeightGroup,
+    delivery: ExpertBankDelivery,
 }
 
-/// Derive every [`ExpertWeightGroup`] in `graph`: one group per node whose
-/// `op_type`/`domain` binds a fused-routing [`LazyWeightBoundary`]
-/// (`QMoe`/`BlockQuantizedMoe`) and which consumes at least one initializer
-/// input.
-///
-/// Dense boundaries (`MatMul`/`MatMulNBits`) are intentionally excluded: they
-/// have no multi-tensor "logical expert" concept to group — each such
-/// initializer is already its own atomic unit. Only fused-routing boundaries,
-/// whose kernel call reads several distinct initializers (weights, scales,
-/// optional zero-points/bias) for what is semantically one expert bank, need
-/// grouping.
-///
-/// This is graph-structural, not name-based: membership is exactly "which
-/// initializer `ValueId`s are input operands of this node", read directly
-/// from [`Node::inputs`](onnx_runtime_ir::Node::inputs).
-pub fn expert_weight_groups(graph: &Graph) -> Vec<ExpertWeightGroup> {
+/// A complete logical bank is resident, or has every lazy source bound.
+#[derive(Clone, Debug)]
+pub enum ExpertBankDelivery {
+    Resident,
+    CompleteLazy(Vec<FinalizedExpertWeight>),
+}
+
+impl FinalizedExpertBank {
+    pub fn resident(group: ExpertWeightGroup) -> Self {
+        Self {
+            group,
+            delivery: ExpertBankDelivery::Resident,
+        }
+    }
+    /// Check complete member IDs, uniqueness and the declared boundary only.
+    /// This does not certify backing, byte ranges, dtype, mapping identity or
+    /// overlap: providers must retain their actual source/owner validation.
+    pub fn complete_lazy(
+        group: ExpertWeightGroup,
+        members: Vec<FinalizedExpertWeight>,
+    ) -> Result<Self, WeightHandleError> {
+        let expected: std::collections::HashSet<_> = group.members.iter().copied().collect();
+        let actual: std::collections::HashSet<_> =
+            members.iter().map(|member| member.value).collect();
+        if expected.is_empty()
+            || expected.len() != group.members.len()
+            || actual.len() != members.len()
+            || expected != actual
+            || members
+                .iter()
+                .any(|member| Some(member.weight.boundary) != group.boundary)
+        {
+            return Err(WeightHandleError::InvalidExpertBank(format!(
+                "node {:?} cannot publish CompleteLazy for {:?}: expected member IDs {:?}, actual member IDs {:?}; IDs must exactly match without duplicates and each member must use the group boundary; retain the whole bank resident or bind every declared weight operand",
+                group.node,
+                group.boundary,
+                group.members,
+                members
+                    .iter()
+                    .map(|member| member.value)
+                    .collect::<Vec<_>>()
+            )));
+        }
+        Ok(Self {
+            group,
+            delivery: ExpertBankDelivery::CompleteLazy(members),
+        })
+    }
+    pub fn group(&self) -> &ExpertWeightGroup {
+        &self.group
+    }
+    pub fn delivery(&self) -> &ExpertBankDelivery {
+        &self.delivery
+    }
+    pub fn lazy_members(&self) -> Option<&[FinalizedExpertWeight]> {
+        match &self.delivery {
+            ExpertBankDelivery::Resident => None,
+            ExpertBankDelivery::CompleteLazy(members) => Some(members),
+        }
+    }
+}
+
+/// Resolve atomic routed-weight membership from selected-factory slot contracts.
+/// Geometry is intentionally separate: a bias or dynamic bank without expert
+/// metadata is still a group member and can force the complete group resident.
+/// Ordinary resident activation/router slots and dense boundaries are excluded.
+pub fn expert_weight_groups(
+    graph: &Graph,
+    mut delivery: impl FnMut(&onnx_runtime_ir::Node) -> NodeWeightDelivery,
+) -> Vec<ExpertWeightGroup> {
     let mut groups = Vec::new();
     for (node_id, node) in graph.nodes.iter() {
-        let boundary = match LazyWeightBoundary::for_op(&node.domain, &node.op_type) {
-            Some(LazyWeightBoundary::QMoe) => LazyWeightBoundary::QMoe,
-            Some(LazyWeightBoundary::BlockQuantizedMoe) => LazyWeightBoundary::BlockQuantizedMoe,
-            _ => continue,
+        let declaration = delivery(node);
+        let Some(bank) = declaration.atomic_bank() else {
+            continue;
         };
         let mut members = Vec::new();
-        for input in &node.inputs {
-            let Some(value) = input else { continue };
-            if graph.initializers.contains_key(value) && !members.contains(value) {
-                members.push(*value);
+        for &slot in bank.slots() {
+            if let Some(value) = node.inputs.get(slot).copied().flatten()
+                && !members.contains(&value)
+            {
+                members.push(value);
             }
         }
         if !members.is_empty() {
             groups.push(ExpertWeightGroup {
                 node: node_id,
-                boundary,
+                boundary: bank.delivery().boundary(),
                 members,
             });
         }
     }
+    groups.sort_by_key(|group| group.node.0);
     groups
+}
+
+/// Cold worklist closure: any unavailable member keeps its entire connected
+/// logical bank resident. Each group/member edge is visited a bounded number
+/// of times; no repeated global group rescan or runtime state is introduced.
+pub fn retain_complete_expert_groups(
+    groups: &[ExpertWeightGroup],
+    eligible: &mut std::collections::HashSet<ValueId>,
+) {
+    use std::collections::{HashMap, VecDeque};
+    let mut neighbors: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut queued = vec![false; groups.len()];
+    let mut queue = VecDeque::new();
+    for (index, group) in groups.iter().enumerate() {
+        for &value in &group.members {
+            neighbors.entry(value).or_default().push(index);
+        }
+        if group.members.iter().any(|value| !eligible.contains(value)) {
+            queued[index] = true;
+            queue.push_back(index);
+        }
+    }
+    while let Some(index) = queue.pop_front() {
+        for value in &groups[index].members {
+            if eligible.remove(value)
+                && let Some(adjacent) = neighbors.get(value)
+            {
+                for &other in adjacent {
+                    if !queued[other] {
+                        queued[other] = true;
+                        queue.push_back(other);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub trait ResidentWeightMaterializer: Send + Sync {
@@ -304,14 +432,115 @@ where
     }
 }
 
-/// How the selected kernel consumes an external initializer. Resolved per
-/// consumer input at plan construction, never inferred from provider device.
+/// Permission and delivery for one selected kernel input slot. Resolved cold;
+/// resident is the default and geometry/provider device do not grant opt-in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LazyWeightDelivery {
     #[default]
-    PageBeforeExecution,
+    Resident,
+    PageBeforeExecution {
+        boundary: LazyWeightBoundary,
+        /// Actual selected kernel supports look-ahead paging of this bank.
+        prefetch: bool,
+    },
     /// Read original host bytes directly; no materialization or device paging.
-    BorrowHostMapping,
+    BorrowHostMapping { boundary: LazyWeightBoundary },
+}
+
+impl LazyWeightDelivery {
+    pub const fn boundary(self) -> Option<LazyWeightBoundary> {
+        match self {
+            Self::Resident => None,
+            Self::PageBeforeExecution { boundary, .. } | Self::BorrowHostMapping { boundary } => {
+                Some(boundary)
+            }
+        }
+    }
+    /// Consume the selected factory's actual look-ahead capability. Atomic
+    /// membership and backend protocol names do not infer this permission.
+    pub const fn permits_prefetch(self) -> bool {
+        matches!(self, Self::PageBeforeExecution { prefetch: true, .. })
+    }
+    pub const fn borrows_host_mapping(self) -> bool {
+        matches!(self, Self::BorrowHostMapping { .. })
+    }
+}
+
+/// One selected factory's complete cold declaration. Undeclared slots are
+/// resident. A single declaration owns each bank's membership and delivery;
+/// per-slot execution plans are derived from it, never a second authority.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NodeWeightDelivery {
+    #[default]
+    Resident,
+    Independent(Vec<(usize, LazyWeightDelivery)>),
+    Atomic(AtomicWeightBank),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicWeightBank {
+    slots: Vec<usize>,
+    delivery: LazyWeightDelivery,
+}
+impl AtomicWeightBank {
+    pub fn new(slots: Vec<usize>, delivery: LazyWeightDelivery) -> Self {
+        Self { slots, delivery }
+    }
+    pub fn slots(&self) -> &[usize] {
+        &self.slots
+    }
+    pub fn delivery(&self) -> LazyWeightDelivery {
+        self.delivery
+    }
+}
+impl NodeWeightDelivery {
+    /// Validate the single selected declaration once, before building any
+    /// handle, atomic group or execution plan. Absent optional inputs are legal;
+    /// naming a slot outside the actual signature or twice is not.
+    pub fn validate_for(&self, node: &onnx_runtime_ir::Node) -> crate::Result<()> {
+        let slots: Vec<_> = match self {
+            Self::Resident => Vec::new(),
+            Self::Independent(inputs) => inputs.iter().map(|(slot, _)| *slot).collect(),
+            Self::Atomic(bank) => bank.slots.clone(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for slot in slots {
+            let reason = if slot >= node.inputs.len() {
+                Some("out-of-range")
+            } else if !seen.insert(slot) {
+                Some("duplicate")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(crate::EpError::KernelFailed(format!(
+                    "weight delivery declaration for node '{}' ({}, {:?}) names {reason} input slot {slot}; actual signature has {} slots; fix the selected factory to declare each existing weight slot once, retaining optional None slots only within the signature",
+                    node.name,
+                    node.op_type,
+                    node.id,
+                    node.inputs.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn input(&self, slot: usize) -> LazyWeightDelivery {
+        match self {
+            Self::Independent(inputs) => inputs
+                .iter()
+                .find(|(input, _)| *input == slot)
+                .map_or(LazyWeightDelivery::Resident, |(_, delivery)| *delivery),
+            Self::Atomic(bank) if bank.slots.contains(&slot) => bank.delivery,
+            _ => LazyWeightDelivery::Resident,
+        }
+    }
+    pub fn atomic_bank(&self) -> Option<&AtomicWeightBank> {
+        match self {
+            Self::Atomic(bank) => Some(bank),
+            _ => None,
+        }
+    }
 }
 
 /// A contiguous source borrow, retaining both lifetime and mmap provenance.
@@ -654,6 +883,8 @@ pub enum WeightHandleError {
     InvalidMapping(String),
     #[error("invalid resident weight: {0}")]
     InvalidResident(String),
+    #[error("invalid expert bank: {0}")]
+    InvalidExpertBank(String),
     #[error("lazy weight requires at least one external mmap region")]
     MissingRegions,
     #[error("unsupported: {0}")]
@@ -1379,6 +1610,17 @@ fn validate_decision(
 
 #[cfg(test)]
 mod tests {
+    fn independent_inputs(
+        node: &onnx_runtime_ir::Node,
+        mut input: impl FnMut(usize) -> super::LazyWeightDelivery,
+    ) -> super::NodeWeightDelivery {
+        super::NodeWeightDelivery::Independent(
+            (0..node.inputs.len())
+                .map(|slot| (slot, input(slot)))
+                .collect(),
+        )
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -1537,6 +1779,238 @@ mod tests {
     }
 
     #[test]
+    fn node_delivery_rejects_ambiguous_or_missing_slots_before_grouping_and_recovers() {
+        use onnx_runtime_ir::Node;
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, onnx_runtime_ir::static_shape([1]));
+        let node = Node::new(NodeId(7), "projection", vec![Some(input), None], vec![]);
+        let page = LazyWeightDelivery::PageBeforeExecution {
+            boundary: LazyWeightBoundary::MatMul,
+            prefetch: false,
+        };
+        let conflicting =
+            NodeWeightDelivery::Independent(vec![(0, page), (0, LazyWeightDelivery::Resident)]);
+        let error = conflicting.validate_for(&node).unwrap_err().to_string();
+        assert!(
+            error.contains("projection")
+                && error.contains("slot 0")
+                && error.contains("fix the selected factory"),
+            "{error}"
+        );
+        let out_of_range = NodeWeightDelivery::Atomic(AtomicWeightBank::new(vec![0, 2], page));
+        assert!(
+            out_of_range
+                .validate_for(&node)
+                .unwrap_err()
+                .to_string()
+                .contains("slot 2")
+        );
+        let optional = NodeWeightDelivery::Atomic(AtomicWeightBank::new(
+            vec![0, 1],
+            LazyWeightDelivery::Resident,
+        ));
+        optional.validate_for(&node).unwrap();
+        graph.insert_node(node);
+        let groups = expert_weight_groups(&graph, |_| optional.clone());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, vec![input]);
+        assert_eq!(groups[0].boundary, None);
+        let finalized = FinalizedExpertBank::resident(groups[0].clone());
+        assert!(finalized.lazy_members().is_none());
+        assert!(FinalizedExpertBank::complete_lazy(groups[0].clone(), vec![]).is_err());
+        // A failed declaration does not poison a subsequent valid resolution.
+        NodeWeightDelivery::Independent(vec![(0, page)])
+            .validate_for(graph.nodes.values().next().unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn atomic_group_delivery_excludes_constant_nonweights_and_propagates_shared_conflict() {
+        use onnx_runtime_ir::{Node, TensorData, static_shape};
+        let mut graph = Graph::new();
+        let mut constant = || graph.create_value(DataType::Float32, static_shape([2, 2]));
+        let values: Vec<_> = (0..5).map(|_| constant()).collect();
+        for &value in &values {
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2, 2],
+                    vec![0; 16],
+                ))),
+            );
+        }
+        for (id, weights) in [(2, [values[2], values[3]]), (3, [values[3], values[4]])] {
+            let out = graph.create_value(DataType::Float32, static_shape([2, 2]));
+            graph.insert_node(Node::new(
+                NodeId(id),
+                "test-atomic-body",
+                vec![
+                    Some(values[0]),
+                    Some(values[1]),
+                    Some(weights[0]),
+                    Some(weights[1]),
+                ],
+                vec![out],
+            ));
+        }
+        let contract = |node: &Node| {
+            if node.op_type == "ordinary-resident-consumer" {
+                NodeWeightDelivery::Resident
+            } else {
+                NodeWeightDelivery::Atomic(AtomicWeightBank::new(
+                    (2..node.inputs.len()).collect(),
+                    LazyWeightDelivery::PageBeforeExecution {
+                        boundary: LazyWeightBoundary::QMoe,
+                        prefetch: false,
+                    },
+                ))
+            }
+        };
+        let groups = expert_weight_groups(&graph, contract);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].members, values[2..4]);
+        assert_eq!(groups[1].members, values[3..5]);
+        assert_eq!(
+            lazy_weight_candidates(&graph, contract)
+                .iter()
+                .map(|candidate| candidate.value)
+                .collect::<Vec<_>>(),
+            values[2..5]
+        );
+        let out = graph.create_value(DataType::Float32, static_shape([2, 2]));
+        graph.insert_node(Node::new(
+            NodeId(9),
+            "ordinary-resident-consumer",
+            vec![Some(values[2])],
+            vec![out],
+        ));
+        assert!(
+            lazy_weight_candidates(&graph, contract).is_empty(),
+            "a conflict propagates through shared groups rather than leaving a partial bank"
+        );
+    }
+
+    #[test]
+    fn complete_lazy_group_constructor_rejects_partial_and_duplicate_members() {
+        let group = ExpertWeightGroup {
+            node: NodeId(71),
+            boundary: Some(LazyWeightBoundary::BlockQuantizedMoe),
+            members: vec![value(1), value(2)],
+        };
+        let member = |id| FinalizedExpertWeight {
+            value: value(id),
+            external_path: "/bank.bin".into(),
+            weight: lazy().as_lazy().unwrap().clone(),
+            catalog: pageable_catalog(),
+        };
+        for members in [
+            vec![member(1)],
+            vec![member(1), member(1)],
+            vec![member(1), member(3)],
+        ] {
+            let error = FinalizedExpertBank::complete_lazy(group.clone(), members)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("71")
+                    && error.contains("exactly match")
+                    && error.contains("resident"),
+                "{error}"
+            );
+        }
+        let resident = FinalizedExpertBank::resident(group.clone());
+        assert_eq!(resident.group(), &group);
+        assert!(matches!(resident.delivery(), ExpertBankDelivery::Resident));
+        assert!(resident.lazy_members().is_none());
+        let mut forbidden = group.clone();
+        forbidden.boundary = None;
+        assert!(
+            FinalizedExpertBank::complete_lazy(forbidden, vec![member(1), member(2)]).is_err(),
+            "Resident permission cannot be upgraded by supplying complete metadata/backing"
+        );
+        let complete =
+            FinalizedExpertBank::complete_lazy(group, vec![member(2), member(1)]).unwrap();
+        assert!(matches!(
+            complete.delivery(),
+            ExpertBankDelivery::CompleteLazy(_)
+        ));
+        assert_eq!(complete.lazy_members().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn selected_delivery_requires_every_consumer_slot_and_agrees_independent_of_order() {
+        use onnx_runtime_ir::{Node, NodeId, TensorData, WeightRef, static_shape};
+        for reversed in [false, true] {
+            let mut graph = Graph::new();
+            let value = graph.create_value(DataType::Float32, static_shape([2, 2]));
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2, 2],
+                    vec![0; 16],
+                ))),
+            );
+            for id in if reversed { [9, 2] } else { [2, 9] } {
+                let output = graph.create_value(DataType::Float32, static_shape([2, 2]));
+                let mut node = Node::new(
+                    NodeId(0),
+                    "MatMul",
+                    vec![Some(value), Some(value)],
+                    vec![output],
+                );
+                node.name = format!("declaration-{id}");
+                graph.insert_node(node);
+            }
+            let page = LazyWeightDelivery::PageBeforeExecution {
+                boundary: LazyWeightBoundary::MatMul,
+                prefetch: true,
+            };
+            let accepted =
+                lazy_weight_candidates(&graph, |node| independent_inputs(node, |_| page));
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0].first_consumer, NodeId(0));
+            assert_eq!(accepted[0].boundary, LazyWeightBoundary::MatMul);
+            assert!(
+                lazy_weight_candidates(&graph, |node| independent_inputs(node, |slot| {
+                    if slot == 0 {
+                        page
+                    } else {
+                        LazyWeightDelivery::Resident
+                    }
+                }))
+                .is_empty()
+            );
+            assert!(
+                lazy_weight_candidates(&graph, |node| independent_inputs(node, |_| {
+                    if node.name == "declaration-2" {
+                        page
+                    } else {
+                        LazyWeightDelivery::PageBeforeExecution {
+                            boundary: LazyWeightBoundary::MatMulNBits,
+                            prefetch: true,
+                        }
+                    }
+                }))
+                .is_empty()
+            );
+            assert_eq!(
+                lazy_weight_candidates(&graph, |node| independent_inputs(node, |_| {
+                    if node.name == "declaration-2" {
+                        page
+                    } else {
+                        LazyWeightDelivery::BorrowHostMapping {
+                            boundary: LazyWeightBoundary::MatMul,
+                        }
+                    }
+                })),
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn lazy_weight_candidates_exclude_mutable_defaults_but_keep_legacy_constants() {
         use onnx_runtime_ir::{Node, NodeId, TensorData, WeightRef, static_shape};
         for version in [3, 10] {
@@ -1564,7 +2038,18 @@ mod tests {
                 vec![Some(input), Some(weight)],
                 vec![output],
             ));
-            let candidates = lazy_weight_candidates(&graph);
+            let candidates = lazy_weight_candidates(&graph, |node| {
+                independent_inputs(node, |slot| {
+                    if slot == 1 {
+                        LazyWeightDelivery::PageBeforeExecution {
+                            boundary: LazyWeightBoundary::MatMul,
+                            prefetch: true,
+                        }
+                    } else {
+                        LazyWeightDelivery::Resident
+                    }
+                })
+            });
             if version < 4 {
                 assert_eq!(candidates.len(), 1);
                 assert_eq!(candidates[0].value, weight);
@@ -1730,11 +2215,23 @@ mod tests {
         node.domain = "com.microsoft".to_string();
         let node_id = graph.insert_node(node);
 
-        let groups = expert_weight_groups(&graph);
+        let groups = expert_weight_groups(&graph, |node| {
+            if node.domain == "com.microsoft" && node.op_type == "QMoE" {
+                NodeWeightDelivery::Atomic(AtomicWeightBank::new(
+                    (2..node.inputs.len()).collect(),
+                    LazyWeightDelivery::PageBeforeExecution {
+                        boundary: LazyWeightBoundary::QMoe,
+                        prefetch: false,
+                    },
+                ))
+            } else {
+                NodeWeightDelivery::Resident
+            }
+        });
         assert_eq!(groups.len(), 1, "exactly one QMoE node -> one group");
         let group = &groups[0];
         assert_eq!(group.node, node_id);
-        assert_eq!(group.boundary, LazyWeightBoundary::QMoe);
+        assert_eq!(group.boundary, Some(LazyWeightBoundary::QMoe));
         // Only initializer-backed inputs are members: `input`/`router_probs`
         // are graph values, not initializers, and must not be included.
         assert_eq!(
@@ -1773,7 +2270,22 @@ mod tests {
         empty_qmoe.domain = "com.microsoft".to_string();
         graph.insert_node(empty_qmoe);
 
-        assert!(expert_weight_groups(&graph).is_empty());
+        assert!(
+            expert_weight_groups(&graph, |node| {
+                if node.domain == "com.microsoft" && node.op_type == "QMoE" {
+                    NodeWeightDelivery::Atomic(AtomicWeightBank::new(
+                        (2..node.inputs.len()).collect(),
+                        LazyWeightDelivery::PageBeforeExecution {
+                            boundary: LazyWeightBoundary::QMoe,
+                            prefetch: false,
+                        },
+                    ))
+                } else {
+                    NodeWeightDelivery::Resident
+                }
+            })
+            .is_empty()
+        );
     }
 
     #[test]

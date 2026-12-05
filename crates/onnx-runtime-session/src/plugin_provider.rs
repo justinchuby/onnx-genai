@@ -220,6 +220,14 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if is_plugin_fused(node) {
+            onnx_runtime_ep_api::NodeWeightDelivery::Resident
+        } else {
+            self.cpu.weight_delivery(node, opset)
+        }
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &Graph,

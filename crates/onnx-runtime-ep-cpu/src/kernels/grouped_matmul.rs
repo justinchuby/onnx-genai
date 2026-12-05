@@ -12,6 +12,19 @@ use packed::Packed;
 pub(super) struct Factory;
 
 impl KernelFactory for Factory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if Op::from_node(node).is_err() {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
+        }
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            vec![1, 3]
+                .into_iter()
+                .filter(|&slot| slot < node.inputs.len())
+                .collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+        ))
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(Native(
             Op::from_node(node).map_err(EpError::KernelFailed)?,
@@ -95,6 +108,19 @@ fn route_indices(op: Op, idx: &TensorView, groups: usize) -> Result<Vec<usize>> 
 pub(super) struct AffineFactory;
 
 impl KernelFactory for AffineFactory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if onnx_runtime_ep_api::packed_routed::AffineGrouped::from_node(node).is_err() {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
+        }
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            vec![1, 3, 4]
+                .into_iter()
+                .filter(|&slot| slot < node.inputs.len())
+                .collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+        ))
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(
             onnx_runtime_ep_api::packed_routed::AffineGrouped::from_node(node).map(Affine)?,
@@ -105,6 +131,19 @@ impl KernelFactory for AffineFactory {
 pub(super) struct PackedFactory;
 
 impl KernelFactory for PackedFactory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if Metadata::from_node(node).is_err() {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
+        }
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            vec![1]
+                .into_iter()
+                .filter(|&slot| slot < node.inputs.len())
+                .collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+        ))
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(Packed {
             metadata: Metadata::from_node(node).map_err(|detail| {

@@ -132,6 +132,18 @@ fn external_initializer(graph: &mut Graph, name: &str, dtype: DataType, offset: 
     value
 }
 
+fn provider_delivery_for_fixture(
+    node: &onnx_runtime_ir::Node,
+) -> onnx_runtime_ep_api::NodeWeightDelivery {
+    onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+        (2..node.inputs.len()).collect(),
+        onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+            boundary: LazyWeightBoundary::QMoe,
+            prefetch: false,
+        },
+    ))
+}
+
 fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank) {
     let mut graph = Graph::new();
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -175,7 +187,7 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
         node.attributes.insert(name.into(), value);
     }
     let node_id = graph.insert_node(node);
-    let group = expert_weight_groups(&graph)
+    let group = expert_weight_groups(&graph, provider_delivery_for_fixture)
         .into_iter()
         .next()
         .expect("QMoE group");
@@ -229,7 +241,11 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
             }
         })
         .collect();
-    (graph, node_id, FinalizedExpertBank { group, members })
+    (
+        graph,
+        node_id,
+        FinalizedExpertBank::complete_lazy(group, members).expect("complete fixture bank"),
+    )
 }
 
 fn compile_real_qmoe(
@@ -303,7 +319,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
         2
     );
     let first_ranges: Vec<_> = bank
-        .group
+        .group()
         .members
         .iter()
         .map(|&value| {
@@ -316,7 +332,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
         })
         .collect();
     let second_ranges: Vec<_> = bank
-        .group
+        .group()
         .members
         .iter()
         .map(|&value| {
@@ -938,8 +954,10 @@ fn overlapping_external_bank_properties_decline_before_reservation() {
     let Some(provider) = provider_or_skip("overlap decline") else {
         return;
     };
-    let (graph, node, mut bank) = qmoe_graph_and_bank(51);
-    bank.members[1].weight.regions[0].offset = bank.members[0].weight.regions[0].offset;
+    let (graph, node, bank) = qmoe_graph_and_bank(51);
+    let mut members = bank.lazy_members().unwrap().to_vec();
+    members[1].weight.regions[0].offset = members[0].weight.regions[0].offset;
+    let bank = FinalizedExpertBank::complete_lazy(bank.group().clone(), members).expect("membership complete; intentionally overlapping backing remains subject to reservation validation");
     let artifact = artifact_scope(&provider);
     let _kernel = compile_real_qmoe(&provider, artifact, &graph, node);
 

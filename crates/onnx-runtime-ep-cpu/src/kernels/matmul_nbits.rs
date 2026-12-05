@@ -953,6 +953,22 @@ impl MatMulNBitsFactory {
 }
 
 impl KernelFactory for MatMulNBitsFactory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Independent(
+            (1..node.inputs.len().min(6))
+                .map(|slot| {
+                    (
+                        slot,
+                        onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                            boundary: onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits,
+                            prefetch: true,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;

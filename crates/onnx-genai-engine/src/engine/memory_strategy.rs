@@ -1,5 +1,4 @@
 use super::*;
-use onnx_runtime_ep_api::{LazyWeightBoundary, lazy_weight_candidates};
 use onnx_runtime_ir::{Graph, WeightRef};
 
 /// Render an optional byte capacity/budget for a plan decision. `None` means the
@@ -936,16 +935,53 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
             reason: "control-flow graph requires runtime-dependent access analysis".to_string(),
         };
     }
-    let candidates = lazy_weight_candidates(graph);
+    // Predictive topology evidence only: no provider has been selected here.
+    // These categories grant no lazy delivery, backing or residency permission.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Access {
+        Dense,
+        Routed,
+    }
+    let category = |node: &onnx_runtime_ir::Node| match (
+        onnx_runtime_ir::normalize_domain(&node.domain),
+        node.op_type.as_str(),
+    ) {
+        ("", "MatMul") | ("com.microsoft", "MatMulNBits") => Some(Access::Dense),
+        ("com.microsoft", "QMoE") | ("pkg.nxrt._private", "BlockQuantizedMoE") => {
+            Some(Access::Routed)
+        }
+        _ => None,
+    };
+    let mut candidates = Vec::new();
+    for &value in graph.initializers.keys() {
+        if !graph.is_constant_initializer(value)
+            || graph.value(value).producer.is_some()
+            || graph.outputs.contains(&value)
+        {
+            continue;
+        }
+        let consumers = graph.consumers(value);
+        let Some(&first) = consumers.first() else {
+            continue;
+        };
+        let Some(access) = consumers.iter().find_map(|id| category(graph.node(*id))) else {
+            continue;
+        };
+        if consumers
+            .iter()
+            .any(|id| category(graph.node(*id)) != Some(access))
+        {
+            return GraphMemoryEvidence { access_pattern: WeightAccessPattern::Unknown, per_layer_weight_bytes: Vec::new(), reason: "advisory graph topology has ambiguous shared-initializer access; selected-factory delivery is resolved later".into() };
+        }
+        candidates.push((value, first, access));
+    }
+    candidates.sort_by_key(|(value, _, _)| value.0);
     for node_id in order {
         let mut bytes = 0_u64;
         let mut boundary = None;
-        for candidate in candidates
-            .iter()
-            .filter(|candidate| candidate.first_consumer == node_id)
-        {
-            boundary.get_or_insert(candidate.boundary);
-            let weight = &graph.initializers[&candidate.value];
+        for &(value, _, access) in candidates.iter().filter(|(_, first, _)| *first == node_id) {
+            boundary.get_or_insert(access);
+            let weight = &graph.initializers[&value];
             let Some(weight_bytes) = weight_bytes(weight) else {
                 return GraphMemoryEvidence {
                     access_pattern: WeightAccessPattern::Unknown,
@@ -969,8 +1005,8 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
             continue;
         };
         match boundary {
-            LazyWeightBoundary::MatMul | LazyWeightBoundary::MatMulNBits => saw_dense = true,
-            LazyWeightBoundary::BlockQuantizedMoe | LazyWeightBoundary::QMoe => saw_moe = true,
+            Access::Dense => saw_dense = true,
+            Access::Routed => saw_moe = true,
         }
         per_layer_weight_bytes.push(LayerWeightBytes {
             layer_index: per_layer_weight_bytes.len(),
@@ -980,12 +1016,12 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
     let (access_pattern, reason) = if saw_moe {
         (
             WeightAccessPattern::MoeRouted,
-            "at least one lazy-weight boundary uses routed MoE expert access".to_string(),
+            "advisory topology predicts routed MoE expert access; not delivery or residency permission".to_string(),
         )
     } else if saw_dense {
         (
             WeightAccessPattern::SequentialDense,
-            "dense lazy-weight boundaries execute in deterministic topological order".to_string(),
+            "advisory topology predicts sequential dense access; not delivery or residency permission".to_string(),
         )
     } else {
         (
@@ -1099,6 +1135,70 @@ mod tests {
         node.name = "layer.0".to_string();
         graph.insert_node(node);
         analyze_graph_memory(&graph)
+    }
+
+    #[test]
+    fn advisory_access_is_deterministic_for_ambiguous_shared_consumers() {
+        for swapped in [false, true] {
+            for other in ["Add", "QMoE"] {
+                let mut graph = Graph::new();
+                let weight = graph.create_value(DataType::Float32, vec![2.into(), 2.into()]);
+                graph.set_initializer(
+                    weight,
+                    WeightRef::Inline(
+                        TensorData::from_raw(DataType::Float32, vec![2, 2], vec![0; 16]).into(),
+                    ),
+                );
+                for (id, op) in if swapped {
+                    [(0, other), (1, "MatMul")]
+                } else {
+                    [(0, "MatMul"), (1, other)]
+                } {
+                    let out = graph.create_value(DataType::Float32, vec![2.into(), 2.into()]);
+                    let mut node =
+                        Node::new(NodeId(id), op, vec![Some(weight), Some(weight)], vec![out]);
+                    if op == "QMoE" {
+                        node.domain = "com.microsoft".into();
+                    }
+                    graph.insert_node(node);
+                }
+                let evidence = analyze_graph_memory(&graph);
+                assert_eq!(evidence.access_pattern, WeightAccessPattern::Unknown);
+                assert!(evidence.reason.contains("advisory"));
+                assert!(evidence.reason.contains("ambiguous"));
+            }
+        }
+        let config = config_with_vram(1 << 20);
+        for domain in ["", "ai.onnx"] {
+            let dense = graph_with_boundary(domain, "MatMul");
+            assert_eq!(dense.access_pattern, WeightAccessPattern::SequentialDense);
+            assert!(dense.reason.contains("advisory"));
+            assert_eq!(
+                input_managed(
+                    &config,
+                    dense,
+                    1 << 20,
+                    2 << 20,
+                    MemoryStrategyOverrides::default()
+                )
+                .inferred_strategy,
+                MemoryStrategy::DynamicWeightResidency
+            );
+        }
+        let routed = graph_with_boundary("com.microsoft", "QMoE");
+        assert_eq!(routed.access_pattern, WeightAccessPattern::MoeRouted);
+        assert!(routed.reason.contains("advisory"));
+        assert_eq!(
+            input_managed(
+                &config,
+                routed,
+                1 << 20,
+                2 << 20,
+                MemoryStrategyOverrides::default()
+            )
+            .inferred_strategy,
+            MemoryStrategy::MoeRoutingAware
+        );
     }
 
     fn input(

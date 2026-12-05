@@ -1529,6 +1529,16 @@ pub struct QMoEFactory {
 }
 
 impl KernelFactory for QMoEFactory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            (2..node.inputs.len().min(14)).collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
+                prefetch: false,
+            },
+        ))
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &onnx_runtime_ir::Graph,

@@ -51,16 +51,25 @@ impl ExecutionProvider for ProbeEp {
     fn capabilities(&self) -> onnx_runtime_ep_api::ExecutionProviderCapabilities {
         onnx_runtime_ep_api::ExecutionProviderCapabilities::nxrt_weight_paging()
     }
-    fn lazy_weight_delivery(
-        &self,
-        node: &Node,
-        opset: u64,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        let declaration = self.cpu.weight_delivery(node, opset);
         if self.mapped {
-            self.cpu.lazy_weight_delivery(node, opset, input_idx)
-        } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+            return declaration;
+        }
+        match declaration {
+            onnx_runtime_ep_api::NodeWeightDelivery::Atomic(bank) => {
+                let delivery = bank.delivery().boundary().map_or(
+                    onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+                    |boundary| onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                        boundary,
+                        prefetch: false,
+                    },
+                );
+                onnx_runtime_ep_api::NodeWeightDelivery::Atomic(
+                    onnx_runtime_ep_api::AtomicWeightBank::new(bank.slots().to_vec(), delivery),
+                )
+            }
+            other => other,
         }
     }
     fn page_lazy_weight(

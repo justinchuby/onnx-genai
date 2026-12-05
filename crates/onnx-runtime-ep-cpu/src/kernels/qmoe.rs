@@ -146,12 +146,13 @@ impl KernelFactory for QMoEFactory {
         ))
     }
 
-    fn lazy_weight_delivery(
-        &self,
-        _node: &Node,
-        _input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
-        onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            (2..node.inputs.len().min(14)).collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping {
+                boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
+            },
+        ))
     }
 
     fn unsupported_reason(

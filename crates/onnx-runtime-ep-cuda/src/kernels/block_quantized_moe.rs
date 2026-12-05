@@ -1341,6 +1341,16 @@ pub(crate) struct BlockQuantizedMoEFactory {
 }
 
 impl KernelFactory for BlockQuantizedMoEFactory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            (2..node.inputs.len().min(9)).collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                boundary: onnx_runtime_ep_api::LazyWeightBoundary::BlockQuantizedMoe,
+                prefetch: true,
+            },
+        ))
+    }
+
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(self.create_kernel(node, input_shapes)?))
     }

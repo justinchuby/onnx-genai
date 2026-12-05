@@ -650,7 +650,7 @@ fn expert_group_transitions_atomically_from_window() {
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 

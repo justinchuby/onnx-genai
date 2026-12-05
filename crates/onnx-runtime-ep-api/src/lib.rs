@@ -110,17 +110,18 @@ pub use tensor::{
     TensorView,
 };
 pub use weight::{
-    AdmissionPolicyInput, EvictionClass, ExecutionProviderCapabilities, ExpertWeightGroup,
-    FinalizedExpertBank, FinalizedExpertWeight, LazyDeviceWeightBinder, LazyWeight,
-    LazyWeightBoundary, LazyWeightCandidate, LazyWeightDelivery, MappedWeight, MmapRegionSource,
-    NXRT_WEIGHT_PAGING_CAPABILITY, NegotiatedWeight, PagedWeight, Phase3aHostOnlyBinder,
-    ResidencyDecision, ResidencyDegradationReason, ResidencyPlan, ResidencyPolicy,
-    ResidencyPolicyInput, ResidencyResizeOutcome, ResidencyResizePlan, ResidencyResizeRequest,
-    ResidentWeight, ResidentWeightMaterializer, ResizeDirection, ResizeRejection, ResizeSafePoint,
+    AdmissionPolicyInput, AtomicWeightBank, EvictionClass, ExecutionProviderCapabilities,
+    ExpertBankDelivery, ExpertWeightGroup, FinalizedExpertBank, FinalizedExpertWeight,
+    LazyDeviceWeightBinder, LazyWeight, LazyWeightBoundary, LazyWeightCandidate,
+    LazyWeightDelivery, MappedWeight, MmapRegionSource, NXRT_WEIGHT_PAGING_CAPABILITY,
+    NegotiatedWeight, NodeWeightDelivery, PagedWeight, Phase3aHostOnlyBinder, ResidencyDecision,
+    ResidencyDegradationReason, ResidencyPlan, ResidencyPolicy, ResidencyPolicyInput,
+    ResidencyResizeOutcome, ResidencyResizePlan, ResidencyResizeRequest, ResidentWeight,
+    ResidentWeightMaterializer, ResizeDirection, ResizeRejection, ResizeSafePoint,
     RoutedResidencyCoverage, RoutedResidencyGuardHandle, RoutedResidencyProof,
     RoutedResidencyRequirement, StaticProfileResidencyPolicy, WeightHandle, WeightHandleError,
     WholeBankReason, WholeBankResidentPolicy, expert_weight_groups, lazy_weight_candidates,
-    plan_residency, plan_resize, prove_routed_residency,
+    plan_residency, plan_resize, prove_routed_residency, retain_complete_expert_groups,
 };
 
 // Re-export the device vocabulary from the IR so EP authors have one import.
