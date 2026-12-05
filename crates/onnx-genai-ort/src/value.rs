@@ -122,7 +122,7 @@ impl OrtValueExt for Value {
                 allocator.as_ptr(),
                 shape.as_ptr(),
                 shape.len(),
-                dtype.to_onnx() as u32,
+                dtype.to_onnx() as _,
                 &mut ptr,
             )
         })?;
@@ -236,7 +236,7 @@ fn create_tensor_with_data_at(
             bytes,
             shape.as_ptr(),
             shape.len(),
-            dtype.to_onnx() as u32,
+            dtype.to_onnx() as _,
             &mut ptr,
         )
     })?;

@@ -954,7 +954,7 @@ impl<'a> DecodeSession<'a> {
             let ptr = cap
                 .logits
                 .data_ptr_addr()
-                .map_err(CapturedStepError::RunInvoked)?;
+                .map_err(|error| CapturedStepError::RunInvoked(error.into()))?;
             let device_sampler = self
                 .device_sampler
                 .as_ref()
