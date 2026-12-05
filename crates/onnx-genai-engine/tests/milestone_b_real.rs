@@ -24,7 +24,9 @@
 use std::time::Instant;
 
 use onnx_genai_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest};
-use onnx_genai_runtime_config::runtime_config;
+#[path = "support/milestone_b_real_config.rs"]
+mod harness_config;
+use harness_config::MilestoneBenchmarkConfig;
 
 fn request(prompt: &str, max_new_tokens: usize) -> GenerateRequest {
     let mut request = GenerateRequest::new(GeneratePrompt::Text(prompt.to_string()));
@@ -39,7 +41,7 @@ fn request(prompt: &str, max_new_tokens: usize) -> GenerateRequest {
 #[test]
 #[ignore = "requires real shared-KV speculative package via ONNX_GENAI_MB_* env vars"]
 fn shared_kv_speculative_matches_greedy_and_reports_speedup() -> anyhow::Result<()> {
-    let config = runtime_config();
+    let config = MilestoneBenchmarkConfig::from_env();
     let (Some(full_dir), Some(target_dir)) =
         (config.mb_full.as_deref(), config.mb_target.as_deref())
     else {

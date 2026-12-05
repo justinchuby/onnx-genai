@@ -16,11 +16,11 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use onnx_genai_paged_attention::backend::{NativeSubset, check_backend_support};
-use onnx_genai_paged_attention::oracle::{PagedAttentionData, paged_attention_reference};
-use onnx_genai_paged_attention::params::{PagedAttentionAttributes, PagedAttentionInputs, Shape};
-use onnx_genai_paged_attention::types::{KvCacheDtype, KvCacheLayout, KvQuantType};
-use onnx_genai_paged_attention::validate::check_inputs;
+use onnx_runtime_paged_attention_conformance::backend::{NativeSubset, check_backend_support};
+use onnx_runtime_paged_attention_conformance::oracle::{PagedAttentionData, paged_attention_reference};
+use onnx_runtime_paged_attention_conformance::params::{PagedAttentionAttributes, PagedAttentionInputs, Shape};
+use onnx_runtime_paged_attention_conformance::types::{KvCacheDtype, KvCacheLayout, KvQuantType};
+use onnx_runtime_paged_attention_conformance::validate::check_inputs;
 
 // ----------------------------------------------------------------------------
 // tiny deterministic helpers (no external rand dependency)

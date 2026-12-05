@@ -1,5 +1,5 @@
 [package]
-name = "onnx-genai-paged-attention"
+name = "onnx-runtime-paged-attention-conformance"
 description = "Typed schema validator and CPU reference oracle for com.microsoft::PagedAttention v1 (ORT 1.29.0)"
 version.workspace = true
 edition.workspace = true

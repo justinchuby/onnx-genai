@@ -2814,7 +2814,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-paged-attention"
+name = "onnx-runtime-paged-attention-conformance"
 version = "0.1.0-dev.6"
 dependencies = [
  "thiserror 2.0.21",
@@ -3204,7 +3204,7 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "onnx-genai-cuda-version-guard",
- "onnx-genai-paged-attention",
+ "onnx-runtime-paged-attention-conformance",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",

@@ -1,5 +1,7 @@
 use onnx_genai_engine::{Engine, EngineConfig, FinishReason, GeneratePrompt, GenerateRequest};
-use onnx_genai_runtime_config::runtime_config;
+#[path = "support/speculative_speedup_config.rs"]
+mod harness_config;
+use harness_config::SpeculativeBenchmarkConfig;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,7 +42,7 @@ fn tokens_per_second(tokens: usize, elapsed: Duration) -> f64 {
 #[test]
 #[ignore = "requires real target/draft models under models/; run scripts/bench_speculative.sh"]
 fn speculative_decoding_exceeds_required_speedup_when_models_are_present() -> anyhow::Result<()> {
-    let config = runtime_config();
+    let config = SpeculativeBenchmarkConfig::from_env();
     let target = config
         .spec_target
         .clone()
