@@ -248,7 +248,6 @@ impl MemoryInfo {
     }
 }
 
-
 impl onnx_genai_model_io::TensorPlacement for MemoryInfo {
     fn descriptor(&self) -> onnx_genai_model_io::MemoryPlacement {
         match self.descriptor() {
