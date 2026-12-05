@@ -28,7 +28,6 @@ use crate::speculative::{
 };
 use anyhow::Context;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::OrtValueExt as _;
 
 /// The driver still owns provisional proposer mutations until Engine admits
 /// the complete replacement history. This phase cannot publish output.

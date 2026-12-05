@@ -4,7 +4,6 @@
 //! Pure code motion from `decode.rs`.
 
 use super::*;
-use onnx_genai_ort::OrtValueExt as _;
 
 pub(super) fn zero_state_value(info: &TensorInfo) -> anyhow::Result<Value> {
     let shape = concrete_fixed_state_shape(info)?;

@@ -3,7 +3,6 @@ use crate::Engine;
 use anyhow::Context;
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 use std::sync::Arc;
 impl Engine {
     pub(crate) fn encoded_media_value(

@@ -10,7 +10,6 @@ use onnx_genai_metadata::{
     realtime::{RealtimeContract, RealtimeOperation, realtime_contract},
 };
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 
 /// One admitted native quantum. Audio is mono normalized PCM at the contract's
 /// input rate; token inputs have already been assembled with package prompting.

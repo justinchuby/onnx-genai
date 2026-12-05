@@ -32,7 +32,6 @@
 //! other than a runtime-implemented one reads that value, so the omission is a
 //! checked property of the package rather than an assumption about it.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Context as _;

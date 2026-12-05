@@ -22,7 +22,6 @@ use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::PipelineModelDirectory;
 use onnx_genai_model_io::Tokenizer;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 use onnx_genai_ort::{PipelineModels, SessionOptions};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1291,18 +1290,20 @@ impl WorkflowRuntime {
             |metadata| {
                 if let Some(service) = &metadata.adapters {
                     adapters::WorkflowAdapterService::check_declaration(service).map_err(
-                        |error| onnx_genai_ort::OrtError::InvalidArgument(format!("{error:#}")),
+                        |error| {
+                            onnx_genai_model_io::ModelIoError::InvalidArgument(format!("{error:#}"))
+                        },
                     )?;
                 }
                 decode_backend =
                     admit_keyed_weight_backend(decode_backend, !metadata.graph_weights.is_empty())
                         .map_err(|error| {
-                            onnx_genai_ort::OrtError::InvalidArgument(format!("{error:#}"))
+                            onnx_genai_model_io::ModelIoError::InvalidArgument(format!("{error:#}"))
                         })?;
                 let admission = WorkflowExecutionAdmission::from_metadata(metadata, decode_backend);
                 admission.require_supported().map_err(|error| {
                     capability_error = Some(error.clone());
-                    onnx_genai_ort::OrtError::InvalidArgument(error.to_string())
+                    onnx_genai_model_io::ModelIoError::InvalidArgument(error.to_string())
                 })?;
                 admitted_execution = Some(admission);
                 Ok(())

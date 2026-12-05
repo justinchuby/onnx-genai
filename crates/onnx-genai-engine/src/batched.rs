@@ -1,7 +1,6 @@
 //! Batched static-cache generation path.
 
 use crate::LogitsRow;
-use onnx_genai_ort::OrtValueExt as _;
 
 use crate::config::{
     EngineDecodeBackend, FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest,

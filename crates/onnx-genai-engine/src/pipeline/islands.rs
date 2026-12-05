@@ -1,4 +1,3 @@
-use onnx_genai_ort::OrtValueExt as _;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1150,6 +1149,7 @@ fn session_tensor_contract(
     tensor: &onnx_genai_model_io::TensorInfo,
 ) -> Option<onnx_genai_metadata::TensorContract> {
     use onnx_genai_model_io::DataType;
+    onnx_genai_model_io::dtype::require_workflow_dtype(tensor.dtype).ok()?;
     let dtype = match tensor.dtype {
         DataType::Float32 => "float32",
         DataType::Float16 => "float16",
@@ -1165,6 +1165,8 @@ fn session_tensor_contract(
         DataType::Uint32 => "uint32",
         DataType::Uint64 => "uint64",
         DataType::Bool => "bool",
+        // A canonical IR dtype outside the workflow contract cannot form an island.
+        _ => return None,
     };
     let batch_layout = match tensor.shape.first().copied() {
         None => onnx_genai_metadata::BatchLayout::Shared,
@@ -2654,6 +2656,32 @@ pipeline:
         drop(plan);
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inferred_island_contract_refuses_unsupported_workflow_dtype() {
+        for dtype in [
+            onnx_genai_model_io::DataType::String,
+            onnx_genai_model_io::DataType::Float64,
+            onnx_genai_model_io::DataType::Uint4,
+        ] {
+            let inferred = onnx_genai_model_io::TensorInfo {
+                name: "unsupported".into(),
+                dtype,
+                shape: vec![1, 4],
+            };
+            assert!(session_tensor_contract(&inferred).is_none());
+            assert!(
+                component_with_inferred_ports(
+                    &component(ComponentImplementation::Onnx {
+                        artifact: "unsupported.onnx".into(),
+                    }),
+                    &[inferred],
+                    &[],
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

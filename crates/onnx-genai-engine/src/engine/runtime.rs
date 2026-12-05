@@ -3,7 +3,6 @@
 use super::*;
 #[cfg(feature = "native-backend")]
 use crate::PipelineGenerateRequest;
-use onnx_genai_ort::OrtValueExt as _;
 
 use super::session_state::{CheckedPosition, SessionLen, SessionStore};
 

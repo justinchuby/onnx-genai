@@ -6,7 +6,6 @@ use anyhow::Context;
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Value;
 use onnx_genai_ort::MemoryInfo;
-use onnx_genai_ort::OrtValueExt as _;
 use std::io::Read;
 
 /// Owns initialized numeric bytes and their exact allocation authority. The

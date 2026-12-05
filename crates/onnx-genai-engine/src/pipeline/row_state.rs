@@ -17,7 +17,6 @@
 use anyhow::Context;
 use onnx_genai_metadata::BatchLayout;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 
 /// Per-row state that survives continuous-batching compaction.
 pub trait RowScopedState {

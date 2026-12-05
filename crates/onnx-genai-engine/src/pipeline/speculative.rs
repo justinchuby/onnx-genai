@@ -27,7 +27,6 @@
 //! no state cell, so it is recomputed from committed tokens on rejection rather
 //! than restored — which is why it never appears in `rollback_state`.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
@@ -5190,7 +5189,7 @@ fn clone_pipeline_tensors(values: &PipelineTensors) -> anyhow::Result<PipelineTe
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
-fn alias_with_shape(value: Value, shape: &[i64]) -> onnx_genai_ort::Result<Value> {
+fn alias_with_shape(value: Value, shape: &[i64]) -> onnx_genai_model_io::Result<Value> {
     Value::alias_with_shape(std::sync::Arc::new(value), shape)
 }
 

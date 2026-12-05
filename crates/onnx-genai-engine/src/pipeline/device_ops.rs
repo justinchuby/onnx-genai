@@ -48,7 +48,6 @@
 use anyhow::Context as _;
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 
 /// The workflow value currency's element type for a graph element type.
 ///

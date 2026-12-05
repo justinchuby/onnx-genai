@@ -8,7 +8,6 @@ use super::values::{
     clone_value, empty_past_value, ensure_i64, is_gather_out_of_bounds, zero_state_value,
 };
 use super::*;
-use onnx_genai_ort::OrtValueExt as _;
 
 pub(crate) fn run_decode_session_logits(
     decode_state: &mut DecodeState,

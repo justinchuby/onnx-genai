@@ -3,7 +3,6 @@ use super::set_layout::SetLayout;
 use super::*;
 use crate::{GenerationBoundary, GenerationControl};
 use onnx_genai_metadata::DecisionSetMediaOrder;
-use onnx_genai_ort::OrtValueExt as _;
 use std::sync::Arc;
 mod recipe;
 

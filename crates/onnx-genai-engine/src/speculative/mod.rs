@@ -17,7 +17,6 @@ mod mtp_identity;
 pub(crate) use mtp_identity::execution_identity as mtp_execution_identity;
 
 use crate::logits_batch::{LogitsBatch, LogitsRow};
-use onnx_genai_ort::OrtValueExt as _;
 
 use crate::TokenId;
 use crate::config::MtpCacheScope;

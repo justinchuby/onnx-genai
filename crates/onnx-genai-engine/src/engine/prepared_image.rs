@@ -5,7 +5,6 @@ use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use onnx_genai_metadata::*;
 use onnx_genai_mobius::models::embedding;
 use onnx_runtime_ir::graph_io::GraphTensorInfo;
-use onnx_genai_ort::OrtValueExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

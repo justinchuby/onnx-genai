@@ -523,7 +523,7 @@ impl Engine {
                         .require_supported()
                         .map_err(|error| {
                             capability_error = Some(error.clone());
-                            onnx_genai_ort::OrtError::InvalidArgument(error.to_string())
+                            onnx_genai_model_io::ModelIoError::InvalidArgument(error.to_string())
                         })
                     },
                 limits) {
