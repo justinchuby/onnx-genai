@@ -29,6 +29,7 @@ mod ffi_helpers;
 mod host;
 pub mod input_backing;
 pub mod native_arena;
+mod output_allocation;
 pub mod resources;
 mod runtime;
 mod semantic_state;
@@ -413,6 +414,14 @@ impl PluginExecutionPlan {
             }
         }
 
+        // Decide allocation from the actual boundary before Compile creates
+        // native compute infos. The ordinary ORT GetOutput callback already
+        // supports concrete dimensions supplied by Compute.
+        let output_allocations = claims
+            .iter()
+            .map(|claim| output_allocation::kernel_sized_dtypes(graph, claim))
+            .collect::<Result<Vec<_>>>()?;
+
         let compile = unsafe { (*runtime.ep).Compile }.ok_or_else(|| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
             reason:
@@ -513,22 +522,7 @@ impl PluginExecutionPlan {
                 index,
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
-                dynamic_output_dtypes: claims[index]
-                    .node_ids
-                    .iter()
-                    .any(|node| graph.subgraphs.keys().any(|(owner, _)| owner == node))
-                    .then(|| {
-                        claims[index]
-                            .output_values
-                            .iter()
-                            .map(|&value| {
-                                graph
-                                    .value(value)
-                                    .tensor_dtype()
-                                    .unwrap_or(onnx_runtime_ir::DataType::Undefined)
-                            })
-                            .collect()
-                    }),
+                dynamic_output_dtypes: output_allocations[index].clone(),
             }));
         }
         Ok((claims, Self { inner, kernels }))
