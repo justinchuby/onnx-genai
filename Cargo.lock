@@ -2666,6 +2666,7 @@ version = "0.1.0-dev.6"
 dependencies = [
  "onnx-genai-metadata",
  "onnx-genai-preprocess",
+ "onnx-runtime-ir",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2755,7 +2756,6 @@ name = "onnx-genai-mobius"
 version = "0.1.0-dev.6"
 dependencies = [
  "half",
- "onnx-genai-genai-config",
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",

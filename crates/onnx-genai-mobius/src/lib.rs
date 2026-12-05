@@ -12,7 +12,7 @@ pub mod io;
 pub mod metadata;
 pub mod models;
 pub mod nn;
-pub use onnx_genai_genai_config::{GraphTensorInfo, ModelGraphInfo};
+use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MobiusError {

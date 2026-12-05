@@ -3,7 +3,8 @@ use super::prepared_import::PreparedImport;
 use super::*;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use onnx_genai_metadata::*;
-use onnx_genai_mobius::{GraphTensorInfo, models::embedding};
+use onnx_genai_mobius::models::embedding;
+use onnx_runtime_ir::graph_io::GraphTensorInfo;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

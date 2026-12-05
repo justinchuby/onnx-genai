@@ -792,7 +792,7 @@ impl NativeDecodeSession {
     /// instead of demanding a declared port name.
     fn derive_fallback_io(session: &InferenceSession) -> Option<DecoderAbi> {
         let to_graph_tensor =
-            |meta: &onnx_runtime_session::IoMeta| onnx_genai_genai_config::GraphTensorInfo {
+            |meta: &onnx_runtime_session::IoMeta| onnx_runtime_ir::graph_io::GraphTensorInfo {
                 name: meta.name.clone(),
                 dtype: crate::engine::ir_dtype_name(meta.dtype).to_owned(),
                 dimensions: meta
@@ -804,7 +804,7 @@ impl NativeDecodeSession {
                     })
                     .collect(),
             };
-        let graph = onnx_genai_genai_config::ModelGraphInfo {
+        let graph = onnx_runtime_ir::graph_io::ModelGraphInfo {
             inputs: session.inputs().iter().map(to_graph_tensor).collect(),
             outputs: session.outputs().iter().map(to_graph_tensor).collect(),
         };

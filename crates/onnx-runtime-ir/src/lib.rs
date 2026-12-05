@@ -63,6 +63,7 @@ mod error;
 pub mod eye_like;
 pub mod gemm;
 mod graph;
+pub mod graph_io;
 mod graph_extraction;
 mod graph_view;
 pub mod int16_quantization;
