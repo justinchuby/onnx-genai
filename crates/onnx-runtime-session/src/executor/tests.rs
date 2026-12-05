@@ -5691,12 +5691,14 @@ impl Kernel for WorkspaceOnlyKernel {
     }
 }
 
+type NativeDeliveryQuery = (String, String, u64, usize);
+
 struct WeightDeliveryEp {
     cpu: CpuExecutionProvider,
     lazy: bool,
     // Some runs real CPU kernels; bool controls only cold metadata observation.
     native_metadata_observer: Option<bool>,
-    native_delivery_queries: Arc<std::sync::Mutex<Vec<(String, String, u64, usize)>>>,
+    native_delivery_queries: Arc<std::sync::Mutex<Vec<NativeDeliveryQuery>>>,
     optional_input_contract: bool,
     host_mapping_slots: Vec<(NodeId, usize)>,
     deliveries: Arc<std::sync::Mutex<Vec<&'static str>>>,
