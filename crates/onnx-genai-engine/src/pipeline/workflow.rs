@@ -1,4 +1,5 @@
 //! Universal typed workflow interpreter.
+use onnx_genai_ort::OrtValueExt as _;
 
 use std::collections::BTreeMap;
 

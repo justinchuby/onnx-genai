@@ -1,6 +1,6 @@
 use super::*;
 
-#[path = "../../onnx-genai-ort/tests/common/byte_bpe_reference.rs"]
+#[path = "../../onnx-genai-model-io/tests/common/byte_bpe_reference.rs"]
 mod byte_bpe_reference;
 fn reference() -> serde_json::Value {
     byte_bpe_reference::load()

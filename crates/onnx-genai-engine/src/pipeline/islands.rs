@@ -1,3 +1,4 @@
+use onnx_genai_ort::OrtValueExt as _;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
