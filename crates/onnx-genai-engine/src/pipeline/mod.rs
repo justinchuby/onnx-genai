@@ -2930,6 +2930,7 @@ mod tests {
         };
         use onnx_genai_model_io::DataType;
         use onnx_genai_model_io::Value;
+        use onnx_genai_ort::OrtValueExt as _;
         use onnx_genai_ort::{SessionOptions, available_execution_providers, ep_selection};
         use std::fs;
         use std::path::{Path, PathBuf};
