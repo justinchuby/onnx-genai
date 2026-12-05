@@ -4,6 +4,7 @@ use crate::{MemoryInfo, OrtError, Result};
 use onnx_genai_model_io::value::tensor_elements;
 use onnx_genai_model_io::{DataType, ForeignTensorStorage, ModelIoError, Value};
 use std::ptr::NonNull;
+#[cfg(test)]
 use std::sync::Arc;
 struct OrtValueHandle {
     ptr: NonNull<onnx_genai_ort_sys::OrtValue>,

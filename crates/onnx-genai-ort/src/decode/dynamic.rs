@@ -579,7 +579,7 @@ impl<'a> DecodeSession<'a> {
             // The standard (non-captured) path returns a Value; reduce it here.
             StepLogits::Value(logits) => {
                 let _sampling_span = crate::prof_span!("ort.sampling");
-                logits.argmax_last_row()
+                logits.argmax_last_row().map_err(Into::into)
             }
         }
     }
@@ -979,7 +979,7 @@ impl<'a> DecodeSession<'a> {
             Some(_) => cap.logits.clone_owned().map(StepLogits::Value),
         };
         self.capture = Some(cap);
-        result.map_err(CapturedStepError::RunInvoked)
+        result.map_err(|error| CapturedStepError::RunInvoked(error.into()))
     }
 
     /// Lazily allocate the persistent captured-decode I/O buffers.
@@ -1681,7 +1681,7 @@ impl DecodeSession<'_> {
         for slot in mask.iter_mut().take(valid_ones) {
             *slot = 1;
         }
-        Value::from_vec_i64(mask, &[1, mask_len])
+        Value::from_vec_i64(mask, &[1, mask_len]).map_err(Into::into)
     }
 
     /// Classify where the shared KV buffers live so [`grow_kv_buffers`] can pick
@@ -1740,7 +1740,7 @@ fn prefix_value(value: &Arc<Value>, shape: &[i64], seq_axis: usize) -> Result<Va
     }
     let prefix_is_contiguous = owner_shape.iter().take(seq_axis).all(|&dim| dim == 1);
     if prefix_is_contiguous {
-        return Value::alias_with_shape(Arc::clone(value), shape);
+        return Value::alias_with_shape(Arc::clone(value), shape).map_err(Into::into);
     }
 
     let byte_shape = |dimensions: &[i64]| -> Result<Vec<i64>> {
@@ -1760,7 +1760,7 @@ fn prefix_value(value: &Arc<Value>, shape: &[i64], seq_axis: usize) -> Result<Va
         &byte_shape(owner_shape)?,
         &byte_shape(shape)?,
     );
-    Value::from_raw_bytes(bytes, shape, value.dtype())
+    Value::from_raw_bytes(bytes, shape, value.dtype()).map_err(Into::into)
 }
 
 fn copy_prefix<T: Copy>(data: &[T], input_shape: &[i64], output_shape: &[i64]) -> Vec<T> {

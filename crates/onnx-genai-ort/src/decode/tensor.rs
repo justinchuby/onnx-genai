@@ -1,12 +1,11 @@
 use super::*;
-use crate::value::OrtValueExt as _;
 
 pub(super) fn to_f32_logits(logits: &Value) -> Result<Value> {
     let shape = logits.shape().to_vec();
     if logits.dtype() == DataType::Float32 {
-        return Value::from_vec_f32(logits.to_vec_f32()?, &shape);
+        return Value::from_vec_f32(logits.to_vec_f32()?, &shape).map_err(Into::into);
     }
-    Value::from_vec_f32(logits.to_vec_f32_lossy()?, &shape)
+    Value::from_vec_f32(logits.to_vec_f32_lossy()?, &shape).map_err(Into::into)
 }
 
 /// Gather selected batch rows of a `[B, S, vocab]` Float32 logits tensor into a
@@ -36,6 +35,7 @@ pub(super) fn gather_logits_rows(logits: &Value, rows: &[usize]) -> Result<Value
         gathered.extend_from_slice(&data[start..start + row_stride]);
     }
     Value::from_vec_f32(gathered, &[rows.len() as i64, seq_len as i64, vocab as i64])
+        .map_err(Into::into)
 }
 
 pub(super) fn empty_past_value(info: &TensorInfo) -> Result<Value> {
@@ -56,7 +56,7 @@ pub(super) fn empty_past_value(info: &TensorInfo) -> Result<Value> {
         };
         shape.push(value);
     }
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 /// Copy a device-resident `logits [1, 1, vocab]` row back into a host CPU
@@ -86,7 +86,7 @@ pub(super) fn device_logits_to_host_value(
 /// new, session-independent CPU [`Value`]. Used to hand a KV cache between two
 /// [`DecodeSession`]s (e.g. Metal-EP prefill → CPU-EP decode).
 pub(super) fn clone_value_to_owned(value: &Value) -> Result<Value> {
-    Value::from_raw_bytes(value.to_raw_bytes()?, value.shape(), value.dtype())
+    Value::from_raw_bytes(value.to_raw_bytes()?, value.shape(), value.dtype()).map_err(Into::into)
 }
 
 pub(super) fn allocate_static_cache_buffers(
@@ -128,15 +128,16 @@ pub(super) fn zeroed_value(shape: &[i64], dtype: DataType) -> Result<Value> {
             .ok_or_else(|| OrtError::InvalidArgument(format!("tensor shape too large: {shape:?}")))
     })?;
     match dtype {
-        DataType::Float32 => Value::from_vec_f32(vec![0.0; numel], shape),
-        DataType::Float16 => Value::from_vec_f16_bits(vec![0; numel], shape),
-        DataType::BFloat16 => Value::from_vec_bf16_bits(vec![0; numel], shape),
+        DataType::Float32 => Value::from_vec_f32(vec![0.0; numel], shape).map_err(Into::into),
+        DataType::Float16 => Value::from_vec_f16_bits(vec![0; numel], shape).map_err(Into::into),
+        DataType::BFloat16 => Value::from_vec_bf16_bits(vec![0; numel], shape).map_err(Into::into),
         // Every other dtype gets zeroed bytes. Zero is representable in every
         // ONNX tensor element type, including FP8, so allocating an empty cache
         // needs no per-dtype host representation. Whether a kernel can then
         // compute on those bytes is an execution-provider question, answered
         // when the session binds them; refusing to allocate here would report a
         // missing kernel as a missing allocator.
-        dtype => Value::from_raw_bytes(vec![0u8; numel * dtype.byte_size()], shape, dtype),
+        dtype => Value::from_raw_bytes(vec![0u8; numel * dtype.byte_size()], shape, dtype)
+            .map_err(Into::into),
     }
 }

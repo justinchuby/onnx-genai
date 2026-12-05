@@ -146,7 +146,7 @@ impl MtpTensorView<'_> {
         self.value.dtype()
     }
     pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes()
+        self.value.as_raw_bytes().map_err(Into::into)
     }
 }
 impl MtpPastSnapshot {
@@ -1153,7 +1153,7 @@ fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Resu
         };
         shape.push(value);
     }
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 fn matches_name(name: &str, target: &str) -> bool {

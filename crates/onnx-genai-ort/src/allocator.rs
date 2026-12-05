@@ -1,6 +1,5 @@
 //! ORT Allocator and MemoryInfo.
 
-use crate::value::OrtValueExt as _;
 use std::sync::Arc;
 
 use crate::thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity};
@@ -185,5 +184,3 @@ impl Drop for Allocator<'_> {
         }
     }
 }
-
-pub(crate) use memory_info::MemoryDescriptor;

@@ -1,6 +1,6 @@
 //! Explicit ORT loading from an admitted backend-neutral model directory.
 use crate::{
-    Environment, GraphIo, GraphIoMetadata, OrtError, Result, Session, SessionOptions, Tokenizer,
+    Environment, GraphIo, GraphIoMetadata, Result, Session, SessionOptions, Tokenizer,
     TokenizerAsset,
 };
 use onnx_genai_model_io::{PipelineModelDirectory, graph_io_from_model_path};

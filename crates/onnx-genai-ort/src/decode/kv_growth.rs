@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "cuda")]
 use crate::value::OrtValueExt as _;
 pub(super) use onnx_genai_kv::kv_capacity_bucket;
 
@@ -56,17 +57,17 @@ fn grow_kv_value_host(
         DataType::Float32 => {
             let src = old.to_vec_f32()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_f32(grown, new_shape)
+            Value::from_vec_f32(grown, new_shape).map_err(Into::into)
         }
         DataType::Float16 => {
             let src = old.to_vec_f16_bits()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_f16_bits(grown, new_shape)
+            Value::from_vec_f16_bits(grown, new_shape).map_err(Into::into)
         }
         DataType::BFloat16 => {
             let src = old.to_vec_bf16_bits()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_bf16_bits(grown, new_shape)
+            Value::from_vec_bf16_bits(grown, new_shape).map_err(Into::into)
         }
         dtype => Err(OrtError::InvalidArgument(format!(
             "cannot grow shared KV buffer with dtype {dtype:?}"

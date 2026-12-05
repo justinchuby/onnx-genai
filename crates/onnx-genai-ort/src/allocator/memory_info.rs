@@ -1,5 +1,4 @@
 //! Inert memory descriptions and explicitly resolved ORT handles.
-use crate::value::OrtValueExt as _;
 use std::{cell::OnceCell, ffi::CString, ptr::NonNull, rc::Rc};
 
 use super::{AllocatorType, MemoryType};

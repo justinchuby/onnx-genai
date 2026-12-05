@@ -1,6 +1,5 @@
 //! ORT Environment (global singleton).
 
-use crate::value::OrtValueExt as _;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;

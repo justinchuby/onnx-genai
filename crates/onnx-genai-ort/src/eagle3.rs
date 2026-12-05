@@ -94,7 +94,7 @@ impl Eagle3PastTensor<'_> {
         self.value.dtype()
     }
     pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes()
+        self.value.as_raw_bytes().map_err(Into::into)
     }
 }
 impl Eagle3PastSnapshot {
@@ -796,7 +796,7 @@ fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Resu
         };
         shape.push(value);
     }
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 fn last_row_f32(data: Vec<f32>, width: usize, rows: usize, output: &str) -> Result<Vec<f32>> {

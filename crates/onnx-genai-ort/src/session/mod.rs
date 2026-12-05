@@ -49,7 +49,7 @@ use cuda::{
 #[cfg(test)]
 use providers::{append_execution_provider, named_provider_options, provider_is_available};
 
-use onnx_genai_model_io::{GraphIo, GraphIoMetadata, TensorInfo};
+use onnx_genai_model_io::{GraphIo, TensorInfo};
 
 impl GraphIo for Session {
     fn inputs(&self) -> &[TensorInfo] {
