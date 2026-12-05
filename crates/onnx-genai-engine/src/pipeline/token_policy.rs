@@ -2010,7 +2010,7 @@ graph {name: "authored_graph_owned_sampler"
     fn interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax_for_backend(
         backend: EngineDecodeBackend,
     ) {
-        for backend in [backend] {
+        {
             let mut engine = engine(backend);
             assert!(
                 !engine.holds_decode_core(),
@@ -2313,7 +2313,7 @@ graph {name: "authored_graph_owned_sampler"
     ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [backend] {
+        {
             for auxiliary in [false, true] {
                 let root = copied_fixture();
                 let path = root.path().join("inference_metadata.yaml");
@@ -2409,7 +2409,7 @@ graph {name:"actual_input_preparation"
     ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [backend] {
+        {
             let root = copied_fixture();
             std::fs::write(root.path().join("prepare.onnx.textproto"),r#"ir_version:10
 opset_import {domain:"" version:17}
@@ -2630,7 +2630,7 @@ graph {name:"actual_full_prefix_append"
     ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [backend] {
+        {
             for full_prefix in [false, true] {
                 let root = stateless_metrics_fixture(full_prefix);
                 let mut engine = Engine::from_dir(
@@ -2708,7 +2708,7 @@ graph {name:"actual_full_prefix_append"
             Hidden,
             Auxiliary,
         }
-        for backend in [backend] {
+        {
             for source in [TargetSource::Hidden, TargetSource::Auxiliary] {
                 let root = stateless_metrics_fixture(true);
                 let path = root.path().join("inference_metadata.yaml");
@@ -2832,7 +2832,7 @@ graph {name:"actual_post_decoder_target_adapter"
     fn graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission_for_backend(
         backend: EngineDecodeBackend,
     ) {
-        for backend in [backend] {
+        {
             let scratch = tempfile::tempdir().unwrap();
             for entry in std::fs::read_dir(fixture()).unwrap() {
                 let entry = entry.unwrap();
@@ -3157,7 +3157,7 @@ graph {name:"actual_post_decoder_target_adapter"
         .err()
         .expect("known unsupported publication ABI must fail before admission");
         assert!(format!("{error:#}").contains("commit_only"), "{error:#}");
-        for backend in [backend] {
+        {
             let root = copied_fixture();
             let path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_json::Value =
@@ -3597,7 +3597,7 @@ graph {name:"actual_post_decoder_target_adapter"
         backend: EngineDecodeBackend,
     ) {
         use serde_json::json;
-        for backend in [backend] {
+        {
             // Alphabetical order differs from execution order. Both actual
             // selections share the same tokenizer and accepted-prefix cursor.
             let root = copied_fixture();
@@ -3972,7 +3972,7 @@ graph {{name: "explicit_other_vocabulary"
         backend: EngineDecodeBackend,
     ) {
         use serde_json::json;
-        for backend in [backend] {
+        {
             let root = copied_fixture();
             let path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_json::Value =

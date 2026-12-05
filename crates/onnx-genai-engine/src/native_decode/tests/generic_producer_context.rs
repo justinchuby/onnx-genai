@@ -7,7 +7,7 @@ use onnx_genai_metadata::{
     ComponentImplementation, DecoderAbi, SequenceInputKind,
     decoder_workflow::{DecoderFacts, EmbeddingProducer, decoder_workflow_with_embedding_producer},
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -49,11 +49,14 @@ graph {name:"generic_embedding_decoder"
  node {input:"embeddings" output:"logits" op_type:"Identity"}
  node {input:"embeddings" input:"axis" output:"current" op_type:"Unsqueeze"}
  node {input:"past" input:"current" output:"present" op_type:"Concat" attribute{name:"axis" i:2 type:INT}}
+ node {input:"past_value" input:"current" output:"present_value" op_type:"Concat" attribute{name:"axis" i:2 type:INT}}
  initializer {name:"axis" data_type:7 dims:1 int64_data:1}
  input {name:"embeddings" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}
  input {name:"past" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"past_sequence"} dim{dim_value:1}}}}}
+ input {name:"past_value" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"past_sequence"} dim{dim_value:1}}}}}
  output {name:"logits" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}
  output {name:"present" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"total_sequence"} dim{dim_value:1}}}}}
+ output {name:"present_value" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_value:1} dim{dim_param:"total_sequence"} dim{dim_value:1}}}}}
 }"#,
     )?;
     let contract = |shape: serde_json::Value| -> onnx_genai_metadata::TensorContract {
@@ -64,8 +67,8 @@ graph {name:"generic_embedding_decoder"
         sequence_source: Some(SequenceInputKind::InputsEmbeds),
         inputs_embeds_input: Some("embeddings".into()),
         logits_output: Some("logits".into()),
-        kv_inputs: Some(vec!["past".into()]),
-        kv_outputs: Some(vec!["present".into()]),
+        kv_inputs: Some(vec!["past".into(), "past_value".into()]),
+        kv_outputs: Some(vec!["present".into(), "present_value".into()]),
         ..Default::default()
     };
     let facts = DecoderFacts {
@@ -79,6 +82,14 @@ graph {name:"generic_embedding_decoder"
             ),
             (
                 "present".into(),
+                contract(serde_json::json!([1, 1, "total_sequence", 1])),
+            ),
+            (
+                "past_value".into(),
+                contract(serde_json::json!([1, 1, "past_sequence", 1])),
+            ),
+            (
+                "present_value".into(),
                 contract(serde_json::json!([1, 1, "total_sequence", 1])),
             ),
         ]),
@@ -105,8 +116,23 @@ graph {name:"generic_embedding_decoder"
     )?;
     workflow.publication_mode = onnx_genai_metadata::WorkflowPublicationMode::CommitOnly;
     workflow.publication_mode_authored = true;
+    // This is a newly authored current-schema package, not a legacy offline
+    // migration. Serialize every required output protocol explicitly.
+    for output in workflow.outputs.values_mut() {
+        output.family = onnx_genai_metadata::WorkflowOutputFamily::Materialized;
+        output.family_authored = true;
+    }
     workflow.inputs.insert("request.copies".into(), serde_json::from_value(serde_json::json!({"contract":{"dtype":"int64","shape":[1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"copies"},"required":true}))?);
-    let metadata = serde_json::json!({"schema_version":onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}]}},"pipeline":{"workflow":workflow}});
+    let metadata = serde_json::json!({"schema_version":onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[3]}}},"pipeline":{"workflow":workflow}});
+    // Validate the complete serialized authored document before either loader
+    // runs, so a missing required protocol field reports at fixture creation.
+    let parsed = onnx_genai_metadata::parse_metadata_json(&metadata)?;
+    onnx_genai_metadata::validate_metadata(&parsed).map_err(|errors| {
+        anyhow::anyhow!(
+            "authored generic producer fixture is invalid: {}",
+            errors.join("; ")
+        )
+    })?;
     std::fs::write(
         root.path().join("inference_metadata.yaml"),
         serde_json::to_vec_pretty(&metadata)?,
@@ -158,7 +184,7 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
         Some(&io),
         Some(32),
     )?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.path().join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.path().join("tokenizer.json"))?;
     let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
         16 * 1024 * 1024,
     ));
