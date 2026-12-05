@@ -1,6 +1,5 @@
 //! Generic native nxrt versus ONNX Runtime CPU single-inference benchmark.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 use std::time::Instant;
 

@@ -1,6 +1,5 @@
 //! Native/ORT token-generation profiler using the engine's shared decode loop.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
