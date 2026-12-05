@@ -5709,11 +5709,83 @@ fn test_weight_deliveries(
 
 type NativeDeliveryQuery = (String, String, u64, usize);
 
+#[derive(Clone, Copy)]
+struct GraphMappingWitness {
+    region: onnx_runtime_ep_api::ExternalMmapRegion,
+    pointer: usize,
+}
+
+/// The graph adapter must receive the same live host view as the leaf kernel.
+/// Actual numerical work and workspace planning remain with the real CPU kernel.
+struct MappedGraphKernel {
+    inner: Box<dyn Kernel>,
+    source: GraphMappingWitness,
+    observations: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+impl Kernel for MappedGraphKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        self.inner.workspace_requirement(inputs, outputs)
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[TensorMetadata<'_>],
+        output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        self.inner.workspace_requirement_for_execution(
+            inputs,
+            outputs,
+            metadata,
+            output_metadata,
+            cached,
+        )
+    }
+    fn execute(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.check_mapping(inputs);
+        self.inner.execute(inputs, outputs)
+    }
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.check_mapping(inputs);
+        self.inner.execute_in_context(inputs, outputs, context)
+    }
+}
+impl MappedGraphKernel {
+    fn check_mapping(&self, inputs: &[TensorView]) {
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(
+            inputs[1].backing,
+            onnx_runtime_ep_api::TensorBacking::ExternalMmap(self.source.region)
+        );
+        assert_eq!(inputs[1].data_ptr::<u8>() as usize, self.source.pointer);
+        assert_eq!(inputs[1].byte_size(), self.source.region.len);
+        self.observations
+            .lock()
+            .unwrap()
+            .push("graph.mapped.execute");
+    }
+}
+
 struct WeightDeliveryEp {
     cpu: CpuExecutionProvider,
     lazy: bool,
     // Some runs real CPU kernels; bool controls only cold metadata observation.
     native_metadata_observer: Option<bool>,
+    graph_mapping: Option<GraphMappingWitness>,
     native_delivery_queries: Arc<std::sync::Mutex<Vec<NativeDeliveryQuery>>>,
     optional_input_contract: bool,
     host_mapping_slots: Vec<(NodeId, usize)>,
@@ -5771,6 +5843,7 @@ impl WeightDeliveryEp {
             cpu,
             lazy,
             native_metadata_observer: None,
+            graph_mapping: None,
             native_delivery_queries: Arc::new(std::sync::Mutex::new(Vec::new())),
             optional_input_contract: false,
             host_mapping_slots: Vec::new(),
@@ -5825,6 +5898,14 @@ impl ExecutionProvider for WeightDeliveryEp {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if self.graph_mapping.is_some() {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Independent(vec![(
+                1,
+                onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping {
+                    boundary: LazyWeightBoundary::MatMul,
+                },
+            )]);
+        }
         if self.native_metadata_observer.is_some() {
             let declaration = self.cpu.weight_delivery(node, opset);
             // Observation remains per-slot for existing assertions; only one
@@ -5980,12 +6061,63 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
     }
 
+    fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
+        if self.graph_mapping.is_none() {
+            return Ok(Vec::new());
+        }
+        assert_eq!(graph.num_nodes(), 1);
+        self.deliveries.lock().unwrap().push("graph.mapped.claim");
+        Ok(graph.nodes.iter().map(|(id, _)| id).collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        let source = self
+            .graph_mapping
+            .expect("only the mapped graph witness claims nodes");
+        assert_eq!(request.node.op_type, "MatMul");
+        assert_eq!(request.inputs, request.node.inputs.as_slice());
+        assert!(matches!(
+            request.scope,
+            onnx_runtime_ep_api::GraphKernelScope::Executor { .. }
+        ));
+        self.deliveries.lock().unwrap().push("graph.mapped.compile");
+        Ok(Box::new(MappedGraphKernel {
+            inner: self.cpu.get_kernel(request.node, shapes, opset)?,
+            source,
+            observations: self.deliveries.clone(),
+        }))
+    }
+
+    fn page_lazy_weight(
+        &self,
+        _: u64,
+        _: &onnx_runtime_ep_api::LazyWeight,
+        _: &dyn onnx_runtime_ep_api::MmapRegionSource,
+    ) -> onnx_runtime_ep_api::Result<Option<onnx_runtime_ep_api::PagedWeight>> {
+        if self.graph_mapping.is_some() {
+            self.deliveries
+                .lock()
+                .unwrap()
+                .push("graph.mapped.forbidden_page");
+            return Err(EpError::KernelFailed("host-mapped graph provider rejects paging: preserve its selected BorrowHostMapping declaration and original mmap source".into()));
+        }
+        Ok(None)
+    }
+
     fn get_kernel(
         &self,
         op: &Node,
         _shapes: &[Vec<usize>],
         _opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        if self.graph_mapping.is_some() {
+            return Err(EpError::KernelFailed("mapped graph witness forbids ordinary-kernel fallback; dispatch its accepted graph claim".into()));
+        }
         if self.native_metadata_observer.is_some() {
             return self.cpu.get_kernel(op, _shapes, _opset);
         }
@@ -7191,6 +7323,116 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             .iter()
             .any(|(_, op, version, _)| op == "QMoE" && *version == 1)
     );
+}
+
+#[test]
+fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("".into(), 18);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let bank = [2f32, -1., 3., 4.];
+    let path = std::env::temp_dir().join(format!(
+        "claimed-host-mapping-{}-{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut bytes = vec![0u8; 16];
+    bytes.extend(bank.iter().flat_map(|v| v.to_ne_bytes()));
+    std::fs::write(&path, bytes).unwrap();
+    graph.set_initializer(
+        w,
+        WeightRef::External {
+            path: path.clone(),
+            offset: 16,
+            length: 16,
+            dtype: DataType::Float32,
+            dims: vec![2, 2],
+        },
+    );
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    let mut weights = WeightStore::new();
+    weights.map_external(&path).unwrap();
+    let weights = Arc::new(weights);
+    let (mapping_id, offset, len) = weights
+        .external_mmap_provenance(&graph.initializers[&w])
+        .unwrap();
+    let source = GraphMappingWitness {
+        region: onnx_runtime_ep_api::ExternalMmapRegion {
+            mapping_id,
+            offset,
+            len,
+        },
+        pointer: weights.bytes(&graph.initializers[&w]).unwrap().as_ptr() as usize,
+    };
+    let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut provider = WeightDeliveryEp::new(true, observations.clone());
+    provider.native_metadata_observer = Some(true);
+    provider.graph_mapping = Some(source);
+    let provider = Arc::new(provider);
+    let declaration = provider.weight_delivery(graph.node(node), 18);
+    assert!(declaration.input(1).borrows_host_mapping());
+    let mut exec = Executor::build(
+        graph,
+        weights.clone(),
+        provider.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(exec.plan.len(), 1);
+    assert!(exec.plan[0].graph_kernel && exec.plan[0].has_lazy_bindings);
+    for input in [[1f32, 2., 3., 4.], [-2., 1., 0.5, -3.], [1., 2., 3., 4.]] {
+        let expected: Vec<f32> = (0..2)
+            .flat_map(|r| {
+                (0..2).map(move |c| input[r * 2] * bank[c] + input[r * 2 + 1] * bank[2 + c])
+            })
+            .collect();
+        assert!(expected.iter().all(|v| v.is_finite()) && expected.iter().any(|v| v.abs() > 1.));
+        let tensor = Tensor::from_f32(&[2, 2], &input).unwrap();
+        let output = exec
+            .run(&[("x", &tensor)])
+            .expect("an accepted host-mapping graph must execute without asking for a pager");
+        assert_eq!(output[0].to_vec_f32(), expected);
+    }
+    let events = observations.lock().unwrap();
+    assert!(events.contains(&"graph.mapped.claim"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|&&e| e == "graph.mapped.compile")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|&&e| e == "graph.mapped.execute")
+            .count(),
+        3
+    );
+    assert!(!events.contains(&"graph.mapped.forbidden_page"));
+    drop(events);
+    assert_eq!(
+        weights.external_mmap_provenance(&exec.graph.initializers[&w]),
+        Some((mapping_id, offset, len))
+    );
+    drop(exec);
+    drop(provider);
+    drop(weights);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
