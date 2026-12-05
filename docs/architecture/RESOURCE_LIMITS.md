@@ -41,3 +41,13 @@ A successful simplification reduces public interfaces, accounting state and busi
 Loader entry points accept the policy explicitly. `SessionBuilder::load_limits` applies the final policy before metadata decoding and execution lowering; `model_bytes(Vec<u8>)` transfers existing ownership instead of copying an unchecked input inside the builder. Engine loads use `EngineConfig::onnx_load_limits` throughout preliminary graph inspection, metadata scans, estimation, component and final session loading. That Engine policy also takes precedence over the ONNX limits in supplied ORT `SessionOptions`. Standalone consumers use their own explicit/default policy. `ModelLoadControl` remains a cancellation capability.
 
 Binary wire admission precedes protobuf allocation, packed fields count their elements, and TextFormat lexical admission precedes parsing. Function expansion checks cumulative clone work before allocation, including nested structural items and typed tensor expansion. Rejected loads do not alter the policy of later healthy loads. These checks do not charge individual runtime views and add no per-token quota operations. Caller-created IR is outside protobuf input-byte admission; its function legalization still uses bounded cold expansion. Prepared GGUF retains its separate source/render limits and existing Native CPU boundary.
+
+## Load-time generation context
+
+`EngineConfig::context_limit` is an optional total generation context ceiling. CLI `generate --max-context N` and server `--ctx-size N` pass it before loading; server zero keeps the source capacity. Per-model presets intersect the selected global ceiling.
+
+Direct GGUF tasks generate actual KV and pooled-state bounds at the smaller of the source capacity and this ceiling. Original weights, model geometry, rotary coefficients and fixed recurrent state are unchanged. Prepared graphs retain their effective capacity and require re-preparation to change it.
+
+Authored ONNX keeps its real fixed buffer extents and physical reservations. The ceiling limits generation requests, including carried conversation tokens, without claiming smaller fixed storage. Interpreted generation requires one declared hosted selection lifecycle to enforce the ceiling; graph-owned generation without that contract refuses before execution. Raw tensor workflow invocation remains an explicit graph operation.
+
+Read-only mapped source size remains conservative backing admission, not measured resident memory. Neither this ceiling nor a Host allowance is a process RSS guarantee.

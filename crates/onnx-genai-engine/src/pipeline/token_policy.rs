@@ -512,6 +512,61 @@ fn admit_policy_abi<'a>(
     }))
 }
 
+/// A configured Engine context ceiling needs a real delegated selection ABI.
+/// Raw tensor workflow invocation deliberately does not use this generation guard.
+pub(crate) fn context_cap_prompt_len(
+    runtime: &super::WorkflowRuntime,
+    request: &PipelineGenerateRequest,
+) -> anyhow::Result<usize> {
+    // Only our exact policy refusals become request errors. An actual ABI,
+    // device, allocator or tokenizer failure retains its original cause.
+    let admitted = admit_policy_abi(runtime.workflow_spec(), runtime.package_tokenizer(), || {
+        runtime.component_execution_residency()
+    })?
+    .ok_or_else(|| crate::ContextLimitError::UnsupportedPolicy {
+        reason: "graph-owned generation loop has no delegated runtime token-policy ABI".into(),
+    })?;
+    if admitted.policies.len() != 1 {
+        return Err(crate::ContextLimitError::UnsupportedPolicy { reason: format!("{} independent hosted token-policy streams require an explicit per-policy lifecycle", admitted.policies.len()) }.into());
+    }
+    // This helper is an interpreted-generation admission boundary. Delegated
+    // selection alone does not prove the physical clock of a graph-executed
+    // embedding decoder. Such a decoder needs the Native producer host's exact
+    // pre-forward extent check; do not confuse its logical prompt with that ABI.
+    let mut invoked = std::collections::BTreeSet::new();
+    invoked_components(&runtime.workflow_spec().steps, &mut invoked);
+    for name in invoked {
+        let component = &runtime.workflow_spec().components[&name];
+        if component.contract.as_ref().is_some_and(|contract| {
+            contract.id == onnx_genai_metadata::decoder_workflow::AUTOREGRESSIVE_DECODE_CONTRACT
+        }) {
+            let abi = onnx_genai_metadata::decoder_abi(runtime.workflow_spec(), &name)
+                .ok_or_else(|| crate::ContextLimitError::UnsupportedPolicy { reason: format!("interpreted autoregressive decoder {name:?} has no unambiguous typed decoder ABI to prove its physical context lifecycle") })?;
+            if abi.sequence_source == Some(onnx_genai_metadata::SequenceInputKind::InputsEmbeds) {
+                return Err(crate::ContextLimitError::UnsupportedPolicy { reason: format!("interpreted decoder {name:?} consumes InputsEmbeds whose physical sequence may differ from prompt tokens; this route does not delegate decoder execution to the Native physical-context host, so reload without this ceiling or use a supported hosted decoder lifecycle") }.into());
+            }
+        }
+    }
+    let carried = request
+        .session_id
+        .as_deref()
+        .map_or(0, |session| runtime.session_prepended_prompt_len(session));
+    if carried > 0 {
+        let overrides_prompt = runtime.workflow_spec().inputs.iter().any(|(name, input)| {
+            matches!(&input.role, onnx_genai_metadata::SemanticInputRole::Runtime { role: onnx_genai_metadata::RuntimeInputRole::PromptTokens, .. })
+                && (request.inputs.contains_key(name) || matches!(&input.source, onnx_genai_metadata::WorkflowInputSource::Application { name } if request.inputs.contains_key(name)))
+        });
+        if overrides_prompt {
+            return Err(crate::ContextLimitError::AmbiguousHistory {
+                carried_tokens: carried,
+            }
+            .into());
+        }
+    }
+    let prompt = processor_prompt(runtime, request, admitted.tokenizer)?;
+    Ok(prompt.len())
+}
+
 pub(crate) fn supports_runtime_sampling(runtime: &super::WorkflowRuntime) -> bool {
     if runtime.candidate_tree_diagnostic().is_some() || runtime.dflash_diagnostic().is_some() {
         return runtime.package_tokenizer().is_some()
@@ -1779,14 +1834,183 @@ graph {name: "authored_graph_owned_sampler"
             Value::from_slice_f32(&logits, &[1, 32]).unwrap(),
         )
     }
+
+    #[cfg(feature = "native-backend")]
+    fn capped_native(path: &std::path::Path) -> Engine {
+        Engine::from_dir(
+            path,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                context_limit: std::num::NonZeroUsize::new(16),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn explicit_global_context_ceiling_stops_real_interpreted_native_generation_and_retries() {
+        let root = copied_fixture();
+        let path = root.path().join("inference_metadata.yaml");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["model"] = serde_json::json!({"max_sequence_length":32});
+        std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        let mut engine = capped_native(root.path());
+        assert!(!engine.holds_decode_core());
+        for maximum in [None, Some(64)] {
+            let mut req = request(GenerateOptions {
+                max_new_tokens: 64,
+                max_context: maximum,
+                stop_on_eos: false,
+                ..Default::default()
+            });
+            req.request.prompt = GeneratePrompt::TokenIds(vec![4; 15]);
+            let before = engine.native_component_run_count().unwrap();
+            let result = engine.generate_with_pipeline_request(req).unwrap();
+            assert_eq!(result.token_ids.len(), 1);
+            assert_eq!(result.finish_reason, FinishReason::Length);
+            assert!(engine.native_component_run_count().unwrap() > before);
+        }
+        // The declared prompt_tokens operand is the actual history; an unused
+        // GeneratePrompt fallback must not cause a second contradictory cap check.
+        let mut overridden = request(GenerateOptions {
+            max_new_tokens: 1,
+            stop_on_eos: false,
+            ..Default::default()
+        })
+        .with_input(
+            "request.prompt",
+            Value::from_slice_i64(&[4; 5], &[1, 5]).unwrap(),
+        );
+        overridden.request.prompt = GeneratePrompt::TokenIds(vec![4; 20]);
+        let before = engine.native_component_run_count().unwrap();
+        let result = engine.generate_with_pipeline_request(overridden).unwrap();
+        assert_eq!(result.token_ids.len(), 1);
+        assert!(engine.native_component_run_count().unwrap() > before);
+        let mut full = request(GenerateOptions {
+            max_new_tokens: 64,
+            max_context: Some(64),
+            ..Default::default()
+        });
+        full.request.prompt = GeneratePrompt::TokenIds(vec![4; 16]);
+        let before = engine.native_component_run_count().unwrap();
+        let error = engine.generate_with_pipeline_request(full).unwrap_err();
+        assert!(format!("{error:#}").contains("context_limit"));
+        assert_eq!(engine.native_component_run_count().unwrap(), before);
+        let retry = engine
+            .generate_with_pipeline_request(request(GenerateOptions {
+                max_new_tokens: 1,
+                stop_on_eos: false,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(retry.token_ids.len(), 1);
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn interpreted_global_context_ceiling_counts_actual_carried_prompt_before_native_forward() {
+        let root = copied_fixture();
+        let path = root.path().join("inference_metadata.yaml");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["model"] = serde_json::json!({"max_sequence_length":32});
+        let workflow = &mut document["pipeline"]["workflow"];
+        workflow["inputs"]["package.conversation_bound"] = serde_json::json!({"contract":{"dtype":"int64","shape":[1]},"role":{"kind":"opaque"},"source":{"kind":"literal"},"required":false,"default":64});
+        let contract = workflow["inputs"]["request.prompt"]["contract"].clone();
+        workflow["state"]["conversation"] = serde_json::json!({"contract":contract,"class":"semantic","scope":"session","initializer":"request.prompt","recurrence":{"kind":"bounded","axis":1,"max":"package.conversation_bound"},"management":"runtime","release_boundary":"session","session":{"policy":"exclusive","continuation":{"kind":"prompt_prefix","prompt_input":"request.prompt","tokens_output":"tokens"}}});
+        std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        let mut engine = capped_native(root.path());
+        let session = engine.create_session().unwrap();
+        engine
+            .workflow
+            .seed_session_conversation(&session.to_string(), &[4; 15])
+            .unwrap();
+        let before = engine.native_component_run_count().unwrap();
+        let req = request(GenerateOptions {
+            max_new_tokens: 64,
+            max_context: Some(64),
+            stop_on_eos: false,
+            ..Default::default()
+        })
+        .with_session_id(session.to_string());
+        let error = engine.generate_with_pipeline_request(req).unwrap_err();
+        assert!(format!("{error:#}").contains("carried"));
+        assert_eq!(engine.native_component_run_count().unwrap(), before);
+        engine
+            .workflow
+            .seed_session_conversation(&session.to_string(), &[4; 14])
+            .unwrap();
+        let ambiguous = request(GenerateOptions {
+            max_new_tokens: 64,
+            ..Default::default()
+        })
+        .with_session_id(session.to_string())
+        .with_input(
+            "request.prompt",
+            Value::from_slice_i64(&[4], &[1, 1]).unwrap(),
+        );
+        let error = engine
+            .generate_with_pipeline_request(ambiguous)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("ambiguous"));
+        assert_eq!(engine.native_component_run_count().unwrap(), before);
+
+        let req = request(GenerateOptions {
+            max_new_tokens: 64,
+            stop_on_eos: false,
+            ..Default::default()
+        })
+        .with_session_id(session.to_string());
+        let result = engine.generate_with_pipeline_request(req).unwrap();
+        assert_eq!(result.token_ids.len(), 1);
+        assert_eq!(result.finish_reason, FinishReason::Length);
+        assert!(engine.native_component_run_count().unwrap() > before);
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn configured_generation_ceiling_refuses_graph_owned_sampler_before_native_forward() {
+        let root = copied_fixture();
+        write_graph_sampler(root.path());
+        let path = root.path().join("inference_metadata.yaml");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let select = &mut document["pipeline"]["workflow"]["components"]["select"];
+        select.as_object_mut().unwrap().remove("contract");
+        select["implementation"] =
+            serde_json::json!({"kind":"onnx","artifact":"sampler.onnx.textproto"});
+        std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        let mut engine = capped_native(root.path());
+        let before = engine.native_component_run_count().unwrap();
+        let error = engine
+            .generate_with_pipeline_request(request(GenerateOptions::default()))
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("context_limit") && error.contains("graph-owned"),
+            "{error}"
+        );
+        assert_eq!(engine.native_component_run_count().unwrap(), before);
+    }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax() {
-        let backends = if cfg!(feature = "native-backend") {
-            vec![EngineDecodeBackend::Ort, EngineDecodeBackend::Native]
-        } else {
-            vec![EngineDecodeBackend::Ort]
-        };
-        for backend in backends {
+        interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax() {
+        interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
+        {
             let mut engine = engine(backend);
             assert!(
                 !engine.holds_decode_core(),
@@ -1819,10 +2043,25 @@ graph {name: "authored_graph_owned_sampler"
             }
         }
     }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn interpreted_policy_budget_zero_one_and_live_end_force_actual_selection() {
+        interpreted_policy_budget_zero_one_and_live_end_force_actual_selection_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_interpreted_policy_budget_zero_one_and_live_end_force_actual_selection() {
+        interpreted_policy_budget_zero_one_and_live_end_force_actual_selection_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn interpreted_policy_budget_zero_one_and_live_end_force_actual_selection_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::reasoning::{ReasoningBudget, ReasoningBudgetSpec};
-        let mut engine = engine(EngineDecodeBackend::Ort);
+        let mut engine = engine(backend);
         let tokenizer = Tokenizer::from_file(fixture().join("tokenizer.json")).unwrap();
         for (limit, manual, expected) in [
             (Some(0), false, vec![23, 24, 4]),
@@ -1854,8 +2093,20 @@ graph {name: "authored_graph_owned_sampler"
             assert_eq!(result.token_ids.as_slice(), expected);
         }
     }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries() {
+        invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries()
+     {
+        invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         let tokenizer = Tokenizer::from_file(fixture().join("tokenizer.json")).unwrap();
         let scope = crate::ProcessorAllocationScope::standalone(4);
         let error = PreparedTokenPolicy::prepare_selection(
@@ -1874,7 +2125,7 @@ graph {name: "authored_graph_owned_sampler"
         assert_eq!(retry.len(), 1);
         drop(retry);
         let mut config = EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            decode_backend: backend,
             ..Default::default()
         };
         config.scheduler.max_total_tokens = 4;
@@ -1926,8 +2177,20 @@ graph {name: "authored_graph_owned_sampler"
             "failed preparation must return scheduler admission for a valid same-runtime retry"
         );
     }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation() {
+        live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation()
+     {
+        live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::reasoning::{ReasoningBudget, ReasoningBudgetSpec};
         let tokenizer = Tokenizer::from_file(fixture().join("tokenizer.json")).unwrap();
         let budget = || {
@@ -1944,7 +2207,7 @@ graph {name: "authored_graph_owned_sampler"
             )
             .unwrap()
         };
-        let mut engine = engine(EngineDecodeBackend::Ort);
+        let mut engine = engine(backend);
         let first = budget();
         let end = first.control();
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2034,14 +2297,23 @@ graph {name: "authored_graph_owned_sampler"
             Some(2)
         );
     }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics() {
+        constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics()
+     {
+        constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             for auxiliary in [false, true] {
                 let root = copied_fixture();
                 let path = root.path().join("inference_metadata.yaml");
@@ -2121,14 +2393,23 @@ graph {name:"actual_input_preparation"
         }
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered() {
+        real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered()
+     {
+        real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             let root = copied_fixture();
             std::fs::write(root.path().join("prepare.onnx.textproto"),r#"ir_version:10
 opset_import {domain:"" version:17}
@@ -2329,14 +2610,27 @@ graph {name:"actual_full_prefix_append"
         root
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage() {
+        stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage()
+     {
+        stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             for full_prefix in [false, true] {
                 let root = stateless_metrics_fixture(full_prefix);
                 let mut engine = Engine::from_dir(
@@ -2390,8 +2684,23 @@ graph {name:"actual_full_prefix_append"
         }
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate() {
+        real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate() {
+        real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
         use std::sync::Arc;
         #[derive(Clone, Copy, Debug)]
@@ -2399,10 +2708,7 @@ graph {name:"actual_full_prefix_append"
             Hidden,
             Auxiliary,
         }
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             for source in [TargetSource::Hidden, TargetSource::Auxiliary] {
                 let root = stateless_metrics_fixture(true);
                 let path = root.path().join("inference_metadata.yaml");
@@ -2512,12 +2818,21 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission() {
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission()
+     {
+        graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
+        {
             let scratch = tempfile::tempdir().unwrap();
             for entry in std::fs::read_dir(fixture()).unwrap() {
                 let entry = entry.unwrap();
@@ -2794,8 +3109,20 @@ graph {name:"actual_post_decoder_target_adapter"
         assert_eq!(engine.component_invocations().get("target"), Some(&1));
         println!("actual ORT refusal and Native interpreted token mask verified");
     }
+    #[cfg(feature = "native-backend")]
     #[test]
     fn declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls() {
+        declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls_for_backend(EngineDecodeBackend::Native);
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls()
+     {
+        declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls_for_backend(EngineDecodeBackend::Ort);
+    }
+    fn declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         let tokenizer = Tokenizer::from_file(fixture().join("tokenizer.json")).unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(
             &std::fs::read(fixture().join("inference_metadata.yaml")).unwrap(),
@@ -2830,10 +3157,7 @@ graph {name:"actual_post_decoder_target_adapter"
         .err()
         .expect("known unsupported publication ABI must fail before admission");
         assert!(format!("{error:#}").contains("commit_only"), "{error:#}");
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             let root = copied_fixture();
             let path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_json::Value =
@@ -3254,13 +3578,26 @@ graph {name:"actual_post_decoder_target_adapter"
         Ok(())
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority() {
+        multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority()
+     {
+        multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use serde_json::json;
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             // Alphabetical order differs from execution order. Both actual
             // selections share the same tokenizer and accepted-prefix cursor.
             let root = copied_fixture();
@@ -3617,13 +3954,25 @@ graph {{name: "explicit_other_vocabulary"
         }
     }
 
+    #[cfg(feature = "native-backend")]
     #[test]
     fn mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths() {
+        mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths_for_backend(
+            EngineDecodeBackend::Native,
+        );
+    }
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths() {
+        mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths_for_backend(
+            EngineDecodeBackend::Ort,
+        );
+    }
+    fn mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths_for_backend(
+        backend: EngineDecodeBackend,
+    ) {
         use serde_json::json;
-        for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
-            if backend == EngineDecodeBackend::Native && !cfg!(feature = "native-backend") {
-                continue;
-            }
+        {
             let root = copied_fixture();
             let path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_json::Value =

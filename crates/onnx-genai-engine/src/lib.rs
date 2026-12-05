@@ -8,6 +8,8 @@
 //! - Logit processors (sampling)
 //! - Speculative decoding (acceleration)
 
+mod context_limit;
+pub use context_limit::ContextLimitError;
 pub(crate) mod batched;
 pub mod byte_grammar;
 mod byte_stream;

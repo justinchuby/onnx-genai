@@ -423,6 +423,7 @@ fn startup_output_mode(args: &ServeArgs) -> crate::startup_source::StartupOutput
 
 fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     let mut engine_config = args.engine.to_config()?;
+    engine_config.context_limit = args.ctx_size.and_then(std::num::NonZeroUsize::new);
     engine_config.startup_lora_init_without_apply = args.lora_init_without_apply;
     engine_config.startup_lora = match &args.ordered_lora {
         Some(ordered) => ordered.clone(),
@@ -2551,6 +2552,21 @@ mod tests {
             error.contains("disk-spill-limit") && error.contains("LIMIT"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn serve_context_reaches_cold_load_configuration_and_zero_preserves_source() {
+        for (value, expected) in [("16", Some(16)), ("0", None)] {
+            let cli = TestCli::parse_from(["test", "model-dir", "--ctx-size", value]);
+            let config = server_config_from_args(&cli.serve).unwrap();
+            assert_eq!(
+                config
+                    .engine_config
+                    .context_limit
+                    .map(std::num::NonZeroUsize::get),
+                expected
+            );
+        }
     }
 
     #[test]

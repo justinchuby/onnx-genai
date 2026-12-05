@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &group.index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
             cache_dtype: DataType::Float32,
             max_layers: 512,
             max_tensors: 100_000,

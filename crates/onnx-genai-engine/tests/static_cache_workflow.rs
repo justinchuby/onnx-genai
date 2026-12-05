@@ -300,3 +300,96 @@ fn static_cache_rejects_a_negative_destination() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn context_ceiling_keeps_authored_fixed_cache_physical_extent_and_actual_raw_backing()
+-> anyhow::Result<()> {
+    fn copy_tree(source: &std::path::Path, destination: &std::path::Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            let target = destination.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    let root = tempfile::tempdir()?;
+    copy_tree(&package(), root.path())?;
+    let metadata_path = root.path().join("inference_metadata.yaml");
+    let original = std::fs::read_to_string(&metadata_path)?;
+    let write_capacity = |capacity: usize| -> anyhow::Result<()> {
+        // Only package.capacity and its rollback bound change. The logits' width8
+        // and all actual model weights/operators remain untouched.
+        let changed = original
+            .replace("default: 8", &format!("default: {capacity}"))
+            .replace(
+                "rollback_positions: 8",
+                &format!("rollback_positions: {capacity}"),
+            );
+        std::fs::write(
+            &metadata_path,
+            format!("model:\n  max_sequence_length: 32\n{changed}"),
+        )?;
+        Ok(())
+    };
+    write_capacity(64)?;
+    let mut config = EngineConfig {
+        decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        context_limit: std::num::NonZeroUsize::new(16),
+        ..Default::default()
+    };
+    config.limits.host_ram_limit = onnx_genai_scheduler::ResourceLimit::Bytes(32 * 1024 * 1024);
+    let mut capped = Engine::from_dir(root.path(), config.clone())?;
+    assert_eq!(
+        capped.effective_max_context(&GenerateOptions::default()),
+        Some(16)
+    );
+    let output = capped.run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?;
+    assert_eq!(output["key_cache"].shape(), [1, 64, WIDTH as i64]);
+    assert_eq!(output["value_cache"].shape(), [1, 64, WIDTH as i64]);
+    assert_eq!(output["key_cache"].to_vec_f32()?.len(), 64 * WIDTH);
+    assert!(capped.native_component_run_count().unwrap_or(0) > 0);
+    assert_eq!(capped.execution_provider_status(), "native-cpu");
+    drop(output);
+    drop(capped);
+    // Reusable raw graph payloads do not opt into managed private Host buffers.
+    // Its coarse8MiB Host authority is not an RSS/raw-buffer ceiling. The
+    // explicit logicalcap16 must still preserve both real16MiB allocations.
+    write_capacity(1_048_576)?;
+    config.limits.host_ram_limit = onnx_genai_scheduler::ResourceLimit::Bytes(8 * 1024 * 1024);
+    let mut raw = Engine::from_dir(root.path(), config)?;
+    assert_eq!(
+        raw.effective_max_context(&GenerateOptions::default()),
+        Some(16)
+    );
+    let output = raw.run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?;
+    for name in ["key_cache", "value_cache"] {
+        assert_eq!(output[name].shape(), [1, 1_048_576, WIDTH as i64]);
+        let bytes = output[name].as_raw_bytes()?;
+        assert_eq!(bytes.len(), 1_048_576 * WIDTH * std::mem::size_of::<f32>());
+        assert!(
+            bytes[..WIDTH * std::mem::size_of::<f32>()]
+                .iter()
+                .any(|byte| *byte != 0),
+            "real Native cache writes must be present"
+        );
+        assert!(
+            bytes[16 * WIDTH * std::mem::size_of::<f32>()..17 * WIDTH * std::mem::size_of::<f32>()]
+                .iter()
+                .all(|byte| *byte == 0),
+            "physical backing beyond the logical generation cap stays allocated and initialized"
+        );
+    }
+    assert_eq!(
+        output["key_cache"].as_raw_bytes()?.len() + output["value_cache"].as_raw_bytes()?.len(),
+        32 * 1024 * 1024
+    );
+    assert!(raw.native_component_run_count().unwrap_or(0) > 0);
+    Ok(())
+}

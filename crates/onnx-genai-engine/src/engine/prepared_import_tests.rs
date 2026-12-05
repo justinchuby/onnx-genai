@@ -2306,3 +2306,181 @@ mod split_wire {
         "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
     ));
 }
+
+#[allow(dead_code)]
+mod context_mixed_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen4exp_mixed_fixture.rs"
+    ));
+}
+
+#[test]
+fn gguf_load_context_cap_changes_identity_and_real_bounds_with_small_host_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large-context-original.gguf");
+    let original = context_mixed_fixture::MixedQwen4Fixture::with_context(1_048_576).single_file();
+    std::fs::write(&path, &original).unwrap();
+    let mut policy = config();
+    use onnx_genai_mobius::gguf::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
+    let index = onnx_runtime_loader::gguf_index(&original, original.len() as u64).unwrap();
+    let facts = Qwen4ExpDefinition::from_index(
+        &index,
+        FactLimits {
+            max_layers: policy.onnx_load_limits.expanded_nodes.get(),
+            max_tensors: policy.gguf_import.max_fact_values.get(),
+            max_array_values: policy.gguf_import.max_fact_values.get(),
+        },
+    )
+    .unwrap();
+    let geometry = facts.geometry();
+    let qsa_layers = facts
+        .layers()
+        .iter()
+        .filter(|layer| !layer.mtp && matches!(&layer.mixer, MixerRoles::Qsa { .. }))
+        .count();
+    assert!(
+        qsa_layers > 0,
+        "reservation assertions require actual QSA state"
+    );
+
+    let prepare = |policy: &EngineConfig| {
+        Engine::prepare_model_source(&path, policy, None, ModelLoadControl::uncancelled()).unwrap()
+    };
+    let uncapped = prepare(&policy);
+    let uncapped_id = uncapped.import().unwrap().identity;
+    let error = match Engine::from_prepared(uncapped, policy.clone()) {
+        Ok(_) => panic!("full source context must exceed explicit Host allowance"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("KV"), "{error:#}");
+    policy.context_limit = std::num::NonZeroUsize::new(16);
+    let capped = prepare(&policy);
+    let imported = capped.import().unwrap();
+    assert_eq!(imported.sources[0].mapping().bytes(), original.as_slice());
+    assert_eq!(imported.effective_context, 16);
+    assert_eq!(imported.source_context, 1_048_576);
+    assert_ne!(imported.identity, uncapped_id);
+    let capped_id = imported.identity;
+    let mut incompatible = policy.clone();
+    incompatible.context_limit = std::num::NonZeroUsize::new(17);
+    let error = match Engine::from_prepared(capped.clone(), incompatible.clone()) {
+        Ok(_) => panic!("changed effective context must require re-preparation"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("effective context"));
+    assert_ne!(prepare(&incompatible).import().unwrap().identity, capped_id);
+    let mut engine = Engine::from_prepared(capped, policy).unwrap();
+    assert_eq!(
+        engine.effective_max_context(&GenerateOptions::default()),
+        Some(16)
+    );
+    let native = engine.native_decode_session_mut().unwrap();
+    let (kv, _) = native.kv_reservation(16).unwrap();
+    assert_eq!(
+        kv,
+        u64::try_from(
+            qsa_layers
+                * geometry.kv_heads
+                * (geometry.key_width + geometry.value_width)
+                * 16
+                * std::mem::size_of::<f32>()
+        )
+        .unwrap(),
+        "actual QSA layers/heads/KV widths determine the F32 reservation at context16"
+    );
+    let logits = native.decode(&[0, 1, 3], 0).unwrap();
+    assert!(!logits.is_empty() && logits.iter().flatten().all(|v| v.is_finite()));
+    let capped_logits = logits.iter().flatten().copied().collect::<Vec<_>>();
+    let state16 = native.recurrent_state_reservation().unwrap().0;
+    let prepared17 = prepare(&incompatible);
+    let mut other = Engine::from_prepared(prepared17, incompatible).unwrap();
+    let native17 = other.native_decode_session_mut().unwrap();
+    assert_eq!(
+        native17.recurrent_state_reservation().unwrap().0,
+        state16
+            + u64::try_from(
+                qsa_layers
+                    * (17_usize.div_ceil(geometry.compression)
+                        - 16_usize.div_ceil(geometry.compression))
+                    * geometry.index_width
+                    * std::mem::size_of::<f32>()
+            )
+            .unwrap(),
+        "pooled ceil(context/declared compression) grows by actual F32 index rows; fixed GDN/tail state stays identical"
+    );
+    let reference = native17.decode(&[0, 1, 3], 0).unwrap();
+    near(
+        &capped_logits,
+        &reference.iter().flatten().copied().collect::<Vec<_>>(),
+        "context cap changes capacity, not effective original coefficients",
+    );
+    let result = engine
+        .generate(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),
+            options: GenerateOptions {
+                max_new_tokens: 1,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(result.token_ids.len() <= 1);
+    let mut above = config();
+    above.context_limit = std::num::NonZeroUsize::new(2_097_152);
+    let clamped = prepare(&above);
+    assert_eq!(clamped.import().unwrap().effective_context, 1_048_576);
+    assert_eq!(clamped.import().unwrap().identity, uncapped_id);
+}
+
+#[test]
+fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_and_retries()
+-> anyhow::Result<()> {
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("decoder");
+    let clip = root.path().join("vision");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(4, vec![4, 4]).bare_container_with_context(32),
+    )?;
+    std::fs::write(
+        &clip,
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )?;
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(7);
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+    assert_eq!(
+        prepared.image_input_contract().unwrap().feature_positions,
+        4
+    );
+    let mut engine = Engine::from_prepared(prepared, policy)?;
+    let options = crate::GenerateOptions {
+        max_context: Some(64),
+        max_new_tokens: 1,
+        greedy: true,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    let before = engine.workflow.native_component_run_count();
+    let error = match engine.image_request("a c ", " b", image, options.clone()) {
+        Ok(_) => anyhow::bail!(
+            "3 actual text +4 actual image positions fill cap7; generation must refuse"
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<crate::ContextLimitError>()),
+        "{error:#}"
+    );
+    assert_eq!(engine.workflow.native_component_run_count(), before);
+    let retry = engine.image_request("a ", " b", image, options)?;
+    engine.generate_with_pipeline_request(retry)?;
+    assert!(engine.workflow.native_component_run_count().unwrap() > before.unwrap());
+    Ok(())
+}

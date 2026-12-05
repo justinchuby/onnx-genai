@@ -337,7 +337,10 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         let spec = dense::resolve(def, 8, 256).unwrap();
         let module = dense::DenseDecoder::new(spec, 65536).unwrap();
         let model = dense::CausalLMTask {
-            sequence_source: onnx_genai_metadata::SequenceInputKind::InputsEmbeds,
+            options: onnx_genai_mobius::models::decoder::TaskOptions {
+                sequence_source: onnx_genai_metadata::SequenceInputKind::InputsEmbeds,
+                ..Default::default()
+            },
         }
         .build(
             &module,

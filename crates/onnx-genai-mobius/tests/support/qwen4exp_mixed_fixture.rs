@@ -214,6 +214,17 @@ struct QsaGeometry {
     token_budget: u32,
 }
 impl MixedQwen4Fixture {
+    /// Change only declared source capacity; original nonzero weight bytes stay identical.
+    pub fn with_context(context: u32) -> Self {
+        let mut fixture = Self::new();
+        let fact = fixture
+            .facts
+            .iter_mut()
+            .find(|(key, _, _)| key == "qwen4exp.context_length")
+            .unwrap();
+        fact.2 = context.to_le_bytes().to_vec();
+        fixture
+    }
     pub fn new() -> Self {
         Self::with_attention_geometry(QsaGeometry {
             query_heads: 2,

@@ -514,6 +514,19 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         } else {
             self.backend.context_len()
         };
+        // Producer-backed inputs reveal their physical extent only here. The
+        // effective generation bound is already resolved by the caller; reject
+        // before decoder work, including a cached step that would fill it.
+        if uses_producer
+            && let Some(maximum) = self.max_context
+            && context_len >= maximum
+        {
+            return Err(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: context_len,
+            }
+            .into());
+        }
         let first_forward = !self.state.clock.has_finished_prompt();
         if first_forward && let Some(control) = self.control {
             control.report_prompt_progress(

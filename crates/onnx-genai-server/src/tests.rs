@@ -1,4 +1,9 @@
 #[cfg(feature = "native-backend")]
+mod context_limit_errors {
+    include!("tests_context_limit_errors.rs");
+}
+
+#[cfg(feature = "native-backend")]
 mod systemone_sets {
     include!("tests_systemone_sets.rs");
 }

@@ -7291,3 +7291,6 @@ mod engine_controlflow_snapshot_tests;
 #[cfg(target_os = "macos")]
 #[path = "native_plugin_constant_fusion_tests.rs"]
 mod native_plugin_constant_fusion_tests;
+
+#[path = "tests/generic_producer_context.rs"]
+mod generic_producer_context;

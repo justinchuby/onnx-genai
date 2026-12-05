@@ -1,6 +1,26 @@
 //! Actual task graph and its canonical decoder contract, shared by topology families.
 use crate::{Result, component::TensorBinding};
 use onnx_runtime_ir::Graph;
+/// Task construction choices independent of original model facts and weights.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskOptions {
+    pub sequence_source: onnx_genai_metadata::SequenceInputKind,
+    pub context_limit: Option<std::num::NonZeroUsize>,
+}
+impl TaskOptions {
+    pub fn effective_context(self, source_context: usize) -> usize {
+        self.context_limit
+            .map_or(source_context, |cap| source_context.min(cap.get()))
+    }
+}
+impl Default for TaskOptions {
+    fn default() -> Self {
+        Self {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
+        }
+    }
+}
 pub struct BuiltModel {
     pub input_embedding: TensorBinding,
     pub decoder: onnx_genai_metadata::DecoderAbi,

@@ -671,6 +671,15 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
+        if error
+            .chain()
+            .any(|source| source.is::<onnx_genai_engine::ContextLimitError>())
+        {
+            return Self {
+                message: format!("{error:#}"),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
         if let Some(prefix) = error
             .chain()
             .find_map(|source| source.downcast_ref::<onnx_genai_engine::ConstraintPrefixError>())
@@ -4528,6 +4537,46 @@ mod admission_tests {
             admission_rx,
             events_rx,
         )
+    }
+
+    #[test]
+    fn typed_context_refusals_are_client_errors_without_reclassifying_backend_or_memory() {
+        for error in [
+            onnx_genai_engine::ContextLimitError::ExceededPrompt {
+                maximum: 16,
+                prompt_tokens: 16,
+            },
+            onnx_genai_engine::ContextLimitError::UnsupportedPolicy {
+                reason: "graph-owned loop".into(),
+            },
+            onnx_genai_engine::ContextLimitError::AmbiguousHistory { carried_tokens: 15 },
+        ] {
+            let wrapped =
+                anyhow::Error::new(error).context("prepare actual interpreted generation");
+            assert_eq!(
+                DriverFailure::from_engine_error(&wrapped).kind,
+                DriverFailureKind::InvalidRequest
+            );
+        }
+        let backend = anyhow::anyhow!("Native Gather input index100 exceeds actual data extent1")
+            .context("execute Native component");
+        assert_eq!(
+            DriverFailure::from_engine_error(&backend).kind,
+            DriverFailureKind::Internal
+        );
+        let memory = anyhow::Error::new(onnx_runtime_memory_api::MemoryError::TierExhausted {
+            tier: "host",
+            requested: 4096,
+            used: 8192,
+            limit: 8192,
+            available: 0,
+            role: onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
+        })
+        .context("prepare context-capped Native workspace");
+        assert_eq!(
+            DriverFailure::from_engine_error(&memory).kind,
+            DriverFailureKind::MemoryOverload
+        );
     }
 
     #[test]

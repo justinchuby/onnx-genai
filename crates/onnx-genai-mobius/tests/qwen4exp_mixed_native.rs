@@ -170,3 +170,71 @@ fn check_independent_reference(
         }
     }
 }
+
+#[test]
+fn qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources() {
+    let bytes = MixedQwen4Fixture::with_context(1_048_576).single_file();
+    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut opts = options();
+    use onnx_genai_mobius::gguf::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
+    let facts = Qwen4ExpDefinition::from_index(
+        &index,
+        FactLimits {
+            max_layers: opts.max_layers,
+            max_tensors: opts.max_tensors,
+            max_array_values: opts.max_tensors,
+        },
+    )
+    .unwrap();
+    let geometry = facts.geometry();
+    let qsa_layers = facts
+        .layers()
+        .iter()
+        .filter(|layer| !layer.mtp && matches!(&layer.mixer, MixerRoles::Qsa { .. }))
+        .count();
+    assert!(
+        qsa_layers > 0,
+        "fixture must exercise actual QSA KV and pooled ports"
+    );
+    for cap in [16, 17, 2_097_152] {
+        opts.context_limit = std::num::NonZeroUsize::new(cap);
+        let built = gguf::build(&index, opts).unwrap();
+        let effective = cap.min(geometry.context);
+        assert_eq!(built.max_sequence_length, effective);
+        let mut kv_ports = 0;
+        let mut pooled_ports = 0;
+        for group in &built.decoder.state_groups {
+            for port in &group.ports {
+                if group.name.ends_with(".kv") {
+                    kv_ports += 1;
+                    assert_eq!(port.maximum_extent, Some(effective));
+                } else if group.name.ends_with(".pooled") {
+                    pooled_ports += 1;
+                    assert_eq!(
+                        port.maximum_extent,
+                        Some(effective.div_ceil(geometry.compression))
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            kv_ports,
+            2 * qsa_layers,
+            "every QSA layer must expose both bounded K/V ports"
+        );
+        assert_eq!(
+            pooled_ports, qsa_layers,
+            "every QSA layer must expose its bounded pooled index table"
+        );
+        assert!(!built.source_bindings.is_empty());
+    }
+    assert_eq!(
+        gguf::build(&index, options()).unwrap().max_sequence_length,
+        1_048_576
+    );
+    // The same borrowed source index is unchanged throughout construction.
+    assert_eq!(
+        MixedQwen4Fixture::with_context(1_048_576).single_file(),
+        bytes
+    );
+}

@@ -874,6 +874,9 @@ pub struct DenseDecoder {
     source_bindings: Vec<TensorBinding>,
 }
 impl DenseDecoder {
+    pub fn source_context(&self) -> usize {
+        self.max_sequence_length
+    }
     pub fn new(c: ResolvedDenseModel, max_rotary_bytes: usize) -> Result<Self> {
         let bytes = c
             .layers
@@ -1029,16 +1032,9 @@ impl Module for DenseDecoder {
         })
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct CausalLMTask {
-    pub sequence_source: onnx_genai_metadata::SequenceInputKind,
-}
-impl Default for CausalLMTask {
-    fn default() -> Self {
-        Self {
-            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
-        }
-    }
+    pub options: crate::models::decoder::TaskOptions,
 }
 impl CausalLMTask {
     pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
@@ -1046,7 +1042,7 @@ impl CausalLMTask {
         let batch = graph.symbol("batch")?;
         let tokens = graph.symbol("tokens")?;
         let past = graph.symbol("past_tokens")?;
-        let input = match self.sequence_source {
+        let input = match self.options.sequence_source {
             onnx_genai_metadata::SequenceInputKind::TokenIds => {
                 let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
                 crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
@@ -1087,12 +1083,12 @@ impl CausalLMTask {
         }
         Ok(BuiltModel {
             input_embedding: module.input_embedding.binding().clone(),
-            decoder: head_major_decoder_abi(self.sequence_source, &cache_bindings),
+            decoder: head_major_decoder_abi(self.options.sequence_source, &cache_bindings),
             graph: graph.finish()?,
             source_bindings: module.source_bindings.clone(),
             input_vocab: module.input_vocab,
             output_vocab: module.output_vocab,
-            max_sequence_length: module.max_sequence_length,
+            max_sequence_length: self.options.effective_context(module.max_sequence_length),
         })
     }
 }

@@ -1539,6 +1539,10 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Effective context ceiling. GGUF tasks construct their state bounds at
+    /// min(source context, ceiling); authored ONNX keeps its physical storage
+    /// unchanged and applies this ceiling only to logical requests.
+    pub context_limit: Option<std::num::NonZeroUsize>,
     /// Explicit cold ONNX ingestion limits, shared by preflight and execution.
     pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
@@ -1650,6 +1654,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            context_limit: None,
             onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
             gguf_import: crate::GgufImportPolicy::default(),
             mmproj: None,
