@@ -6,7 +6,7 @@ use super::*;
 pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
     let _test_context = (!use_mlx).then(isolated_test_body_context);
     use onnx_runtime_ep_api::routed_experts::{ExpertRoutes, RouteDecision};
-    use onnx_runtime_ir::routed_moe::expert_body::AffineExpertBody;
+    use onnx_runtime_ir::routed_moe::expert_body::SelectedExpertBody;
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     use std::{mem::MaybeUninit, num::NonZeroUsize};
@@ -69,7 +69,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .collect();
     assert_eq!(nodes.len(), 1, "the real standard source pattern must fuse");
     let source_node = nodes[0];
-    let body = AffineExpertBody::from_source(&fused, source_node).unwrap();
+    let body = SelectedExpertBody::from_source(&fused, source_node).unwrap();
     assert_eq!(body.operands()[0].body_shape(), [96, 3, 8]);
     assert_eq!(body.operands()[2].body_shape(), [96, 2]);
     use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
@@ -952,7 +952,7 @@ impl Kernel for ObservedExpertBody {
         assert_eq!(
             inputs[2].byte_offset,
             inputs[2].byte_size(),
-            "scales must bind the same global expert"
+            "every encoded operand must bind the same global expert"
         );
         self.observation
             .rows

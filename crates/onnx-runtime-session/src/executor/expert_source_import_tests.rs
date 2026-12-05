@@ -12,7 +12,7 @@ use onnx_runtime_optimizer::{OptimizationPass, PassContext};
 #[test]
 #[ignore = "requires resource-enabled MLX EP, actual Metal device and a fresh trace file"]
 fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners() {
-    use onnx_runtime_ir::routed_moe::expert_body::AffineExpertBody;
+    use onnx_runtime_ir::routed_moe::expert_body::SelectedExpertBody;
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     const PAGE: usize = 65536;
     let trace_path =
@@ -37,7 +37,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         .values()
         .find(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
-    let body = AffineExpertBody::from_source(&graph, node).unwrap();
+    let body = SelectedExpertBody::from_source(&graph, node).unwrap();
     let banks: Vec<_> = body
         .operands()
         .iter()

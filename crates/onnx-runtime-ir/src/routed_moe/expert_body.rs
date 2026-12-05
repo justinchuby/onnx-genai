@@ -45,7 +45,7 @@ impl ExpertOperand {
     }
 }
 
-pub struct AffineExpertBody {
+pub struct SelectedExpertBody {
     graph: Graph,
     activation: ValueId,
     operands: Vec<ExpertOperand>,
@@ -53,7 +53,7 @@ pub struct AffineExpertBody {
     hidden: usize,
     intermediate: usize,
 }
-impl AffineExpertBody {
+impl SelectedExpertBody {
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
@@ -72,8 +72,9 @@ impl AffineExpertBody {
     pub fn intermediate(&self) -> usize {
         self.intermediate
     }
-    /// This conversion requires exact MatMulNBits layout compatibility. Other
-    /// legal source encodings are explicit declines, not approximate rewrites.
+    /// Preserve the selected source decoding program: affine banks use exact
+    /// MatMulNBits-compatible layouts; Q4_0 banks use DequantizePacked-29.
+    /// Other or mixed encodings decline instead of reinterpreting their bytes.
     pub fn from_source(source: &Graph, node: &Node) -> Result<Self, String> {
         if node.op_type != super::OP
             || node.domain != crate::RUNTIME_DOMAIN
@@ -83,10 +84,35 @@ impl AffineExpertBody {
             return Err("expert body requires the selected QuantizedRoutedMoE-1 contract in pkg.nxrt._private".into());
         }
         let attributes = Attributes::from_node(node)?;
-        if !matches!(attributes.first, BankEncoding::Affine { .. })
-            || !matches!(attributes.down, BankEncoding::Affine { .. })
-        {
-            return Err("packed/GGUF expert banks require their source decoding program; affine body conversion declines this encoding".into());
+        let affine = matches!(
+            (&attributes.first, &attributes.down),
+            (BankEncoding::Affine { .. }, BankEncoding::Affine { .. })
+        );
+        let q4 = matches!((&attributes.first, &attributes.down),
+            (BankEncoding::Packed(first), BankEncoding::Packed(down))
+                if first.format() == crate::dequantize_packed::Format::Q4_0
+                    && down.format() == crate::dequantize_packed::Format::Q4_0
+                    && first.dtype() == DataType::Float32 && down.dtype() == DataType::Float32);
+        if !affine && !q4 {
+            let describe = |encoding: &BankEncoding| match encoding {
+                BankEncoding::Packed(metadata) => format!(
+                    "{} {:?} {:?}",
+                    metadata.format().name(),
+                    metadata.dtype(),
+                    metadata.shape()
+                ),
+                BankEncoding::Affine { block, zero } => {
+                    format!("affine:u4 Uint8/FLOAT block={block} zero={zero}")
+                }
+            };
+            return Err(format!(
+                "{} node {:?} '{}': packed/GGUF expert placement rejected first={}, down={}; supports Q4_0 x Q4_0 FLOAT source bodies or existing affine x affine layouts; preserve the CPU path or select a supported source encoding",
+                node.op_type,
+                node.id,
+                node.name,
+                describe(&attributes.first),
+                describe(&attributes.down)
+            ));
         }
         if let Some(value) = node
             .input_values()
@@ -98,19 +124,9 @@ impl AffineExpertBody {
         }
         let fail =
             |message: &str| format!("{} node {:?} expert body: {message}", super::OP, node.id);
-        let [
-            Some(x),
-            Some(_),
-            Some(first),
-            Some(_),
-            _,
-            Some(_),
-            Some(_),
-            _,
-        ] = node.inputs.as_slice()
-        else {
+        let [Some(x), Some(_), Some(first), _, _, Some(_), _, _] = node.inputs.as_slice() else {
             return Err(fail(
-                "expected complete positional activation/router and two affine bank signatures",
+                "expected the complete activation/router and two positional bank signatures",
             ));
         };
         let shape = |slot: usize| {
@@ -123,7 +139,10 @@ impl AffineExpertBody {
                 .and_then(|shape| as_static_shape(shape))
                 .ok_or_else(|| fail("expert bank shapes must be concrete"))
         };
-        let first_shape = shape(2)?;
+        let first_shape = match &attributes.first {
+            BankEncoding::Affine { .. } => shape(2)?,
+            BankEncoding::Packed(metadata) => metadata.shape().to_vec(),
+        };
         let [experts, first_rows, _] = first_shape.as_slice() else {
             return Err(fail("first codes must be rank three"));
         };
@@ -170,10 +189,94 @@ impl AffineExpertBody {
                               width: usize,
                               depth: usize|
          -> Result<ValueId, String> {
-            let BankEncoding::Affine { block, zero } = encoding else {
-                return Err(fail(
-                    "packed/GGUF banks need their source decoding program; this affine conversion cannot reinterpret them",
+            if let BankEncoding::Packed(metadata) = encoding {
+                if metadata.format() != crate::dequantize_packed::Format::Q4_0
+                    || metadata.dtype() != DataType::Float32
+                    || metadata.shape() != [*experts, width, depth]
+                    || node.inputs[start + 1].is_some()
+                    || node.inputs[start + 2].is_some()
+                {
+                    return Err(fail(
+                        "Q4_0 source bank must match the complete expert-major FLOAT logical shape and omit affine scale/zero inputs",
+                    ));
+                }
+                let id = node.inputs[start].ok_or_else(|| fail("missing Q4_0 bank"))?;
+                let source_dims = shape(start)?;
+                metadata
+                    .validate_input(source.value(id).dtype, &source_dims)
+                    .map_err(|reason| fail(&format!("Q4_0 source input {start}: {reason}")))?;
+                let mut decode = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
+                decode.attributes.insert(
+                    "format".into(),
+                    Attribute::String(metadata.format().name().as_bytes().to_vec()),
+                );
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(
+                        [width, depth]
+                            .into_iter()
+                            .map(|n| {
+                                i64::try_from(n)
+                                    .map_err(|_| fail("Q4_0 body dimension exceeds INT64"))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                );
+                decode.attributes.insert(
+                    "output_dtype".into(),
+                    Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+                );
+                let body_metadata = crate::dequantize_packed::Metadata::from_node(&decode)?;
+                let bytes = body_metadata.packed_bytes();
+                if bytes.checked_mul(*experts) != Some(metadata.packed_bytes()) {
+                    return Err(fail(
+                        "Q4_0 expert byte ranges do not exactly partition the original bank",
+                    ));
+                }
+                let encoded = graph.create_named_value(
+                    format!("source_input_{start}"),
+                    DataType::Uint8,
+                    static_shape([bytes]),
+                );
+                graph.add_input(encoded);
+                operands.push(ExpertOperand {
+                    source: SourceInputSlot(start),
+                    value: encoded,
+                    source_shape: source_dims,
+                    body_shape: vec![bytes],
+                    bytes,
+                    dtype: DataType::Uint8,
+                });
+                let decoded = graph.create_value(DataType::Float32, static_shape([width, depth]));
+                decode.inputs = vec![Some(encoded)];
+                decode.outputs = vec![Some(decoded)];
+                graph.insert_node(decode);
+                let transposed =
+                    graph.create_value(DataType::Float32, static_shape([depth, width]));
+                let mut transpose = Node::new(
+                    NodeId(0),
+                    "Transpose",
+                    vec![Some(decoded)],
+                    vec![transposed],
+                );
+                transpose
+                    .attributes
+                    .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+                graph.insert_node(transpose);
+                let output = graph.create_value(
+                    DataType::Float32,
+                    vec![Dim::Symbolic(rows), Dim::Static(width)],
+                );
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "MatMul",
+                    vec![Some(input), Some(transposed)],
+                    vec![output],
                 ));
+                return Ok(output);
+            }
+            let BankEncoding::Affine { block, zero } = encoding else {
+                unreachable!("every selected source encoding was handled above")
             };
             if *block < 16 || !block.is_power_of_two() || !depth.is_multiple_of(*block) {
                 return Err(fail(
@@ -421,10 +524,150 @@ mod tests {
         graph.add_output(y);
         (graph, id)
     }
+    fn packed_source(
+        first: crate::dequantize_packed::Format,
+        down: crate::dequantize_packed::Format,
+    ) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        let x = graph.create_value(DataType::Float32, static_shape([2, 32]));
+        let router = graph.create_value(DataType::Float32, static_shape([2, 3]));
+        graph.add_input(x);
+        graph.add_input(router);
+        let mut inputs = vec![Some(x), Some(router)];
+        let y = graph.create_value(DataType::Float32, static_shape([2, 32]));
+        let mut node = Node::new(NodeId(0), super::super::OP, vec![], vec![y]);
+        node.domain = crate::RUNTIME_DOMAIN.into();
+        node.name = "packed_source_witness".into();
+        node.attributes.insert("k".into(), Attribute::Int(2));
+        for (prefix, format, dims) in [
+            ("first", first, vec![3, 128, 32]),
+            ("down", down, vec![3, 32, 64]),
+        ] {
+            let mut descriptor = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
+            descriptor
+                .attributes
+                .insert("format".into(), Attribute::String(format.name().into()));
+            descriptor
+                .attributes
+                .insert("shape".into(), Attribute::Ints(dims));
+            let metadata = crate::dequantize_packed::Metadata::from_node(&descriptor).unwrap();
+            let value =
+                graph.create_value(DataType::Uint8, static_shape([metadata.packed_bytes()]));
+            graph.add_input(value);
+            inputs.extend([Some(value), None, None]);
+            BankEncoding::Packed(metadata)
+                .write_attributes(&mut node, prefix)
+                .unwrap();
+        }
+        node.inputs = inputs;
+        let id = graph.insert_node(node);
+        graph.add_output(y);
+        (graph, id)
+    }
+
+    #[test]
+    fn q4_body_preserves_flat_expert_ranges_and_standard_decoding_before_transpose() {
+        use crate::dequantize_packed::{Format, Metadata};
+        let (graph, id) = packed_source(Format::Q4_0, Format::Q4_0);
+        let body = SelectedExpertBody::from_source(&graph, graph.node(id)).unwrap();
+        assert_eq!(
+            (body.experts(), body.hidden(), body.intermediate()),
+            (3, 32, 64)
+        );
+        assert_eq!(
+            body.operands()
+                .iter()
+                .map(|o| (
+                    o.source().get(),
+                    o.source_shape().to_vec(),
+                    o.body_shape().to_vec(),
+                    o.expert_bytes()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, vec![6912], vec![2304], 2304),
+                (5, vec![3456], vec![1152], 1152)
+            ]
+        );
+        let mut decoded = Vec::new();
+        for node in body
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| n.op_type == "DequantizePacked")
+        {
+            let metadata = Metadata::from_node(node).unwrap();
+            assert_eq!(metadata.format(), Format::Q4_0);
+            assert_eq!(metadata.dtype(), DataType::Float32);
+            decoded.push(metadata.shape().to_vec());
+        }
+        decoded.sort();
+        assert_eq!(decoded, vec![vec![32, 64], vec![128, 32]]);
+        assert_eq!(
+            body.graph()
+                .nodes
+                .values()
+                .filter(|n| n.op_type == "MatMul")
+                .count(),
+            2
+        );
+        assert_eq!(
+            body.graph()
+                .nodes
+                .values()
+                .filter(|n| n.op_type == "Transpose"
+                    && n.attr("perm").and_then(Attribute::as_ints) == Some(&[1, 0][..]))
+                .count(),
+            2
+        );
+        assert!(
+            body.graph()
+                .nodes
+                .values()
+                .all(|n| !matches!(n.op_type.as_str(), "MatMulNBits" | "TopK" | "Softmax"))
+        );
+        assert!(
+            body.graph()
+                .initializers
+                .values()
+                .all(|weight| weight.dtype() != DataType::Uint8),
+            "encoded weights remain runtime views, never embedded or persistent decoded banks"
+        );
+        body.graph().validate().unwrap();
+    }
+
+    #[test]
+    fn q4_export_declines_other_or_mixed_formats_and_incorrect_physical_extents() {
+        use crate::dequantize_packed::Format;
+        for (first, down) in [(Format::Q4_0, Format::Q8_0), (Format::Q8_0, Format::Q4_0)] {
+            let (graph, id) = packed_source(first, down);
+            let error = SelectedExpertBody::from_source(&graph, graph.node(id))
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("node NodeId")
+                    && error.contains(first.name())
+                    && error.contains(down.name())
+                    && error.contains("Float32"),
+                "{error}"
+            );
+        }
+        let (mut graph, id) = packed_source(Format::Q4_0, Format::Q4_0);
+        let value = graph.node(id).inputs[2].unwrap();
+        graph.value_mut(value).shape = static_shape([6911]);
+        let error = SelectedExpertBody::from_source(&graph, graph.node(id))
+            .err()
+            .unwrap();
+        assert!(error.contains("source input 2"), "{error}");
+        graph.value_mut(value).shape = static_shape([6912]);
+        assert!(SelectedExpertBody::from_source(&graph, graph.node(id)).is_ok());
+    }
+
     #[test]
     fn body_has_complete_interleaved_math_runtime_slices_and_no_routing() {
         let (graph, node) = source();
-        let body = AffineExpertBody::from_source(&graph, graph.node(node)).unwrap();
+        let body = SelectedExpertBody::from_source(&graph, graph.node(node)).unwrap();
         assert_eq!((body.experts, body.hidden, body.intermediate), (3, 16, 16));
         assert_eq!(
             body.graph.initializers.len(),
@@ -477,7 +720,7 @@ mod tests {
             .node_mut(node)
             .attributes
             .insert("first_zero".into(), Attribute::Int(7));
-        let reason = AffineExpertBody::from_source(&graph, graph.node(node))
+        let reason = SelectedExpertBody::from_source(&graph, graph.node(node))
             .err()
             .unwrap();
         assert!(reason.contains("default 8"), "{reason}");
@@ -485,12 +728,12 @@ mod tests {
             .node_mut(node)
             .attributes
             .insert("first_zero".into(), Attribute::Int(8));
-        assert!(AffineExpertBody::from_source(&graph, graph.node(node)).is_ok());
+        assert!(SelectedExpertBody::from_source(&graph, graph.node(node)).is_ok());
         graph
             .node_mut(node)
             .attributes
             .insert("first_block".into(), Attribute::Int(8));
-        let reason = AffineExpertBody::from_source(&graph, graph.node(node))
+        let reason = SelectedExpertBody::from_source(&graph, graph.node(node))
             .err()
             .unwrap();
         assert!(reason.contains("power-of-two block >=16"), "{reason}");
