@@ -11,7 +11,6 @@
 //! deliberately do not assert that FP8 compute works: on the CPU provider it
 //! does not, and a test that demanded otherwise would only be skipped.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 
 use onnx_genai_model_io::DataType;

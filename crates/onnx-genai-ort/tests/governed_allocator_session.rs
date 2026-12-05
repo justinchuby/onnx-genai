@@ -9,7 +9,6 @@
 //!
 //! So these tests run inference and watch the ledger.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
