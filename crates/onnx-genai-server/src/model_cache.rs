@@ -191,24 +191,28 @@ fn frame_gguf_group(directory: &Dir, names: &[String]) -> anyhow::Result<Vec<Str
         onnx_runtime_loader::scan_gguf_header(&mut header).with_context(||format!("invalid cached GGUF header {name:?}; restore the complete original little-endian source group"))?;
         headers.push(header.bytes);
     }
-    let indices = headers
+    let members = headers
         .iter()
         .zip(lengths)
-        .map(|(header, len)| onnx_runtime_loader::gguf_index(header, len))
-        .collect::<Result<Vec<_>, _>>()?;
-    for (name, index) in names.iter().zip(&indices) {
-        let info = onnx_runtime_loader::gguf_split_info(index)?;
+        .map(|(header, file_len)| onnx_runtime_loader::GgufMemberHeader {
+            prefix: header,
+            file_len,
+        })
+        .collect();
+    let group=onnx_runtime_loader::gguf_group_index(members).with_context(||format!("cached GGUF role {names:?} is inconsistent with its actual headers; restore the declared complete original role"))?;
+    let split = onnx_runtime_loader::gguf_split_info(&group.index)?;
+    for (ordinal, name) in names.iter().enumerate() {
         let normalized = format!("{name}.gguf");
         if let Some((_, number, count)) = onnx_runtime_loader::gguf_split_filename(name)
             .or_else(|| onnx_runtime_loader::gguf_split_filename(&normalized))
         {
             ensure!(
-                info.is_some_and(|info| info.number == number && info.count == count),
+                split.is_some_and(|info| info.count == count)
+                    && group.source_order.get(number) == Some(&ordinal),
                 "cached GGUF {name:?} has split filename index/count {number}/{count} inconsistent with its actual header; restore the declared complete original role"
             );
         }
     }
-    let group = onnx_runtime_loader::gguf_group_index(indices)?;
     Ok(group
         .source_order
         .iter()
@@ -1995,6 +1999,75 @@ mod split_gguf_role_tests {
             "catalog/spec consumes retained cold qualification"
         );
         std::fs::rename(&saved, spec.path.as_ref()).unwrap();
+    }
+    #[test]
+    fn cached_quantized_split_role_inherits_only_zero_version_and_alignment_and_keeps_filename_guards()
+     {
+        use gguf_execution_tests::{limits, plan, publish};
+        #[allow(dead_code)]
+        mod encoding_wire {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../onnx-runtime-loader/tests/support/gguf_split_encoding.rs"
+            ));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let bytes = encoding_wire::group(64);
+        let files = [
+            ("model-Q8_0-00001-of-00003.gguf", bytes[0].as_slice()),
+            ("model-Q8_0-00002-of-00003.gguf", bytes[1].as_slice()),
+            ("model-Q8_0-00003-of-00003.gguf", bytes[2].as_slice()),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[2].0, files[0].0, files[1].0], &[], &[], &files),
+            &files,
+        );
+        assert!(package.is_executable());
+        assert!(
+            package
+                .executable_spec()
+                .unwrap()
+                .path
+                .ends_with(files[0].0)
+        );
+        cache.remove(package).unwrap();
+        let conflicting = encoding_wire::member(1, 3, 2, Some("a"), Some(1), None, 64);
+        let files = [
+            (files[0].0, bytes[0].as_slice()),
+            (files[1].0, conflicting.as_slice()),
+            (files[2].0, bytes[2].as_slice()),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[0].0, files[1].0, files[2].0], &[], &[], &files),
+            &files,
+        );
+        assert!(!package.is_executable());
+        assert!(
+            format!("{:#}", package.executable_spec().unwrap_err())
+                .contains("quantization_version")
+        );
+        cache.remove(package).unwrap();
+        let files = [
+            ("model-Q8_0-00001-of-00003.gguf", bytes[0].as_slice()),
+            ("model-Q8_0-00003-of-00003.gguf", bytes[1].as_slice()),
+            ("model-Q8_0-00002-of-00003.gguf", bytes[2].as_slice()),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[0].0, files[1].0, files[2].0], &[], &[], &files),
+            &files,
+        );
+        assert!(!package.is_executable());
+        assert!(
+            package
+                .executable_spec()
+                .unwrap_err()
+                .to_string()
+                .contains("inconsistent with its actual header")
+        );
     }
     #[test]
     fn cached_split_companion_exact_role_preserves_explicit_override_and_auto_false() {

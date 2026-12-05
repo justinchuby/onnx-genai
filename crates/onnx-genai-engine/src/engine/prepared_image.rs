@@ -503,24 +503,14 @@ pub(super) fn attach(
             "decoder".into(),
             NativeComponentGraph {
                 graph: decoder.graph.clone(),
-                weights: imported
-                    .sources
-                    .iter()
-                    .cloned()
-                    .map(onnx_runtime_session::KeyedWeightFile::gguf_source)
-                    .collect(),
+                weights: imported.keyed_files.clone(),
             },
         ),
         (
             "embedding".into(),
             NativeComponentGraph {
                 graph: embedding.graph,
-                weights: imported
-                    .sources
-                    .iter()
-                    .cloned()
-                    .map(onnx_runtime_session::KeyedWeightFile::gguf_source)
-                    .collect(),
+                weights: imported.keyed_files.clone(),
             },
         ),
         (

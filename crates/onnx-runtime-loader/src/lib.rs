@@ -82,10 +82,11 @@ pub use epcontext::{
 };
 pub use error::LoaderError;
 pub use keyed_weights::{
-    GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMetadataArray, GgufMetadataValue,
-    GgufScalarType, GgufSplitInfo, GgufTensorMetadata, GgufViews, KeyedTensorMetadata,
-    KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index, gguf_split_filename,
-    gguf_split_info, gguf_views, safetensors_index, safetensors_views, scan_gguf_header,
+    GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMemberHeader, GgufMetadataArray,
+    GgufMetadataValue, GgufScalarType, GgufSplitInfo, GgufTensorMetadata, GgufViews,
+    KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index,
+    gguf_split_filename, gguf_split_info, gguf_views, safetensors_index, safetensors_views,
+    scan_gguf_header,
 };
 use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
 pub use weights::{NamedInitializer, RetainedExternalMapping, WeightStore};

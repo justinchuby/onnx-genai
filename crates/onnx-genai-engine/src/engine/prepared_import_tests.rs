@@ -20,7 +20,30 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/gguf_decoder_q4_source.rs"
     ));
+    #[allow(dead_code)]
+    mod encoding_wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../onnx-runtime-loader/tests/support/gguf_split_encoding.rs"
+        ));
+    }
     impl Fixture {
+        pub fn bare_quantized_split_with_alignment(&self, alignment: u32) -> [Vec<u8>; 3] {
+            let split = |no| encoding_wire::split(no, 3, self.wire.len() as i32);
+            let mut facts = self.bare_facts(128);
+            facts.push((
+                "general.alignment".into(),
+                4,
+                alignment.to_le_bytes().to_vec(),
+            ));
+            facts.extend(split(0));
+            let middle = self.wire.len() / 2;
+            [
+                encoding_wire::container(&facts, &[], alignment as usize),
+                encoding_wire::container(&split(1), &self.wire[..middle], alignment as usize),
+                encoding_wire::container(&split(2), &self.wire[middle..], alignment as usize),
+            ]
+        }
         pub fn bare_split_containers(&self) -> [Vec<u8>; 3] {
             let split = |number: u16| {
                 vec![
@@ -1825,6 +1848,99 @@ fn split_gguf_metadata_only_zero_exact_and_discovered_engine_worker_use_original
     }
     let expected = fixture.reference(&[1, 3, 2], 1., 1);
     let policy = config();
+    let exact = crate::GgufSourceSelection::exact(vec![
+        paths[2].clone(),
+        paths[0].clone(),
+        paths[1].clone(),
+    ])
+    .unwrap();
+    let prepared =
+        Engine::prepare_gguf_source(&exact, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    assert_eq!(prepared.import().unwrap().sources.len(), 3);
+    assert!(
+        prepared.import().unwrap().sources[0]
+            .gguf_index()
+            .unwrap()
+            .tensors
+            .is_empty()
+    );
+    assert_eq!(
+        prepared.tokenizer().unwrap().encode("a c b").unwrap(),
+        [1, 3, 2]
+    );
+    let identities = prepared
+        .import()
+        .unwrap()
+        .sources
+        .iter()
+        .map(|s| s.mapping().identity())
+        .collect::<Vec<_>>();
+    // Canonical entry discovery can start at a weight shard; metadata remains no0.
+    let discovered =
+        Engine::prepare_model_source(&paths[1], &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    assert_eq!(
+        prepared.import().unwrap().identity,
+        discovered.import().unwrap().identity
+    );
+    drop(discovered);
+    for path in &paths {
+        std::fs::remove_file(path).unwrap()
+    }
+    let mut primary = Engine::from_prepared(prepared.clone(), policy.clone()).unwrap();
+    let mut worker = Engine::from_prepared(prepared.clone(), policy).unwrap();
+    drop(prepared);
+    for engine in [&mut primary, &mut worker] {
+        let actual = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[1, 3, 2], 0)
+            .unwrap();
+        near(
+            &actual.iter().flatten().copied().collect::<Vec<_>>(),
+            &expected["logits"],
+            "split original logits",
+        );
+        drop(actual);
+        cache_oracle(engine, &expected);
+        let mapped = engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .inference_session()
+            .initializer_store()
+            .retained_external_mappings()
+            .map(|m| m.identity())
+            .collect::<Vec<_>>();
+        assert_eq!(mapped.len(), 3);
+        for identity in &identities {
+            assert!(mapped.contains(identity))
+        }
+    }
+}
+#[test]
+fn quantized_split_nonzero_discovery_native_workers_bind_original_64byte_payloads_and_retry() {
+    let mut fixture = oracle::Fixture::new(32, vec![8, 8]);
+    fixture.pack_q4_0_weights();
+    let bytes = fixture.bare_quantized_split_with_alignment(64);
+    for member in &bytes[1..] {
+        assert!(onnx_runtime_loader::gguf_index(member, member.len() as u64).is_err());
+        assert!(onnx_runtime_loader::gguf_views(member).is_err());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let paths = (0..3)
+        .map(|i| {
+            root.path()
+                .join(format!("decoder-{:05}-of-00003.gguf", i + 1))
+        })
+        .collect::<Vec<_>>();
+    for (path, bytes) in paths.iter().zip(&bytes) {
+        std::fs::write(path, bytes).unwrap()
+    }
+    let expected = fixture.reference(&[1, 3, 2], 1., 1);
+    let mut policy = config();
+    policy.limits.disk_spill_limit = Some(ResourceLimit::Bytes(0));
     let exact = crate::GgufSourceSelection::exact(vec![
         paths[2].clone(),
         paths[0].clone(),

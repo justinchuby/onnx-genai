@@ -262,6 +262,49 @@ impl AdmittedWeightSource {
         max_header_bytes: usize,
         mut checkpoint: impl FnMut() -> Result<(), SourceCheckError>,
     ) -> Result<AdmittedGgufIndex<'_>, LoaderError> {
+        let header = self.gguf_header_with_limits(max_header_bytes, &mut checkpoint)?;
+        let index = crate::gguf_index(header.prefix, header.file_len).map_err(|source| {
+            LoaderError::OpenedSourceValidation {
+                label: self.source.logical_label().into(),
+                source: Box::new(source),
+            }
+        })?;
+        checkpoint().map_err(|source| LoaderError::OpenedSourceControl {
+            label: self.source.logical_label().into(),
+            source,
+        })?;
+        self.verify_unchanged()?;
+        Ok(AdmittedGgufIndex {
+            source: self,
+            index,
+        })
+    }
+    /// Bounded discovery facts only. This is not standalone tensor/encoding
+    /// admission; complete-source group resolution must still validate every
+    /// member against the real split-zero quantization and alignment metadata.
+    pub fn gguf_split_info_with_limits(
+        &self,
+        max_header_bytes: usize,
+        mut checkpoint: impl FnMut() -> Result<(), SourceCheckError>,
+    ) -> Result<Option<crate::GgufSplitInfo>, LoaderError> {
+        let header = self.gguf_header_with_limits(max_header_bytes, &mut checkpoint)?;
+        let info = crate::keyed_weights::gguf_member_split_info(header.prefix, header.file_len)
+            .map_err(|source| LoaderError::OpenedSourceValidation {
+                label: self.source.logical_label().into(),
+                source: Box::new(source),
+            })?;
+        checkpoint().map_err(|source| LoaderError::OpenedSourceControl {
+            label: self.source.logical_label().into(),
+            source,
+        })?;
+        self.verify_unchanged()?;
+        Ok(info)
+    }
+    fn gguf_header_with_limits(
+        &self,
+        max_header_bytes: usize,
+        mut checkpoint: impl FnMut() -> Result<(), SourceCheckError>,
+    ) -> Result<crate::GgufMemberHeader<'_>, LoaderError> {
         self.verify_unchanged()?;
         let mut header = MappedHeader {
             bytes: self.bytes(),
@@ -293,21 +336,10 @@ impl AdmittedWeightSource {
             label: self.source.logical_label().into(),
             source,
         })?;
-        let index =
-            crate::gguf_index(&self.bytes()[..length], self.source.length()).map_err(|source| {
-                LoaderError::OpenedSourceValidation {
-                    label: self.source.logical_label().into(),
-                    source: Box::new(source),
-                }
-            })?;
-        checkpoint().map_err(|source| LoaderError::OpenedSourceControl {
-            label: self.source.logical_label().into(),
-            source,
-        })?;
         self.verify_unchanged()?;
-        Ok(AdmittedGgufIndex {
-            source: self,
-            index,
+        Ok(crate::GgufMemberHeader {
+            prefix: &self.bytes()[..length],
+            file_len: self.source.length(),
         })
     }
 }
@@ -373,5 +405,5 @@ impl<C: FnMut() -> Result<(), SourceCheckError>> crate::GgufHeaderSource
     }
 }
 
-mod gguf_group;
+pub(crate) mod gguf_group;
 pub use gguf_group::AdmittedGgufGroup;
