@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{GenAiConfigError, incomplete};
 
-use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
+use onnx_runtime_ir::graph_io::GraphTensorInfo;
 
 pub(crate) fn require_same_dtype(
     left: &GraphTensorInfo,
