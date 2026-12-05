@@ -3,7 +3,6 @@ use super::env_config::{
     resolve_execution_provider_entry,
 };
 use super::*;
-use crate::value::OrtValueExt as _;
 
 #[test]
 fn recognizes_cuda_provider_names() {

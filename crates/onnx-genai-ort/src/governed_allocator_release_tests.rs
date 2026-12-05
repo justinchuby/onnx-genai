@@ -1,7 +1,6 @@
 //! Device pointers are opaque to the Host allocator callback. These are
 //! protocol tests, not simulated GPU arithmetic or a GPU allocator benchmark.
 use super::*;
-use crate::value::OrtValueExt as _;
 use onnx_runtime_memory_api::{DeviceKey, MemoryError, ReleaseAccounting};
 use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
 use std::{collections::HashSet, ptr::NonNull};

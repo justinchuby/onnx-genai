@@ -3,6 +3,8 @@ use crate::{MemoryInfo, OrtError, Result};
 #[cfg(test)]
 use onnx_genai_model_io::value::tensor_elements;
 use onnx_genai_model_io::{DataType, ForeignTensorStorage, ModelIoError, Value};
+#[cfg(test)]
+use std::borrow::Cow;
 use std::ptr::NonNull;
 #[cfg(test)]
 use std::sync::Arc;

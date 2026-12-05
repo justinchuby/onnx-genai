@@ -277,7 +277,6 @@ impl PipelineModels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_genai_model_io::ModelIoError;
     use std::fs;
     use std::path::PathBuf;
     include!(concat!(
