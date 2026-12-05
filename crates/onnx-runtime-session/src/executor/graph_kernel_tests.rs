@@ -12,6 +12,7 @@ struct PatternGraphEp {
     claim_override: Option<Vec<NodeId>>,
     compile_failure: bool,
     scratch_bytes: usize,
+    data_dependent_rows: bool,
 }
 impl PatternGraphEp {
     fn new(malformed: bool) -> Self {
@@ -26,6 +27,7 @@ impl PatternGraphEp {
             claim_override: None,
             compile_failure: false,
             scratch_bytes: 0,
+            data_dependent_rows: false,
         }
     }
 }
@@ -207,6 +209,9 @@ impl ExecutionProvider for PatternGraphEp {
 
     fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
         use onnx_runtime_ir::pattern::{MatchBudgetScope, MatchOptions, MatchSession};
+        if self.data_dependent_rows {
+            return Ok(graph.nodes.keys().collect());
+        }
         if let Some(claims) = &self.claim_override {
             return Ok(claims.clone());
         }
@@ -253,6 +258,13 @@ impl ExecutionProvider for PatternGraphEp {
         shapes: &[Vec<usize>],
         _opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        if self.data_dependent_rows {
+            self.compiles.fetch_add(1, Ordering::Relaxed);
+            return Ok(Box::new(RowsBoundaryKernel {
+                unique: request.node.op_type == "Unique",
+                executions: self.executions.clone(),
+            }));
+        }
         if self.compile_failure {
             return Err(EpError::KernelFailed(
                 "test graph compiler refused the accepted program".into(),
@@ -1097,4 +1109,120 @@ fn exact_collection_keeps_workspace_free_children_known() {
             "workspace-free branches must not remove a valid complete-scope proof"
         );
     }
+}
+
+// The plugin bridge's allocation selection/SDK callbacks are tested in ep-api.
+// This host graph provider exercises the same Session kernel-sized dispatch and
+// commit path without a dynamic library, GPU, or provider-name assumptions.
+struct RowsBoundaryKernel {
+    unique: bool,
+    executions: Arc<AtomicUsize>,
+}
+impl Kernel for RowsBoundaryKernel {
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
+        Err(EpError::KernelFailed(
+            "rows boundary requires kernel-sized outputs".into(),
+        ))
+    }
+    fn has_kernel_sized_outputs(&self) -> bool {
+        true
+    }
+    fn execute_kernel_sized(
+        &self,
+        inputs: &[TensorView],
+        requested: &[bool],
+        _: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+        assert_eq!(requested, [true]);
+        let input = &inputs[0];
+        input.validate()?;
+        assert_eq!(input.dtype, DataType::Float32);
+        assert!(input.device.is_host_accessible() && input.is_contiguous());
+        let values = if input.numel() == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the live Host tensor and its exact byte extent were validated.
+            unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), input.numel()) }
+        };
+        let mut values = values.to_vec();
+        if self.unique {
+            values.sort_by(f32::total_cmp);
+            values.dedup();
+        }
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        self.executions.fetch_add(1, Ordering::Relaxed);
+        if values.contains(&-99.) {
+            return Err(EpError::KernelFailed("rows fixture rejected -99 after preparing an uncommitted output; retry with valid values".into()));
+        }
+        Ok(vec![Some(KernelSizedOutput {
+            shape: vec![values.len()],
+            dtype: DataType::Float32,
+            bytes: bytes.into(),
+        })])
+    }
+}
+
+#[test]
+fn data_dependent_claim_boundaries_change_rows_and_recover_in_one_session() {
+    use onnx_runtime_ir::{Dim, SymbolId};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Symbolic(SymbolId(0))]);
+    let unique = graph.create_named_value(
+        "unique",
+        DataType::Float32,
+        vec![Dim::Symbolic(SymbolId(1))],
+    );
+    let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Symbolic(SymbolId(1))]);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Unique", vec![Some(x)], vec![unique]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(unique)],
+        vec![y],
+    ));
+    let mut provider = PatternGraphEp::new(false);
+    provider.data_dependent_rows = true;
+    let provider = Arc::new(provider);
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider.clone())
+        .build()
+        .unwrap();
+    for values in [
+        vec![3., 1., 3., 2.],
+        vec![7., 7., 7., 7.],
+        vec![],
+        vec![-99.],
+        vec![4., 2., 4., 2.],
+    ] {
+        let input = Tensor::from_f32(&[values.len()], &values).unwrap();
+        let result = session.run(&[("x", &input)]);
+        if values.contains(&-99.) {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("uncommitted output")
+            );
+            continue;
+        }
+        let mut expected = values;
+        expected.sort_by(f32::total_cmp);
+        expected.dedup();
+        let output = result.unwrap();
+        assert_eq!(output[0].shape, [expected.len()]);
+        assert_eq!(output[0].dtype, DataType::Float32);
+        assert_eq!(output[0].to_vec_f32(), expected);
+    }
+    assert_eq!(
+        provider.executions.load(Ordering::Relaxed),
+        9,
+        "two actual claims per healthy Run, only producer executes on failure"
+    );
 }
