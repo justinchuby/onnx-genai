@@ -496,7 +496,7 @@ fn native_set_request_preparation_limits_are_typed_and_leave_forward_unstarted()
     assert_numeric(&result, &expected, usage);
 }
 
-fn is_limit(error: &onnx_genai_ort::OrtError) -> bool {
+fn is_limit(error: &onnx_genai_model_io::ModelIoError) -> bool {
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(cause) = next {
         if cause.is::<onnx_genai_model_io::TemplateLimitError>() {

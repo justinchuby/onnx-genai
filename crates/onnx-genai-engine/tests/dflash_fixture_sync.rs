@@ -1,4 +1,3 @@
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::Path;
 
 #[path = "support/dflash_admission_fixture.rs"]

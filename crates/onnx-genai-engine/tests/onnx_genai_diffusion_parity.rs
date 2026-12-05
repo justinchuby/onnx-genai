@@ -14,7 +14,6 @@ use onnx_genai_engine::{
 };
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 
 const PACKAGE_ENV: &str = "MOBIUS_SD_DIFFUSION_PACKAGE_DIR";

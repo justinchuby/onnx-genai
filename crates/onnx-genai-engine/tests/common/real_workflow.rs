@@ -26,7 +26,6 @@
 
 #![allow(dead_code)]
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 

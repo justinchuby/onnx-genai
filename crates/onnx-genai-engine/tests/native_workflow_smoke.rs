@@ -2,7 +2,6 @@
 //! through the one universal interpreter? Full parity/routing assertions live
 //! in `native_workflow_parity.rs`.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 
 use onnx_genai_engine::{

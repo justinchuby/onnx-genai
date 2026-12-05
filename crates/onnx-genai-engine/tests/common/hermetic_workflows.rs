@@ -6,7 +6,6 @@ use onnx_genai_engine::{
 };
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 
 fn options(max_new_tokens: usize) -> GenerateOptions {
     GenerateOptions {

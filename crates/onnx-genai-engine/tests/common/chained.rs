@@ -13,7 +13,6 @@
 
 #![allow(dead_code)]
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 
 use onnx_genai_engine::Engine;

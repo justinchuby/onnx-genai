@@ -1,4 +1,3 @@
-use onnx_genai_ort::OrtValueExt as _;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};

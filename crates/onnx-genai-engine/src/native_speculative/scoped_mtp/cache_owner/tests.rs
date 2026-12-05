@@ -818,7 +818,7 @@ impl onnx_genai_model_io::ProposerGraphExecution for PanicAfterActualHead {
     fn run(
         &mut self,
         inputs: &[(&str, &onnx_genai_model_io::Value)],
-    ) -> onnx_genai_ort::Result<Vec<onnx_genai_model_io::Value>> {
+    ) -> onnx_genai_model_io::Result<Vec<onnx_genai_model_io::Value>> {
         let actual = self.inner.run(inputs)?;
         assert!(
             !self.armed.replace(false),
@@ -829,7 +829,7 @@ impl onnx_genai_model_io::ProposerGraphExecution for PanicAfterActualHead {
     fn materialize_f32_on_host(
         &self,
         value: &onnx_genai_model_io::Value,
-    ) -> onnx_genai_ort::Result<Vec<f32>> {
+    ) -> onnx_genai_model_io::Result<Vec<f32>> {
         self.inner.materialize_f32_on_host(value)
     }
 }

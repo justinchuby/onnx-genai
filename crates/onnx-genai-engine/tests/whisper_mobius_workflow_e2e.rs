@@ -20,7 +20,6 @@
 //!   cargo test -p onnx-genai-engine --test whisper_mobius_workflow_e2e -- --ignored --nocapture
 //! ```
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 
 use onnx_genai_engine::pipeline::{PipelineGenerateRequest, WorkflowOutputRole};

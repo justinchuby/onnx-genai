@@ -8,7 +8,6 @@
 #[path = "support/canonical_token_policy_oracle.rs"]
 mod canonical_token_policy_oracle;
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

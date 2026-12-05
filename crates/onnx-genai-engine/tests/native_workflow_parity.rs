@@ -10,7 +10,6 @@
 //! op fails closed on native with an actionable diagnostic rather than silently
 //! falling back to ORT.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
