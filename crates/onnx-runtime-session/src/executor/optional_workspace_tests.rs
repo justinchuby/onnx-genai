@@ -355,25 +355,28 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                     graph.insert_node(Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]));
                     graph
                 };
-                let probe = CpuExecutionProvider::new()
-                    .unwrap()
-                    .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 17)
-                    .unwrap();
-                let req = probe
-                    .workspace_requirement(
-                        &[
-                            TensorMetadata::new(DataType::Float32, &[2, 16], true),
-                            TensorMetadata::new(DataType::Float32, &[16, 3], true),
-                        ],
-                        &[],
-                    )
-                    .unwrap()
-                    .require_ready()
-                    .unwrap();
-                assert_eq!(req.capacity.minimum(), 0);
+                let probe_inputs = [
+                    Tensor::from_f32(&[2, 16], &[1.; 32]).unwrap(),
+                    Tensor::from_f32(&[16, 3], &[1.; 48]).unwrap(),
+                ];
+                let probe_graph = make_graph();
+                // This existing helper supplies real X/B views, positional
+                // metadata and an independently owned, aligned [2,3] Y view
+                // to workspace_requirement_for_execution. MatMul deliberately
+                // leaves metadata-only preparation Deferred.
+                let req = cpu_fixture_workspace(
+                    &CpuExecutionProvider::new().unwrap(),
+                    &probe_graph,
+                    NodeId(0),
+                    &[&probe_inputs[0], &probe_inputs[1]],
+                    &[2, 3],
+                );
+                // Gemm requires output staging even when optional NN packing
+                // is unavailable. Vary only the optional part of the offer.
+                let minimum = req.capacity.minimum();
                 let preferred = req.capacity.preferred();
-                assert!(preferred > 0);
-                for budget in [0, preferred / 2, preferred] {
+                assert!(preferred > minimum);
+                for budget in [minimum, minimum + (preferred - minimum) / 2, preferred] {
                     let (resources, books, manager, pool) = resources(budget);
                     let ep = Arc::new(
                         CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
@@ -391,11 +394,33 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                     let b = Tensor::from_f32(&[16, 3], &[1.; 48]).unwrap();
                     let report = executor
                         .prepare_with_device_bindings(&[("a", &a), ("b", &b)], &mut [])
-                        .unwrap()
-                        .require_complete()
                         .unwrap();
-                    assert_eq!(report.step().capacity, req.capacity);
-                    let identity = manager.snapshot().unwrap().allocations[0].identity;
+                    if op == "MatMul" {
+                        assert!(
+                            matches!(report, WorkspacePreparationReport::Deferred { .. }),
+                            "live output alias geometry must remain deferred during metadata preparation"
+                        );
+                    } else {
+                        assert_eq!(
+                            report.require_complete().unwrap().step().capacity,
+                            req.capacity
+                        );
+                    }
+                    // The first actual Run resolves Deferred MatMul geometry
+                    // and admits its optional range; warm issuer/owner evidence
+                    // starts only after this real admission boundary.
+                    assert_eq!(
+                        executor.run(&[("a", &a), ("b", &b)]).unwrap()[0].to_vec_f32(),
+                        [16.; 6]
+                    );
+                    let identities: Vec<_> = manager
+                        .snapshot()
+                        .unwrap()
+                        .allocations
+                        .iter()
+                        .map(|allocation| allocation.identity)
+                        .collect();
+                    assert!(budget == 0 || !identities.is_empty());
                     let warm = books.callbacks();
                     for _ in 0..16 {
                         dispatch_ledger::reset();
@@ -405,8 +430,14 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                         );
                         assert_eq!(books.callbacks(), warm);
                         assert_eq!(
-                            manager.snapshot().unwrap().allocations[0].identity,
-                            identity
+                            manager
+                                .snapshot()
+                                .unwrap()
+                                .allocations
+                                .iter()
+                                .map(|allocation| allocation.identity)
+                                .collect::<Vec<_>>(),
+                            identities
                         );
                         let seen = dispatch_ledger::snapshot();
                         let observed: Vec<_> = seen

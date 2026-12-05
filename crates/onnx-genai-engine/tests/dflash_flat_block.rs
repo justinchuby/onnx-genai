@@ -1155,9 +1155,42 @@ fn dflash_waits_for_budget_boundary_across_complete_call_blocks() -> anyhow::Res
         .with_tool_call_policy(ToolCallPolicy::Auto),
     )?;
     assert_eq!(result.token_ids, vec![0; 8]);
-    assert_eq!(result.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        result.finish_reason,
+        FinishReason::MaxTokens,
+        "complete tool-call syntax does not replace the actual exhausted request budget"
+    );
     assert_eq!(result.tool_calls.len(), 8);
-    assert!(result.tool_calls.iter().all(|call| call.name == "weather"));
+    for call in &result.tool_calls {
+        assert_eq!(call.name, "weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&call.arguments)?,
+            serde_json::json!({"city": "Paris"})
+        );
+    }
+    // Stop the same real DFlash path through EOS with spare budget. Token zero
+    // is ordinary tokenizer text, so its complete call remains committed.
+    let eos = engine.generate_with_pipeline_request(
+        PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![1, 2]),
+            options: GenerateOptions {
+                max_new_tokens: 8,
+                greedy: true,
+                stop_on_eos: true,
+                eos_token_ids: vec![0],
+                ..GenerateOptions::default()
+            },
+        })
+        .with_tool_call_policy(ToolCallPolicy::Auto),
+    )?;
+    assert_eq!(eos.token_ids, vec![0]);
+    assert_eq!(eos.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(eos.tool_calls.len(), 1);
+    assert_eq!(eos.tool_calls[0].name, "weather");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&eos.tool_calls[0].arguments)?,
+        serde_json::json!({"city": "Paris"})
+    );
     Ok(())
 }
 

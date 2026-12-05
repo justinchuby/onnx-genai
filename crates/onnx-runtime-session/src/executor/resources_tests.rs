@@ -256,6 +256,7 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
             .execution_resources(envelope.clone())
             .build()
             .unwrap();
+        let mut checked_foreign_envelope = false;
         for (rows, condition) in [(2, 1), (3, 0), (2, 1), (3, 1), (3, 0)] {
             let x = Tensor::from_f32(&[rows], &vec![3.; rows]).unwrap();
             let active = condition != 0;
@@ -268,6 +269,35 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
                 vec![if active { 6. } else { 9. }; rows]
             );
             assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
+            if native_graph && !checked_foreign_envelope {
+                checked_foreign_envelope = true;
+                let original = session.exec.execution_resources.clone().unwrap();
+                // Same domain and exact same native leases, but a different
+                // caller envelope: compilation must not authorize this object.
+                let foreign = Arc::new(
+                    original
+                        .with_initializer_sources(&WeightStore::new())
+                        .unwrap(),
+                );
+                assert!(!Arc::ptr_eq(&original, &foreign));
+                session.exec.execution_resources = Some(foreign);
+                let before = observation.calls.lock().unwrap().len();
+                let error = session
+                    .run(&[("x", &x), ("condition", &condition)])
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("resource envelope differs"), "{error}");
+                assert_eq!(observation.calls.lock().unwrap().len(), before);
+                session.exec.execution_resources = Some(original);
+                assert_eq!(
+                    session
+                        .run(&[("x", &x), ("condition", &condition)])
+                        .unwrap()[0]
+                        .to_vec_f32(),
+                    vec![if active { 6. } else { 9. }; rows],
+                    "restoring the exact compiled caller envelope must allow a healthy retry"
+                );
+            }
         }
         let mut sibling = session.exec.build_verify_sibling(None).unwrap();
         let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
