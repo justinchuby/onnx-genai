@@ -322,7 +322,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
         2
     );
     let first_ranges: Vec<_> = bank
-        .group
+        .group()
         .members
         .iter()
         .map(|&value| {
@@ -335,7 +335,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
         })
         .collect();
     let second_ranges: Vec<_> = bank
-        .group
+        .group()
         .members
         .iter()
         .map(|&value| {
