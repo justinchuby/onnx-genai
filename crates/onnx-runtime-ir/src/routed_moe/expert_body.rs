@@ -540,6 +540,12 @@ mod tests {
         node.domain = crate::RUNTIME_DOMAIN.into();
         node.name = "packed_source_witness".into();
         node.attributes.insert("k".into(), Attribute::Int(2));
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(1.7));
+        node.attributes
+            .insert("beta".into(), Attribute::Float(0.125));
+        node.attributes
+            .insert("limit".into(), Attribute::Float(0.75));
         for (prefix, format, dims) in [
             ("first", first, vec![3, 128, 32]),
             ("down", down, vec![3, 32, 64]),
