@@ -209,3 +209,14 @@ configuration matrix.
 ## License
 
 [MIT](LICENSE).
+
+Python inference, eager operations and local generation share one package:
+
+```python
+from nxrt.genai import Engine
+engine = Engine.from_dir("path/to/model_dir")
+print(engine.generate("Hello", max_tokens=64).text)
+```
+
+Install `nxrt` for this API. The independent `onnx-genai-server` distribution
+provides the command-line tool and HTTP server.

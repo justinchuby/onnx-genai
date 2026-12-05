@@ -27,7 +27,7 @@ class MaintainedTemplateDistribution(unittest.TestCase):
                     if change is not None:
                         data=change(package,member,data)
                         if data is None:continue
-                    wheel.writestr(f'onnx_genai/_third_party/{package}-{self.version}/{member}',data)
+                    wheel.writestr(f'nxrt/_third_party/{package}-{self.version}/{member}',data)
     def test_real_source_ledger_and_both_overlapping_package_prefixes(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'fixture.whl';self.write_wheel(path)

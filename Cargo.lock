@@ -2860,14 +2860,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-python"
-version = "0.1.0-dev.6"
-dependencies = [
- "onnx-genai-engine",
- "pyo3",
-]
-
-[[package]]
 name = "onnx-genai-regex-automata"
 version = "0.1.0-dev.6"
 dependencies = [

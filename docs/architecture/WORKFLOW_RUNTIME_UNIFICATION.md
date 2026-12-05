@@ -413,7 +413,7 @@ that constructs and runs a canonical workflow.
   `migrate_model_io` conversion. No lowering runs at load.
 
 - **Phase 3 — migrate callers to the sole runtime — LANDED.** Point server, CLI, bench,
-  C ABI (`onnx-genai-capi`), and Python (`onnx-genai-python`) at the workflow
+  C ABI (`onnx-genai-capi`), and Python (`nxrt.genai` in `onnx-runtime-python`) at the workflow
   runtime (directly for workflow packages, via the synthesized workflow for
   plain decoders). Collapse the server's `if handle.pipeline { … } else { … }`
   dispatch (`routes/completions.rs`) into one path. Prove server text-gen and

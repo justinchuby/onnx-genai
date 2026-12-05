@@ -99,12 +99,12 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "nxrt-ep-cuda wheel (${{ matrix.name }})",
     ),
     "publish.yml": (
-        "Build ${{ matrix.package }} (${{ matrix.platform.name }})",
         "Build nxrt (${{ matrix.name }})",
+        "Build onnx-genai-server (${{ matrix.platform.name }})",
         "Publish nxrt CPU wheels to PyPI",
         "Publish nxrt sdist to PyPI",
-        "Publish onnx-genai sdists to PyPI",
-        "Publish onnx-genai wheels to PyPI",
+        "Publish onnx-genai-server sdist to PyPI",
+        "Publish onnx-genai-server wheels to PyPI",
         "publish",
     ),
     "squad-ci.yml": (
@@ -218,7 +218,6 @@ DENYLIST: dict[str, str] = {
     # PyO3 extension crates need wheel/extension-module packaging so the test
     # binary can find the generated module and runtime DLLs. Plain cargo test on
     # CI is not the right harness.
-    "onnx-genai-python": "PyO3 extension crate requires wheel packaging/runtime DLL staging",
     "onnx-runtime-python": "PyO3 extension crate requires wheel packaging/runtime DLL staging",
 }
 
@@ -231,7 +230,7 @@ DENYLIST: dict[str, str] = {
 # a reason that did not apply. That argument was never extended to the denied
 # crates themselves, so `lint` stayed `packages - DENYLIST` and four members
 # ended up linted by nothing at all: onnx-genai-bench, onnx-genai-ort-sys,
-# onnx-genai-python, onnx-runtime-python.
+# onnx-runtime-python (the single canonical Python extension).
 #
 # That gap is not theoretical. #2132 left `onnx-runtime-python` uncompilable on
 # every platform for 22 commits. The only job that builds it is `CUDA compile`,

@@ -18,8 +18,8 @@ on:
         required: false
         type: boolean
         default: false
-      publish_onnx_genai:
-        description: Publish the onnx-genai / onnx-genai-server sdists and wheels to PyPI
+      publish_genai_server:
+        description: Publish the independent onnx-genai-server CLI/server sdist and wheels to PyPI
         required: false
         type: boolean
         default: false
@@ -267,6 +267,10 @@ jobs:
           - name: Windows AMD64
             os: windows-latest
             archs: AMD64
+          # Preserve the generation API's existing Windows ARM64 wheel target.
+          - name: Windows ARM64
+            os: windows-11-arm
+            archs: ARM64
           - name: macOS arm64
             os: macos-15
             archs: arm64
@@ -284,7 +288,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       - name: Install Rust stable toolchain
         shell: bash
         run: |
@@ -306,6 +310,18 @@ jobs:
         with:
           package-dir: crates/onnx-runtime-python
           output-dir: wheelhouse
+      - name: Check wheel notices and corresponding reader source
+        run: |
+          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+
       - name: Upload nxrt CPU wheel
         uses: actions/upload-artifact@v7
         with:
@@ -336,9 +352,9 @@ jobs:
           packages-dir: wheelhouse
           skip-existing: true
 
-  publish-onnx-genai-sdist:
-    name: Publish onnx-genai sdists to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_onnx_genai)
+  publish-genai-server-sdist:
+    name: Publish onnx-genai-server sdist to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -361,11 +377,9 @@ jobs:
           rustup default stable
       - name: Install maturin
         run: pip install maturin
-      - name: Build onnx-genai source distribution
-        run: maturin sdist --manifest-path crates/onnx-genai-python/Cargo.toml --out dist
       - name: Build onnx-genai-server source distribution
         run: maturin sdist --manifest-path crates/onnx-genai-cli/Cargo.toml --out dist
-      - name: Check GenAI source distribution notices and corresponding reader source
+      - name: Check server source distribution notices and corresponding reader source
         run: |
           python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
@@ -376,25 +390,23 @@ jobs:
           python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory dist
-      - name: Publish onnx-genai source distributions to PyPI
+      - name: Publish onnx-genai-server source distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
           skip-existing: true
 
-  # Build the onnx-genai / onnx-genai-server wheels here (rather than in
-  # wheels.yml) so they publish under publish.yml's PyPI trusted publisher, the
-  # same one that already publishes the sdists. Native is the default and neither
-  # wheel requires or bundles ORT. Windows/Linux builds include `ort-cuda` for
+  # The CLI/server distribution stays independent of the nxrt Python API.
+  # Build it here so it uses this workflow's PyPI trusted publisher.
+  # Native is the default; the wheel neither requires nor bundles ORT. Windows/Linux builds include `ort-cuda` for
   # explicit reference execution; its runtime is an optional `[ort-cuda]` extra.
   # Native acceptance runs without ORT on every platform.
-  build-onnx-genai-wheels:
-    name: Build ${{ matrix.package }} (${{ matrix.platform.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_onnx_genai)
+  build-genai-server-wheels:
+    name: Build onnx-genai-server (${{ matrix.platform.name }})
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
     strategy:
       fail-fast: false
       matrix:
-        package: [onnx-genai, onnx-genai-server]
         platform:
           - name: Linux x86_64
             os: ubuntu-latest
@@ -416,17 +428,12 @@ jobs:
             os: macos-15
             archs: arm64
             cuda: false
-        include:
-          - package: onnx-genai
-            package_dir: crates/onnx-genai-python
-          - package: onnx-genai-server
-            package_dir: crates/onnx-genai-cli
     runs-on: ${{ matrix.platform.os }}
     env:
       CIBW_ARCHS: ${{ matrix.platform.archs }}
       CIBW_BUILD: "cp312-*"
       CIBW_SKIP: "*-musllinux_*"
-      # ORT is loaded only for explicit reference execution; neither wheel links it.
+      # ORT is loaded only for explicit reference execution; the server wheel does not link it.
       CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
       CIBW_REPAIR_WHEEL_COMMAND_MACOS: ""
       CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair --exclude libonnxruntime.so.1 -w {dest_dir} {wheel}"
@@ -448,35 +455,27 @@ jobs:
 
       # maturin's CLI --features REPLACES pyproject [tool.maturin] features, so
       # when we add `ort-cuda` we must re-add every feature needed to build
-      # the pyo3 module. Preserve the complete abi3 feature list for both
-      # packages. onnx-genai-server (CLI) has optional pyo3 behind the
+      # the pyo3 module. onnx-genai-server (CLI) has optional pyo3 behind the
       # `python` feature; preserve the complete abi3 extension feature list when
       # adding `ort-cuda`. macOS uses the pyproject feature list directly.
       - name: Select build features
         shell: bash
         run: |
-          # Native startup requires no installed ORT wheel for either GenAI package.
+          # Native startup requires no installed ORT wheel.
           echo "CIBW_TEST_SKIP=" >> "$GITHUB_ENV"
           if [ "${{ matrix.platform.cuda }}" != "true" ]; then
             echo "CIBW_CONFIG_SETTINGS=" >> "$GITHUB_ENV"
-          elif [ "${{ matrix.package }}" = "onnx-genai-server" ]; then
-            echo "CIBW_CONFIG_SETTINGS=build-args=--features build-args=python,ort-cuda,pyo3/abi3-py310,pyo3/extension-module" >> "$GITHUB_ENV"
           else
-            echo "CIBW_CONFIG_SETTINGS=build-args=--features build-args=ort-cuda,pyo3/abi3-py310,pyo3/extension-module" >> "$GITHUB_ENV"
+            echo "CIBW_CONFIG_SETTINGS=build-args=--features build-args=python,ort-cuda,pyo3/abi3-py310,pyo3/extension-module" >> "$GITHUB_ENV"
           fi
 
       - name: Check Native CLI optional-library discovery
-        if: matrix.package == 'onnx-genai-server'
         run: python -m unittest discover -s crates/onnx-genai-cli/tests -p 'test_python_*.py' -v
-
-      - name: Check Native binding optional-library discovery
-        if: matrix.package == 'onnx-genai'
-        run: python -m unittest discover -s crates/onnx-genai-python/tests -p test_python_loader.py -v
 
       - name: Build and smoke-test wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: ${{ matrix.package_dir }}
+          package-dir: crates/onnx-genai-cli
           output-dir: wheelhouse
 
       - name: Check wheel notices and corresponding reader source
@@ -494,14 +493,14 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: onnx-genai-wheels-${{ matrix.package }}-${{ matrix.platform.os }}-${{ matrix.platform.archs }}
+          name: onnx-genai-server-wheels-${{ matrix.platform.os }}-${{ matrix.platform.archs }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
-  publish-onnx-genai-wheels:
-    name: Publish onnx-genai wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_onnx_genai)
-    needs: [build-onnx-genai-wheels]
+  publish-genai-server-wheels:
+    name: Publish onnx-genai-server wheels to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
+    needs: [build-genai-server-wheels]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -509,14 +508,14 @@ jobs:
       id-token: write
 
     steps:
-      - name: Download onnx-genai wheels
+      - name: Download onnx-genai-server wheels
         uses: actions/download-artifact@v8
         with:
-          pattern: onnx-genai-wheels-*
+          pattern: onnx-genai-server-wheels-*
           path: dist
           merge-multiple: true
 
-      - name: Publish onnx-genai wheels to PyPI
+      - name: Publish onnx-genai-server wheels to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

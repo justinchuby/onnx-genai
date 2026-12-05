@@ -60,7 +60,6 @@ members = [
     "crates/onnx-runtime-dlpack",
 
     # ── Python packaging + unified CLI (onnx-genai / onnx-genai-server wheels) ──
-    "crates/onnx-genai-python",
     "crates/onnx-genai-cli",
     "crates/onnx-genai-cuda-version-guard",
 
@@ -142,7 +141,6 @@ default-members = [
     "crates/onnx-runtime-tracer",
     "crates/onnx-runtime-python",
     "crates/onnx-runtime-dlpack",
-    "crates/onnx-genai-python",
     "crates/onnx-genai-cli",
     "crates/onnx-runtime-protocol-trace",
     "crates/onnx-runtime-comm",
