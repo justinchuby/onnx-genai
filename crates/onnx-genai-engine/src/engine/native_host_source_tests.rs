@@ -297,6 +297,10 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
     // existing invalid image can only fail when actual plugin loading is reached.
     let library = root.path().join("invalid-native-plugin.image");
     std::fs::write(&library, b"not a native dynamic library")?;
+    // The loader reports canonical source paths (including the Windows
+    // verbatim prefix). Compare file identity using the same canonical form,
+    // rather than weakening the typed admission or exact-byte assertions.
+    let canonical_weights_path = std::fs::canonicalize(&weights_path)?;
     for (scoped, host_bytes, expect_source_refusal) in [
         (true, 8 << 20, true),
         (true, 96 << 20, false),
@@ -330,7 +334,7 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
         };
         let refused_source = matches!(error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
             Some(onnx_runtime_loader::LoaderError::ExternalMappingAdmission { path, bytes, .. })
-                if path == &weights_path && *bytes == SOURCE_BYTES);
+                if path == &canonical_weights_path && *bytes == SOURCE_BYTES);
         if expect_source_refusal {
             assert!(
                 refused_source,

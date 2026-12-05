@@ -1446,28 +1446,69 @@ fn native_verify_logits_require_restored_recurrent_state() {
              logit (k={k})"
         );
 
-        // (2) Negative control: a plain KV rewind leaves the destructive
-        // recurrent state stranded at its post-verify value; verifying again
-        // WITHOUT restoring the snapshot must DIVERGE from greedy — this is the
-        // stale-state artifact that invalidates any verify oracle skipping the
-        // restore.
-        spec.rewind(base_len)
-            .expect("kv rewind, recurrent left stale");
-        let stale = spec
+        // (2) A bare partial rewind must refuse without changing any live
+        // state: replacement recurrent tensors cannot be prefix-sliced.
+        let all_state = |decoder: &NativeDecodeSession| {
+            let mut tensors = decoder
+                .past
+                .iter()
+                .map(|(name, tensor)| {
+                    (
+                        name.clone(),
+                        tensor.dtype,
+                        tensor.shape.clone(),
+                        tensor.as_bytes().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            tensors.sort_by(|a, b| a.0.cmp(&b.0));
+            tensors
+        };
+        let verified_len = spec.current_len();
+        assert_eq!(verified_len, base_len + k);
+        let verified_state = all_state(&spec);
+        let error = spec
+            .rewind(base_len)
+            .expect_err("bare rewind cannot reconstruct recurrent replacement state");
+        assert!(
+            error.to_string().contains("exact state snapshot"),
+            "{error:#}"
+        );
+        assert_eq!(spec.current_len(), verified_len);
+        assert_eq!(all_state(&spec), verified_state);
+
+        // (3) Deliberately construct a stale-state NEGATIVE FIXTURE in another
+        // real decoder: retain base KV/length, but install the actual post-verify
+        // recurrent snapshot. This does not bypass the public rewind guard or
+        // claim that such a mixed state is a valid speculative commit.
+        let post_verify = spec
+            .snapshot_recurrent_state()
+            .expect("snapshot actual post-verify recurrent state");
+        let mut stale = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())
+            .expect("stale-control hybrid decoder loads");
+        stale
+            .decode_argmax(&base_tokens, 0)
+            .expect("stale-control base prefill");
+        stale
+            .restore_recurrent_state(&post_verify)
+            .expect("install post-verify recurrent state into negative fixture");
+        assert_eq!(stale.current_len(), base_len);
+        assert_eq!(recurrent_state_bytes(&stale), recurrent_state_bytes(&spec));
+        let stale_logits = stale
             .decode_verify(&drafts, base_len)
-            .expect("verify from stale recurrent state");
+            .expect("verify intentionally stale recurrent fixture");
         assert_ne!(
-            stale[0][0].to_bits(),
+            stale_logits[0][0].to_bits(),
             m1_row0.to_bits(),
             "verify row 0 from a STALE recurrent state must diverge from greedy — the restore \
              is load-bearing (k={k})"
         );
 
-        // (3) Restoring the snapshot before the verify reinstates bit-identity,
-        // exactly as the driver's commit path does.
-        spec.rewind(base_len).expect("kv rewind before restore");
-        spec.restore_recurrent_state(&snapshot)
-            .expect("restore recurrent state to S_base");
+        // (4) Restore through the real driver's exact snapshot/accepted-prefix
+        // commit path. Accepting no drafts reinstates S_base and its KV cursor.
+        spec.commit_recurrent_state_to_accepted(&snapshot, base_len, &[])
+            .expect("restore exact committed boundary with zero accepted drafts");
+        assert_eq!(spec.current_len(), base_len);
         let restored = spec
             .decode_verify(&drafts, base_len)
             .expect("verify from restored recurrent state");

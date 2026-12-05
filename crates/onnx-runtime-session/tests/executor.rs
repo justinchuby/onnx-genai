@@ -2348,40 +2348,6 @@ fn symbolic_gelu_model() -> Vec<u8> {
     encode_model(&Model::new(&graph)).expect("encode symbolic Gelu model")
 }
 
-fn symbolic_matmul_model() -> Vec<u8> {
-    let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 20);
-    let rows = graph.intern_symbol("rows");
-    let x = input_shaped(
-        &mut graph,
-        "x",
-        DataType::Float32,
-        vec![Dim::Symbolic(rows), Dim::Static(2)],
-    );
-    let weight = f32_init(
-        &mut graph,
-        "weight",
-        &[2, 2],
-        &[
-            1.0, 0.0, //
-            0.0, 1.0,
-        ],
-    );
-    let y = graph.create_named_value(
-        "y",
-        DataType::Float32,
-        vec![Dim::Symbolic(rows), Dim::Static(2)],
-    );
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "MatMul",
-        vec![Some(x), Some(weight)],
-        vec![y],
-    ));
-    graph.add_output(y);
-    encode_model(&Model::new(&graph)).expect("encode symbolic MatMul model")
-}
-
 fn runtime_dispatch_specialization_model() -> Vec<u8> {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 20);
@@ -2916,35 +2882,35 @@ fn binding_preparation_cache_misses_revoke_fast_replay_until_terminal() {
     let executions = ep.kernel_executions();
     let fast_replays = ep.graph_fast_replays();
     let ep = Arc::new(ep);
+    // This readiness lifecycle needs complete metadata-only preparation. Use
+    // the zero-workspace Gelu fixture: MatMul intentionally defers its scratch
+    // contract until it receives live input/output views.
     let mut session = InferenceSession::builder()
-        .model_bytes(symbolic_matmul_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build binding-preparation lifecycle session");
     let executor = session.executor_instance_id();
 
     let input = session
-        .allocate_device_binding(
-            "x",
-            None::<String>,
-            DataType::Float32,
-            vec![1, 2],
-            vec![1, 2],
-        )
-        .expect("allocate captured MatMul input");
+        .allocate_device_binding("x", None::<String>, DataType::Float32, vec![2], vec![2])
+        .expect("allocate captured Gelu input");
     let output = session
-        .allocate_device_output_binding("y", DataType::Float32, vec![1, 2], vec![1, 2])
-        .expect("allocate captured MatMul output");
+        .allocate_device_output_binding("y", DataType::Float32, vec![2], vec![2])
+        .expect("allocate captured Gelu output");
     let mut captured_bindings = vec![input, output];
     captured_bindings[0]
         .write_bytes(0, &f32_bytes(&[1.0, 2.0]))
-        .expect("seed captured MatMul input");
-    assert!(matches!(
-        session
-            .try_capture_with_device_bindings(&[], &mut captured_bindings)
-            .expect("initial specialization finalizes and captures"),
-        DeviceGraphCaptureResult::Captured(_)
-    ));
+        .expect("seed captured Gelu input");
+    match session
+        .try_capture_with_device_bindings(&[], &mut captured_bindings)
+        .expect("initial specialization finalizes and captures")
+    {
+        DeviceGraphCaptureResult::Captured(_) => {}
+        DeviceGraphCaptureResult::NotCapturable(report) => {
+            panic!("initial lifecycle specialization must capture: {report:?}");
+        }
+    }
     assert_eq!(scoped_count(&compiles, executor), 1);
     assert_eq!(scoped_count(&finalizations, executor), 1);
     assert_eq!(scoped_count(&executions, executor), 1);
@@ -2956,13 +2922,13 @@ fn binding_preparation_cache_misses_revoke_fast_replay_until_terminal() {
                 "x",
                 None::<String>,
                 DataType::Float32,
-                vec![rows, 2],
-                vec![rows, 2],
+                vec![rows * 2],
+                vec![rows * 2],
             )
-            .expect("allocate prepared MatMul input");
+            .expect("allocate prepared Gelu input");
         let output = session
-            .allocate_device_output_binding("y", DataType::Float32, vec![rows, 2], vec![rows, 2])
-            .expect("allocate prepared MatMul output");
+            .allocate_device_output_binding("y", DataType::Float32, vec![rows * 2], vec![rows * 2])
+            .expect("allocate prepared Gelu output");
         prepared_binding_sets.push(vec![input, output]);
         session
             .prepare_with_device_bindings(

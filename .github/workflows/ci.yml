@@ -800,6 +800,26 @@ jobs:
           -p onnx-genai-engine -p onnx-genai-server
           -- -D warnings
 
+      # Preserve exact refusal evidence without uploading source staging or
+      # Cargo/host-tool caches. Console excerpts alone omit unit occurrences.
+      - name: Upload maintained-source lint failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: maintained-lint-${{ github.job }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/nxrt-maintained-lint/*/receipt.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/snapshot.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/differential.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-source-proof.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/*.log
+            ${{ runner.temp }}/nxrt-maintained-lint/*/current-units/*.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/current-units/*.stderr
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.stderr
+
       # onnx-genai, -capi, -cli, -engine, -ort and -server were executed by no
       # required status check: `Fast (Linux x86_64)` derives its set as
       # everything *minus* these (their tests require explicit ORT reference
@@ -1563,6 +1583,26 @@ jobs:
           --features native-cuda
           --all-targets
           -- -D warnings
+
+      # Preserve exact refusal evidence without uploading source staging or
+      # Cargo/host-tool caches. Console excerpts alone omit unit occurrences.
+      - name: Upload maintained-source lint failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: maintained-lint-${{ github.job }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/nxrt-maintained-lint/*/receipt.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/snapshot.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/differential.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-source-proof.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/*.log
+            ${{ runner.temp }}/nxrt-maintained-lint/*/current-units/*.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/current-units/*.stderr
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.json
+            ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.stderr
 
   cuda-compile-windows:
     name: CUDA compile (Windows x86_64)

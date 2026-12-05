@@ -76,6 +76,74 @@ class FailureSummaryContract(unittest.TestCase):
                 self.assertIn("excerpt truncated", summary)
 
 
+
+class ComparisonRefusalSummaryContract(unittest.TestCase):
+    @staticmethod
+    def rejected(reason="no remaining byte-original diagnostic occurrence", unit="actual unit"):
+        return {"package_id": "path+file:///workspace/crates/maintained#example@1.0.0",
+                "unit": unit, "reason": reason, "message": warning()}
+
+    @classmethod
+    def comparison(cls, **overrides):
+        return {"status": "failed", "rejected": [cls.rejected()],
+                "dependency_mismatch": {}, "inherited": [], **overrides}
+
+    def test_new_warning_exposes_reason_lint_location_and_package_without_mutation(self):
+        comparison = self.comparison()
+        before = copy.deepcopy(comparison)
+        text = entry.comparison_failure_summary(comparison, Path("/evidence/differential.json"))
+        for value in ["1 rejected diagnostics", "no remaining byte-original", "clippy::example",
+                      "actual inherited diagnostic", "src/lib.rs:2:1", "example@1.0.0",
+                      "unit_sha256=", "/evidence/differential.json"]:
+            self.assertIn(value, text)
+        self.assertEqual(comparison, before)
+
+    def test_unbound_nonmaintained_diagnostic_preserves_strict_refusal(self):
+        row = self.rejected("non-maintained diagnostic; original literal -D warnings still applies", None)
+        text = entry.comparison_failure_summary(self.comparison(rejected=[row]), Path("diff.json"))
+        self.assertIn("unit_sha256=unbound", text)
+        self.assertIn("literal -D warnings still applies", text)
+
+    def test_dependency_only_failure_shows_actual_original_and_current_context(self):
+        comparison = self.comparison(rejected=[], dependency_mismatch={
+            "registry+https://index#dependency@1.0": {"original": ["default"], "current": ["changed-feature"]}})
+        text = entry.comparison_failure_summary(comparison, Path("diff.json"))
+        for value in ["0 rejected diagnostics", "1 dependency-context mismatches", "dependency@1.0",
+                      "original=", "default", "current=", "changed-feature"]:
+            self.assertIn(value, text)
+
+    def test_large_refusal_is_bounded_and_source_newlines_are_quoted(self):
+        row = self.rejected("unproved\n::error::not a workflow command " + "x" * 30_000)
+        row["message"]["message"] = "y" * 30_000
+        comparison = self.comparison(rejected=[row] * 100)
+        for limit in [64, 512, 12_000]:
+            text = entry.comparison_failure_summary(comparison, Path("diff.json"), limit)
+            self.assertLessEqual(len(text), limit)
+            self.assertIn("truncated", text)
+            self.assertNotIn("\n::error::", text)
+        self.assertIn("100 rejected diagnostics", entry.comparison_failure_summary(comparison, Path("diff.json")))
+
+    def test_actual_refusal_gate_prints_detail_and_retains_complete_differential(self):
+        comparison = self.comparison()
+        with tempfile.TemporaryDirectory() as folder:
+            differential = Path(folder) / "differential.json"
+            data = json.dumps(comparison, indent=2).encode()
+            differential.write_bytes(data)
+            console = io.StringIO()
+            with mock.patch.object(entry.sys, "stderr", console):
+                with self.assertRaisesRegex(ProvenanceError, "new/unproved lint diagnostics"):
+                    entry.require_comparison_passed(comparison, differential)
+            self.assertIn("clippy::example", console.getvalue())
+            self.assertIn("no remaining byte-original", console.getvalue())
+            self.assertEqual(differential.read_bytes(), data)
+
+    def test_pass_is_silent_and_does_not_become_a_refusal(self):
+        console = io.StringIO()
+        with mock.patch.object(entry.sys, "stderr", console):
+            entry.require_comparison_passed(self.comparison(status="passed", rejected=[]), Path("diff.json"))
+        self.assertEqual(console.getvalue(), "")
+
+
 class DiagnosticContract(unittest.TestCase):
     def signature(self, message, source="fn a() {}\nold\n"):
         return diagnostic_signature(message, lambda _: (PACKAGES[1], "src/lib.rs"),
