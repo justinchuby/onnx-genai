@@ -60,6 +60,48 @@ def failure_summary(log: Path, limit: int = 12_000) -> str:
     return text if len(text) <= limit else text[:limit - len(marker)] + marker
 
 
+
+def comparison_failure_summary(comparison, differential: Path, limit: int = 12_000) -> str:
+    """Bound console detail only; the complete differential remains authoritative."""
+    rejected = comparison["rejected"]
+    mismatches = comparison["dependency_mismatch"]
+    lines = [f"Maintained-source comparison refused: {len(rejected)} rejected diagnostics; "
+             f"{len(mismatches)} dependency-context mismatches.",
+             f"Complete differential retained: {differential}",
+             "Console excerpts: first 10 rejected diagnostics and first 5 dependency mismatches."]
+
+    def preview(value, width=1_000):
+        # JSON quoting keeps source/diagnostic newlines from becoming CI commands.
+        return json.dumps(str(value)[:width], ensure_ascii=False)
+
+    for package in sorted(mismatches)[:5]:
+        context = mismatches[package]
+        lines.append(f"Dependency {preview(package)}: original={preview(context['original'])}; "
+                     f"current={preview(context['current'])}")
+    for index, row in enumerate(rejected[:10], 1):
+        message = row["message"]
+        code = message.get("code") or {}
+        primary = [span for span in message.get("spans", []) if span.get("is_primary")][:3]
+        locations = [f"{span.get('file_name', '?')}:{span.get('line_start', '?')}:"
+                     f"{span.get('column_start', '?')}" for span in primary]
+        unit = row.get("unit")
+        unit_id = digest(unit.encode()) if isinstance(unit, str) else "unbound"
+        lines.extend([f"Rejected #{index}: package={preview(row['package_id'])}; unit_sha256={unit_id}",
+                      f"  reason={preview(row['reason'])}",
+                      f"  {message.get('level', '?')}[{code.get('code', '')}]: {preview(message.get('message', ''))}",
+                      f"  primary_source={preview(locations)}"])
+    text = "\n".join(lines)
+    marker = "\n[refusal excerpt truncated; inspect the complete differential for every occurrence/context]"
+    return text if len(text) <= limit else text[:max(0, limit - len(marker))] + marker[:limit]
+
+
+def require_comparison_passed(comparison, differential: Path):
+    if comparison["status"] != "passed":
+        print(comparison_failure_summary(comparison, differential), file=sys.stderr, flush=True)
+    require(comparison["status"] == "passed",
+            f"new/unproved lint diagnostics or dependency context; inspect {differential}")
+
+
 def strip_denied_warnings(arguments):
     result = []
     index = 0
@@ -379,7 +421,7 @@ def main():
             current_metadata=metadata, original_metadata=rows[0])
         (output / "differential.json").write_text(json.dumps(comparison, indent=2) + "\n")
         receipt["differential_sha256"] = digest((output / "differential.json").read_bytes())
-        require(comparison["status"] == "passed", f"new/unproved lint diagnostics or dependency context; inspect {output / 'differential.json'}")
+        require_comparison_passed(comparison, output / "differential.json")
         strict, routed = strict_remaining(command)
         if strict:
             run("strict-non-maintained-primaries", strict, env=original_env)
