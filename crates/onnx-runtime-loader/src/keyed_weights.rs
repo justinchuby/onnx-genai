@@ -3,11 +3,12 @@ use onnx_runtime_ir::{DataType, TensorData, WeightRef};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-mod gguf;
+pub(crate) mod gguf;
 mod gguf_group;
 pub use gguf::header::{GgufHeaderSource, scan_gguf_header};
 pub use gguf_group::{
-    GgufGroupIndex, GgufSplitInfo, gguf_group_index, gguf_split_filename, gguf_split_info,
+    GgufGroupIndex, GgufMemberHeader, GgufSplitInfo, gguf_group_index, gguf_split_filename,
+    gguf_split_info,
 };
 mod safetensors;
 
@@ -26,6 +27,7 @@ pub struct KeyedWeightFile {
     source: Option<crate::AdmittedWeightSource>,
     format: Format,
     renames: Vec<(String, String)>,
+    group_encoding: Option<crate::opened_source::gguf_group::AdmittedGroupEncoding>,
 }
 
 impl KeyedWeightFile {
@@ -35,6 +37,7 @@ impl KeyedWeightFile {
             source: None,
             format: Format::Gguf,
             renames: Vec::new(),
+            group_encoding: None,
         }
     }
 
@@ -44,6 +47,7 @@ impl KeyedWeightFile {
             source: None,
             format: Format::SafeTensors,
             renames: Vec::new(),
+            group_encoding: None,
         }
     }
 
@@ -55,7 +59,16 @@ impl KeyedWeightFile {
             source: Some(source),
             format: Format::Gguf,
             renames: Vec::new(),
+            group_encoding: None,
         }
+    }
+    pub(crate) fn gguf_group_source(
+        source: crate::AdmittedWeightSource,
+        encoding: crate::opened_source::gguf_group::AdmittedGroupEncoding,
+    ) -> Self {
+        let mut file = Self::gguf_source(source);
+        file.group_encoding = Some(encoding);
+        file
     }
     pub fn admitted_source(&self) -> Option<&crate::AdmittedWeightSource> {
         self.source.as_ref()
@@ -179,7 +192,13 @@ pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderE
             "GGUF: {detail}; supply the complete header and actual opened-file length"
         ))
     })?;
-    Ok(GgufIndex {
+    Ok(index_from_parts(entries, metadata))
+}
+fn index_from_parts<'a>(
+    entries: Entries,
+    metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+) -> GgufIndex<'a> {
+    GgufIndex {
         tensors: entries
             .into_iter()
             .map(|(name, entry)| {
@@ -199,7 +218,19 @@ pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderE
             })
             .collect(),
         metadata,
-    })
+    }
+}
+
+pub(crate) fn gguf_member_split_info(
+    prefix: &[u8],
+    file_len: u64,
+) -> Result<Option<GgufSplitInfo>, LoaderError> {
+    let member = gguf::parse_member_layout(prefix, file_len).map_err(|detail| {
+        LoaderError::GraphBuild(format!(
+            "GGUF split probe: {detail}; restore the complete original source header"
+        ))
+    })?;
+    gguf_group::split_metadata(&member.metadata)
 }
 
 pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
@@ -272,7 +303,10 @@ impl KeyedWeights {
                 .mapped_file_bytes(path)
                 .ok_or_else(|| file_error(path, "mapped payload is unavailable"))?;
             let mut entries = match file.format {
-                Format::Gguf => gguf::parse(data),
+                Format::Gguf => match file.group_encoding {
+                    Some(proof) => gguf::parse_group_member(data, proof.context()),
+                    None => gguf::parse(data),
+                },
                 Format::SafeTensors => safetensors::parse(data),
             }
             .map_err(|detail| file_error(path, detail))?;

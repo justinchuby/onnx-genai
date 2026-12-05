@@ -51,20 +51,19 @@ pub(super) fn admit(
         unreachable!("Exact handled")
     };
     let source = open(entry, label, mapping, control)?;
-    let index = source.gguf_index_with_limits(policy.header_bytes.get(), || {
+    let info = source.gguf_split_info_with_limits(policy.header_bytes.get(), || {
         control
             .check(crate::ModelLoadPhase::ResolveModel)
             .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
     })?;
     let filename = entry.file_name().and_then(|name| name.to_str());
     let named = filename.and_then(onnx_runtime_loader::gguf_split_filename);
-    let Some(info) = onnx_runtime_loader::gguf_split_info(&index)? else {
+    let Some(info) = info else {
         ensure!(
             named.is_none(),
             "GGUF '{}' has a split filename but no matching split header; restore the complete original export or select an actual unsplit source",
             entry.display()
         );
-        drop(index);
         return Ok(vec![source]);
     };
     let number = info.number;
@@ -82,7 +81,6 @@ pub(super) fn admit(
         policy.max_shards
     );
     if count == 1 {
-        drop(index);
         return Ok(vec![source]);
     }
     let absolute = std::path::absolute(entry)?;
@@ -92,7 +90,6 @@ pub(super) fn admit(
     let parent = absolute
         .parent()
         .context("split GGUF entry has no containing directory")?;
-    drop(index);
     let mut original = Some(source);
     let mut sources = Vec::with_capacity(count);
     for i in 0..count {

@@ -114,12 +114,7 @@ impl GraphWeightFiles {
             "prepared GGUF decoder must declare its actual in-memory Graph implementation; do not invent an ONNX artifact path"
         );
         let graph = imported.sources[0].source().path().to_path_buf();
-        let containers = imported
-            .sources
-            .iter()
-            .cloned()
-            .map(KeyedWeightFile::gguf_source)
-            .collect();
+        let containers = imported.keyed_files.clone();
         use sha2::{Digest, Sha256};
         let mut source_hash = Sha256::new();
         let mut length = 0u64;

@@ -328,6 +328,7 @@ pub(crate) struct PreparedImport {
     pub(super) tokenizer: Tokenizer,
     chat_template: Option<onnx_genai_ort::ChatTemplate>,
     pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    pub(crate) keyed_files: Vec<onnx_runtime_loader::KeyedWeightFile>,
     pub(super) planning: super::governor::HostPlanningDomain,
     pub(super) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
@@ -578,6 +579,7 @@ impl PreparedImport {
             .iter()
             .map(|&ordinal| sources[ordinal].clone())
             .collect();
+        let keyed_files = group.keyed_files();
         drop(group);
         let mut imported = Self {
             paired_workflow: None,
@@ -589,6 +591,7 @@ impl PreparedImport {
             tokenizer,
             chat_template,
             sources: ordered_sources,
+            keyed_files,
             planning,
             mapping,
             identity,

@@ -11,6 +11,8 @@ pub struct MixedQwen4Fixture {
     tensors: Vec<Tensor>,
 }
 pub const TOKENS: [i64; 7] = [0, 1, 3, 2, 4, 5, 6];
+pub const UNEQUAL_TOKENS: [i64; 17] = [0, 1, 3, 2, 4, 5, 6, 1, 0, 2, 3, 5, 1, 6, 4, 0, 3];
+pub const UNEQUAL_CHUNKS: [usize; 5] = [3, 1, 5, 2, 6];
 fn integer(key: &str, value: u32) -> wire::Fact {
     (format!("qwen4exp.{key}"), 4, value.to_le_bytes().to_vec())
 }
@@ -199,8 +201,48 @@ fn residual(tensors: &mut Vec<wire::Tensor>, stem: &str, hidden: usize, write: b
         &[if write { 36 } else { 32 }, width],
     ));
 }
+#[derive(Clone, Copy)]
+struct QsaGeometry {
+    query_heads: u32,
+    kv_heads: u32,
+    attention_width: u32,
+    index_heads: u32,
+    index_width: u32,
+    rotary_width: u32,
+    sections: &'static [i64],
+    compression: u32,
+    token_budget: u32,
+}
 impl MixedQwen4Fixture {
     pub fn new() -> Self {
+        Self::with_attention_geometry(QsaGeometry {
+            query_heads: 2,
+            kv_heads: 1,
+            attention_width: 32,
+            index_heads: 1,
+            index_width: 32,
+            rotary_width: 32,
+            sections: &[6, 5, 5],
+            compression: 2,
+            token_budget: 4,
+        })
+    }
+    /// Actual public-source attention/index/rotary widths, with independent
+    /// smaller GDN geometry and modest original quantized parameter sizes.
+    pub fn unequal_widths() -> Self {
+        Self::with_attention_geometry(QsaGeometry {
+            query_heads: 4,
+            kv_heads: 2,
+            attention_width: 256,
+            index_heads: 4,
+            index_width: 128,
+            rotary_width: 64,
+            sections: &[11, 11, 10, 0],
+            compression: 4,
+            token_budget: 4,
+        })
+    }
+    fn with_attention_geometry(qsa: QsaGeometry) -> Self {
         let hidden = 256;
         let stored = 2;
         let mut facts = vec![
@@ -212,22 +254,22 @@ impl MixedQwen4Fixture {
             integer("hyper_connection.count", 4),
             integer("hyper_connection.low_rank", 32),
             real("attention.layer_norm_rms_epsilon", 0.00001),
-            integer("attention.head_count", 2),
-            integer("attention.head_count_kv", 1),
-            integer("attention.key_length", 32),
-            integer("attention.value_length", 32),
-            integer("rope.dimension_count", 32),
+            integer("attention.head_count", qsa.query_heads),
+            integer("attention.head_count_kv", qsa.kv_heads),
+            integer("attention.key_length", qsa.attention_width),
+            integer("attention.value_length", qsa.attention_width),
+            integer("rope.dimension_count", qsa.rotary_width),
             real("rope.freq_base", 10_000_000.0),
-            array("rope.dimension_sections", 4, &[6, 5, 5]),
+            array("rope.dimension_sections", 4, qsa.sections),
             integer("ssm.conv_kernel", 4),
             integer("ssm.state_size", 8),
             integer("ssm.group_count", 2),
             integer("ssm.time_step_rank", 4),
             integer("ssm.inner_size", 32),
-            integer("attention.indexer.head_count", 1),
-            integer("attention.indexer.key_length", 32),
-            integer("attention.indexer.top_k", 4),
-            array("attention.compress_ratios", 4, &[0, 2]),
+            integer("attention.indexer.head_count", qsa.index_heads),
+            integer("attention.indexer.key_length", qsa.index_width),
+            integer("attention.indexer.top_k", qsa.token_budget),
+            array("attention.compress_ratios", 4, &[0, qsa.compression.into()]),
             array("attention.recurrent_layers", 7, &[1, 0]),
             integer("expert_count", 4),
             integer("expert_used_count", 2),
@@ -284,16 +326,34 @@ impl MixedQwen4Fixture {
                 ]);
             } else {
                 for (suffix, shape) in [
-                    ("attn_q.weight", vec![128, hidden]),
-                    ("attn_k.weight", vec![32, hidden]),
-                    ("attn_v.weight", vec![32, hidden]),
-                    ("attn_output.weight", vec![hidden, 64]),
-                    ("attn_q_norm.weight", vec![32]),
-                    ("attn_k_norm.weight", vec![32]),
-                    ("indexer.q_proj.weight", vec![32, hidden]),
-                    ("indexer.k_proj.weight", vec![32, hidden]),
-                    ("indexer.q_norm.weight", vec![32]),
-                    ("indexer.k_norm.weight", vec![32]),
+                    (
+                        "attn_q.weight",
+                        vec![(2 * qsa.query_heads * qsa.attention_width) as usize, hidden],
+                    ),
+                    (
+                        "attn_k.weight",
+                        vec![(qsa.kv_heads * qsa.attention_width) as usize, hidden],
+                    ),
+                    (
+                        "attn_v.weight",
+                        vec![(qsa.kv_heads * qsa.attention_width) as usize, hidden],
+                    ),
+                    (
+                        "attn_output.weight",
+                        vec![hidden, (qsa.query_heads * qsa.attention_width) as usize],
+                    ),
+                    ("attn_q_norm.weight", vec![qsa.attention_width as usize]),
+                    ("attn_k_norm.weight", vec![qsa.attention_width as usize]),
+                    (
+                        "indexer.q_proj.weight",
+                        vec![(qsa.index_heads * qsa.index_width) as usize, hidden],
+                    ),
+                    (
+                        "indexer.k_proj.weight",
+                        vec![qsa.index_width as usize, hidden],
+                    ),
+                    ("indexer.q_norm.weight", vec![qsa.index_width as usize]),
+                    ("indexer.k_norm.weight", vec![qsa.index_width as usize]),
                 ] {
                     tensors.push(tensor(&format!("{stem}.{suffix}"), &shape));
                 }

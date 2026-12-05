@@ -1630,3 +1630,87 @@ fn qwen4_mixed_prepared_native_public_text_after_forward_cancel_restores_then_re
     assert_eq!(tree(root.path())?, before);
     Ok(())
 }
+
+// Public Engine acceptance for independent GDN/QSA/index/rotary dimensions.
+#[cfg(unix)]
+#[test]
+fn qwen4_unequal_prepared_native_engine_readonly_cached_state_and_public_text() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("original-unequal-source");
+    std::fs::write(
+        &path,
+        qwen4_mixed_fixture::MixedQwen4Fixture::unequal_widths().single_file(),
+    )?;
+    let before = tree(root.path())?;
+    let _readonly = ReadOnlySource::new(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let rendered = prepared
+        .chat_template()
+        .context("actual unequal-source embedded template")?
+        .render(
+            &[onnx_genai_ort::ChatMessage::new("user", "abc")],
+            None,
+            true,
+        )?;
+    assert_eq!(rendered, "abc");
+    let mut whole = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut chunked = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut text = Engine::from_prepared(prepared, config)?;
+    let ids = qwen4_mixed_fixture::UNEQUAL_TOKENS
+        .iter()
+        .map(|&id| id as u32)
+        .collect::<Vec<_>>();
+    let all = {
+        let native = whole
+            .native_decode_session_mut()
+            .context("actual unequal Native decoder")?;
+        let rows = native.decode(&ids, 0)?;
+        rows.iter().flatten().copied().collect::<Vec<_>>()
+    };
+    assert_eq!(all.len(), ids.len() * 7);
+    assert!(all.iter().all(|v| v.is_finite()));
+    assert!(
+        all.chunks_exact(7)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|r| r[0] != r[1]),
+        "nonconstant input-dependent logits"
+    );
+    let mut observed = Vec::new();
+    let mut offset = 0;
+    for size in qwen4_mixed_fixture::UNEQUAL_CHUNKS {
+        let native = chunked.native_decode_session_mut().unwrap();
+        let rows = native.decode(&ids[offset..offset + size], offset)?;
+        observed.extend(rows.iter().flatten().copied());
+        drop(rows);
+        offset += size;
+        assert_eq!(native.current_len(), offset);
+    }
+    assert_eq!(offset, ids.len());
+    near(&all, &observed);
+    let mut probes = Vec::new();
+    for engine in [&mut whole, &mut chunked] {
+        let native = engine.native_decode_session_mut().unwrap();
+        let rows = native.decode(&[0], ids.len())?;
+        probes.push(rows.iter().flatten().copied().collect::<Vec<_>>());
+        drop(rows);
+        assert_eq!(native.current_len(), ids.len() + 1);
+    }
+    near(&probes[0], &probes[1]);
+    assert_eq!(text.tokenize(&rendered)?, vec![0, 1, 3]);
+    let session = text.create_session()?;
+    let mut text_request = request(&[0, 1, 3], 2);
+    text_request.prompt = GeneratePrompt::Text(rendered);
+    let generated = text.generate_in_session(session, text_request)?;
+    assert_eq!(generated.token_ids.len(), 2);
+    assert_eq!(text.session_token_count(session)?, 5);
+    assert_eq!(
+        tree(root.path())?,
+        before,
+        "no source mutation or ONNX/metadata/cache export"
+    );
+    Ok(())
+}

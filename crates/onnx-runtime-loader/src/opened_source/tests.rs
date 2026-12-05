@@ -474,3 +474,196 @@ fn admitted_gguf_split_group_limits_cancel_and_healthy_retry() {
         1
     );
 }
+
+#[test]
+fn admitted_quantized_split_binding_inherits_actual_alignment_and_version_without_standalone_bypass()
+ {
+    #[allow(dead_code)]
+    mod encoding_wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/gguf_split_encoding.rs"
+        ));
+    }
+    let directory = Directory::new();
+    let bytes = encoding_wire::group(64);
+    let admission: Arc<dyn ExternalMappingAdmission> = policy(4096);
+    let mut sources = Vec::new();
+    for (no, bytes) in bytes.iter().enumerate() {
+        let file = format!("quant-{no}.gguf");
+        std::fs::write(directory.0.join(&file), bytes).unwrap();
+        let source = OpenedWeightSource::open_confined(&directory.0, &file, &file)
+            .unwrap()
+            .admit_and_map(admission.clone(), || Ok(()))
+            .unwrap();
+        if no > 0 {
+            assert!(source.gguf_index().is_err());
+            assert_eq!(
+                source
+                    .gguf_split_info_with_limits(4096, || Ok(()))
+                    .unwrap()
+                    .unwrap()
+                    .number,
+                no
+            );
+        }
+        sources.push(source);
+    }
+    let group = AdmittedGgufGroup::from_sources(&sources, 3, 4096, || Ok(())).unwrap();
+    let mappings = sources
+        .iter()
+        .map(|s| s.mapping().identity())
+        .collect::<Vec<_>>();
+    assert_eq!(group.index().index.tensors["a"].storage.offset, 192);
+    let files = group.keyed_files();
+    let standalone = files
+        .iter()
+        .map(|f| KeyedWeightFile::gguf_source(f.admitted_source().unwrap().clone()))
+        .collect::<Vec<_>>();
+    let graph=crate::proto::textproto_to_binary(r#"
+      ir_version:10 opset_import {version:29}
+      graph {name:"packed_split"
+        initializer {name:"a" data_type:2 dims:34 data_location:EXTERNAL external_data{key:"length" value:"34"}}
+        initializer {name:"b" data_type:2 dims:34 data_location:EXTERNAL external_data{key:"length" value:"34"}}
+        output {name:"a" type{tensor_type{elem_type:2 shape{dim{dim_value:34}}}}}
+      }"#,&Default::default()).unwrap();
+    let error = crate::load_model_bytes_with_keyed_weights(
+        &graph,
+        &directory.0,
+        &standalone,
+        &Default::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("general.quantization_version"),
+        "{error}"
+    );
+    drop(standalone);
+    // Both ordinary public constructors remain strict, including explicitv1.
+    for version in [None, Some(1)] {
+        let separate = Directory::new();
+        let payload = encoding_wire::member(0, 1, 1, Some("a"), version, None, 32);
+        let path = separate.0.join("standalone.gguf");
+        std::fs::write(&path, payload).unwrap();
+        let file = KeyedWeightFile::gguf(&path);
+        let error = crate::load_model_bytes_with_keyed_weights(
+            &graph,
+            &separate.0,
+            &[file],
+            &Default::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("general.quantization_version"),
+            "{error}"
+        );
+        let source =
+            OpenedWeightSource::open_confined(&separate.0, "standalone.gguf", "standalone.gguf")
+                .unwrap()
+                .admit_and_map(admission.clone(), || Ok(()))
+                .unwrap();
+        let file = KeyedWeightFile::gguf_source(source).rename("a", "renamed");
+        let error = crate::load_model_bytes_with_keyed_weights(
+            &graph,
+            &separate.0,
+            &[file],
+            &Default::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("general.quantization_version"),
+            "{error}"
+        );
+    }
+
+    drop(group);
+    for no in 0..3 {
+        std::fs::remove_file(directory.0.join(format!("quant-{no}.gguf"))).unwrap();
+    }
+    drop(sources);
+    let (_, store) = crate::load_model_bytes_with_keyed_weights(
+        &graph,
+        &directory.0,
+        &files,
+        &Default::default(),
+    )
+    .unwrap();
+    drop(files);
+    for (name, no) in [("a", 1u16), ("b", 2)] {
+        let weight = store.named_initializer(name).unwrap();
+        assert_eq!(weight.bytes().unwrap(), encoding_wire::payload(no));
+        assert_eq!(
+            store.external_mmap_provenance(weight.weight()).unwrap().1,
+            192
+        );
+    }
+    let retained = store
+        .retained_external_mappings()
+        .map(|m| m.identity())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 3);
+    for id in mappings {
+        assert!(retained.contains(&id));
+    }
+}
+
+#[test]
+fn admitted_gguf_group_semantic_errors_preserve_original_ordered_source_labels_paths_and_cause() {
+    #[allow(dead_code)]
+    mod encoding_wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/gguf_split_encoding.rs"
+        ));
+    }
+    let directory = Directory::new();
+    let mut bytes = encoding_wire::group(64);
+    bytes[1] = encoding_wire::member(1, 3, 2, Some("a"), Some(1), None, 64);
+    let admission: Arc<dyn ExternalMappingAdmission> = policy(4096);
+    let mut sources = Vec::new();
+    for (no, file, label) in [
+        (2usize, "upper.gguf", "selected-upper.gguf"),
+        (0, "root.gguf", "selected-root.gguf"),
+        (1, "lower.gguf", "selected-lower.gguf"),
+    ] {
+        std::fs::write(directory.0.join(file), &bytes[no]).unwrap();
+        sources.push(
+            OpenedWeightSource::open_confined(&directory.0, file, label)
+                .unwrap()
+                .admit_and_map(admission.clone(), || Ok(()))
+                .unwrap(),
+        );
+    }
+    let error = AdmittedGgufGroup::from_sources(&sources, 3, 4096, || Ok(()))
+        .err()
+        .unwrap();
+    let LoaderError::OpenedSourceValidation { label, source } = error else {
+        panic!("semantic group parsing must retain opened-source validation context")
+    };
+    for (ordinal, file, name) in [
+        (0, "upper.gguf", "selected-upper.gguf"),
+        (1, "root.gguf", "selected-root.gguf"),
+        (2, "lower.gguf", "selected-lower.gguf"),
+    ] {
+        assert!(label.contains(&format!("member {ordinal}:")), "{label}");
+        assert!(
+            label.contains(name) && label.contains(directory.0.join(file).to_str().unwrap()),
+            "{label}"
+        );
+    }
+    assert!(
+        source.downcast_ref::<LoaderError>().is_some(),
+        "preserve original boxed parser cause"
+    );
+    assert!(
+        source.to_string().contains("quantization_version"),
+        "{source}"
+    );
+    assert!(
+        source.to_string().contains("member 2"),
+        "ordinal remains original caller order: {source}"
+    );
+}
