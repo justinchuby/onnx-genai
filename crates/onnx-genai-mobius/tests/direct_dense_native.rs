@@ -26,7 +26,7 @@ mod oracle {
     impl Fixture {
         /// Wire-only GGUF source. This helper deliberately does not render or
         /// encode ONNX, and shares the independent existing writer.
-        pub fn gguf_bytes(&self, factors: bool) -> Vec<u8> {
+        pub fn gguf_bytes(&self, factors: bool, declared_window: Option<usize>) -> Vec<u8> {
             let heads = self
                 .head_dims
                 .iter()
@@ -66,6 +66,13 @@ mod oracle {
                     0.00001f32.to_le_bytes().to_vec(),
                 ),
             ];
+            if let Some(width) = declared_window.or(self.attention_window) {
+                facts.push((
+                    "llama.attention.sliding_window".into(),
+                    4,
+                    u32::try_from(width).unwrap().to_le_bytes().to_vec(),
+                ));
+            }
             if self.wire.iter().any(|t| t.1 == 2) {
                 facts.push((
                     "general.quantization_version".into(),
@@ -141,18 +148,14 @@ fn execute(
     session: &mut InferenceSession,
     ids: &[i64],
     offset: usize,
+    positions: &[i64],
     cache: &BTreeMap<String, Tensor>,
     dims: &[usize],
     dtype: DataType,
 ) -> BTreeMap<String, Tensor> {
     let tokens = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
-    let positions = Tensor::from_i64(
-        &[1, ids.len()],
-        &(offset..offset + ids.len())
-            .map(|v| v as i64)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    assert_eq!(positions.len(), ids.len());
+    let positions = Tensor::from_i64(&[1, ids.len()], positions).unwrap();
     let mut cold = BTreeMap::new();
     if offset == 0 {
         for (i, &d) in dims.iter().enumerate() {
@@ -221,10 +224,17 @@ fn assert_outputs(
         }
     }
 }
-fn assert_fixture(fixture: Fixture, factors: bool, dtype: DataType) {
+fn assert_fixture(
+    mut fixture: Fixture,
+    factors: bool,
+    dtype: DataType,
+    positions: &[i64],
+    declared_window: Option<usize>,
+) {
+    assert_eq!(positions.len(), 4);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("original.gguf");
-    std::fs::write(&path, fixture.gguf_bytes(factors)).unwrap();
+    std::fs::write(&path, fixture.gguf_bytes(factors, declared_window)).unwrap();
     let policy = Arc::new(MappingPolicy::default());
     let source = OpenedWeightSource::open_confined(dir.path(), "original.gguf", "original.gguf")
         .unwrap()
@@ -274,14 +284,25 @@ fn assert_fixture(fixture: Fixture, factors: bool, dtype: DataType) {
     }
     let mut history = vec![];
     let mut cache = BTreeMap::new();
-    for chunk in [&[1i64, 3][..], &[2i64][..], &[5i64][..]] {
+    let chunks: &[&[i64]] = if fixture.attention_window.is_some() {
+        &[&[1, 3, 2], &[5]]
+    } else {
+        &[&[1, 3], &[2], &[5]]
+    };
+    for &chunk in chunks {
         let offset = history.len();
         history.extend(chunk.iter().map(|&v| v as usize));
-        let expected = fixture.reference(&history, if factors { 2. } else { 1. }, dtype.to_onnx());
+        let expected = fixture.reference_positions(
+            &history,
+            &positions[..history.len()],
+            if factors { 2. } else { 1. },
+            dtype.to_onnx(),
+        );
         let outputs = execute(
             &mut session,
             chunk,
             offset,
+            &positions[offset..history.len()],
             &cache,
             &fixture.head_dims,
             dtype,
@@ -300,16 +321,87 @@ fn assert_fixture(fixture: Fixture, factors: bool, dtype: DataType) {
             .collect();
     }
     // Full-prefill must match the same scalar trajectory, not just the last ID.
-    let expected = fixture.reference(&history, if factors { 2. } else { 1. }, dtype.to_onnx());
+    let expected = if positions == [0, 1, 2, 3] {
+        fixture.reference(&history, if factors { 2. } else { 1. }, dtype.to_onnx())
+    } else {
+        fixture.reference_positions(
+            &history,
+            &positions[..history.len()],
+            if factors { 2. } else { 1. },
+            dtype.to_onnx(),
+        )
+    };
     let full = execute(
         &mut session,
         &[1, 3, 2, 5],
         0,
+        positions,
         &BTreeMap::new(),
         &fixture.head_dims,
         dtype,
     );
     assert_outputs(&full, &expected, 4, 4, &fixture, dtype);
+    if fixture.attention_window.is_some() {
+        // Execute the wrong full-causal graph, rather than only evaluating a
+        // scalar control. The same original mappings and RoPE positions remain.
+        let mut wrong_graph = gguf::build(
+            &index,
+            BuildOptions {
+                sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+                cache_dtype: dtype,
+                max_layers: 16,
+                max_tensors: 1000,
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap()
+        .graph;
+        let attention_nodes = wrong_graph
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| (node.op_type == "Attention").then_some(id))
+            .collect::<Vec<_>>();
+        for id in attention_nodes {
+            assert!(wrong_graph.node(id).inputs[3].is_some());
+            wrong_graph.replace_input(id, 3, None);
+        }
+        let mut wrong = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                wrong_graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let wrong_outputs = execute(
+            &mut wrong,
+            &[1, 3, 2, 5],
+            0,
+            positions,
+            &BTreeMap::new(),
+            &fixture.head_dims,
+            dtype,
+        );
+        let original_window = fixture.attention_window.take();
+        let wrong_expected = fixture.reference_positions(
+            &history,
+            positions,
+            if factors { 2. } else { 1. },
+            dtype.to_onnx(),
+        );
+        fixture.attention_window = original_window;
+        assert_outputs(&wrong_outputs, &wrong_expected, 4, 4, &fixture, dtype);
+        assert!(
+            values(&wrong_outputs["logits"])
+                .iter()
+                .zip(&expected["logits"])
+                .any(|(&a, &b)| (a - b).abs() > 0.00015 * (1. + b.abs())),
+            "wrong full attention must differ at the same tolerance"
+        );
+    }
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         assert_eq!(
             entry.unwrap().path(),
@@ -343,7 +435,7 @@ fn direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv() {
         (vec![2, 4, 6], false, DataType::Float16),
         (vec![2, 4, 6], false, DataType::BFloat16),
     ] {
-        assert_fixture(Fixture::new(24, dims), factors, dtype);
+        assert_fixture(Fixture::new(24, dims), factors, dtype, &[0, 1, 2, 3], None);
     }
 }
 #[test]
@@ -351,6 +443,19 @@ fn direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv() {
     for dtype in [DataType::Float32, DataType::Float16] {
         let mut fixture = Fixture::new(32, vec![2, 4, 8]);
         fixture.pack_q4_0_weights();
-        assert_fixture(fixture, false, dtype);
+        assert_fixture(fixture, false, dtype, &[0, 1, 2, 3], None);
+    }
+}
+
+#[test]
+fn llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions() {
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        for positions in [[0, 1, 2, 3], [3, 7, 12, 19]] {
+            for (window, field) in [(Some(2), Some(2)), (None, Some(0))] {
+                let mut fixture = Fixture::new(24, vec![2, 4, 6]);
+                fixture.attention_window = window;
+                assert_fixture(fixture, false, dtype, &positions, field);
+            }
+        }
     }
 }

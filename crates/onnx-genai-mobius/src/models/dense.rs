@@ -1,13 +1,15 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Shared typed dense causal topology, independent of input container/name scheme.
-//! Current structural contract is causal RMS/full declared-pairing RoPE with explicit gated activation and embedding gain.
+//! Causal sequential topology with explicit normalization, feed-forward and local-window
+//! structure; original-parameter modules and declared-pairing RoPE are shared.
 use super::decoder::{BuiltModel, head_major_decoder_abi};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
-        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, Linear, RmsNorm, RoutedMlp, Routing,
+        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, LayerNorm, Linear, Mlp, RmsNorm,
+        RoutedMlp, Routing, SlidingWindowMask, WindowInputs,
     },
 };
 use onnx_runtime_ir::{Attribute, DataType, TensorData};
@@ -23,10 +25,32 @@ fn require(field: &str, condition: bool, detail: &str) -> Result<()> {
         Err(invalid(field, detail))
     }
 }
+/// Uniform hidden-state normalization; per-head Q/K normalization is separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalizationKind {
+    Rms,
+    Layer,
+}
+#[derive(Clone)]
+enum NormalizationModule {
+    Rms(RmsNorm),
+    Layer(LayerNorm),
+}
+impl Module for NormalizationModule {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        match self {
+            Self::Rms(norm) => norm.forward(op, input),
+            Self::Layer(norm) => norm.forward(op, input),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct DenseWeights {
     pub embedding: String,
     pub output_norm: String,
+    pub output_norm_bias: Option<String>,
     pub output: LinearWeights,
     pub rotary_factors: Option<String>,
 }
@@ -53,6 +77,10 @@ pub struct RoutedWeights {
 }
 #[derive(Clone, Debug)]
 pub enum FeedForwardWeights {
+    Plain {
+        up: LinearWeights,
+        down: LinearWeights,
+    },
     Gated {
         gate: LinearWeights,
         up: LinearWeights,
@@ -62,12 +90,14 @@ pub enum FeedForwardWeights {
 }
 #[derive(Clone)]
 enum FeedForwardModule {
+    Plain(Mlp),
     Gated(GatedMlp),
     Routed(RoutedMlp),
 }
 impl std::fmt::Debug for FeedForwardModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Plain(_) => "Mlp",
             Self::Gated(_) => "GatedMlp",
             Self::Routed(_) => "RoutedMlp",
         })
@@ -78,6 +108,7 @@ impl Module for FeedForwardModule {
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         match self {
+            Self::Plain(module) => module.forward(op, input),
             Self::Gated(module) => module.forward(op, input),
             Self::Routed(module) => module.forward(op, input),
         }
@@ -87,11 +118,13 @@ impl Module for FeedForwardModule {
 pub struct DenseLayerWeights {
     pub query_key_norm: QueryKeyNorm,
     pub attention_norm: String,
+    pub attention_norm_bias: Option<String>,
     pub query: LinearWeights,
     pub key: LinearWeights,
     pub value: LinearWeights,
     pub attention_output: LinearWeights,
     pub feed_forward_norm: String,
+    pub feed_forward_norm_bias: Option<String>,
     pub feed_forward: FeedForwardWeights,
 }
 /// Mathematical pairing of features inside each rotary head. Input frontends
@@ -113,6 +146,9 @@ impl RotaryLayout {
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
+    /// Positive width includes the current token; None means full attention.
+    /// Local masks retain complete KV and use actual cache append indices.
+    pub attention_window: Option<usize>,
     pub query_heads: usize,
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
@@ -123,10 +159,11 @@ pub struct DenseLayerDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct DenseDefinition {
+    pub normalization: NormalizationKind,
     /// InputsEmbeds supplies raw embedding vectors. The declared embedding
     /// gain is applied inside this graph exactly once, as for token lookups.
     pub embedding_gain: f32,
-    pub gated_activation: Activation,
+    pub activation: Activation,
     pub hidden: usize,
     pub max_sequence_length: usize,
     pub declared_input_vocab: Option<usize>,
@@ -142,6 +179,7 @@ pub struct DenseDefinition {
 }
 #[derive(Clone, Debug)]
 struct DenseLayer {
+    attention_window: Option<usize>,
     query_heads: usize,
     kv_heads: usize,
     head_width: usize,
@@ -151,6 +189,7 @@ struct DenseLayer {
 /// Only resolve() constructs this private validated structural capability.
 #[derive(Clone, Debug)]
 pub struct ResolvedDenseModel {
+    normalization: NormalizationKind,
     embedding_gain: f32,
     hidden: usize,
     max_sequence_length: usize,
@@ -225,6 +264,28 @@ fn source_affine(
     }
     Ok(linear)
 }
+fn validate_norm_bias(
+    tensors: &BTreeMap<String, TensorBinding>,
+    kind: NormalizationKind,
+    bias: Option<&str>,
+    hidden: usize,
+    used: &mut BTreeSet<String>,
+) -> Result<()> {
+    if let Some(name) = bias {
+        require(
+            name,
+            kind == NormalizationKind::Layer,
+            "RMS normalization cannot consume an additive normalization bias",
+        )?;
+        require(
+            name,
+            shape(tensors, name)? == [hidden],
+            "normalization bias must have one value per hidden feature",
+        )?;
+        used.insert(name.into());
+    }
+    Ok(())
+}
 fn feed_forward(
     tensors: &BTreeMap<String, TensorBinding>,
     role: &FeedForwardWeights,
@@ -233,6 +294,20 @@ fn feed_forward(
     used: &mut BTreeSet<String>,
 ) -> Result<(FeedForwardModule, usize)> {
     match role {
+        FeedForwardWeights::Plain { up, down } => {
+            let up = source_affine(tensors, up, used)?;
+            let down = source_affine(tensors, down, used)?;
+            require(
+                "plain MLP residual",
+                up.input_width() == hidden && down.output_width() == hidden,
+                "plain MLP input/output must match the residual hidden width",
+            )?;
+            let width = up.output_width();
+            Ok((
+                FeedForwardModule::Plain(Mlp::new(up, down, activation)?),
+                width,
+            ))
+        }
         FeedForwardWeights::Gated { gate, up, down } => {
             let gate = source_affine(tensors, gate, used)?;
             let up = source_affine(tensors, up, used)?;
@@ -386,6 +461,13 @@ pub fn resolve(
         "output normalization must have one scale per hidden feature",
     )?;
     used.insert(def.weights.output_norm.clone());
+    validate_norm_bias(
+        &def.tensors,
+        def.normalization,
+        def.weights.output_norm_bias.as_deref(),
+        def.hidden,
+        &mut used,
+    )?;
     let (output_vocab, output_width) = linear_shape(&def.tensors, &def.weights.output, &mut used)?;
     require(
         "output projection",
@@ -466,10 +548,31 @@ pub fn resolve(
             )?;
             used.insert(key.clone());
         }
+        validate_norm_bias(
+            &def.tensors,
+            def.normalization,
+            w.attention_norm_bias.as_deref(),
+            def.hidden,
+            &mut used,
+        )?;
+        validate_norm_bias(
+            &def.tensors,
+            def.normalization,
+            w.feed_forward_norm_bias.as_deref(),
+            def.hidden,
+            &mut used,
+        )?;
+        require(
+            "attention window",
+            layer
+                .attention_window
+                .is_none_or(|n| n > 0 && i64::try_from(n).is_ok()),
+            "a declared local window must be positive and fit int64; use None for explicit full attention",
+        )?;
         let (mlp, ff) = feed_forward(
             &def.tensors,
             &w.feed_forward,
-            def.gated_activation,
+            def.activation,
             def.hidden,
             &mut used,
         )?;
@@ -487,6 +590,7 @@ pub fn resolve(
             used.insert(factors.clone());
         }
         layers.push(DenseLayer {
+            attention_window: layer.attention_window,
             query_heads: qh,
             kv_heads: kh,
             head_width: width,
@@ -502,6 +606,7 @@ pub fn resolve(
         )?;
     }
     Ok(ResolvedDenseModel {
+        normalization: def.normalization,
         embedding_gain: def.embedding_gain,
         hidden: def.hidden,
         max_sequence_length: def.max_sequence_length,
@@ -525,6 +630,26 @@ fn parameter(c: &ResolvedDenseModel, name: &str) -> Result<Parameter> {
         .cloned()
         .map(Parameter::new)
         .ok_or_else(|| invalid(name, "validated parameter is absent"))
+}
+fn normalization(
+    c: &ResolvedDenseModel,
+    scale: &str,
+    bias: Option<&str>,
+) -> Result<NormalizationModule> {
+    let scale = parameter(c, scale)?;
+    match c.normalization {
+        NormalizationKind::Rms => Ok(NormalizationModule::Rms(RmsNorm::new(
+            scale,
+            c.epsilon,
+            DataType::Float32,
+        )?)),
+        NormalizationKind::Layer => Ok(NormalizationModule::Layer(LayerNorm::new(
+            scale,
+            bias.map(|n| parameter(c, n)).transpose()?,
+            c.epsilon,
+            DataType::Float32,
+        )?)),
+    }
 }
 fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
     Linear::new(
@@ -631,14 +756,15 @@ struct BlockOutputs {
 }
 #[derive(Clone)]
 struct DenseBlock {
-    attention_norm: RmsNorm,
+    window: Option<SlidingWindowMask>,
+    attention_norm: NormalizationModule,
     query: Linear,
     key: Linear,
     value: Linear,
     output: Linear,
     head_norm: Option<HeadNorm>,
     rotary: Rotary,
-    feed_forward_norm: RmsNorm,
+    feed_forward_norm: NormalizationModule,
     mlp: FeedForwardModule,
     query_heads: usize,
     kv_heads: usize,
@@ -680,6 +806,19 @@ impl Module for DenseBlock {
         if let Some(scale) = self.attention_scale {
             attributes.push(("scale", Attribute::Float(scale)));
         }
+        let window = self
+            .window
+            .as_ref()
+            .map(|mask| {
+                mask.forward(
+                    op,
+                    WindowInputs {
+                        query: query.clone(),
+                        past_key: past_key.clone(),
+                    },
+                )
+            })
+            .transpose()?;
         let mut attended = op
             .onnx_multi(
                 "Attention",
@@ -688,7 +827,7 @@ impl Module for DenseBlock {
                     Input::Value(&query),
                     Input::Value(&key),
                     Input::Value(&value),
-                    Input::Missing,
+                    window.as_ref().map_or(Input::Missing, Input::Value),
                     Input::Value(&past_key),
                     Input::Value(&past_value),
                 ],
@@ -724,7 +863,7 @@ impl Module for DenseBlock {
 pub struct DenseDecoder {
     pub input_embedding: Parameter,
     blocks: Vec<DenseBlock>,
-    output_norm: RmsNorm,
+    output_norm: NormalizationModule,
     output: Linear,
     gain: f32,
     hidden: usize,
@@ -782,10 +921,14 @@ impl DenseDecoder {
                 }),
             };
             blocks.push(DenseBlock {
-                attention_norm: RmsNorm::new(
-                    parameter(&c, &weights.attention_norm)?,
-                    c.epsilon,
-                    DataType::Float32,
+                window: layer
+                    .attention_window
+                    .map(SlidingWindowMask::new)
+                    .transpose()?,
+                attention_norm: normalization(
+                    &c,
+                    &weights.attention_norm,
+                    weights.attention_norm_bias.as_deref(),
                 )?,
                 query: affine(&c, &weights.query)?,
                 key: affine(&c, &weights.key)?,
@@ -808,10 +951,10 @@ impl DenseDecoder {
                     width: layer.head_width as i64,
                     layout: c.rotary_layout,
                 },
-                feed_forward_norm: RmsNorm::new(
-                    parameter(&c, &weights.feed_forward_norm)?,
-                    c.epsilon,
-                    DataType::Float32,
+                feed_forward_norm: normalization(
+                    &c,
+                    &weights.feed_forward_norm,
+                    weights.feed_forward_norm_bias.as_deref(),
                 )?,
                 mlp: layer.mlp.clone(),
                 query_heads: layer.query_heads,
@@ -823,10 +966,10 @@ impl DenseDecoder {
         }
         Ok(Self {
             input_embedding: parameter(&c, &c.weights.embedding)?,
-            output_norm: RmsNorm::new(
-                parameter(&c, &c.weights.output_norm)?,
-                c.epsilon,
-                DataType::Float32,
+            output_norm: normalization(
+                &c,
+                &c.weights.output_norm,
+                c.weights.output_norm_bias.as_deref(),
             )?,
             output: affine(&c, &c.weights.output)?,
             gain: c.embedding_gain,
@@ -989,11 +1132,13 @@ mod tests {
         let w = DenseLayerWeights {
             query_key_norm: QueryKeyNorm::None,
             attention_norm: tensor(&mut tensors, "attention scale", &[16]),
+            attention_norm_bias: None,
             query: projection(&mut tensors, "query matrix", 16, 16),
             key: projection(&mut tensors, "key matrix", 8, 16),
             value: projection(&mut tensors, "value matrix", 8, 16),
             attention_output: projection(&mut tensors, "mix heads", 16, 16),
             feed_forward_norm: tensor(&mut tensors, "ff scale", &[16]),
+            feed_forward_norm_bias: None,
             feed_forward: FeedForwardWeights::Gated {
                 gate: projection(&mut tensors, "gate matrix", 24, 16),
                 up: projection(&mut tensors, "expand matrix", 24, 16),
@@ -1001,8 +1146,9 @@ mod tests {
             },
         };
         DenseDefinition {
+            normalization: crate::models::dense::NormalizationKind::Rms,
             embedding_gain: 1.,
-            gated_activation: Activation::Silu,
+            activation: Activation::Silu,
             hidden: 16,
             max_sequence_length: 64,
             declared_input_vocab: Some(13),
@@ -1015,10 +1161,12 @@ mod tests {
             weights: DenseWeights {
                 embedding,
                 output_norm,
+                output_norm_bias: None,
                 output,
                 rotary_factors: None,
             },
             layers: vec![DenseLayerDefinition {
+                attention_window: None,
                 query_heads: 4,
                 kv_heads: 2,
                 rotary_width: None,
