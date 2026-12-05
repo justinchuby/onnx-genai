@@ -12,7 +12,7 @@ fn fixture(name: &str) -> Tokenizer {
         &path,
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../onnx-genai-ort/tests/fixtures")
+                .join("../onnx-genai-model-io/tests/fixtures")
                 .join(name),
         )
         .unwrap(),

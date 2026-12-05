@@ -779,7 +779,7 @@ mod tests {
     fn sentencepiece_publication_and_candidate_forks_match_144_boundary_references() {
         let reference: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-boundary-reference.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-boundary-reference.json"
         )))
         .unwrap();
         let cases = reference["cases"].as_array().unwrap();
@@ -788,7 +788,7 @@ mod tests {
             let name = case["fixture"].as_str().unwrap();
             let bytes = std::fs::read(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join("../onnx-genai-model-io/tests/fixtures")
                     .join(name),
             )
             .unwrap();
@@ -869,7 +869,7 @@ mod tests {
             &path,
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../onnx-genai-ort/tests/fixtures/spm-edge-true-first-false.gguf"
+                "/../onnx-genai-model-io/tests/fixtures/spm-edge-true-first-false.gguf"
             )),
         )
         .unwrap();

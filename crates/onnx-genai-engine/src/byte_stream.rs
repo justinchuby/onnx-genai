@@ -3094,7 +3094,7 @@ mod tests {
     fn gguf_sentencepiece_stream_matches_all_official_decode_histories() {
         let mut cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-decode-reference.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-decode-reference.json"
         )))
         .unwrap();
         assert_eq!(cases.len(), 72);
@@ -3108,7 +3108,7 @@ mod tests {
         }
         let edges: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-edge-cases.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-edge-cases.json"
         )))
         .unwrap();
         let edge_cases = edges["decode"].as_array().unwrap();
@@ -3122,7 +3122,7 @@ mod tests {
             let name = case["fixture"].as_str().unwrap();
             let bytes = std::fs::read(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join("../onnx-genai-model-io/tests/fixtures")
                     .join(name),
             )
             .unwrap();
