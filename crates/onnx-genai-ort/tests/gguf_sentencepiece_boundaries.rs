@@ -1,5 +1,5 @@
 use onnx_genai_metadata::TokenizerArtifactFormat;
-use onnx_genai_ort::{SpecialTokenVisibility, TokenizerAsset};
+use onnx_genai_model_io::{SpecialTokenVisibility, TokenizerAsset};
 
 #[test]
 fn sentencepiece_normal_and_user_defined_boundaries_match_144_official_results() {
@@ -22,7 +22,7 @@ fn sentencepiece_normal_and_user_defined_boundaries_match_144_official_results()
         let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
         let preserve = case["preserve"].as_bool().unwrap();
         let model = match tokenizer.inner().get_model() {
-            onnx_genai_ort::RuntimeModel::SentencePiece(model) => model,
+            onnx_genai_model_io::RuntimeModel::SentencePiece(model) => model,
             _ => panic!("declared SentencePiece fixture resolved to another algorithm"),
         };
         let bytes = model

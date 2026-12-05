@@ -8,7 +8,7 @@ use minijinja::{Environment, context};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::{OrtError, Result};
+use crate::{ModelIoError, Result};
 
 mod python_values;
 
@@ -167,13 +167,13 @@ impl TemplateContent {
     pub fn plain_text(&self) -> Result<Cow<'_, str>> {
         match self {
             Self::Text(text) => Ok(Cow::Borrowed(text)),
-            Self::Blocks(_) => Err(OrtError::InvalidArgument("assistant content.blocks requires its declared chat template; it cannot be flattened into an untyped plain prompt".into())),
+            Self::Blocks(_) => Err(ModelIoError::InvalidArgument("assistant content.blocks requires its declared chat template; it cannot be flattened into an untyped plain prompt".into())),
             Self::Parts(parts) => {
                 let mut text = String::new();
                 for part in parts {
                     match part {
                         TemplateContentPart::Text { text: value } | TemplateContentPart::MediaMarker { text: value } => text.push_str(value),
-                        TemplateContentPart::ToolReference { .. } => return Err(OrtError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
+                        TemplateContentPart::ToolReference { .. } => return Err(ModelIoError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
                     }
                 }
                 Ok(Cow::Owned(text))
@@ -318,7 +318,7 @@ impl ChatTemplate {
         let tokenizer_config_value = if tokenizer_config.is_file() {
             let text = std::fs::read_to_string(&tokenizer_config)?;
             Some(serde_json::from_str::<Value>(&text).map_err(|err| {
-                OrtError::InvalidArgument(format!(
+                ModelIoError::InvalidArgument(format!(
                     "invalid JSON in {}: {err}",
                     tokenizer_config.display()
                 ))
@@ -365,11 +365,11 @@ impl ChatTemplate {
                         continue;
                     }
                     let name=path.file_stem().and_then(|name|name.to_str()).filter(|name|!name.is_empty())
-                    .ok_or_else(||OrtError::InvalidArgument(format!("chat template {} needs a nonempty UTF-8 name; rename the Jinja file",path.display())))?;
+                    .ok_or_else(||ModelIoError::InvalidArgument(format!("chat template {} needs a nonempty UTF-8 name; rename the Jinja file",path.display())))?;
                     let source = std::fs::read_to_string(&path)
                         .map_err(|error| template_io_error(&path, error))?;
                     if templates.insert(name.to_owned(), source).is_some() {
-                        return Err(OrtError::InvalidArgument(format!(
+                        return Err(ModelIoError::InvalidArgument(format!(
                             "duplicate chat template name {name:?} in {}; keep one independent Jinja source for this name",
                             model_dir.display()
                         )));
@@ -408,12 +408,12 @@ impl ChatTemplate {
             } else if let Some(entries) = value.as_array() {
                 for (index, entry) in entries.iter().enumerate() {
                     let entry_scope = format!("{scope}[{index}]");
-                    let name=entry.get("name").and_then(Value::as_str).ok_or_else(||OrtError::InvalidArgument(format!("{entry_scope}.name must be a nonempty string; declare the template name")))?;
-                    let source=entry.get("template").ok_or_else(||OrtError::InvalidArgument(format!("{entry_scope}.template must be a Jinja string; provide the named source")))?;
+                    let name=entry.get("name").and_then(Value::as_str).ok_or_else(||ModelIoError::InvalidArgument(format!("{entry_scope}.name must be a nonempty string; declare the template name")))?;
+                    let source=entry.get("template").ok_or_else(||ModelIoError::InvalidArgument(format!("{entry_scope}.template must be a Jinja string; provide the named source")))?;
                     insert_named_template(&mut templates, name, source, &entry_scope)?;
                 }
             } else {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "{scope} must be a Jinja string, name-to-source object or list of name/template objects; repair the declared templates"
                 )));
             }
@@ -422,7 +422,7 @@ impl ChatTemplate {
             return Ok(None);
         }
         let template=templates.get("default").filter(|source|!source.is_empty()).or_else(||templates.get("tool_use").filter(|source|!source.is_empty()))
-            .ok_or_else(||OrtError::InvalidArgument(format!("chat templates in {} need a default or tool_use source; available names are {:?}; provide chat_template.jinja or name the base template default",model_dir.display(),templates.keys().collect::<Vec<_>>())))?.clone();
+            .ok_or_else(||ModelIoError::InvalidArgument(format!("chat templates in {} need a default or tool_use source; available names are {:?}; provide chat_template.jinja or name the base template default",model_dir.display(),templates.keys().collect::<Vec<_>>())))?.clone();
         Ok(Some(Self {
             template,
             tool_template: templates
@@ -482,7 +482,7 @@ impl ChatTemplate {
             "eos_token",
         ] {
             if kwargs.contains_key(key) {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "chat_template_kwargs.{key} is reserved; set the corresponding request field instead"
                 )));
             }
@@ -531,14 +531,16 @@ impl ChatTemplate {
             );
         }
         let values = serde_json::to_value(messages).map_err(|error| {
-            OrtError::InvalidArgument(format!("serialize declared function-key history: {error}"))
+            ModelIoError::InvalidArgument(format!(
+                "serialize declared function-key history: {error}"
+            ))
         })?;
         let source = values.as_array().ok_or_else(|| {
-            OrtError::InvalidArgument("function-key message view must be an array".into())
+            ModelIoError::InvalidArgument("function-key message view must be an array".into())
         })?;
         let normalized = onnx_genai_metadata::tool_protocol::function_key_history_blocks(source)
-            .map_err(|error| OrtError::InvalidArgument(error.to_string()))?;
-        let typed: Vec<ChatMessage> = serde_json::from_value(Value::Array(normalized)).map_err(|error| OrtError::InvalidArgument(format!("admit typed function-key assistant history blocks: {error}; preserve declared blocks and function fields")))?;
+            .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))?;
+        let typed: Vec<ChatMessage> = serde_json::from_value(Value::Array(normalized)).map_err(|error| ModelIoError::InvalidArgument(format!("admit typed function-key assistant history blocks: {error}; preserve declared blocks and function fields")))?;
         self.render_with_kwargs(
             &typed,
             tools,
@@ -580,7 +582,9 @@ impl ChatTemplate {
         Self::validate_kwargs(kwargs)?;
         let tools = match tools {
             Some(tools) => serde_json::from_str::<Value>(tools).map_err(|err| {
-                OrtError::InvalidArgument(format!("invalid tools JSON for chat template: {err}"))
+                ModelIoError::InvalidArgument(format!(
+                    "invalid tools JSON for chat template: {err}"
+                ))
             })?,
             None => Value::Null,
         };
@@ -595,7 +599,7 @@ impl ChatTemplate {
                 .lstrip_blocks(true)
                 .build()
                 .map_err(|error| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "cannot configure chat-template syntax: {error}"
                     ))
                 })?,
@@ -614,7 +618,7 @@ impl ChatTemplate {
             Value::Null=>false,
             Value::Array(tools)=>!tools.is_empty(),
             Value::Object(tools)=>!tools.is_empty(),
-            _=>return Err(OrtError::InvalidArgument("chat-template tools must be a JSON array, object or null; provide structured tool definitions".into())),
+            _=>return Err(ModelIoError::InvalidArgument("chat-template tools must be a JSON array, object or null; provide structured tool definitions".into())),
         };
         let source = if has_tools {
             self.tool_template.as_deref().unwrap_or(&self.template)
@@ -622,20 +626,23 @@ impl ChatTemplate {
             &self.template
         };
         let generation_source = normalize_hf_generation(source).map_err(|error| {
-            OrtError::InvalidArgument(format!("invalid chat-template generation block: {error}"))
+            ModelIoError::InvalidArgument(format!(
+                "invalid chat-template generation block: {error}"
+            ))
         })?;
         let template_source = normalize_hf_jinja(&generation_source);
         let template_source = python_values::normalize(&template_source, env.syntax().clone())
             .map_err(|error| {
-                OrtError::InvalidArgument(format!(
+                ModelIoError::InvalidArgument(format!(
                     "cannot normalize Python chat-template value semantics: {error}"
                 ))
             })?;
-        env.add_template("chat", &template_source)
-            .map_err(|err| OrtError::InvalidArgument(format!("invalid chat template: {err}")))?;
-        let template = env
-            .get_template("chat")
-            .map_err(|err| OrtError::InvalidArgument(format!("invalid chat template: {err}")))?;
+        env.add_template("chat", &template_source).map_err(|err| {
+            ModelIoError::InvalidArgument(format!("invalid chat template: {err}"))
+        })?;
+        let template = env.get_template("chat").map_err(|err| {
+            ModelIoError::InvalidArgument(format!("invalid chat template: {err}"))
+        })?;
         let context = context! {
             messages => minijinja::value::Serde(messages),
             tools => minijinja::value::Serde(&tools),
@@ -690,20 +697,20 @@ impl ChatTemplate {
                     } else {
                         Box::new(error)
                     };
-                    OrtError::BackendExecution {
+                    ModelIoError::BackendExecution {
                         backend: "Jinja",
                         operation: "render model chat template".into(),
                         source,
                     }
                 })?;
             String::from_utf8(output.bytes).map_err(|error| {
-                OrtError::InvalidArgument(format!(
+                ModelIoError::InvalidArgument(format!(
                     "chat template output is not UTF-8: {error}; repair the template"
                 ))
             })
         } else {
             template.render(context).map_err(|err| {
-                OrtError::InvalidArgument(format!("chat template render failed: {err}"))
+                ModelIoError::InvalidArgument(format!("chat template render failed: {err}"))
             })
         }
     }
@@ -854,7 +861,7 @@ struct TemplateAssetReadError {
     #[source]
     source: std::io::Error,
 }
-fn template_io_error(path: &Path, error: std::io::Error) -> OrtError {
+fn template_io_error(path: &Path, error: std::io::Error) -> ModelIoError {
     std::io::Error::new(
         error.kind(),
         TemplateAssetReadError {
@@ -878,12 +885,12 @@ fn insert_named_template(
     scope: &str,
 ) -> Result<()> {
     if name.trim().is_empty() {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "{scope} template name must not be empty; give each source a unique name"
         )));
     }
     let source = source.as_str().ok_or_else(|| {
-        OrtError::InvalidArgument(format!(
+        ModelIoError::InvalidArgument(format!(
             "{scope} template {name:?} must contain a Jinja string; repair its source"
         ))
     })?;
@@ -891,7 +898,7 @@ fn insert_named_template(
         .insert(name.to_owned(), source.to_owned())
         .is_some()
     {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "{scope} duplicates template {name:?}; keep one source per name"
         )));
     }
@@ -1595,7 +1602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("chat_template.jinja")).unwrap();
         let error = ChatTemplate::from_model_assets(dir.path(), None).unwrap_err();
-        assert!(matches!(error, OrtError::Io(_)));
+        assert!(matches!(error, ModelIoError::Io(_)));
         assert!(error.to_string().contains("chat_template.jinja"));
         assert!(error.source().is_some());
         std::fs::remove_dir(dir.path().join("chat_template.jinja")).unwrap();

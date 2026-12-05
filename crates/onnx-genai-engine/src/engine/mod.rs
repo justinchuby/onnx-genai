@@ -29,8 +29,9 @@ pub(crate) use onnx_genai_kv::{
     Device, KvCacheOps, KvDType, LocalTieredConnector, PagedKvCache, PrefixCache,
 };
 pub(crate) use onnx_genai_metadata::InferenceMetadata;
+use onnx_genai_model_io::Tokenizer;
 pub(crate) use onnx_genai_ort::{
-    DataType, Eagle3DecodeSession, Environment, ModelDirectory, Session, SessionOptions, Tokenizer,
+    DataType, Eagle3DecodeSession, Environment, ModelDirectory, Session, SessionOptions,
 };
 pub(crate) use onnx_genai_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,

@@ -63,7 +63,7 @@ fn decide(
         serde_json::json!({"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}),
         contract.spec().max_options,
     )?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(path.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path.join("tokenizer.json"))?;
     let prepared = PreparedDecision::prepare(
         &tokenizer,
         DecisionInput::text(&serde_json::json!(state)),

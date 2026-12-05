@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use anyhow::Context as _;
 use onnx_genai::Engine;
 use onnx_genai::engine::PipelineGenerateRequest;
-use onnx_genai::ort::Tokenizer;
 use onnx_genai::preprocess::audio::{AudioSegment, SegmentConfig, StreamSegmenter, decode_audio};
 use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
+use onnx_genai_model_io::Tokenizer;
 use onnx_genai_server::multimodal;
 
 use super::execution::{GENERATING, INTERRUPT_REQUESTED, Interrupted, install_ctrlc_handler};
@@ -170,7 +170,7 @@ impl Transcriber {
             prompt: args.prompt.clone(),
             prompt_limits: onnx_genai::engine::transcription::generative::PromptLimits {
                 max_input_tokens: args.max_input_tokens,
-                template: onnx_genai::ort::TemplateLimits {
+                template: onnx_genai_model_io::TemplateLimits {
                     max_output_bytes: args.max_prompt_bytes,
                     max_operations: args.max_template_operations,
                 },

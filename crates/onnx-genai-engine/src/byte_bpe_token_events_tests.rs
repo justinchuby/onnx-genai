@@ -18,7 +18,7 @@ fn fixture(name: &str) -> Tokenizer {
         .unwrap(),
     )
     .unwrap();
-    let tokenizer = onnx_genai_ort::TokenizerAsset {
+    let tokenizer = onnx_genai_model_io::TokenizerAsset {
         path,
         format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
     }
@@ -184,7 +184,7 @@ fn declared_byte_bpe_expansion_is_exact_and_requires_admitted_workspace() {
     program["model"]["decode_policy"]["token_types"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::to_value(onnx_genai_ort::TokenEventKind::Normal).unwrap());
+        .push(serde_json::to_value(onnx_genai_model_io::TokenEventKind::Normal).unwrap());
     let tokenizer = Tokenizer::from_json_bytes(
         &serde_json::to_vec(&program).unwrap(),
         "quadratic byte-BPE lexical expansion",
@@ -192,8 +192,8 @@ fn declared_byte_bpe_expansion_is_exact_and_requires_admitted_workspace() {
     .unwrap();
     let expected = format!("[UNK_BYTE_0xf09f9982{word}]").repeat(128);
     let codec = tokenizer.inner().token_event_decode_contract().unwrap();
-    let onnx_genai_ort::TokenEventPiece::Visible(piece) = codec
-        .piece(id, onnx_genai_ort::SpecialTokenVisibility::Preserve)
+    let onnx_genai_model_io::TokenEventPiece::Visible(piece) = codec
+        .piece(id, onnx_genai_model_io::SpecialTokenVisibility::Preserve)
         .unwrap()
     else {
         panic!("normal lexical event was skipped")

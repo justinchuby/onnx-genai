@@ -496,9 +496,9 @@ fn vocabulary_compatibility_uses_actual_id_tables_and_preserves_input_only_ids()
         &different_path,
         r#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":2,"c":1,"input.only":7},"unk_token":"a"}}"#,
     )?;
-    let target_tokenizer = onnx_genai_ort::Tokenizer::from_file(target_path)?;
-    let draft_tokenizer = onnx_genai_ort::Tokenizer::from_file(draft_path)?;
-    let different_tokenizer = onnx_genai_ort::Tokenizer::from_file(different_path)?;
+    let target_tokenizer = onnx_genai_model_io::Tokenizer::from_file(target_path)?;
+    let draft_tokenizer = onnx_genai_model_io::Tokenizer::from_file(draft_path)?;
+    let different_tokenizer = onnx_genai_model_io::Tokenizer::from_file(different_path)?;
     assert!(
         NativeDraftVocabulary::from_tokenizers(3, 3, &target_tokenizer, &different_tokenizer)
             .is_err()
@@ -626,7 +626,7 @@ fn draft_directory_with_limit(
     Ok(onnx_genai_ort::ModelDirectory {
         root: fixture.root.path().into(),
         model_path,
-        tokenizer_asset: onnx_genai_ort::TokenizerAsset::json_file(tokenizer_path),
+        tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer_path),
         metadata_path: Some(metadata_path),
         genai_config_path: None,
     })

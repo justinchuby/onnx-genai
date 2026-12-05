@@ -644,7 +644,7 @@ impl PreparedModel {
             tokenizer
                 .encode_with_options(
                     after,
-                    onnx_genai_ort::TokenizationOptions {
+                    onnx_genai_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
                     },

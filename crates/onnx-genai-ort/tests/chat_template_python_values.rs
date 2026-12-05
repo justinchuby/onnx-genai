@@ -1,4 +1,4 @@
-use onnx_genai_ort::ChatTemplate;
+use onnx_genai_model_io::ChatTemplate;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 fn render(source: &str, kwargs: BTreeMap<String, Value>) -> String {

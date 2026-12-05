@@ -14,7 +14,7 @@ use crate::response_template::{
 use crate::text_projection::{ProjectionKind, TextProjection, TextView};
 use crate::tokenization::{NonMonotonicText, TokenTextDecoder};
 use anyhow::{Context, ensure};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -2433,7 +2433,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-                let tokenizer = onnx_genai_ort::TokenizerAsset {
+                let tokenizer = onnx_genai_model_io::TokenizerAsset {
                     path,
                     format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
                 }

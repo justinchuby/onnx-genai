@@ -499,7 +499,7 @@ fn native_set_request_preparation_limits_are_typed_and_leave_forward_unstarted()
 fn is_limit(error: &onnx_genai_ort::OrtError) -> bool {
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(cause) = next {
-        if cause.is::<onnx_genai_ort::TemplateLimitError>() {
+        if cause.is::<onnx_genai_model_io::TemplateLimitError>() {
             return true;
         }
         next = cause.source();
@@ -513,7 +513,7 @@ fn configured_render_limits_remain_typed_and_model_errors_remain_distinct() {
         ("{{ 'abcdefgh' }}", 4, 1000),
         ("{% for x in range(100) %}x{% endfor %}", 1024, 1),
     ] {
-        let error = onnx_genai_ort::ChatTemplate::from_source(source)
+        let error = onnx_genai_model_io::ChatTemplate::from_source(source)
             .render_with_limited_kwargs(
                 &[],
                 None,
@@ -529,7 +529,7 @@ fn configured_render_limits_remain_typed_and_model_errors_remain_distinct() {
         assert!(is_limit(&error), "{error:#}");
     }
     for source in ["{% if", "{{ raise_exception('authored model failure') }}"] {
-        let error = onnx_genai_ort::ChatTemplate::from_source(source)
+        let error = onnx_genai_model_io::ChatTemplate::from_source(source)
             .render_with_limited_kwargs(
                 &[],
                 None,

@@ -10,7 +10,7 @@ use crate::pipeline::generation::GenerationRequest;
 use crate::sampling::sample_greedy;
 use anyhow::{Context, bail};
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use onnx_runtime_ir::{DataType, DeviceType, Dim, SymbolId};
 use onnx_runtime_session::{
     CaptureDeclineReport, DecodePrecision, DeviceAllocationCounts, DeviceBindingTransferStats,

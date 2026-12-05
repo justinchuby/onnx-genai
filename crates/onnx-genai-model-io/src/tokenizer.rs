@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc};
 pub use tokenizers::TokenIdInventory;
 
-use crate::{OrtError, Result};
+use crate::{ModelIoError, Result};
 use serde_json::Value;
 #[path = "tokenizer_string_bound.rs"]
 mod string_bound;
@@ -151,7 +151,7 @@ impl Tokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let source = std::fs::read(path).map_err(|error| {
-            OrtError::Tokenizer(format!(
+            ModelIoError::Tokenizer(format!(
                 "read tokenizer JSON at {}: {error}; verify this file is readable",
                 path.display()
             ))
@@ -173,7 +173,7 @@ impl Tokenizer {
     /// opaque load boundary as file construction, not full managed RSS.
     pub fn from_json_bytes(source: &[u8], source_label: &str) -> Result<Self> {
         if source_label.trim().is_empty() {
-            return Err(OrtError::InvalidArgument(
+            return Err(ModelIoError::InvalidArgument(
                 "tokenizer JSON source_label is empty; identify the container and metadata key"
                     .into(),
             ));
@@ -185,7 +185,7 @@ impl Tokenizer {
 
     fn parse_json(source: &[u8], origin: &str) -> Result<TokenizerProgram> {
         TokenizerProgram::from_bytes(source).map_err(|error| {
-            OrtError::Tokenizer(format!(
+            ModelIoError::Tokenizer(format!(
                 "parse tokenizer JSON {origin}: {error}; repair the tokenizer configuration or use a matching tokenizers format"
             ))
         })
@@ -199,7 +199,7 @@ impl Tokenizer {
     ) -> Result<Self> {
         let maximum_stored_string_bytes = string_bound::maximum(source);
         let canonical_serialized_bytes = canonical_size(&inner).map_err(|error| {
-            OrtError::Tokenizer(format!(
+            ModelIoError::Tokenizer(format!(
                 "count exact canonical tokenizer JSON {origin} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table"
             ))
         })?;
@@ -266,7 +266,7 @@ impl Tokenizer {
             .encode(content, options.add_special)
             .map(|encoding| encoding.get_ids().to_vec())
             .map_err(|err| {
-                OrtError::Tokenizer(format!(
+                ModelIoError::Tokenizer(format!(
                     "text encoding with add_special={} and parse_special={} failed: {err}",
                     options.add_special, options.parse_special
                 ))
@@ -295,7 +295,7 @@ impl Tokenizer {
         let encoding = self
             .inner
             .encode(prompt, add_special_tokens)
-            .map_err(|err| OrtError::Tokenizer(err.to_string()))?;
+            .map_err(|err| ModelIoError::Tokenizer(err.to_string()))?;
         Ok(encoding.get_ids().to_vec())
     }
 
@@ -309,14 +309,14 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.inner
             .decode(ids, true)
-            .map_err(|err| OrtError::Tokenizer(err.to_string()))
+            .map_err(|err| ModelIoError::Tokenizer(err.to_string()))
     }
 
     /// Decode token ids to text, preserving special tokens such as ChatML tags.
     pub fn decode_with_special_tokens(&self, ids: &[u32]) -> Result<String> {
         self.inner
             .decode(ids, false)
-            .map_err(|err| OrtError::Tokenizer(err.to_string()))
+            .map_err(|err| ModelIoError::Tokenizer(err.to_string()))
     }
 
     /// Decode with selected visible special IDs without discarding token events.
@@ -325,7 +325,7 @@ impl Tokenizer {
         ids: &[u32],
         preserved: &std::collections::BTreeSet<u32>,
     ) -> Result<String> {
-        self.inner.decode_with_visibility(ids,crate::SpecialTokenVisibility::Selected(preserved)).map_err(|error|OrtError::Tokenizer(format!("decode token history with selected special IDs: {error}; provide vocabulary-valid IDs and the complete decoder metadata")))
+        self.inner.decode_with_visibility(ids,crate::SpecialTokenVisibility::Selected(preserved)).map_err(|error|ModelIoError::Tokenizer(format!("decode token history with selected special IDs: {error}; provide vocabulary-valid IDs and the complete decoder metadata")))
     }
 
     /// Decode `i64` ORT token ids to text, skipping special tokens.
@@ -334,7 +334,7 @@ impl Tokenizer {
             .iter()
             .map(|&id| {
                 u32::try_from(id).map_err(|_| {
-                    OrtError::InvalidArgument(format!("token id out of u32 range: {id}"))
+                    ModelIoError::InvalidArgument(format!("token id out of u32 range: {id}"))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -347,7 +347,7 @@ impl Tokenizer {
             .iter()
             .map(|&id| {
                 u32::try_from(id).map_err(|_| {
-                    OrtError::InvalidArgument(format!("token id out of u32 range: {id}"))
+                    ModelIoError::InvalidArgument(format!("token id out of u32 range: {id}"))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -402,15 +402,15 @@ fn load_legacy_eos_token_ids(path: &Path, tokenizer: &TokenizerProgram) -> Resul
 }
 
 fn read_json_file(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path).map_err(|source| OrtError::Context {
+    let text = std::fs::read_to_string(path).map_err(|source| ModelIoError::Context {
         operation: format!(
             "read tokenizer metadata JSON at {}; verify the sidecar exists and is readable",
             path.display()
         ),
-        source: Box::new(OrtError::Io(source)),
+        source: Box::new(ModelIoError::Io(source)),
     })?;
     serde_json::from_str(&text).map_err(|err| {
-        OrtError::InvalidArgument(format!("invalid JSON in {}: {err}", path.display()))
+        ModelIoError::InvalidArgument(format!("invalid JSON in {}: {err}", path.display()))
     })
 }
 
@@ -788,10 +788,10 @@ mod in_memory_source_tests {
         let error = read_json_file(&path).unwrap_err();
         assert!(error.to_string().contains(&path.display().to_string()));
         assert!(error.to_string().contains("readable"));
-        let OrtError::Context { source, .. } = error else {
+        let ModelIoError::Context { source, .. } = error else {
             panic!("path context")
         };
-        let OrtError::Io(source) = *source else {
+        let ModelIoError::Io(source) = *source else {
             panic!("original IO cause")
         };
         assert_eq!(source.kind(), std::io::ErrorKind::NotFound);

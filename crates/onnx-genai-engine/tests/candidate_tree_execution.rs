@@ -3178,7 +3178,7 @@ fn hosted_policy_candidate_budget_zero_one_and_manual_end_advance_only_accepted_
         &root,
         &[(0, "content"), (1, "OPEN"), (2, "END"), (3, "TAIL")],
     )?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for greedy in [true, false] {
         for (limit, manual, expected) in [
             (Some(0), false, vec![2, 3, 0]),
@@ -3242,7 +3242,7 @@ fn hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_
     };
     let root = hosted_policy_parent_package()?;
     canonical_token_policy_oracle::byte_tokenizer(&root, 6)?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for greedy in [true, false] {
         let budget = ReasoningBudget::resolve(
             &tokenizer,
@@ -3303,7 +3303,7 @@ fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selectio
         &root,
         &[(0, "content"), (1, "OPEN"), (2, "END"), (3, "TAIL")],
     )?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for cancel in [false, true] {
         let budget = ReasoningBudget::resolve(
             &tokenizer,

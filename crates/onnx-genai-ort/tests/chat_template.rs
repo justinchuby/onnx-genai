@@ -1,4 +1,4 @@
-use onnx_genai_ort::{ChatMessage, ChatTemplate, Tokenizer};
+use onnx_genai_model_io::{ChatMessage, ChatTemplate, Tokenizer};
 
 /// End-relative indexing is needed by chat templates that inspect trailing text.
 /// Exercise the production renderer with both literals and runtime strings;

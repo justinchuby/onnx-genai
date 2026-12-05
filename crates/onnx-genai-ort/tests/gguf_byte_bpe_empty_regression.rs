@@ -1,4 +1,4 @@
-use onnx_genai_ort::TokenizerAsset;
+use onnx_genai_model_io::TokenizerAsset;
 
 #[test]
 fn byte_bpe_unused_empty_token_decodes_empty_in_both_visibility_modes() {

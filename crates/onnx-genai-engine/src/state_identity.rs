@@ -3,7 +3,7 @@
 //! models are mapped while hashing, including every declared external region.
 use anyhow::Context;
 use onnx_genai_metadata::InferenceMetadata;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -662,7 +662,7 @@ mod tests {
         let directory = onnx_genai_ort::ModelDirectory {
             root: root.path().into(),
             model_path,
-            tokenizer_asset: onnx_genai_ort::TokenizerAsset::json_file(
+            tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(
                 fixture.join("tokenizer.json"),
             ),
             metadata_path: Some(fixture.join("inference_metadata.yaml")),
@@ -743,7 +743,8 @@ mod tests {
 mod prepared_identity_tests {
     use super::*;
     use crate::keyed_weights::GraphWeightFiles;
-    use onnx_genai_ort::{ModelDirectory, TokenizerAsset};
+    use onnx_genai_model_io::TokenizerAsset;
+    use onnx_genai_ort::ModelDirectory;
     use onnx_runtime_session::DecodePrecision;
 
     fn prepared(product: u8, source: u8, length: u64) -> GraphWeightFiles {

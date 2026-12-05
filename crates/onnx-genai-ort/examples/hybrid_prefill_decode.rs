@@ -27,9 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use onnx_genai_model_io::{ChatMessage, ChatTemplate, Tokenizer};
 use onnx_genai_ort::{
-    ChatMessage, ChatTemplate, DecodeSession, DecodeSessionOptions, Environment, ModelDirectory,
-    OrtError, Result, Session, SessionOptions, Tokenizer, Value, ep_selection,
+    DecodeSession, DecodeSessionOptions, Environment, ModelDirectory, OrtError, Result, Session,
+    SessionOptions, Value, ep_selection,
 };
 
 #[derive(Debug)]

@@ -1,5 +1,5 @@
 use onnx_genai_metadata::TokenizerArtifactFormat;
-use onnx_genai_ort::TokenizerAsset;
+use onnx_genai_model_io::TokenizerAsset;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/spm-edge-true-first-false.gguf");
 

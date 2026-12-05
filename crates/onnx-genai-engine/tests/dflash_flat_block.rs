@@ -2327,7 +2327,7 @@ fn hosted_policy_dflash_reasoning_budget_zero_one_and_manual_end_commit_exact_pr
     use onnx_genai_engine::reasoning::{ReasoningBudget, ReasoningBudgetSpec};
     let root = hosted_policy_dflash_package()?;
     install_tool_protocol_tokenizer(&root, 1, "OPEN")?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for greedy in [true, false] {
         for (limit, manual, expected) in [
             (Some(0), false, vec![2, 3, 0]),
@@ -2397,7 +2397,7 @@ fn hosted_policy_dflash_utf8_budget_closes_only_after_complete_character_and_mat
     };
     let root = hosted_policy_dflash_package()?;
     canonical_token_policy_oracle::byte_tokenizer(&root, 4)?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for greedy in [true, false] {
         let budget = ReasoningBudget::resolve(
             &tokenizer,
@@ -2458,7 +2458,7 @@ fn hosted_policy_dflash_live_end_after_real_target_and_cancel_before_selection_r
     };
     let root = hosted_policy_dflash_package()?;
     install_tool_protocol_tokenizer(&root, 1, "OPEN")?;
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
     for cancel in [false, true] {
         let budget = ReasoningBudget::resolve(
             &tokenizer,

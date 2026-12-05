@@ -14,7 +14,7 @@ use anyhow::Context;
 use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_engine::FimConfig;
 use onnx_genai_metadata::GenerationDefaults;
-use onnx_genai_ort::{ChatTemplate, Tokenizer};
+use onnx_genai_model_io::{ChatTemplate, Tokenizer};
 
 use crate::{
     driver::EngineDriver,

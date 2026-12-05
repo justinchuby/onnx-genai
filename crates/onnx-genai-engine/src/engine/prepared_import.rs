@@ -151,7 +151,7 @@ impl PreparedModel {
             false
         }
     }
-    pub fn chat_template(&self) -> Option<&onnx_genai_ort::ChatTemplate> {
+    pub fn chat_template(&self) -> Option<&onnx_genai_model_io::ChatTemplate> {
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return imported.chat_template.as_ref();
@@ -326,7 +326,7 @@ pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
     pub(super) tokenizer: Tokenizer,
-    chat_template: Option<onnx_genai_ort::ChatTemplate>,
+    chat_template: Option<onnx_genai_model_io::ChatTemplate>,
     pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     pub(super) planning: super::governor::HostPlanningDomain,
     pub(super) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
@@ -417,7 +417,7 @@ impl PreparedImport {
         } else {
             TokenizerArtifactFormat::GgufVocabulary
         };
-        let asset = onnx_genai_ort::TokenizerAsset {
+        let asset = onnx_genai_model_io::TokenizerAsset {
             path: source.source().path().to_path_buf(),
             format,
         };
@@ -437,7 +437,7 @@ impl PreparedImport {
                     .and_then(|id| tokenizer.inner().id_to_token(id));
                 let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
                 Some(
-                    onnx_genai_ort::ChatTemplate::from_source_with_special_tokens(
+                    onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
                         *template, bos, eos,
                     ),
                 )
@@ -448,7 +448,7 @@ impl PreparedImport {
         };
         let byte_level = matches!(
             tokenizer.inner().get_model(),
-            onnx_genai_ort::RuntimeModel::GgufByteBpe(_)
+            onnx_genai_model_io::RuntimeModel::GgufByteBpe(_)
         ) || tokenizer
             .inner()
             .get_decoder()

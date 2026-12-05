@@ -1267,7 +1267,7 @@ mod tests {
             "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
         });
         std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(&tokenizer_path)?;
         // The canonical upstream tokenizer, not a host-side concatenation,
         // proves this fixture's explicit lossless saved-decoder semantics.
         assert_eq!(
@@ -1527,7 +1527,7 @@ mod tests {
             "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
         });
         std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(&tokenizer_path)?;
         // The canonical upstream tokenizer, not a host-side concatenation,
         // proves this fixture's explicit lossless saved-decoder semantics.
         assert_eq!(

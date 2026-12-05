@@ -15,7 +15,7 @@ use crate::logits::{
 };
 use crate::sampling::{Sampler, default_sampler_for_options};
 use anyhow::Context;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::path::Path;
 
 /// Preserve one output-stop priority for ordinary and authored generation.
@@ -861,7 +861,7 @@ pub(crate) fn fim_config_from_metadata(
             anyhow::ensure!(
                 tokenizer.encode_with_options(
                     spelling,
-                    onnx_genai_ort::TokenizationOptions {
+                    onnx_genai_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true
                     }

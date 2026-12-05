@@ -22,10 +22,10 @@ impl NativeDraftVocabulary {
     pub(crate) fn from_tokenizers(
         target_size: usize,
         draft_size: usize,
-        target: &onnx_genai_ort::Tokenizer,
-        draft: &onnx_genai_ort::Tokenizer,
+        target: &onnx_genai_model_io::Tokenizer,
+        draft: &onnx_genai_model_io::Tokenizer,
     ) -> anyhow::Result<Self> {
-        fn identity(tokenizer: &onnx_genai_ort::Tokenizer) -> anyhow::Result<[u8; 32]> {
+        fn identity(tokenizer: &onnx_genai_model_io::Tokenizer) -> anyhow::Result<[u8; 32]> {
             use sha2::Digest;
             let mut table = tokenizer
                 .inner()

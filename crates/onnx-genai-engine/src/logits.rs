@@ -342,7 +342,7 @@ pub struct ProcessorChain {
     channel_delivery: crate::text_publication::ChannelDelivery,
     identity: std::sync::Arc<ProcessorChainIdentity>,
     vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
-    defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
+    defined_token_ids: Option<onnx_genai_model_io::TokenIdInventory>,
     allocation_scope: ProcessorAllocationScope,
     processors: Vec<Box<dyn LogitProcessor>>,
     device_transforms: Option<Vec<DeviceSamplingTransform>>,
@@ -370,7 +370,7 @@ impl ProcessorChain {
     pub(crate) fn with_sampling_vocabulary(
         mut self,
         vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
-        defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
+        defined_token_ids: Option<onnx_genai_model_io::TokenIdInventory>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.processors.is_empty() && self.vocabulary.is_none(),
@@ -392,7 +392,7 @@ impl ProcessorChain {
             .zip(self.vocabulary)
             .is_some_and(|(ids, domain)| ids.contiguous_prefix_len() < domain.preparation_width())
     }
-    pub(crate) fn defined_token_ids(&self) -> Option<&onnx_genai_ort::TokenIdInventory> {
+    pub(crate) fn defined_token_ids(&self) -> Option<&onnx_genai_model_io::TokenIdInventory> {
         self.defined_token_ids.as_ref()
     }
     pub(crate) fn sampling_vocabulary(
@@ -909,7 +909,7 @@ pub struct LlguidanceConstraint {
     max_history_tokens: usize,
     completion_only_eos: Option<Vec<TokenId>>,
     sampled_vocab_size: usize,
-    sampled_token_ids: onnx_genai_ort::TokenIdInventory,
+    sampled_token_ids: onnx_genai_model_io::TokenIdInventory,
     inner: Mutex<LlguidanceState>,
 }
 
@@ -931,7 +931,7 @@ impl LlguidanceConstraint {
     pub fn from_tokenizer(
         kind: GrammarConstraintKind,
         grammar: &str,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         vocab_size: usize,
         eos_token_id: Option<TokenId>,
         scope: &ProcessorAllocationScope,
@@ -982,7 +982,7 @@ impl LlguidanceConstraint {
             token_texts.len(),
             usize::from(eos_token_id.is_none()),
         )?;
-        let ids = onnx_genai_ort::TokenIdInventory::from_ids(
+        let ids = onnx_genai_model_io::TokenIdInventory::from_ids(
             token_texts
                 .iter()
                 .enumerate()
@@ -1118,7 +1118,7 @@ impl LlguidanceConstraint {
         tok_env: &onnx_genai_llguidance::toktrie::TokEnv,
         prefix_ids: &[TokenId],
         sampled_vocab_size: usize,
-        sampled_token_ids: onnx_genai_ort::TokenIdInventory,
+        sampled_token_ids: onnx_genai_model_io::TokenIdInventory,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
@@ -3213,7 +3213,7 @@ pub(crate) struct InfillContract {
 }
 impl InfillContract {
     pub(crate) fn new(
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         endings: Vec<TokenId>,
         fallback: TokenId,
     ) -> anyhow::Result<Self> {
@@ -4269,7 +4269,7 @@ mod tests {
     fn grammar_backend_extent_refuses_huge_compact_domains_before_dense_expansion()
     -> anyhow::Result<()> {
         use onnx_runtime_memory_api::Tier;
-        let ids = onnx_genai_ort::TokenIdInventory::from_ids([2, 40, 200]);
+        let ids = onnx_genai_model_io::TokenIdInventory::from_ids([2, 40, 200]);
         let mut rows = crate::tokenization::TokenRows::new(
             ids,
             vec![b"unknown".to_vec(), b"forty".to_vec(), b"input".to_vec()],
@@ -4291,7 +4291,7 @@ mod tests {
         assert!(format!("{error:#}").contains("24-bit"));
         assert_eq!(crate::tokenization::token_rows_dense_expansions(), before);
         assert_eq!(scope.memory_governor().used(Tier::Host), 0);
-        let tokenizer = onnx_genai_ort::Tokenizer::from_json_bytes(
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_json_bytes(
             &serde_json::to_vec(
                 &serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":{"unknown":2,"forty":40,"input":200},"unk_token":"unknown"}}),
             )?,
@@ -4320,7 +4320,7 @@ mod tests {
         );
         let width = toktrie_hf_tokenizers::TOKTRIE_TOKEN_CAPACITY;
         let mut rows = crate::tokenization::TokenRows::new(
-            onnx_genai_ort::TokenIdInventory::from_ids([2]),
+            onnx_genai_model_io::TokenIdInventory::from_ids([2]),
             vec![b"unknown".to_vec()],
         )?;
         rows.truncate(width);
@@ -4593,7 +4593,7 @@ mod tests {
 
     #[test]
     fn infill_end_role_does_not_guess_a_special_token_type() {
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
         )
@@ -6204,7 +6204,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path).unwrap();
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path).unwrap();
         let constraint = crate::response_constraint::ContentConstraint::json_schema(
             &tokenizer,
             &serde_json::Value::Bool(true),

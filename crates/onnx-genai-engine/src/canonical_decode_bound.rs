@@ -9,7 +9,7 @@ use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission, TokenId,
 };
 use anyhow::Context as _;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use tokenizers::decoders::DecoderWrapper;
 
 fn add(a: usize, b: usize) -> anyhow::Result<usize> {

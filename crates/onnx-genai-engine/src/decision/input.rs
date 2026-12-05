@@ -314,7 +314,7 @@ impl DecisionQuestion {
 mod tests {
     use super::*;
     use crate::decision::{DecisionAnswer, DecisionLimits, PreparedDecision};
-    use onnx_genai_ort::Tokenizer;
+    use onnx_genai_model_io::Tokenizer;
     use serde_json::json;
     fn policy() -> Value {
         json!({

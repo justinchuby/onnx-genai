@@ -6,7 +6,8 @@ use onnx_genai_metadata::{
     DecisionVariants,
     decision::{DecisionContract, DecisionFeature, decision_contract},
 };
-use onnx_genai_ort::{ChatTemplate, TemplateLimits, Tokenizer, Value};
+use onnx_genai_model_io::{ChatTemplate, TemplateLimits, Tokenizer};
+use onnx_genai_ort::Value;
 use serde::Serialize;
 mod input;
 mod set;

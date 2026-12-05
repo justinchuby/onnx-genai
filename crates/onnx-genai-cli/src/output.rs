@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn raw_prompt_rejects_typed_tool_reference_instead_of_dropping_it() {
         let message = ChatMessage::new("tool", "").with_content_parts(vec![
-            onnx_genai::ort::TemplateContentPart::ToolReference {
+            onnx_genai_model_io::TemplateContentPart::ToolReference {
                 name: "lookup".into(),
             },
         ]);

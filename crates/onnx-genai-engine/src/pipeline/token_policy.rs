@@ -15,7 +15,8 @@ use crate::{
 use anyhow::Context as _;
 use onnx_genai_metadata::decoder_workflow::TOKEN_POLICY_CONTRACT;
 use onnx_genai_metadata::{ComponentImplementation, WorkflowSpec};
-use onnx_genai_ort::{DataType, Tokenizer, Value};
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::{DataType, Value};
 
 /// A policy is hostable because its package explicitly delegates selection,
 /// never because a graph resembles a sampler or carries a familiar name.

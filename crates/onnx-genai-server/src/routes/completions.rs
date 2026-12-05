@@ -804,7 +804,7 @@ async fn prepare_chat_input(
             .tokenizer
             .encode_with_options(
                 &before,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: handle.chat_template.is_none(),
                     parse_special: true,
                 },
@@ -816,7 +816,7 @@ async fn prepare_chat_input(
                 .tokenizer
                 .encode_with_options(
                     &after,
-                    onnx_genai_ort::TokenizationOptions {
+                    onnx_genai_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
                     },
@@ -1877,7 +1877,7 @@ fn prepare_audio_generate_request(
             conditioning.first().map(String::as_str),
             onnx_genai_engine::transcription::generative::PromptLimits {
                 max_input_tokens: config.max_transcription_input_tokens,
-                template: onnx_genai_ort::TemplateLimits {
+                template: onnx_genai_model_io::TemplateLimits {
                     max_output_bytes: config.max_transcription_prompt_bytes,
                     max_operations: config.max_transcription_template_operations,
                 },
@@ -2515,7 +2515,7 @@ pub(crate) fn prepare_completion(
     } else {
         let token_ids = request.prompt.encode(
             &handle.tokenizer,
-            onnx_genai_ort::TokenizationOptions {
+            onnx_genai_model_io::TokenizationOptions {
                 add_special: true,
                 parse_special: true,
             },
@@ -2674,7 +2674,7 @@ fn prepare_generate_request(
     let token_ids = tokenizer
         .encode_with_options(
             &prompt,
-            onnx_genai_ort::TokenizationOptions {
+            onnx_genai_model_io::TokenizationOptions {
                 add_special: context.chat_template.is_none(),
                 parse_special: true,
             },
@@ -3086,7 +3086,7 @@ pub(super) fn build_generate_options_with_tokenizer(
         let ids = tokenizer
             .encode_with_options(
                 spelling,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: false,
                     parse_special: true,
                 },
@@ -3316,7 +3316,7 @@ fn render_prompt(
         if continuation == crate::types::ChatContinuation::Reasoning {
             final_message.reasoning_content = Some(marker.clone());
         } else {
-            final_message.content = onnx_genai_ort::TemplateContent::Text(marker.clone());
+            final_message.content = onnx_genai_model_io::TemplateContent::Text(marker.clone());
         }
         let probe = render(&probe)?;
         anyhow::ensure!(
@@ -4230,7 +4230,7 @@ mod prompt_rendering_tests {
         let expected = tokenizer
             .encode_with_options(
                 "hello",
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: false,
                     parse_special: true,
                 },
@@ -5455,14 +5455,14 @@ pub(super) fn render_model_media_preview(
     let (before, after) = render_verified_image_chunks(request, &context)?;
     let prefix = handle.tokenizer.encode_with_options(
         &before,
-        onnx_genai_ort::TokenizationOptions {
+        onnx_genai_model_io::TokenizationOptions {
             add_special: handle.chat_template.is_none(),
             parse_special: true,
         },
     )?;
     let suffix = handle.tokenizer.encode_with_options(
         &after,
-        onnx_genai_ort::TokenizationOptions {
+        onnx_genai_model_io::TokenizationOptions {
             add_special: false,
             parse_special: true,
         },

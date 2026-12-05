@@ -1264,7 +1264,7 @@ fn qwen4_prepared_native_public_text_after_forward_cancel_restores_then_retries(
         .chat_template()
         .context("saved actual GGUF template")?
         .render(
-            &[onnx_genai_ort::ChatMessage::new("user", "abc")],
+            &[onnx_genai_model_io::ChatMessage::new("user", "abc")],
             None,
             true,
         )?;

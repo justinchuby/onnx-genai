@@ -18,9 +18,8 @@ use onnx_genai_metadata::{
     TensorContract, TensorDimension, WorkflowEmitMode, WorkflowInputSource, WorkflowNode,
     WorkflowSpec,
 };
-use onnx_genai_ort::{
-    DataType, PipelineModelDirectory, PipelineModels, SessionOptions, Tokenizer, Value,
-};
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::{DataType, PipelineModelDirectory, PipelineModels, SessionOptions, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -952,7 +951,7 @@ fn shared_cuda_allocator_config(
 pub(crate) struct PreparedWorkflow {
     pub(crate) directory: PipelineModelDirectory,
     pub(crate) graphs: BTreeMap<String, native_component::NativeComponentGraph>,
-    pub(crate) tokenizer: onnx_genai_ort::Tokenizer,
+    pub(crate) tokenizer: onnx_genai_model_io::Tokenizer,
     pub(crate) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
     /// Unique original admitted container bytes, not a per-component sum.
     pub(crate) source_bytes: u64,

@@ -40,7 +40,8 @@ use onnx_genai_metadata::decoder_workflow::{
     TOKEN_POLICY_CONTRACT,
 };
 use onnx_genai_metadata::{WorkflowSpec, WorkflowStep};
-use onnx_genai_ort::{DataType, Tokenizer, Value};
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::{DataType, Value};
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{
@@ -2105,7 +2106,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
             // the real vocabulary before admission, exactly as a loaded
             // hostable package must; its intentionally missing KV producer
             // still exercises execution failure and scheduler refunds.
-            Some(onnx_genai_ort::Tokenizer::from_file(
+            Some(onnx_genai_model_io::Tokenizer::from_file(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
             )?),

@@ -1,4 +1,6 @@
-use onnx_genai_ort::{RuntimeModel, SpecialTokenVisibility, TokenizationOptions, TokenizerAsset};
+use onnx_genai_model_io::{
+    RuntimeModel, SpecialTokenVisibility, TokenizationOptions, TokenizerAsset,
+};
 
 #[test]
 fn resolved_sentencepiece_attributes_match_all_actual_alias_references() {

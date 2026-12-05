@@ -508,7 +508,7 @@ impl ResponseProjection {
         template: std::sync::Arc<ResponseTemplate>,
         prefix: String,
         max_bytes: usize,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
     ) -> anyhow::Result<Self> {
         let framing = match tokenizer {
             Some(_) => TokenFraming::PendingModel,
@@ -534,7 +534,7 @@ impl ResponseProjection {
     pub fn channel_xml(
         prefix: String,
         options: onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
     ) -> anyhow::Result<Self> {
         let template = ResponseTemplate::channel_xml()?;
         let mut projection = Self::resolve(template, prefix, options.max_bytes, tokenizer)?;
@@ -568,7 +568,7 @@ impl ResponseProjection {
     }
     pub(crate) fn prepare_request(
         &mut self,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         resources: crate::TextResources,
         prepared: std::sync::Arc<crate::text_execution::PreparedTextExecution>,
     ) -> anyhow::Result<()> {
@@ -612,7 +612,7 @@ impl ResponseProjection {
     /// Token consumers must use the model binding resolved for their tokenizer.
     pub(crate) fn validate_tokenizer(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
     ) -> anyhow::Result<()> {
         ensure!(
             !matches!(self.framing, TokenFraming::PendingModel),
@@ -797,20 +797,20 @@ impl ResponseTemplate {
     /// caller's extra preserved tokens. Regex fragments may be declared explicitly.
     pub fn framing_tokens(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
     ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
         self.framing_tokens_with_budget(tokenizer, None)
     }
     fn framing_tokens_owned(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         budget: &std::sync::Arc<fancy_regex::budget::ExecutionBudget>,
     ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
         self.framing_tokens_with_budget(tokenizer, Some(budget))
     }
     fn framing_tokens_with_budget(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         budget: Option<&std::sync::Arc<fancy_regex::budget::ExecutionBudget>>,
     ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
         // Tokenizers' synchronous API accepts no explicit local regex limit.
@@ -818,7 +818,7 @@ impl ResponseTemplate {
         let encode = |text: &str| {
             tokenizer.encode_with_options(
                 text,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: false,
                     parse_special: true,
                 },
@@ -2393,7 +2393,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path).unwrap();
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path).unwrap();
         let pieces = crate::tokenization::token_pieces(&tokenizer, &[4, 5, 16, 17]).unwrap();
         assert_eq!(pieces.concat(), "終{\"n\":1}".as_bytes());
         let spec = ResponseTemplate::compile(&serde_json::json!({"start_anchor":"A","fields":{

@@ -78,6 +78,7 @@ cuda-13000 = [
 ]
 
 [dependencies]
+onnx-genai-model-io = { workspace = true }
 onnx-runtime-hostmon = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

@@ -1,7 +1,8 @@
 //! Immutable package identity for portable workflow participants.
 use super::NativeComponentSet;
 use anyhow::Context;
-use onnx_genai_ort::{PipelineModels, Tokenizer};
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::PipelineModels;
 use sha2::{Digest, Sha256};
 
 fn tokenizer(hash: &mut Sha256, tokenizer: &Tokenizer) -> anyhow::Result<()> {

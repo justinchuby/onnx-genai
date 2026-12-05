@@ -4,6 +4,8 @@ use std::ffi::CStr;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrtError {
+    #[error(transparent)]
+    ModelIo(#[from] onnx_genai_model_io::ModelIoError),
     #[error("{backend} {operation}: {source}")]
     BackendExecution {
         backend: &'static str,
@@ -31,8 +33,6 @@ pub enum OrtError {
     InvalidArgument(String),
     #[error("Session creation failed: {0}")]
     SessionCreation(String),
-    #[error("Tokenizer error: {0}")]
-    Tokenizer(String),
     #[cfg(feature = "cuda")]
     #[error("CUDA error: {0}")]
     Cuda(String),

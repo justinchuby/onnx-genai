@@ -23,8 +23,9 @@ use tokio::{
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateRequest, NativeDecodeDevice,
 };
+use onnx_genai_model_io::{ChatMessage, ChatTemplate};
 #[cfg(feature = "bench-native")]
-use onnx_genai_ort::{ChatMessage, ChatTemplate, available_execution_providers};
+use onnx_genai_ort::available_execution_providers;
 
 const SYSTEM_PROMPT: &str = "You are a concise benchmark assistant.";
 const DEFAULT_PROMPT: &str = "Write a short Rust function that reverses a string.";

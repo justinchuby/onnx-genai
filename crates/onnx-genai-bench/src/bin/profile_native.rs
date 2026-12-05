@@ -15,7 +15,8 @@ use onnx_genai_engine::{
     ProcessorChain, SpeculativeMode, SpeculativeStats, parse_resource_limit,
 };
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
-use onnx_genai_ort::{DataType, Tokenizer, Value, available_execution_providers, profile};
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::{DataType, Value, available_execution_providers, profile};
 use onnx_runtime_session::InferenceSession;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.

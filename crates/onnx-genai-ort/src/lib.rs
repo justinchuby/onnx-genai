@@ -34,7 +34,6 @@ compile_error!(
 
 pub mod allocator;
 pub mod binding;
-pub mod chat_template;
 #[cfg(feature = "cuda")]
 pub mod cuda_rt;
 pub mod decode;
@@ -44,8 +43,6 @@ pub mod device_sampler;
 pub mod eagle3;
 pub mod env;
 pub mod error;
-mod gguf_byte_bpe;
-mod gguf_sentencepiece;
 pub mod governed_allocator;
 pub mod io_roles;
 pub mod loader;
@@ -58,19 +55,10 @@ pub mod runtime_capability;
 pub mod session;
 mod session_owner;
 pub mod thread_affinity;
-mod token_event_decode;
-pub mod tokenizer;
-mod tokenizer_asset;
-mod tokenizer_model;
 pub mod value;
 
 pub use allocator::{Allocator, AllocatorType, MemoryInfo, MemoryType};
 pub use binding::IoBinding;
-pub use chat_template::{
-    ChatMessage, ChatRole, ChatTemplate, TemplateAssistantBlock, TemplateContent,
-    TemplateContentBlocks, TemplateContentPart, TemplateFunction, TemplateFunctionCall,
-    TemplateLimitError, TemplateLimits, TemplateToolOutput,
-};
 pub use decode::{
     BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,
     BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
@@ -84,8 +72,6 @@ pub use eagle3::{
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
-pub use gguf_byte_bpe::GgufByteBpe;
-pub use gguf_sentencepiece::ScoredSentencePiece;
 pub use loader::{
     ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineModels,
     PipelineTokenizerAssets, graph_io_from_ir, graph_io_from_model_bytes, graph_io_from_model_path,
@@ -108,15 +94,6 @@ pub use session::{
     capability, ep_selection, resolve_execution_provider, selectable_execution_providers,
 };
 pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
-pub use token_event_decode::{
-    SpecialTokenVisibility, TokenEventBoundaryAction, TokenEventBoundaryCurrent,
-    TokenEventBoundaryRole, TokenEventBoundaryState, TokenEventDecodeContract,
-    TokenEventDecodePolicy, TokenEventKind, TokenEventPiece, TokenEventPrefixState,
-    TokenEventPrependScheme,
-};
-pub use tokenizer::{TokenIdInventory, TokenizationOptions, Tokenizer, TokenizerProgram};
-pub use tokenizer_asset::{PreparedGgufTokenizer, TokenizerAsset};
-pub use tokenizer_model::{RuntimeModel, RuntimeTrainer};
 pub use value::{DataType, Value};
 
 /// Human-readable report of the ONNX Runtime shared library selected for this process.
@@ -149,3 +126,6 @@ mod proposer_graph;
 pub use proposer_graph::ProposerGraphExecution;
 
 pub use pipeline_admission::validate_prepared_graph_admission;
+
+// Private shared contracts used by the ORT adapters.
+use onnx_genai_model_io::{Tokenizer, TokenizerAsset};

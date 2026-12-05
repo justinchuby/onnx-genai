@@ -98,7 +98,7 @@ async fn native_detokenize_preserves_raw_spaces_and_joins_bytes_before_utf8_proj
         {"type":"Replace","pattern":{"String":" ."},"content":"."}
     ]});
     std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let canonical = onnx_genai_ort::Tokenizer::from_file(&path).unwrap();
+    let canonical = onnx_genai_model_io::Tokenizer::from_file(&path).unwrap();
     assert_eq!(
         canonical
             .decode_with_special_tokens(&[6, 4, 5, 6, 7])

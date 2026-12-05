@@ -1,7 +1,7 @@
 //! Explicit GGML byte-BPE vocabulary import. Profile identifiers are metadata
 //! algorithm contracts, never inferred from model names or file extensions.
 //! Regex/profile definitions follow llama.cpp e89795bf (MIT), src/llama-vocab.cpp.
-use crate::{OrtError, Result, Tokenizer};
+use crate::{ModelIoError, Result, Tokenizer};
 use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,15 +97,15 @@ fn profile(name: &str) -> Result<Profile> {
         ascii_lstrip,
     })
 }
-fn read_error(key: &str, source: LoaderError) -> OrtError {
-    OrtError::BackendExecution {
+fn read_error(key: &str, source: LoaderError) -> ModelIoError {
+    ModelIoError::BackendExecution {
         backend: "GGUF",
         operation: format!("read raw vocabulary metadata {key}"),
         source: Box::new(source),
     }
 }
-fn error(message: String) -> OrtError {
-    OrtError::Tokenizer(message)
+fn error(message: String) -> ModelIoError {
+    ModelIoError::Tokenizer(message)
 }
 fn text<'a>(facts: &Facts<'a>, key: &str) -> Result<&'a str> {
     match facts.get(key) {

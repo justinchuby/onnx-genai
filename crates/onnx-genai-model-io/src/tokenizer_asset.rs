@@ -1,5 +1,5 @@
 //! Explicit tokenizer representation and its actual containing artifact.
-use crate::{OrtError, Result, Tokenizer};
+use crate::{ModelIoError, Result, Tokenizer};
 use onnx_genai_metadata::TokenizerArtifactFormat;
 use onnx_runtime_loader::{GgufHeaderSource, GgufMetadataValue, gguf_index, scan_gguf_header};
 use std::{
@@ -52,7 +52,7 @@ impl TokenizerAsset {
     /// parsing currently share the tokenizer constructor's opaque allocation
     /// boundary; this API does not claim complete Host/process accounting.
     pub fn load(&self) -> Result<Tokenizer> {
-        self.load_inner().map_err(|source| OrtError::Context {
+        self.load_inner().map_err(|source| ModelIoError::Context {
             operation: format!("load {:?} tokenizer asset '{}'; verify the declared format and restore its complete source", self.format, self.path.display()),
             source: Box::new(source),
         })
@@ -68,7 +68,7 @@ impl TokenizerAsset {
     ) -> Result<PreparedGgufTokenizer> {
         let index = source
             .gguf_index()
-            .map_err(|error| OrtError::BackendExecution {
+            .map_err(|error| ModelIoError::BackendExecution {
                 backend: "GGUF",
                 operation: format!(
                     "inspect admitted tokenizer source {:?}",
@@ -85,7 +85,7 @@ impl TokenizerAsset {
     ) -> Result<PreparedGgufTokenizer> {
         let source = index.source();
         if self.path != source.source().path() {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "prepared tokenizer asset '{}' does not name admitted source {:?}; construct the asset with the source's canonical path instead of reopening an alias",
                 self.path.display(),
                 source.source().logical_label()
@@ -93,14 +93,14 @@ impl TokenizerAsset {
         }
         source
             .verify_unchanged()
-            .map_err(|error| OrtError::BackendExecution {
+            .map_err(|error| ModelIoError::BackendExecution {
                 backend: "GGUF",
                 operation: "verify prepared tokenizer header source".into(),
                 source: Box::new(error),
             })?;
         let loaded = self
             .load_gguf_metadata(&index.metadata, source.source().logical_label())
-            .map_err(|source_error| OrtError::Context {
+            .map_err(|source_error| ModelIoError::Context {
                 operation: format!(
                     "load prepared {:?} tokenizer from admitted GGUF {:?}",
                     self.format,
@@ -113,7 +113,7 @@ impl TokenizerAsset {
             facts,
             primary_eos_token_id,
         } = loaded;
-        let facts = facts.map_err(|source_error| OrtError::Context {
+        let facts = facts.map_err(|source_error| ModelIoError::Context {
             operation: format!(
                 "resolve generation token facts for admitted GGUF {:?}",
                 source.source().logical_label()
@@ -122,7 +122,7 @@ impl TokenizerAsset {
         })?;
         source
             .verify_unchanged()
-            .map_err(|error| OrtError::BackendExecution {
+            .map_err(|error| ModelIoError::BackendExecution {
                 backend: "GGUF",
                 operation: "verify immutable prepared tokenizer source before publication".into(),
                 source: Box::new(error),
@@ -149,13 +149,13 @@ impl TokenizerAsset {
         origin: &str,
     ) -> Result<LoadedGgufTokenizer> {
         match self.format {
-            TokenizerArtifactFormat::HuggingFaceJson=>Err(OrtError::InvalidArgument("prepared GGUF source requires gguf_huggingface_json or gguf_vocabulary; standalone JSON files use their own declared asset".into())),
+            TokenizerArtifactFormat::HuggingFaceJson=>Err(ModelIoError::InvalidArgument("prepared GGUF source requires gguf_huggingface_json or gguf_vocabulary; standalone JSON files use their own declared asset".into())),
             TokenizerArtifactFormat::GgufHuggingFaceJson=> {
                 let key = "tokenizer.huggingface.json";
                 let json = match facts.get(key) {
                     Some(GgufMetadataValue::String(json)) => *json,
-                    None => return Err(OrtError::Tokenizer(format!("GGUF metadata {key:?} is absent; provide embedded Hugging Face JSON or declare gguf_vocabulary for supported raw vocabulary profiles"))),
-                    value => return Err(OrtError::Tokenizer(format!("GGUF metadata {key:?} must be STRING, got {value:?}; provide embedded Hugging Face JSON or declare the actual vocabulary representation"))),
+                    None => return Err(ModelIoError::Tokenizer(format!("GGUF metadata {key:?} is absent; provide embedded Hugging Face JSON or declare gguf_vocabulary for supported raw vocabulary profiles"))),
+                    value => return Err(ModelIoError::Tokenizer(format!("GGUF metadata {key:?} must be STRING, got {value:?}; provide embedded Hugging Face JSON or declare the actual vocabulary representation"))),
                 };
                 let tokenizer=Tokenizer::from_json_bytes(json.as_bytes(),&format!("{origin} metadata {key}"))?;
                 let (token_facts,primary_eos_token_id)=vocabulary::generation_facts_for_json(facts,&tokenizer);
@@ -175,7 +175,7 @@ impl TokenizerAsset {
         let mut source = Header::open(&self.path)?;
         scan_gguf_header(&mut source)?;
         let index = gguf_index(&source.bytes, source.file_len).map_err(|source| {
-            OrtError::BackendExecution {
+            ModelIoError::BackendExecution {
                 backend: "GGUF",
                 operation: "inspect tokenizer metadata".into(),
                 source: Box::new(source),

@@ -3,7 +3,7 @@ use super::super::set_layout::*;
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::decision::DecisionContract;
 use onnx_genai_metadata::*;
-use onnx_genai_ort::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
+use onnx_genai_model_io::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
 use std::collections::BTreeMap;
 
 macro_rules! request_ensure {
@@ -33,7 +33,7 @@ fn encode_piece(
             max_operations:limits.max_operations,
         }).map_err(|error| {
             let error=anyhow::Error::new(error);
-            if error.chain().any(|cause| cause.is::<onnx_genai_ort::TemplateLimitError>()) {
+            if error.chain().any(|cause| cause.is::<onnx_genai_model_io::TemplateLimitError>()) {
                 error.context(crate::decision::DecisionPreparationError(format!("decision.set.recipe.{piece_name} exceeds the configured template limit; reduce request text or raise max_decision_prompt_bytes/max_decision_template_operations")))
             } else { error }
         }).with_context(||format!("render decision.set.recipe.{piece_name}; correct the template or its configured limits"))?),false),

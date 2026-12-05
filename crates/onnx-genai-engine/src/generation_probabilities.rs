@@ -95,7 +95,7 @@ mod tests {
                 &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}),
             )?,
         )?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path)?;
         let scope = crate::ProcessorAllocationScope::standalone(4096);
         let text =
             TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
@@ -158,7 +158,7 @@ mod tests {
                 &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}),
             )?,
         )?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path)?;
         let scope = crate::ProcessorAllocationScope::standalone(8192);
         let wrong =
             TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
@@ -234,7 +234,7 @@ mod tests {
                 &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}),
             )?,
         )?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(path)?;
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024);
         let first = crate::tokenization::TokenTextDecoder::new(
             crate::tokenization::SpecialTokenHandling::Skip,

@@ -1,5 +1,5 @@
 use onnx_genai_metadata::TokenizerArtifactFormat;
-use onnx_genai_ort::{TokenizationOptions, TokenizerAsset};
+use onnx_genai_model_io::{TokenizationOptions, TokenizerAsset};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/byte-bpe.gguf");
 fn asset(bytes: &[u8]) -> (tempfile::TempDir, TokenizerAsset) {
@@ -286,7 +286,7 @@ fn gguf_sentencepiece_score_core_matches_twelve_actual_llama_references() {
         serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
     let tokens: Vec<String> = serde_json::from_value(reference["tokens"].clone()).unwrap();
     let scores: Vec<f32> = serde_json::from_value(reference["scores"].clone()).unwrap();
-    let model = onnx_genai_ort::ScoredSentencePiece::new(tokens, scores).unwrap();
+    let model = onnx_genai_model_io::ScoredSentencePiece::new(tokens, scores).unwrap();
     let cases = reference["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 12);
     for case in cases {
@@ -309,7 +309,7 @@ fn gguf_sentencepiece_score_core_matches_twelve_actual_llama_references() {
 fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity() {
     use tokenizers::{Model, Trainer};
     type Program = tokenizers::TokenizerImpl<
-        onnx_genai_ort::RuntimeModel,
+        onnx_genai_model_io::RuntimeModel,
         tokenizers::NormalizerWrapper,
         tokenizers::PreTokenizerWrapper,
         tokenizers::PostProcessorWrapper,
@@ -317,14 +317,14 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
     >;
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
-    let model:onnx_genai_ort::RuntimeModel=serde_json::from_value(serde_json::json!({"type":"SentencePieceBPE","tokens":reference["tokens"],"scores":reference["scores"]})).unwrap();
+    let model:onnx_genai_model_io::RuntimeModel=serde_json::from_value(serde_json::json!({"type":"SentencePieceBPE","tokens":reference["tokens"],"scores":reference["scores"]})).unwrap();
     assert_eq!(
         model.get_vocab_size(),
         reference["tokens"].as_array().unwrap().len()
     );
     assert_eq!(model.token_to_id("<bos>"), Some(1));
     assert!(
-        !onnx_genai_ort::ScoredSentencePiece::new(
+        !onnx_genai_model_io::ScoredSentencePiece::new(
             serde_json::from_value(reference["tokens"].clone()).unwrap(),
             serde_json::from_value(reference["scores"].clone()).unwrap()
         )
@@ -354,7 +354,7 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
             .to_string()
             .contains("inference-only")
     );
-    let hf: onnx_genai_ort::RuntimeModel = serde_json::from_value(
+    let hf: onnx_genai_model_io::RuntimeModel = serde_json::from_value(
         serde_json::json!({"type":"WordLevel","vocab":{"a":0,"<unk>":1},"unk_token":"<unk>"}),
     )
     .unwrap();
@@ -367,14 +367,14 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
 
 #[test]
 fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
-    use onnx_genai_ort::{
+    use onnx_genai_model_io::{
         SpecialTokenVisibility, TokenEventDecodePolicy, TokenEventKind, TokenEventPrependScheme,
     };
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
     let tokens: Vec<String> = serde_json::from_value(reference["tokens"].clone()).unwrap();
     let scores: Vec<f32> = serde_json::from_value(reference["scores"].clone()).unwrap();
-    let base = onnx_genai_ort::ScoredSentencePiece::new(tokens, scores).unwrap();
+    let base = onnx_genai_model_io::ScoredSentencePiece::new(tokens, scores).unwrap();
     let cases: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/sentencepiece-decode-reference.json")).unwrap();
     assert_eq!(cases.len(), 72);
@@ -406,15 +406,17 @@ fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
                 clean_spaces: false,
             })
             .unwrap();
-        let model = onnx_genai_ort::RuntimeModel::SentencePiece(model);
+        let model = onnx_genai_model_io::RuntimeModel::SentencePiece(model);
         let serialized = serde_json::to_vec(&model).unwrap();
-        let model: onnx_genai_ort::RuntimeModel = serde_json::from_slice(&serialized).unwrap();
-        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = model else {
+        let model: onnx_genai_model_io::RuntimeModel = serde_json::from_slice(&serialized).unwrap();
+        let onnx_genai_model_io::RuntimeModel::SentencePiece(model) = model else {
             panic!("model kind changed")
         };
         assert_eq!(
-            serde_json::to_vec(&onnx_genai_ort::RuntimeModel::SentencePiece(model.clone()))
-                .unwrap(),
+            serde_json::to_vec(&onnx_genai_model_io::RuntimeModel::SentencePiece(
+                model.clone()
+            ))
+            .unwrap(),
             serialized
         );
         let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
@@ -528,16 +530,16 @@ fn sentencepiece_assets_match_168_encoding_and_216_edge_decode_references() {
                 "{c:?}"
             );
         }
-        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        let onnx_genai_model_io::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
         else {
             panic!("wrong model kind")
         };
         for c in dec.iter().filter(|c| c["name"] == name) {
             let ids: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
             let visibility = if c["unparse_special"] == true {
-                onnx_genai_ort::SpecialTokenVisibility::Preserve
+                onnx_genai_model_io::SpecialTokenVisibility::Preserve
             } else {
-                onnx_genai_ort::SpecialTokenVisibility::Skip
+                onnx_genai_model_io::SpecialTokenVisibility::Skip
             };
             let raw = model.decode_bytes(&ids, visibility).unwrap();
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -569,7 +571,7 @@ fn sentencepiece_metadata_matches_20_encodings_30_decodes_and_1644_scores() {
         let (root, source) = asset(&profile_fixture("spm-metadata", name));
         let tokenizer = source.load().unwrap();
         drop(root);
-        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        let onnx_genai_model_io::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
         else {
             panic!("{name}: expected declared SentencePiece model")
         };
@@ -607,7 +609,7 @@ fn sentencepiece_metadata_matches_20_encodings_30_decodes_and_1644_scores() {
                 encodings += 1;
             }
             let raw = model
-                .decode_bytes(&ids, onnx_genai_ort::SpecialTokenVisibility::Skip)
+                .decode_bytes(&ids, onnx_genai_model_io::SpecialTokenVisibility::Skip)
                 .unwrap();
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(

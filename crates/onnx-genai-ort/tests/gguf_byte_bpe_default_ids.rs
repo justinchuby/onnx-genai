@@ -1,4 +1,4 @@
-use onnx_genai_ort::{
+use onnx_genai_model_io::{
     SpecialTokenVisibility, TokenEventPiece, TokenizationOptions, Tokenizer, TokenizerAsset,
 };
 

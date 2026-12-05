@@ -358,7 +358,7 @@ pub fn expansion_token_budget(
 
 #[derive(Debug, Clone)]
 pub struct PipelineSetup {
-    pub tokenizer_asset: onnx_genai_ort::TokenizerAsset,
+    pub tokenizer_asset: onnx_genai_model_io::TokenizerAsset,
     pub multimodal: MultimodalSpecs,
     /// Sampling regime the package declares for itself, if any.
     ///
@@ -419,7 +419,7 @@ pub fn load(
 pub fn tokenizer_asset(
     model_dir: &Path,
     directory: &PipelineModelDirectory,
-) -> anyhow::Result<onnx_genai_ort::TokenizerAsset> {
+) -> anyhow::Result<onnx_genai_model_io::TokenizerAsset> {
     directory
         .tokenizer_assets
         .shared
@@ -427,7 +427,7 @@ pub fn tokenizer_asset(
         .or_else(|| {
             let path = model_dir.join("tokenizer.json");
             path.is_file()
-                .then(|| onnx_genai_ort::TokenizerAsset::json_file(path))
+                .then(|| onnx_genai_model_io::TokenizerAsset::json_file(path))
         })
         .context("workflow package requires tokenizer.json for text convenience APIs")
 }

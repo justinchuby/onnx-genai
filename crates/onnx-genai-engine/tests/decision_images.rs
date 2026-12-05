@@ -4,7 +4,7 @@ use onnx_genai_engine::{
     decision::{DecisionInput, DecisionLimits, DecisionMedia, DecisionQuestion, PreparedDecision},
 };
 use onnx_genai_metadata::decision::decision_contract;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use serde_json::json;
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
 

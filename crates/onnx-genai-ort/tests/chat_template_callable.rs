@@ -1,5 +1,5 @@
 //! Actual Python/Jinja callable values; no trial invocation or repr guessing.
-use onnx_genai_ort::ChatTemplate;
+use onnx_genai_model_io::ChatTemplate;
 use std::collections::BTreeMap;
 fn render(source: &str) -> String {
     ChatTemplate::from_source(source)

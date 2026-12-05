@@ -1,4 +1,4 @@
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 #[test]
 fn tiny_tokenizer_round_trip() {

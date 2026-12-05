@@ -27,7 +27,7 @@ use crate::speculative::{
     SpeculativeProposer, SpeculativeProposerContext, SpeculativeStats, argmax,
 };
 use anyhow::Context;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 /// The driver still owns provisional proposer mutations until Engine admits
 /// the complete replacement history. This phase cannot publish output.

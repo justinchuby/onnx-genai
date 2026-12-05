@@ -585,7 +585,7 @@ struct CandidateTreeWorkflowHost<'a> {
     plan: CandidateTreeExecutionPlan,
     contract: &'a SpeculativeContract,
     options: &'a GenerateOptions,
-    tokenizer: Option<&'a onnx_genai_ort::Tokenizer>,
+    tokenizer: Option<&'a onnx_genai_model_io::Tokenizer>,
     control: super::GenerationControl,
     rng: StdRng,
     token_policy: Option<super::token_policy::PreparedTokenPolicy>,
@@ -1720,7 +1720,7 @@ impl WorkflowRuntime {
     pub(crate) fn run_candidate_tree_generation(
         &self,
         request: super::PipelineGenerateRequest,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
@@ -2258,7 +2258,7 @@ impl WorkflowRuntime {
         tree: &SpecTree,
         values: &PipelineTensors,
         policy: &mut super::token_policy::PreparedTokenPolicy,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         rng: &mut StdRng,
         greedy: bool,
     ) -> anyhow::Result<crate::speculative::AcceptOutcome> {
@@ -2580,7 +2580,7 @@ impl WorkflowRuntime {
     pub(crate) fn run_dflash_generation(
         &self,
         request: super::PipelineGenerateRequest,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
@@ -3385,7 +3385,7 @@ impl WorkflowRuntime {
         rng: &mut StdRng,
         policy: Option<(
             &mut super::token_policy::PreparedTokenPolicy,
-            &onnx_genai_ort::Tokenizer,
+            &onnx_genai_model_io::Tokenizer,
         )>,
     ) -> anyhow::Result<i64> {
         let value_name = plan
@@ -3937,7 +3937,7 @@ impl WorkflowRuntime {
         mode: DFlashVerificationMode,
         policy: Option<(
             &mut super::token_policy::PreparedTokenPolicy,
-            &onnx_genai_ort::Tokenizer,
+            &onnx_genai_model_io::Tokenizer,
         )>,
     ) -> anyhow::Result<DFlashAcceptance> {
         self.require_execution_admitted()?;
@@ -5240,7 +5240,7 @@ fn verify_dflash_processed_rows(
     proposal: &DFlashProposal,
     mode: DFlashVerificationMode,
     policy: &mut super::token_policy::PreparedTokenPolicy,
-    tokenizer: &onnx_genai_ort::Tokenizer,
+    tokenizer: &onnx_genai_model_io::Tokenizer,
 ) -> anyhow::Result<DFlashAcceptance> {
     let sampling = matches!(mode, DFlashVerificationMode::Sampling { .. });
     let mut rng = StdRng::seed_from_u64(proposal.verification_seed);
@@ -6389,7 +6389,7 @@ mod named_version_driver_tests {
 
 /// Preserve the single actual request authority even without a hosted sampler.
 fn prepare_speculative_publication(
-    tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+    tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
     options: &GenerateOptions,
     scope: &crate::ProcessorAllocationScope,
     execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,

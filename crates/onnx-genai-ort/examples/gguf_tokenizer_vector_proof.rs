@@ -1,7 +1,7 @@
 //! Bounded acceptance driver: original full-vocab GGUF and official vectors.
 //! This proves tokenizer modes, not a complete Rust chat encoder/model.
 use onnx_genai_metadata::TokenizerArtifactFormat;
-use onnx_genai_ort::{TokenizationOptions, Tokenizer, TokenizerAsset};
+use onnx_genai_model_io::{TokenizationOptions, Tokenizer, TokenizerAsset};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

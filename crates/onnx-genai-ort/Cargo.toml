@@ -57,6 +57,7 @@ cuda-13000 = [
 ]
 
 [dependencies]
+onnx-genai-model-io = { workspace = true }
 onnx-runtime-memory-api = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 onnx-runtime-memory-governor = { workspace = true }
@@ -69,8 +70,6 @@ libloading = { workspace = true, optional = true }
 # version is selected via this crate's `cuda-*` features (or `CUDARC_CUDA_VERSION`),
 # not pinned here, so downstreams can match their ORT CUDA runtime.
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading"], optional = true }
-minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
-minijinja-contrib = { workspace = true, features = ["pycompat"] }
 onnx-genai-genai-config = { workspace = true }
 onnx-genai-kv = { workspace = true }
 # Canonical CUDA runtime (`cudart`) library-name table lives here, shared with
@@ -90,7 +89,6 @@ onnx-std = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokenizers = { workspace = true }
 tracing = { workspace = true }
 
 [build-dependencies]

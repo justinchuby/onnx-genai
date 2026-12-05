@@ -614,7 +614,7 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> 
     Ok(onnx_genai_ort::ModelDirectory {
         root: fixture.root.path().into(),
         model_path,
-        tokenizer_asset: onnx_genai_ort::TokenizerAsset::json_file(tokenizer),
+        tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer),
         metadata_path: Some(metadata_path),
         genai_config_path: None,
     })
