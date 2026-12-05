@@ -1363,12 +1363,20 @@ mod neutral_storage_tests {
         drop(window);
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
         let error = alias.as_ptr().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("materialize ORT reference tensor"),
-            "{error}"
-        );
+        let diagnostic = error.to_string();
+        for expected in [
+            "ORT access explicit reference tensor",
+            "resolve ORT memory info for Cpu device 0",
+            "Failed to load ONNX Runtime from explicit runtime selection",
+            "/missing/nxrt-native-value-test/onnxruntime",
+            "ONNX_GENAI_ORT_LIB",
+            "Fix: set ONNX_GENAI_ORT_LIB",
+        ] {
+            assert!(
+                diagnostic.contains(expected),
+                "missing {expected:?}: {diagnostic}"
+            );
+        }
         assert_eq!(alias.to_vec_i64()?, [9, 9]);
         Ok(())
     }
