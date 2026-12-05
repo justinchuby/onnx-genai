@@ -3,7 +3,8 @@
 The CPU EP can retain one operator's routing and final reduction while placing
 explicit expert IDs on a tensor-body provider. This currently supports the
 SelectedLogits MoE pattern recognized from standard ONNX-29 GroupedMatMul,
-with FLOAT activations and affine UINT4 banks. Source alpha, beta, clipping,
+with FLOAT activations and either affine UINT4/affine UINT4 or GGUF Q4_0/Q4_0
+banks. Source alpha, beta, clipping,
 interleaved gate/up rows, threshold masking and multiplication order remain part
 of the proved source contract.
 
@@ -41,13 +42,24 @@ with its reason; requested placement is not silently changed to CPU. Omitting
 this configuration preserves the existing native CPU path, including its other
 encodings.
 
-This exporter requires concrete bank geometry, power-of-two blocks at least 16
+Affine export requires concrete bank geometry, power-of-two blocks at least 16
 that divide the projection depth, and an omitted zero point equal to the target
 MatMulNBits default 8. Explicit packed zero points retain their exact row/block
 layout, including odd block counts. Packed/GGUF source decoding is not
 reinterpreted as affine storage. Target-bound source banks must be contiguous
 Host tensors. Unsupported strides are rejected rather than materializing a
 whole bank inside the routed operator.
+
+Q4_0 export takes logical expert geometry from each bank's DequantizePacked
+metadata and validates its actual byte-shaped source separately. Each body
+borrows only one expert's exact encoded byte range and evaluates standard
+DequantizePacked-29 -> Transpose -> MatMul before the same complete activation
+and down projection. CPU-selected experts keep the existing encoded-bank dot
+implementation. This does not reinterpret Q4_0 as MatMulNBits, add per-expert
+admission or retain a decoded whole bank. Other/mixed packed formats remain an
+explicit placement refusal with the actual source encodings in the diagnostic.
+A complete plugin body claim does not imply general compilation or a single GPU
+kernel: the MLX packed path may execute eagerly or decode then call GEMM.
 
 ## Explicit cost-based selection
 

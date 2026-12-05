@@ -16,12 +16,29 @@ impl Drop for ModelFiles {
 #[test]
 #[ignore = "requires production resource-enabled MLX, actual Metal and a fresh trace file"]
 fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
+    check_loaded_sources(false);
+}
+
+#[test]
+#[ignore = "requires production resource-enabled MLX, actual Metal and a fresh trace file"]
+fn loaded_q4_external_moe_runs_real_mlx_and_recovers_after_completed_body_failure() {
+    check_loaded_sources(true);
+}
+
+fn check_loaded_sources(q4: bool) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     const PAGE: usize = 65536;
     let trace_path =
         std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").expect("supply a fresh MLX trace file");
     assert!(!std::path::Path::new(&trace_path).exists());
-    let fixture = fixture_banks(3, 48, 48, [None, None]);
+    let width = if q4 { 64 } else { 48 };
+    let formats = if q4 {
+        [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2]
+    } else {
+        [None, None]
+    };
+    let repeats = if q4 { 2 } else { 1 };
+    let fixture = fixture_banks(3 * repeats, width, width, formats);
     let mut oracle_graph = unfused_reference(&fixture.graph, fixture.banks);
     let selected_output = oracle_graph.outputs.len();
     oracle_graph.add_output(fixture.selected);
@@ -44,7 +61,7 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
                             [4., -2., 3., -2., 4., 3., 4., -2., 3.],
                             [4., -2., 3., 4., -2., 3., 4., -2., 3.],
                         ][route]
-                            .to_vec()
+                            .repeat(repeats)
                     } else if name.starts_with('s') {
                         let seed = usize::from(name.as_bytes()[1] - b'0') * 11;
                         let rows = shape[1];
@@ -65,6 +82,29 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
                             .collect()
                     };
                     Tensor::from_f32(&shape, &values).unwrap()
+                } else if q4 {
+                    // GGUF Q4_0: little-endian f16 scale followed by 16 bytes
+                    // whose low/high nibbles encode the first/last 16 columns.
+                    // Each expert, row and projection has different legal data.
+                    let projection = usize::from(name.as_bytes()[1] - b'0');
+                    let rows = if projection == 1 { 2 * width } else { width };
+                    let blocks_per_expert = rows * (width / 32);
+                    let mut bytes = Vec::with_capacity(len);
+                    for block in 0..len / 18 {
+                        let expert = block / blocks_per_expert;
+                        let local = block % blocks_per_expert;
+                        let row = local / (width / 32);
+                        let seed = projection * 11 + expert * 5 + row * 5 + local;
+                        let scale_bits = [0x1800u16, 0x1c00, 0x2000][seed % 3];
+                        bytes.extend_from_slice(&scale_bits.to_le_bytes());
+                        for k in 0..16 {
+                            let low = 9 + (seed + k * 7) % 3;
+                            let high = 9 + (seed + (k + 16) * 7) % 3;
+                            bytes.push(((high << 4) | low) as u8);
+                        }
+                    }
+                    assert_eq!(bytes.len(), len);
+                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
                 } else {
                     let projection = usize::from(name.as_bytes()[1] - b'0');
                     let seed = projection * 11;
@@ -120,7 +160,37 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
             )
         })
         .collect();
-    assert_eq!(bank_ids.len(), 6);
+    assert_eq!(bank_ids.len(), if q4 { 2 } else { 6 });
+    if q4 {
+        let first = initial
+            .iter()
+            .find(|(name, _)| name == "w1")
+            .unwrap()
+            .1
+            .as_bytes();
+        let down = initial
+            .iter()
+            .find(|(name, _)| name == "w2")
+            .unwrap()
+            .1
+            .as_bytes();
+        let stride = first.len() / 3;
+        assert_ne!(
+            &first[..stride],
+            &first[stride..2 * stride],
+            "expert 1 must differ from expert 0"
+        );
+        assert_ne!(
+            &first[stride..2 * stride],
+            &first[2 * stride..],
+            "expert 2 must differ from expert 1"
+        );
+        assert_ne!(
+            &first[..18],
+            &down[..18],
+            "first/down decoding cannot share a constant block"
+        );
+    }
     let files = ModelFiles(std::env::temp_dir().join(format!(
             "nxrt-loaded-mlx-moe-{}-{}",
             std::process::id(),
@@ -143,11 +213,15 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         assert!(bytes.len() < PAGE);
         bank_file[offset..offset + bytes.len()].copy_from_slice(bytes);
         let expert_bytes = bytes.len() / 3;
-        let body_shape = match name.as_bytes()[0] {
-            b'w' => vec![shape[1] as u64, 3, 8],
-            b's' => vec![shape[1] as u64, 3],
-            b'z' => vec![shape[1] as u64, 2],
-            _ => unreachable!(),
+        let body_shape = if q4 {
+            vec![expert_bytes as u64]
+        } else {
+            match name.as_bytes()[0] {
+                b'w' => vec![shape[1] as u64, 3, 8],
+                b's' => vec![shape[1] as u64, 3],
+                b'z' => vec![shape[1] as u64, 2],
+                _ => unreachable!(),
+            }
         };
         expected_views.insert(
             (
@@ -255,9 +329,19 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         )
         .unwrap(),
     );
+    let observation = Arc::new(ExpertBodyObservation::default());
+    let target: Arc<dyn ExecutionProvider> = if q4 {
+        Arc::new(ObservedExpertProvider {
+            inner: plugin.clone(),
+            observation: observation.clone(),
+            zero_body: false,
+        })
+    } else {
+        plugin.clone()
+    };
     let configured = host
         .fork_with_expert_body_provider(
-            plugin.clone(),
+            target.clone(),
             vec![1],
             onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
         )
@@ -293,7 +377,7 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         owner.upgrade().is_some(),
         "loaded store/catalog retain the actual mapped owner policy"
     );
-    let mut previous = None;
+    let mut previous: Option<Vec<f32>> = None;
     let routes = [0, 1, 2, 3, 0, 1, 2, 3, 0];
     for (run, route) in routes.into_iter().enumerate() {
         let mut inputs = inputs_for(route, 0);
@@ -312,7 +396,7 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
                 .iter()
                 .filter(|&&expert| expert == 1)
                 .count(),
-            [3, 2, 1, 0][route],
+            [3, 2, 1, 0][route] * repeats,
             "independent standard TopK proves foreign rows, including completely unselected batches"
         );
         let expected = oracle[0].to_vec_f32();
@@ -321,15 +405,48 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
             .filter(|(name, _)| name == "x" || name == "router")
             .map(|(name, t)| (name.as_str(), t))
             .collect();
+        let before = observation.calls.load(std::sync::atomic::Ordering::Relaxed);
         let actual = session.run(&runtime).unwrap()[0].to_vec_f32();
+        if q4 {
+            assert_eq!(
+                observation.calls.load(std::sync::atomic::Ordering::Relaxed) - before,
+                usize::from(route != 3),
+                "unselected batches must not call the actual GPU body"
+            );
+        }
         assert_eq!(actual.len(), expected.len());
-        for (got, want) in actual.iter().zip(&expected) {
+        if q4 {
+            let peak = expected.iter().map(|x| x.abs()).fold(0f32, f32::max);
+            assert!(expected.iter().all(|v| v.is_finite()) && peak > 100. * 1e-6);
             assert!(
-                got.is_finite() && (got - want).abs() <= 2e-5 * want.abs().max(1.),
+                expected.iter().any(|v| v.abs() > 1e-6 + 2e-5 * v.abs()),
+                "zero-output negative control must fail the Q4 oracle"
+            );
+        }
+        for (got, want) in actual.iter().zip(&expected) {
+            let tolerance = if q4 {
+                1e-6 + 2e-5 * want.abs()
+            } else {
+                2e-5 * want.abs().max(1.)
+            };
+            assert!(
+                got.is_finite() && (got - want).abs() <= tolerance,
                 "run={run} route={route}: {got} != {want}"
             );
         }
         if let Some(prior) = previous {
+            if q4 {
+                let peak = actual.iter().map(|v| v.abs()).fold(0f32, f32::max);
+                let delta = actual
+                    .iter()
+                    .zip(&prior)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    delta > 10. * (1e-6 + 2e-5 * peak),
+                    "changed Q4 routes/X must produce a signal above oracle tolerance"
+                );
+            }
             assert_ne!(
                 actual, prior,
                 "changing routes/activation values must not replay stale outputs"
@@ -337,8 +454,46 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         }
         previous = Some(actual);
     }
+    if q4 {
+        let rows = observation.rows.lock().unwrap();
+        assert!(
+            rows.contains(&6) && rows.contains(&4) && rows.contains(&2),
+            "actual Q4 body must cover >4-row decode/GEMM and smaller batches: {rows:?}"
+        );
+        drop(rows);
+        let inputs = inputs_for(0, 10);
+        let all: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
+        let expected = reference.run(&all).unwrap()[0].to_vec_f32();
+        let runtime: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name == "x" || *name == "router")
+            .collect();
+        let before = observation.calls.load(std::sync::atomic::Ordering::Relaxed);
+        observation
+            .fail_after_compute
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = session.run(&runtime).unwrap_err().to_string();
+        assert!(error.contains("injected completed body failure"), "{error}");
+        assert_eq!(
+            observation.calls.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        observation
+            .fail_after_compute
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let actual = session.run(&runtime).unwrap()[0].to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(&expected) {
+            assert!(
+                got.is_finite() && (got - want).abs() <= 1e-6 + 2e-5 * want.abs(),
+                "healthy Q4 retry: {got} != {want}"
+            );
+        }
+    }
     drop(session);
     drop(configured);
+    drop(target);
     drop(plugin);
     assert!(
         owner.upgrade().is_none(),
@@ -364,7 +519,7 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         .count();
     assert_eq!(
         computes,
-        routes.iter().filter(|&&route| route != 3).count(),
+        routes.iter().filter(|&&route| route != 3).count() + if q4 { 2 } else { 0 },
         "only batches selecting expert 1 execute its actual MLX body; skip then return must remain correct"
     );
     assert!(
@@ -402,10 +557,10 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
     assert_eq!(
         owners,
         std::collections::BTreeSet::from([expected_owner]),
-        "all six source banks must import from the actual loader-owned coarse mapping"
+        "all declared source banks must import from the actual loader-owned coarse mapping"
     );
     assert_eq!(
         actual_views, expected_views,
-        "each expert-1 source view imports once across nine actual Runs; dtype, shape, offset and bytes must all match"
+        "each expert-1 source view imports once across normal Runs and any failure/retry; dtype, shape, offset and bytes must all match"
     );
 }

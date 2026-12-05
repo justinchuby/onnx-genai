@@ -9,7 +9,7 @@ use onnx_runtime_ep_api::{
     routed_execution::{ProviderLocalRoutedDriver, RoutedDriver, RoutedProgram, dispatch_routed},
     routed_experts::{ExpertGroup, ExpertGroupIndex, ExpertRoutes, ExpertSchedule, RouteDecision},
 };
-use onnx_runtime_ir::{DeviceId, Graph, routed_moe::expert_body::AffineExpertBody};
+use onnx_runtime_ir::{DeviceId, Graph, routed_moe::expert_body::SelectedExpertBody};
 use std::{
     alloc::Layout,
     cell::{Ref, RefCell},
@@ -22,12 +22,12 @@ use std::{
 pub(super) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgramBuilder>> {
     Ok(Box::new(Builder {
         config: RoutedMoe::parse(node)?,
-        source: AffineExpertBody::from_source(graph, node).map_err(error)?,
+        source: SelectedExpertBody::from_source(graph, node).map_err(error)?,
     }))
 }
 struct Builder {
     config: RoutedMoe,
-    source: AffineExpertBody,
+    source: SelectedExpertBody,
 }
 impl ExpertProgramBuilder for Builder {
     fn graph(&self) -> &Graph {
@@ -85,7 +85,7 @@ impl ExpertProgramBuilder for Builder {
 }
 struct Dispatched {
     config: RoutedMoe,
-    source: AffineExpertBody,
+    source: SelectedExpertBody,
     body: Box<dyn Kernel>,
     eligible: Vec<bool>,
     placement: ExpertPlacementPolicy,
@@ -275,23 +275,35 @@ impl Dispatched {
             .down
             .validate()
             .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
-        let (Bank::Affine(first), Bank::Affine(down)) = (first, down) else {
-            return Err(error(
-                "compiled affine expert program cannot reinterpret packed banks; rebuild placement with an exact body exporter for this encoding",
-            ));
-        };
-        self.compute(
-            &g,
-            (&actual.x, &actual.router),
-            (&first, &down),
-            inputs,
-            plan.rows,
-            &scratch,
-            buffers,
-            driver,
-            &mut outputs[0],
-            kernel_execution_context,
-        )
+        match (first, down) {
+            (Bank::Affine(first), Bank::Affine(down)) => self.compute(
+                &g,
+                (&actual.x, &actual.router),
+                (&first, &down),
+                inputs,
+                plan.rows,
+                &scratch,
+                buffers,
+                driver,
+                &mut outputs[0],
+                kernel_execution_context,
+            ),
+            (Bank::Packed(first), Bank::Packed(down)) => self.compute(
+                &g,
+                (&actual.x, &actual.router),
+                (&first, &down),
+                inputs,
+                plan.rows,
+                &scratch,
+                buffers,
+                driver,
+                &mut outputs[0],
+                kernel_execution_context,
+            ),
+            _ => Err(error(
+                "compiled expert program requires matching source bank encodings; rebuild placement for this exact source decoding program",
+            )),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn compute<A: Dot, B: Dot>(
