@@ -130,9 +130,11 @@ fn candidate(
 /// constant payloads in the returned message. No diagnostic work runs by default.
 pub fn explain_at(graph: &Graph, ctx: &PassContext, anchor: NodeId) -> Result<String> {
     let Some(node) = graph.try_node(anchor) else {
-        return Err(crate::OptimizerError::Fusion(format!(
-            "affine GroupedMatMul anchor {anchor:?} is not live; select a node from this graph"
-        )));
+        return Err(onnx_runtime_ir::graph_rewrite::OptimizerError::Fusion(
+            format!(
+                "affine GroupedMatMul anchor {anchor:?} is not live; select a node from this graph"
+            ),
+        ));
     };
     let outcome = if !is_anchor(node) {
         Err(Rejection::Structure {

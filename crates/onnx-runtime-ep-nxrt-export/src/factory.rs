@@ -21,15 +21,12 @@ fn device_type_to_u32(dt: onnx_runtime_ir::DeviceType) -> u32 {
 
 /// Internal state held by a factory.
 struct FactoryInner {
-    constructor: Box<dyn Fn() -> Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider>>,
+    constructor:
+        Box<dyn Fn() -> Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider> + Send + Sync>,
     name_buf: Box<[u8]>,
     device_type: u32,
     device_id: u32,
 }
-
-// SAFETY: The constructor is Send+Sync (required by ExecutionProvider: Send+Sync).
-unsafe impl Send for FactoryInner {}
-unsafe impl Sync for FactoryInner {}
 
 /// Create EP factories from a constructor closure.
 ///
@@ -43,7 +40,7 @@ pub unsafe fn create_ep_factories<F>(
     constructor: F,
 ) -> NxrtStatus
 where
-    F: Fn() -> Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider> + 'static,
+    F: Fn() -> Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider> + Send + Sync + 'static,
 {
     if max_factories == 0 || out_factories.is_null() || out_num.is_null() {
         return NxrtStatus::from_code_with_message(

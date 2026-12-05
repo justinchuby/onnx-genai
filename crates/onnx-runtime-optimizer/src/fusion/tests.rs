@@ -157,10 +157,12 @@ fn ir_preparation_errors_are_not_reported_as_no_match() {
     let error = pattern.find_match(&graph, &PassContext::new()).unwrap_err();
     assert!(matches!(
         error,
-        crate::OptimizerError::Pattern(onnx_runtime_ir::pattern::PatternError {
-            kind: onnx_runtime_ir::pattern::PatternErrorKind::InvalidGraph,
-            ..
-        })
+        onnx_runtime_ir::graph_rewrite::OptimizerError::Pattern(
+            onnx_runtime_ir::pattern::PatternError {
+                kind: onnx_runtime_ir::pattern::PatternErrorKind::InvalidGraph,
+                ..
+            }
+        )
     ));
 }
 
@@ -2741,7 +2743,7 @@ fn layernorm_affine_fusion_accepts_equal_symbols_without_guessing_unrelated_ones
 #[test]
 fn mapped_layernorm_literals_require_resolved_immutable_well_formed_bytes() {
     struct Resolver(std::collections::HashMap<std::path::PathBuf, Vec<u8>>);
-    impl crate::InitializerResolver for Resolver {
+    impl onnx_runtime_ir::graph_rewrite::InitializerResolver for Resolver {
         fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
             match weight {
                 WeightRef::External { path, .. } => self.0.get(path).map(Vec::as_slice),
