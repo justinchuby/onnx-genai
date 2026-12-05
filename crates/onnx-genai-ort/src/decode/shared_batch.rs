@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::OrtValueExt as _;
 
 /// Options for [`BatchedSharedBufferDecodeSession`].
 #[derive(Debug, Clone)]
@@ -67,7 +68,7 @@ impl SharedBufferRoles {
         io: Option<&onnx_genai_metadata::DecoderAbi>,
         kv_pairs: &[KvPair],
     ) -> Result<Self> {
-        use crate::io_roles::{
+        use onnx_genai_model_io::io_roles::{
             is_rank_one_or_two_sequence, is_rank_one_to_three_output, resolve_port,
         };
         let input_excluded = kv_pairs

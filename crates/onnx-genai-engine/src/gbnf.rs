@@ -645,14 +645,14 @@ fn render(
 pub(crate) fn compile(
     source: &str,
     max_bytes: usize,
-    tokenizer: &onnx_genai_ort::Tokenizer,
+    tokenizer: &onnx_genai_model_io::Tokenizer,
 ) -> Result<String> {
     let parsed = parse(source, max_bytes)?;
     render_rules(&parsed, &mut token_resolver(tokenizer))
 }
 
 pub(crate) fn token_resolver(
-    tokenizer: &onnx_genai_ort::Tokenizer,
+    tokenizer: &onnx_genai_model_io::Tokenizer,
 ) -> impl FnMut(&str) -> Result<u32> + '_ {
     let vocabulary: HashSet<_> = tokenizer.inner().get_vocab(true).into_values().collect();
     move |spelling: &str| -> Result<u32> {
@@ -666,7 +666,7 @@ pub(crate) fn token_resolver(
         } else {
             let ids = tokenizer.encode_with_options(
                 spelling,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: false,
                     parse_special: true,
                 },

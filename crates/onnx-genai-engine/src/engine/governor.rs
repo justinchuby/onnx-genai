@@ -265,7 +265,7 @@ impl HostPlanningDomain {
     #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 }
@@ -916,7 +916,7 @@ impl EngineResourceGovernor {
     #[cfg(feature = "native-backend")]
     pub(crate) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 
@@ -1061,7 +1061,7 @@ pub(crate) fn fallback_capacity_providers(limits: &ResourceLimits) -> CapacityPr
 #[cfg(feature = "native-cuda")]
 pub(crate) fn real_cuda_vram_capacity(device_index: u32) -> Option<(u64, u64)> {
     let device_id = i32::try_from(device_index).ok()?;
-    match onnx_genai_ort::cuda_rt::device_memory_info(device_id) {
+    match onnx_genai_model_io::cuda_rt::device_memory_info(device_id) {
         Ok(info) if info.total_bytes > 0 => Some((info.total_bytes as u64, info.free_bytes as u64)),
         Ok(_) => {
             tracing::warn!(

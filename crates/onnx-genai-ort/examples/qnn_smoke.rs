@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Environment, Session, SessionOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let model = std::env::args_os()

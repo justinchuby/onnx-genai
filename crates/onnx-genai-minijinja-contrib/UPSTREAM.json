@@ -44,7 +44,7 @@
   "maintained_file_sha256": {
     "Cargo.toml": "542c092889fd0fa4986d4b930c87ab55362712ed77410d22f605cf104f477fd8",
     "NXRT-PATCHES.md": "ee4d4d9e5a13c0c854a5a30f542ac177fcf5c7fa76e1b9014980972dfcfb1252",
-    "build.rs": "7e6c67cba2af614f74dbef9c2996ae37de7543ca6240ee6f40bd95f12c24c03c",
+    "build.rs": "9f2b28a143da44721dee17411a5b07f9315b29970ca0b015fed24f663fbaa380",
     "verify_distribution.py": "e1be52c795a1f8260f3061d1ed2dabb66c674a18a0f18c55e3ea15e6a1f85385",
     "upstream/minijinja-contrib-3.1.0.crate": "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
   },

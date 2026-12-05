@@ -164,7 +164,7 @@ impl ExecutionProvider for ProbeEp {
         _: onnx_runtime_ep_api::ExecutorInstanceId,
         _: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>>
     {
         let onnx_runtime_ep_api::RoutedResidencyRequirement::HostKnownExperts { experts } =

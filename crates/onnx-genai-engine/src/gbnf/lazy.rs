@@ -5,7 +5,7 @@ use crate::{
     logits::{Constraint, ProcessorContext, TokenCandidateSource, TokenId},
 };
 use anyhow::{Context, Result, ensure};
-use onnx_genai_ort::{TokenizationOptions, Tokenizer};
+use onnx_genai_model_io::{TokenizationOptions, Tokenizer};
 use std::{collections::HashSet, sync::Mutex};
 
 struct Pattern {

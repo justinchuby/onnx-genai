@@ -463,7 +463,7 @@ pub(crate) struct Executor {
     /// policy (see issue #82): it records *where each expert's bytes would
     /// live* inside an already-fully-resident lazy weight, but nothing reads it
     /// to change binding, allocation, or paging behavior today. A value present
-    /// here is classified [`onnx_runtime_loader::Pageability::Pageable`]; a
+    /// here is classified [`onnx_runtime_ir::weight_layout::Pageability::Pageable`]; a
     /// value classified `NonPageable` records its rejection reason for
     /// diagnostics instead, so no entry silently vanishes — either the
     /// candidate is a validated partition of the expert bank, or the exact
@@ -472,7 +472,8 @@ pub(crate) struct Executor {
     /// Read only under `#[cfg(test)]` via [`Executor::expert_region_candidates`]
     /// today; production consumers land in a follow-up slice per issue #82.
     #[allow(dead_code)]
-    pub(super) expert_region_candidates: HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    pub(super) expert_region_candidates:
+        HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     /// Exact loader-finalized routed banks supplied to the provider only by
     /// the authoritative post-kernel finalization transition. Empty unless the
     /// provider opted in during build.

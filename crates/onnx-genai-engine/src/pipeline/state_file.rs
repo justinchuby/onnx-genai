@@ -64,7 +64,7 @@ struct TensorLayout {
 }
 impl TensorLayout {
     fn of(value: &Value) -> anyhow::Result<Self> {
-        let dtype = crate::native_decode::ir_dtype_from_ort(value.dtype()).to_onnx();
+        let dtype = value.dtype().to_onnx();
         let result = Self {
             dtype: u8::try_from(dtype)?,
             shape: value.shape().to_vec(),
@@ -76,7 +76,7 @@ impl TensorLayout {
     fn dtype(&self) -> anyhow::Result<DataType> {
         let kind = onnx_runtime_ir::DataType::from_onnx(i32::from(self.dtype))
             .context("workflow file has an unknown numeric dtype; use an intact supported file")?;
-        super::device_ops::value_dtype_from_ir(kind)
+        super::device_ops::workflow_value_dtype(kind)
             .context("workflow file dtype is not carried by the workflow Value ABI")
     }
     fn checked_bytes(&self) -> anyhow::Result<u64> {

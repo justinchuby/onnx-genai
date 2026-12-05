@@ -216,3 +216,5 @@ mod tests {
         assert_eq!(Tier::Disk.name(), "disk");
     }
 }
+
+pub mod source_mapping;

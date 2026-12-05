@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_metadata::{PixelValueRange, TensorDimension};
-use onnx_genai_ort::DataType;
+use onnx_genai_model_io::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
@@ -225,7 +225,7 @@ impl ApplicationTensor {
             })
         })?;
         let expected = elements
-            .checked_mul(dtype.size_of())
+            .checked_mul(dtype.byte_size())
             .ok_or_else(|| ApiError::invalid_request("application input byte count overflowed"))?;
         let bytes = STANDARD.decode(&self.data_b64).map_err(|error| {
             ApiError::invalid_request(format!("application input data_b64 is invalid: {error}"))

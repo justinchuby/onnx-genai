@@ -566,7 +566,7 @@ fn eagle_actual_accepted_input_replay_cancellation_restores_preproposal_kv_rng_a
     Ok(())
 }
 
-fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> {
+fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_model_io::ModelDirectory> {
     let model_path = fixture.root.path().join("model.onnx.textproto");
     write_target(&model_path, 1)?;
     let mut ports = std::collections::BTreeMap::new();
@@ -611,22 +611,22 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> 
         &tokenizer,
         r#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2},"unk_token":"a"}}"#,
     )?;
-    Ok(onnx_genai_ort::ModelDirectory {
+    Ok(onnx_genai_model_io::ModelDirectory {
         root: fixture.root.path().into(),
         model_path,
-        tokenizer_asset: onnx_genai_ort::TokenizerAsset::json_file(tokenizer),
+        tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer),
         metadata_path: Some(metadata_path),
         genai_config_path: None,
     })
 }
 fn engine(
-    target: &onnx_genai_ort::ModelDirectory,
+    target: &onnx_genai_model_io::ModelDirectory,
     head: Option<&Fixture>,
 ) -> anyhow::Result<crate::Engine> {
     engine_files(target, head, crate::NativeStateFilePolicy::Disabled)
 }
 fn engine_files(
-    target: &onnx_genai_ort::ModelDirectory,
+    target: &onnx_genai_model_io::ModelDirectory,
     head: Option<&Fixture>,
     policy: crate::NativeStateFilePolicy,
 ) -> anyhow::Result<crate::Engine> {
@@ -1605,14 +1605,14 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
             .iter()
             .any(|(name, dtype, axis)| name.ends_with("key")
                 && *axis == 1
-                && *dtype == onnx_genai_ort::DataType::Float32)
+                && *dtype == onnx_genai_model_io::DataType::Float32)
     );
     assert!(
         actual
             .iter()
             .any(|(name, dtype, axis)| name.ends_with("value")
                 && *axis == 2
-                && *dtype == onnx_genai_ort::DataType::Float16)
+                && *dtype == onnx_genai_model_io::DataType::Float16)
     );
     let mut target = fixture.decoder(0)?;
     let context = [0, 1];
@@ -1708,7 +1708,7 @@ fn eagle_cache_axis_missing_or_ambiguous_metadata_refuses_without_rank_fallback(
         } else {
             key.shape[2] = 1;
         }
-        let metadata = onnx_genai_ort::GraphIoMetadata::new(inputs, outputs);
+        let metadata = onnx_genai_model_io::GraphIoMetadata::new(inputs, outputs);
         let error = Eagle3DecodeSession::detect(&metadata).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("past_key_values.0.key"));

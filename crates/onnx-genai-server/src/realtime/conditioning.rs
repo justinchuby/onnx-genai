@@ -2,7 +2,7 @@
 use super::settings::SessionSettings;
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::{RealtimeSpec, realtime::RealtimeContract};
-use onnx_genai_ort::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
+use onnx_genai_model_io::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
 use serde_json::json;
 use std::{collections::BTreeMap, num::NonZeroUsize};
 

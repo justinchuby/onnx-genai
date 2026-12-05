@@ -37,13 +37,13 @@ mod wire_types;
 pub(crate) use compatibility::incomplete;
 pub use compatibility::{DerivedDecoderIo, DerivedStatePair};
 pub(crate) use graph_io::*;
-pub use graph_io::{GraphTensorInfo, ModelGraphInfo};
 pub use import::{
     CONSUMED_KEYS, ImportOptions, ImportReport, KNOWN_DROPPED_KEYS, drop_reason, import,
     import_from_dir, import_from_path, unrepresentable_keys,
 };
 pub(crate) use json_builders::*;
 pub use loading::*;
+use onnx_runtime_ir::graph_io::ModelGraphInfo;
 pub use wire_types::*;
 
 /// Canonical file name onnxruntime-genai uses for its model config.

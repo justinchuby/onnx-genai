@@ -83,7 +83,7 @@ fn infill_context(
     )]
     .into_iter()
     .collect();
-    onnx_genai_ort::ChatTemplate::from_source(template.clone()).render_with_limited_kwargs(&[], None, false, None, &kwargs, onnx_genai_ort::TemplateLimits { max_output_bytes: config.max_infill_context_bytes, max_operations: config.max_infill_template_operations }).map_err(|error| ApiError::invalid_request(format!("render package.infill.extra_context_template: {error:#}; repair the authored template or reduce input_extra")))
+    onnx_genai_model_io::ChatTemplate::from_source(template.clone()).render_with_limited_kwargs(&[], None, false, None, &kwargs, onnx_genai_model_io::TemplateLimits { max_output_bytes: config.max_infill_context_bytes, max_operations: config.max_infill_template_operations }).map_err(|error| ApiError::invalid_request(format!("render package.infill.extra_context_template: {error:#}; repair the authored template or reduce input_extra")))
 }
 
 /// Pinned paths traverse objects and retain the entire path as the output key.
@@ -285,7 +285,7 @@ struct PreparedNative {
 }
 
 struct NativeFinalMetadata {
-    tokenizer: Arc<onnx_genai_ort::Tokenizer>,
+    tokenizer: Arc<onnx_genai_model_io::Tokenizer>,
     minimum_indent: usize,
     model: String,
     prompt: String,
@@ -589,7 +589,7 @@ fn prepare(
             }
             prompt => prompt.encode(
                 &handle.tokenizer,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: true,
                     parse_special: true,
                 },
@@ -1076,16 +1076,16 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
 /// Resolve byte pieces once per request, preserving incomplete UTF-8 in bytes.
 struct ProbabilityOutput {
     config: NativeProbabilities,
-    ids: onnx_genai_ort::TokenIdInventory,
+    ids: onnx_genai_model_io::TokenIdInventory,
     pieces: Vec<Vec<u8>>,
 }
 impl ProbabilityOutput {
     fn new(
         config: NativeProbabilities,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
     ) -> Result<Self, ApiError> {
         let ids = if config.top == 0 {
-            onnx_genai_ort::TokenIdInventory::from_ids([])
+            onnx_genai_model_io::TokenIdInventory::from_ids([])
         } else {
             tokenizer.token_id_inventory().clone()
         };
@@ -1136,7 +1136,7 @@ impl ProbabilityOutput {
         &self,
         value: &mut Value,
         result: &GenerateResult,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         stops: &[String],
     ) -> Result<(), ApiError> {
         if self.config.top == 0 {
@@ -1150,7 +1150,7 @@ impl ProbabilityOutput {
                 Some(stop) => MixedPrompt::Text(stop.clone())
                     .encode(
                         tokenizer,
-                        onnx_genai_ort::TokenizationOptions {
+                        onnx_genai_model_io::TokenizationOptions {
                             add_special: false,
                             parse_special: true,
                         },
@@ -1308,7 +1308,7 @@ mod probability_tests {
                 top: 1,
                 post: false,
             },
-            ids: onnx_genai_ort::TokenIdInventory::from_ids([0]),
+            ids: onnx_genai_model_io::TokenIdInventory::from_ids([0]),
             pieces: vec![vec![0xc3]],
         };
         let probability = onnx_genai_engine::TokenLogprob::new(

@@ -1,10 +1,13 @@
 #![cfg(feature = "cuda")]
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use onnx_genai_ort::{
-    DataType, Environment, ManagedCudaAllocatorConfig, Session, SessionOptions, Value,
+    Environment, ManagedCudaAllocatorConfig, Session, SessionOptions,
     available_execution_providers, ep_selection,
 };
 use onnx_runtime_memory_api::DeviceKey;
@@ -29,7 +32,7 @@ fn cuda_ready() -> bool {
                 .iter()
                 .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
         })
-        && onnx_genai_ort::cuda_rt::device_memory_info(0).is_ok()
+        && onnx_genai_model_io::cuda_rt::device_memory_info(0).is_ok()
 }
 
 fn managed_cuda_config_with_manager(
@@ -64,7 +67,7 @@ fn model_inputs(session: &Session) -> (Vec<Vec<u8>>, Vec<Vec<i64>>) {
             })
             .collect();
         let elements: usize = shape.iter().map(|&d| d as usize).product();
-        let mut bytes = vec![0u8; elements * input.dtype.size_of()];
+        let mut bytes = vec![0u8; elements * input.dtype.byte_size()];
         if input.dtype == DataType::Int64 {
             for (index, chunk) in bytes.chunks_exact_mut(8).enumerate() {
                 let value = if input.name == "attention_mask" {

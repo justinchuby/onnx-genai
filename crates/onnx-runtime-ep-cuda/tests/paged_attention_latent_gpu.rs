@@ -11,7 +11,7 @@
 //!
 //! The native CUDA kernel (`kernels::paged_attention`) is checked, byte-in /
 //! numbers-out, against the shared CPU oracle
-//! (`onnx_genai_paged_attention::oracle::paged_attention_reference`) — the same
+//! (`onnx_runtime_paged_attention_conformance::oracle::paged_attention_reference`) — the same
 //! reference that gates the typed validator. Both sides consume the *identical*
 //! dtype-rounded inputs and identical initial cache, so the only permitted
 //! divergence is the f16/bf16 rounding of the post-RoPE K the kernel writes to
@@ -24,9 +24,6 @@
 //!   cargo test -p onnx-runtime-ep-cuda --features gpu-tests --test paged_attention_latent_gpu
 
 use half::{bf16, f16};
-use onnx_genai_paged_attention::oracle::{PagedAttentionData, paged_attention_reference};
-use onnx_genai_paged_attention::params::PagedAttentionParameters;
-use onnx_genai_paged_attention::types::KvQuantType;
 use onnx_runtime_ep_api::{
     DevicePtr, DevicePtrMut, ExecutionProvider, Kernel, KernelFactory as _, TensorMut, TensorView,
 };
@@ -34,6 +31,11 @@ use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ep_cuda::kernels::paged_attention::PagedAttentionFactory;
 use onnx_runtime_ep_cuda::runtime::cuptr;
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
+use onnx_runtime_paged_attention_conformance::oracle::{
+    PagedAttentionData, paged_attention_reference,
+};
+use onnx_runtime_paged_attention_conformance::params::PagedAttentionParameters;
+use onnx_runtime_paged_attention_conformance::types::KvQuantType;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- byte helpers

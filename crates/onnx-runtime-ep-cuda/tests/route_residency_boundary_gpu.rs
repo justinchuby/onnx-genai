@@ -66,7 +66,8 @@ use onnx_runtime_ep_cuda::weight_paging::{
     CudaWeightResidency, DeviceOffloadPolicy, RouteReservationHealth,
 };
 use onnx_runtime_ir::{DataType, Graph, NodeId, TensorData, ValueId, WeightRef, static_shape};
-use onnx_runtime_loader::{
+
+use onnx_runtime_ir::weight_layout::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
 };
 use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, MemoryRole};

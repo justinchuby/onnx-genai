@@ -3177,7 +3177,8 @@ fn shared_provider_concurrent_pending_executors_finalize_and_drain_independently
 
 #[test]
 fn decomposed_layernorm_suffix_fusion_matches_cpu_execution() {
-    use onnx_runtime_optimizer::{FusionPattern, OpFusion, OptimizationPass, PassContext};
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+    use onnx_runtime_optimizer::{FusionPattern, OpFusion};
     for (axes, padded_affine) in [(vec![-1], false), (vec![1, 2], false), (vec![1, 2], true)] {
         let shape = [2, 3, 4];
         let start = if axes.len() == 1 { 2 } else { 1 };

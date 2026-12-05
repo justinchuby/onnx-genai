@@ -9,6 +9,7 @@ keywords = ["onnx", "loader", "protobuf", "inference", "runtime"]
 categories = ["science", "parser-implementations"]
 
 [dependencies]
+onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
 onnx-runtime-tracer = { workspace = true }

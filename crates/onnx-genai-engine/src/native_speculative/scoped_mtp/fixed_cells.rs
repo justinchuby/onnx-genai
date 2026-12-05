@@ -3,7 +3,9 @@ use crate::pipeline::WorkflowStateValue;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
 use onnx_genai_metadata::{ShapeRecurrence, TensorDimension};
-use onnx_genai_ort::{DataType, MtpDecodeSession, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::MtpDecodeSession;
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -315,7 +317,7 @@ impl FixedCells {
                     .context("MTP fixed-cell initializer element count overflows")
             })?;
             let payload = elements
-                .checked_mul(port.dtype.size_of())
+                .checked_mul(port.dtype.byte_size())
                 .context("MTP fixed-cell initializer bytes overflow")?;
             let temporary = payload
                 .checked_mul(2)

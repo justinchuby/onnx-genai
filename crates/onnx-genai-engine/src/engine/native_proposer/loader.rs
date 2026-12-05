@@ -6,7 +6,8 @@ use crate::engine::load::{
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions, NativeDecodeSession};
 use crate::{Engine, EngineConfig, NativeStateFilePolicy, ProcessorAllocationScope};
 use anyhow::Context;
-use onnx_genai_ort::{ModelDirectory, Tokenizer};
+use onnx_genai_model_io::ModelDirectory;
+use onnx_genai_model_io::Tokenizer;
 use std::sync::Arc;
 
 /// Actual auxiliary resources supplied by the owning Engine. This does not
@@ -14,7 +15,8 @@ use std::sync::Arc;
 pub(crate) struct NativeDraftLoadResources {
     pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) mapping:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
     #[cfg(feature = "native-cuda")]
     pub(crate) governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,

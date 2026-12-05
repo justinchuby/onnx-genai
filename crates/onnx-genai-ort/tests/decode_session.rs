@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use onnx_genai_model_io::Value;
+use onnx_genai_model_io::{DataType, TensorInfo};
 use onnx_genai_ort::{
-    BatchedStaticCacheDecodeSession, DataType, DecodeKvMode, DecodeSession, DecodeSessionOptions,
+    BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
     Environment, Session, SessionOptions, StaticCacheBindingMode, StaticCacheDecodeOptions,
-    StaticCacheDecodeSession, TensorInfo, Value,
+    StaticCacheDecodeSession,
 };
 
 fn tiny_llm() -> PathBuf {
@@ -888,7 +890,7 @@ fn empty_past_value(info: &TensorInfo) -> onnx_genai_ort::Result<Value> {
     let mut shape = info.shape.clone();
     shape[0] = 1;
     shape[seq_axis] = 0;
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 fn is_kv_input(name: &str) -> bool {

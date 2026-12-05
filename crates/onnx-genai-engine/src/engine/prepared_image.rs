@@ -3,7 +3,8 @@ use super::prepared_import::PreparedImport;
 use super::*;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use onnx_genai_metadata::*;
-use onnx_genai_mobius::{GraphTensorInfo, models::embedding};
+use onnx_genai_mobius::models::embedding;
+use onnx_runtime_ir::graph_io::GraphTensorInfo;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -538,7 +539,7 @@ pub(super) fn attach(
     metadata.check_json_size(config.gguf_import.metadata_bytes.get())?;
     let final_metadata_document = metadata.document().clone();
     imported.metadata = metadata.into_metadata();
-    let directory = onnx_genai_ort::PipelineModelDirectory {
+    let directory = onnx_genai_model_io::PipelineModelDirectory {
         root: imported.directory.root.clone(),
         metadata_path: None,
         spec: imported
@@ -550,7 +551,7 @@ pub(super) fn attach(
         metadata: Some(imported.metadata.clone()),
         preprocessing: imported.metadata.preprocessing.clone(),
         model_paths: BTreeMap::new(),
-        tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+        tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
             shared: None,
             per_component: BTreeMap::new(),
         },
@@ -634,7 +635,7 @@ impl PreparedModel {
             tokenizer
                 .encode_with_options(
                     after,
-                    onnx_genai_ort::TokenizationOptions {
+                    onnx_genai_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
                     },
@@ -649,14 +650,14 @@ impl PreparedModel {
         })
         .with_input(
             "image.insert_at",
-            onnx_genai_ort::Value::from_slice_i64(&[i64::try_from(insert)?], &[1])?,
+            onnx_genai_model_io::Value::from_slice_i64(&[i64::try_from(insert)?], &[1])?,
         )
         .with_input(
             "image.encoded",
-            onnx_genai_ort::Value::from_raw_bytes(
+            onnx_genai_model_io::Value::from_raw_bytes(
                 encoded.to_vec(),
                 &[i64::try_from(encoded.len())?],
-                onnx_genai_ort::DataType::Uint8,
+                onnx_genai_model_io::DataType::Uint8,
             )?,
         );
         self.admit_image_request(&mut request)?;
@@ -696,7 +697,8 @@ impl PreparedModel {
         if has_image {
             let insertion=request.inputs.get("image.insert_at").context("paired image request needs its structured insertion boundary; use image_request instead of scanning a marker string")?;
             anyhow::ensure!(
-                insertion.dtype() == onnx_genai_ort::DataType::Int64 && insertion.shape() == [1],
+                insertion.dtype() == onnx_genai_model_io::DataType::Int64
+                    && insertion.shape() == [1],
                 "image.insert_at must be an int64 [1] token boundary, got {:?} {:?}",
                 insertion.dtype(),
                 insertion.shape()
@@ -713,7 +715,7 @@ impl PreparedModel {
                 .get("image.encoded")
                 .context("paired image request lost encoded image bytes")?;
             anyhow::ensure!(
-                image.dtype() == onnx_genai_ort::DataType::Uint8
+                image.dtype() == onnx_genai_model_io::DataType::Uint8
                     && matches!(image.shape(),[n] if *n>0),
                 "image.encoded must be one nonempty uint8 byte vector, got {:?} {:?}",
                 image.dtype(),

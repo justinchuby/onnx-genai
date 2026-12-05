@@ -186,6 +186,7 @@ include proposed work; use implementation notes, tests, and dated validation
 records to establish what a particular revision supports.
 
 - [Runtime architecture](docs/architecture/ORT2.md) and [GenAI design](docs/architecture/DESIGN.md).
+- [Crate boundaries and inventory](docs/architecture/CRATE_BOUNDARIES.md).
 - [Execution-provider conformance](docs/execution/EP_CONFORMANCE.md) and [claim diagnostics](docs/execution/EP_CLAIM_DIAGNOSTICS.md).
 - [Resource-limit principles](docs/architecture/RESOURCE_LIMITS.md) and [memory architecture](docs/memory/MEMORY_ARCHITECTURE.md).
 - [Quantization and MoE](docs/quantization/MOE_SUPPORT.md).
@@ -209,3 +210,14 @@ configuration matrix.
 ## License
 
 [MIT](LICENSE).
+
+Python inference, eager operations and local generation share one package:
+
+```python
+from nxrt.genai import Engine
+engine = Engine.from_dir("path/to/model_dir")
+print(engine.generate("Hello", max_tokens=64).text)
+```
+
+Install `nxrt` for this API. The independent `onnx-genai-server` distribution
+provides the command-line tool and HTTP server.

@@ -1,4 +1,5 @@
 //! Universal typed workflow interpreter.
+use onnx_genai_ort::OrtValueExt as _;
 
 use std::collections::BTreeMap;
 
@@ -3900,7 +3901,7 @@ impl WorkflowRuntime {
     /// Backend-neutral execution seam for a declared ONNX component.
     ///
     /// The interpreter is universal over workflows; this is the one place it is
-    /// universal over *backends*. It threads `onnx_genai_ort::Value` either way
+    /// universal over *backends*. It threads `onnx_genai_model_io::Value` either way
     /// — the ORT branch runs the loaded `Session` (preserving the CUDA-graph /
     /// `IoBinding` stable-island fast path), and the native branch runs the
     /// pure-Rust `InferenceSession` through the `Value ⇄ Tensor` bridge. No
@@ -5859,7 +5860,7 @@ pub(crate) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<Da
         // kernel can COMPUTE on them is an execution-provider question answered
         // at binding time; refusing to carry the value here would turn a
         // capability gap into a false schema error.
-        "float8_e4m3fn" | "fp8_e4m3fn" | "float8_e4m3" | "fp8_e4m3" => DataType::Float8E4M3,
+        "float8_e4m3fn" | "fp8_e4m3fn" | "float8_e4m3" | "fp8_e4m3" => DataType::Float8E4M3FN,
         "float8_e5m2" | "fp8_e5m2" => DataType::Float8E5M2,
         "int64" => DataType::Int64,
         "int32" => DataType::Int32,
@@ -6522,7 +6523,7 @@ fn append_workflow_value(previous: &Value, next: &Value, axis: usize) -> anyhow:
         .product::<usize>();
     shape[axis] += next.shape()[axis];
     let dtype = previous.dtype();
-    let element_size = dtype.size_of();
+    let element_size = dtype.byte_size();
     let left = previous.to_raw_bytes()?;
     let right = next.to_raw_bytes()?;
     let mut data = Vec::with_capacity(left.len() + right.len());
@@ -6604,7 +6605,7 @@ fn slice_workflow_prefix(
         .into_iter()
         .product::<usize>();
     let dtype = value.dtype();
-    let element_size = dtype.size_of();
+    let element_size = dtype.byte_size();
     let source = value.to_raw_bytes()?;
     let kept = valid_length * inner;
     let stride = available * inner;
@@ -6807,7 +6808,7 @@ fn slice_workflow_row(
     .context("workflow emit has a negative batch dimension")?;
     anyhow::ensure!(row < rows, "workflow emit row {row} exceeds batch {rows}");
     let row_elements = value.numel() / rows;
-    let element_size = value.dtype().size_of();
+    let element_size = value.dtype().byte_size();
     let source = value.to_raw_bytes()?;
     let start = row * row_elements * element_size;
     let row_value = Value::from_raw_bytes(
@@ -6896,7 +6897,7 @@ fn merge_inactive_rows(
     };
     let current_strides = dense_strides(&current_shape)?;
     let next_strides = dense_strides(&next_shape)?;
-    let element_size = current.dtype().size_of();
+    let element_size = current.dtype().byte_size();
     let current_bytes = current.to_raw_bytes()?;
     // A dense tensor has one physical extent for the whole batch. Declared
     // growth therefore allocates the new extent for inactive rows too: retain
@@ -7005,7 +7006,7 @@ fn workflow_usize_rows(values: &PipelineTensors, name: &str) -> anyhow::Result<V
         "workflow integer control '{name}' must be scalar or rank one"
     );
     let bytes = value.to_raw_bytes()?;
-    let width = value.dtype().size_of();
+    let width = value.dtype().byte_size();
     anyhow::ensure!(
         width > 0 && !bytes.is_empty() && bytes.len() % width == 0,
         "workflow integer control '{name}' must contain at least one value"
@@ -8105,7 +8106,7 @@ steps:
     }
 
     fn test_runtime(workflow: WorkflowSpec) -> WorkflowRuntime {
-        let directory = onnx_genai_ort::PipelineModelDirectory {
+        let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: std::path::PathBuf::from("."),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
@@ -8116,7 +8117,7 @@ steps:
             metadata: None,
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },
@@ -9452,8 +9453,8 @@ steps:
 
         #[derive(Default)]
         struct ConversionHost {
-            prefill_inputs: Vec<onnx_genai_ort::DataType>,
-            decode_inputs: Vec<onnx_genai_ort::DataType>,
+            prefill_inputs: Vec<onnx_genai_model_io::DataType>,
+            decode_inputs: Vec<onnx_genai_model_io::DataType>,
         }
 
         impl WorkflowNodeHost for ConversionHost {
@@ -9529,21 +9530,21 @@ steps:
             let committed = state
                 .get(&("conversion-session".to_string(), "memory".to_string()))
                 .context("converted session state commits")?;
-            assert_eq!(committed.dtype(), onnx_genai_ort::DataType::Float32);
+            assert_eq!(committed.dtype(), onnx_genai_model_io::DataType::Float32);
             assert_eq!(committed.to_vec_f32()?, vec![expected]);
         }
         assert_eq!(
             host.prefill_inputs,
             vec![
-                onnx_genai_ort::DataType::Float32,
-                onnx_genai_ort::DataType::Float32
+                onnx_genai_model_io::DataType::Float32,
+                onnx_genai_model_io::DataType::Float32
             ]
         );
         assert_eq!(
             host.decode_inputs,
             vec![
-                onnx_genai_ort::DataType::Float16,
-                onnx_genai_ort::DataType::Float16
+                onnx_genai_model_io::DataType::Float16,
+                onnx_genai_model_io::DataType::Float16
             ]
         );
         Ok(())

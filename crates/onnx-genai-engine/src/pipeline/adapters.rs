@@ -22,7 +22,7 @@ use onnx_genai_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,7 +227,7 @@ impl AdapterSelection {
                     Value::from_raw_bytes(
                         vec![1; self.rows.len()],
                         &[batch],
-                        onnx_genai_ort::DataType::Bool,
+                        onnx_genai_model_io::DataType::Bool,
                     )?,
                     Arc::clone(&lease),
                 )?,

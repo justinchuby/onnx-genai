@@ -6,7 +6,9 @@ use onnx_genai_engine::{
     SessionForkParticipantKind, SessionPosition,
     pipeline::{TypedRevisionOperation, WorkflowOutputPublication},
 };
-use onnx_genai_ort::{DataType, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::SessionOptions;
 
 fn package(name: &str, metadata: &str, models: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
     let root =
@@ -2153,7 +2155,11 @@ pipeline:
                 .with_input("proposed", Value::from_slice_i64(&[4, 5, 6], &[1, 3])?)
                 .with_input(
                     "mask",
-                    Value::from_raw_bytes(vec![0, 1, 1], &[1, 3], onnx_genai_ort::DataType::Bool)?,
+                    Value::from_raw_bytes(
+                        vec![0, 1, 1],
+                        &[1, 3],
+                        onnx_genai_model_io::DataType::Bool,
+                    )?,
                 )
                 .with_input("step", Value::from_slice_i64(&[0], &[1])?),
         )
@@ -2182,7 +2188,7 @@ pipeline:
                 Value::from_raw_bytes(
                     vec![0, 1, 1, 0, 1, 1],
                     &[2, 3],
-                    onnx_genai_ort::DataType::Bool,
+                    onnx_genai_model_io::DataType::Bool,
                 )?,
             )
             .with_input("step", Value::from_slice_i64(&[0, 0], &[2])?);
@@ -2411,11 +2417,11 @@ pipeline:
             .with_input("accepted_len", Value::from_slice_i64(&[2], &[1])?)
             .with_input(
                 "accept",
-                Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+                Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
             )
             .with_input(
                 "continue",
-                Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+                Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
             )
             .with_input("iterations", Value::from_slice_i64(&[1], &[])?)
             .with_input("max_context", Value::from_slice_i64(&[4], &[])?);
@@ -2816,13 +2822,13 @@ pipeline:
                 )
                 .with_input(
                     "filled",
-                    Value::from_raw_bytes(vec![1], &[1], onnx_genai_ort::DataType::Bool)?,
+                    Value::from_raw_bytes(vec![1], &[1], onnx_genai_model_io::DataType::Bool)?,
                 )
                 .with_input("draft_ms", Value::from_slice_f32(&[draft_ms], &[1])?)
                 .with_input("target_ms", Value::from_slice_f32(&[target_ms], &[1])?)
                 .with_input(
                     "continue",
-                    Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+                    Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
                 )
                 .with_input("iterations", Value::from_slice_i64(&[1], &[])?),
         )
@@ -3115,7 +3121,7 @@ pipeline:
     .with_session_id(world_session_name.clone())
     .with_input(
         "run_branch",
-        Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+        Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
     )
     .with_input(
         "initial_continue",
@@ -3147,7 +3153,7 @@ pipeline:
     .with_session_id(world_session_name.clone())
     .with_input(
         "run_branch",
-        Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+        Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
     )
     .with_input(
         "initial_continue",
@@ -3168,7 +3174,7 @@ pipeline:
     .with_session_id(forked_world.to_string())
     .with_input(
         "run_branch",
-        Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+        Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
     )
     .with_input(
         "initial_continue",
@@ -3190,7 +3196,7 @@ pipeline:
     .with_session_id(world_session_name)
     .with_input(
         "run_branch",
-        Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool)?,
+        Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool)?,
     )
     .with_input(
         "initial_continue",
@@ -3405,7 +3411,7 @@ pipeline:
         .with_input("high_delta", Value::from_slice_i64(&[2], &[]).unwrap())
         .with_input(
             "continue",
-            Value::from_raw_bytes(vec![1], &[], onnx_genai_ort::DataType::Bool).unwrap(),
+            Value::from_raw_bytes(vec![1], &[], onnx_genai_model_io::DataType::Bool).unwrap(),
         )
     };
 
@@ -3594,7 +3600,11 @@ pipeline:
         })
         .with_input(
             "accept",
-            Value::from_raw_bytes(vec![u8::from(accept)], &[], onnx_genai_ort::DataType::Bool)?,
+            Value::from_raw_bytes(
+                vec![u8::from(accept)],
+                &[],
+                onnx_genai_model_io::DataType::Bool,
+            )?,
         )
         .with_input("accepted_tokens", Value::from_slice_i64(&[11], &[1])?)
         .with_input("corrected_tokens", Value::from_slice_i64(&[22], &[1])?)

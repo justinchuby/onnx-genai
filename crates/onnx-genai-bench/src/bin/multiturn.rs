@@ -24,8 +24,9 @@ use serde_json::{Value, json};
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateRequest, NativeDecodeDevice,
 };
+use onnx_genai_model_io::{ChatMessage, ChatTemplate};
 #[cfg(feature = "bench-native")]
-use onnx_genai_ort::{ChatMessage, ChatTemplate, available_execution_providers};
+use onnx_genai_ort::available_execution_providers;
 
 const DEFAULT_TURNS: usize = 10;
 const DEFAULT_TOKENS_PER_TURN: usize = 30;

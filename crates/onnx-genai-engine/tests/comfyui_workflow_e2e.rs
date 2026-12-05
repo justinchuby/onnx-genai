@@ -18,7 +18,7 @@ use onnx_genai_engine::{
     PipelineGenerateRequest,
     pipeline::{PipelineOutputs, WorkflowOutputRole},
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 fn package() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

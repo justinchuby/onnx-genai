@@ -40,7 +40,9 @@ use onnx_genai_metadata::decoder_workflow::{
     TOKEN_POLICY_CONTRACT,
 };
 use onnx_genai_metadata::{WorkflowSpec, WorkflowStep};
-use onnx_genai_ort::{DataType, Tokenizer, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Tokenizer;
+use onnx_genai_model_io::Value;
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{
@@ -2077,7 +2079,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         .map_err(|error| anyhow::anyhow!("the fixture package must validate: {error:?}"))?;
     }
     validate_generation_workflow(&workflow)?;
-    let directory = onnx_genai_ort::PipelineModelDirectory {
+    let directory = onnx_genai_model_io::PipelineModelDirectory {
         root: std::path::PathBuf::from("."),
         metadata_path: None,
         spec: onnx_genai_metadata::PipelineSpec {
@@ -2088,7 +2090,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         metadata: None,
         preprocessing: None,
         model_paths: BTreeMap::new(),
-        tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+        tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
             shared: None,
             per_component: BTreeMap::new(),
         },
@@ -2105,7 +2107,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
             // the real vocabulary before admission, exactly as a loaded
             // hostable package must; its intentionally missing KV producer
             // still exercises execution failure and scheduler refunds.
-            Some(onnx_genai_ort::Tokenizer::from_file(
+            Some(onnx_genai_model_io::Tokenizer::from_file(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
             )?),
@@ -2573,7 +2575,7 @@ mod canonical_sequence_execution_tests {
         let vocabulary = tokenizer.inner().get_vocab_size(true);
         assert!(vocabulary > 4);
         validate_generation_workflow(&workflow)?;
-        let directory = onnx_genai_ort::PipelineModelDirectory {
+        let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: ".".into(),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
@@ -2584,7 +2586,7 @@ mod canonical_sequence_execution_tests {
             metadata: None,
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },

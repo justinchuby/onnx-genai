@@ -85,7 +85,7 @@ pub(crate) async fn upgrade(
     );
     let conditioning = Conditioning::new(
         contract.spec(),
-        onnx_genai_ort::TemplateLimits {
+        onnx_genai_model_io::TemplateLimits {
             max_output_bytes: limits.prompt_bytes,
             max_operations: limits.template_operations,
         },
@@ -3973,12 +3973,12 @@ node { input: "starting" input: "operation""#);
             // The real graph verifies the actual forwarded Generate prefill,
             // independently of the publication cursor being seeded correctly.
             let tokenizer =
-                onnx_genai_ort::Tokenizer::from_file(package.path().join("tokenizer.json"))
+                onnx_genai_model_io::Tokenizer::from_file(package.path().join("tokenizer.json"))
                     .unwrap();
             let seed = tokenizer
                 .encode_with_options(
                     &format!("{}{}", wire::ASSISTANT_OPEN, wire::ANALYSIS_OPEN),
-                    onnx_genai_ort::TokenizationOptions {
+                    onnx_genai_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
                     },

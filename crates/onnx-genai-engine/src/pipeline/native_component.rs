@@ -1,7 +1,7 @@
 //! Native (pure-Rust) execution backend for the universal workflow interpreter.
 //!
 //! The interpreter in [`super::workflow`] is backend-agnostic: it threads
-//! `onnx_genai_ort::Value` as its tensor currency and asks a backend to run
+//! `onnx_genai_model_io::Value` as its tensor currency and asks a backend to run
 //! each declared ONNX component. This module supplies the native answer — a
 //! set of [`onnx_runtime_session::InferenceSession`]s, one per declared
 //! component graph — so `EngineDecodeBackend::Native` drives the *same*
@@ -50,11 +50,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use onnx_runtime_ir::DataType as IrDataType;
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 
-use crate::native_decode::{NativeDecodeDevice, ir_dtype_from_ort};
+use crate::native_decode::NativeDecodeDevice;
 
 /// Faithful IR→ORT element-type mapping for a native output re-entering the
 /// interpreter's value pool.
@@ -64,14 +65,17 @@ use crate::native_decode::{NativeDecodeDevice, ir_dtype_from_ort};
 /// currency does not. Rather than coerce silently (Rule 4), an out-of-vocabulary
 /// output fails with an actionable diagnostic naming the component, port, and
 /// observed type.
-fn ort_dtype_from_ir(component: &str, port: &str, dtype: IrDataType) -> anyhow::Result<DataType> {
-    super::device_ops::value_dtype_from_ir(dtype).with_context(|| {
+fn workflow_output_dtype(
+    component: &str,
+    port: &str,
+    dtype: IrDataType,
+) -> anyhow::Result<DataType> {
+    super::device_ops::workflow_value_dtype(dtype).with_context(|| {
         format!(
             "native workflow component '{component}' output '{port}' has element type {dtype:?}, \
              which the workflow value currency does not carry; the pipeline value pool supports \
              float{{32,16}}, bfloat16, float8{{e4m3fn,e5m2}}, int{{8,16,32,64}}, \
-             uint{{8,16,32,64}}, and bool. Run this component on the ORT backend (decode_backend \
-             = Ort) or narrow the graph's output dtype."
+             uint{{8,16,32,64}}, and bool. Convert this graph output explicitly to a supported workflow dtype before crossing the component boundary."
         )
     })
 }
@@ -191,7 +195,7 @@ fn host_value_to_tensor(
     value: &Value,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<Tensor> {
-    let dtype = ir_dtype_from_ort(value.dtype());
+    let dtype = value.dtype();
     let shape = native_shape(component, port, value.shape())?;
     let bytes = value.as_raw_bytes().with_context(|| {
         format!("native workflow component '{component}' could not read input '{port}' bytes")
@@ -230,7 +234,7 @@ fn native_tensor_to_value_inner(
         "native workflow component '{component}' output '{port}' is on {:?}; use its device-owning value boundary rather than implicit Host transfer",
         tensor.tensor().device()
     );
-    let dtype = ort_dtype_from_ir(component, port, tensor.tensor().dtype)?;
+    let dtype = workflow_output_dtype(component, port, tensor.tensor().dtype)?;
     let tensor = onnx_runtime_session::PendingHostTensor::new(tensor.publish().into_owned_host_contiguous()
         .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?);
     let shape = tensor.tensor().shape.iter().map(|&dim| i64::try_from(dim))
@@ -242,7 +246,7 @@ fn native_tensor_to_value_inner(
     if elements == 0 {
         return Value::from_raw_bytes(Vec::new(), &shape, dtype).map_err(anyhow::Error::from);
     }
-    let bytes = elements.checked_mul(dtype.size_of()).with_context(|| {
+    let bytes = elements.checked_mul(dtype.byte_size()).with_context(|| {
         format!("Native component '{component}' output '{port}' byte count overflows")
     })?;
     anyhow::ensure!(
@@ -259,7 +263,7 @@ fn native_tensor_to_value_inner(
     #[cfg(test)]
     observe_host_tensor("returned-owned-output", component, port, tensor.tensor());
     let pointer = tensor.tensor().as_bytes().as_ptr().cast_mut().cast();
-    let memory = onnx_genai_ort::MemoryInfo::cpu()?;
+    let memory = onnx_genai_model_io::MemoryPlacement::cpu();
     // SAFETY: the validated contiguous Host tensor owns at least `bytes`
     // initialized uniquely writable bytes at pointer. Value retains this tensor
     // (and its original funding) until its final alias is dropped. Native
@@ -402,7 +406,9 @@ impl NativeComponentSet {
         sources: NativeComponentSources<'_>,
         device: &NativeDecodeDevice,
         cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-        mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+        mapping_admission: Option<
+            Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+        >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::new();
@@ -813,11 +819,11 @@ fn run_native_component_cuda(
              {value_device}, but this component runs on CUDA device {device_id}; cross-device \
              workflow edges are not supported (route both components to the same native device)"
         );
-        let dtype = ir_dtype_from_ort(value.dtype());
+        let dtype = value.dtype();
         let shape = native_shape(component, port, value.shape())?;
         let numel: usize = shape.iter().product();
         let len_bytes = numel
-            .checked_mul(value.dtype().size_of())
+            .checked_mul(value.dtype().byte_size())
             .ok_or_else(|| anyhow::anyhow!("input '{port}' byte size overflows usize"))?;
         let ptr = value.data_ptr_addr().with_context(|| {
             format!(
@@ -980,13 +986,13 @@ fn value_from_output_binding(
     binding: onnx_runtime_session::DeviceIoBinding,
     device_id: i32,
 ) -> anyhow::Result<Value> {
-    use onnx_genai_ort::MemoryInfo;
+    use onnx_genai_model_io::MemoryPlacement;
 
     // Device-side barrier: drain the stream that wrote this output.
     binding.allocator().sync().with_context(|| {
         format!("native workflow component '{component}' could not synchronize output '{port}'")
     })?;
-    let dtype = ort_dtype_from_ir(component, port, binding.dtype)?;
+    let dtype = workflow_output_dtype(component, port, binding.dtype)?;
     let shape_usize = binding.physical_shape().to_vec();
     let shape: Vec<i64> = shape_usize.iter().map(|&dim| dim as i64).collect();
     let numel: usize = shape_usize.iter().product();
@@ -999,14 +1005,10 @@ fn value_from_output_binding(
         });
     }
     let len_bytes = numel
-        .checked_mul(dtype.size_of())
+        .checked_mul(dtype.byte_size())
         .ok_or_else(|| anyhow::anyhow!("output '{port}' byte size overflows usize"))?;
     let ptr = binding.device_ptr() as *mut std::ffi::c_void;
-    let memory_info = MemoryInfo::cuda(device_id).with_context(|| {
-        format!(
-            "native workflow component '{component}' could not describe CUDA device {device_id}"
-        )
-    })?;
+    let memory_info = MemoryPlacement::cuda(device_id);
     // SAFETY: `ptr` is `binding`'s own device allocation on `device_id`, valid
     // for `len_bytes` (numel * dtype size). The returned `Value` takes ownership
     // of the whole binding, so the allocation outlives the `Value` and every ORT
@@ -1047,12 +1049,12 @@ fn device_tensor_to_value(
     tensor: Tensor,
     device_id: i32,
 ) -> anyhow::Result<Value> {
-    use onnx_genai_ort::MemoryInfo;
+    use onnx_genai_model_io::MemoryPlacement;
 
     if tensor.device().is_host_accessible() {
         return native_tensor_to_value(component, port, tensor);
     }
-    let dtype = ort_dtype_from_ir(component, port, tensor.dtype)?;
+    let dtype = workflow_output_dtype(component, port, tensor.dtype)?;
     let shape: Vec<i64> = tensor.shape.iter().map(|&dim| dim as i64).collect();
     let numel = tensor.numel();
     // A zero-element device tensor has no allocation to alias (its device
@@ -1065,14 +1067,10 @@ fn device_tensor_to_value(
         });
     }
     let len_bytes = numel
-        .checked_mul(dtype.size_of())
+        .checked_mul(dtype.byte_size())
         .ok_or_else(|| anyhow::anyhow!("output '{port}' byte size overflows usize"))?;
     let ptr = tensor.device_ptr() as *mut std::ffi::c_void;
-    let memory_info = MemoryInfo::cuda(device_id).with_context(|| {
-        format!(
-            "native workflow component '{component}' could not describe CUDA device {device_id}"
-        )
-    })?;
+    let memory_info = MemoryPlacement::cuda(device_id);
     // SAFETY: `ptr` is `tensor`'s own device allocation on `device_id`, valid for
     // `len_bytes` (numel * dtype size). The returned `Value` takes ownership of
     // `tensor` via the guard box, so the allocation outlives the `Value` and
@@ -1118,7 +1116,9 @@ fn load_native_component(
     keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    mapping_admission: Option<
+        Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    >,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
     let governed_host = cpu_resources.buffer_memory().is_some();
@@ -1260,7 +1260,8 @@ pub(crate) struct NativeProposerGraphLoad<'a> {
     pub(crate) graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     pub(crate) device: &'a NativeDecodeDevice,
     pub(crate) resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) mapping_admission:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) portable_files: bool,
 }
 
@@ -1269,7 +1270,7 @@ pub(crate) struct NativeProposerGraphLoad<'a> {
 pub(crate) struct NativeProposerGraph {
     components: std::sync::Mutex<NativeProposerPhysical>,
     initial_state: std::sync::OnceLock<NativeGraphExecutionState>,
-    io: onnx_genai_ort::GraphIoMetadata,
+    io: onnx_genai_model_io::GraphIoMetadata,
     component_name: String,
     cuda_ordinal: Option<u32>,
     portable_identity: Option<[u8; 32]>,
@@ -1350,17 +1351,17 @@ impl NativeProposerGraph {
             .get(component_name)
             .context("Native proposer graph head session was not admitted; reload the head graph")?
             .session;
-        let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_ort::TensorInfo>> {
-            ports.iter().map(|port| Ok(onnx_genai_ort::TensorInfo {
+        let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_model_io::TensorInfo>> {
+            ports.iter().map(|port| Ok(onnx_genai_model_io::TensorInfo {
                 name: port.name.clone(),
-                dtype: ort_dtype_from_ir(component_name, &port.name, port.dtype)?,
+                dtype: workflow_output_dtype(component_name, &port.name, port.dtype)?,
                 shape: port.shape.iter().map(|dim| match dim {
                     onnx_runtime_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("Native proposer graph port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
                     onnx_runtime_ir::Dim::Symbolic(_) => Ok(-1),
                 }).collect::<anyhow::Result<_>>()?,
             })).collect()
         };
-        let io = onnx_genai_ort::GraphIoMetadata::new(
+        let io = onnx_genai_model_io::GraphIoMetadata::new(
             convert(compiled.inputs())?,
             convert(compiled.outputs())?,
         );
@@ -1529,7 +1530,9 @@ impl NativeProposerGraph {
         Ok(self.locked_components()?.semantic_payload_scope()?.clone())
     }
 
-    pub(crate) fn executor(self: &Arc<Self>) -> Box<dyn onnx_genai_ort::ProposerGraphExecution> {
+    pub(crate) fn executor(
+        self: &Arc<Self>,
+    ) -> Box<dyn onnx_genai_model_io::ProposerGraphExecution> {
         Box::new(NativeProposerExecution {
             head: Arc::clone(self),
         })
@@ -1538,42 +1541,42 @@ impl NativeProposerGraph {
 struct NativeProposerExecution {
     head: Arc<NativeProposerGraph>,
 }
-impl onnx_genai_ort::GraphIo for NativeProposerExecution {
-    fn inputs(&self) -> &[onnx_genai_ort::TensorInfo] {
-        onnx_genai_ort::GraphIo::inputs(&self.head.io)
+impl onnx_genai_model_io::GraphIo for NativeProposerExecution {
+    fn inputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
+        onnx_genai_model_io::GraphIo::inputs(&self.head.io)
     }
-    fn outputs(&self) -> &[onnx_genai_ort::TensorInfo] {
-        onnx_genai_ort::GraphIo::outputs(&self.head.io)
+    fn outputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
+        onnx_genai_model_io::GraphIo::outputs(&self.head.io)
     }
     fn input_names(&self) -> &[String] {
-        onnx_genai_ort::GraphIo::input_names(&self.head.io)
+        onnx_genai_model_io::GraphIo::input_names(&self.head.io)
     }
     fn output_names(&self) -> &[String] {
-        onnx_genai_ort::GraphIo::output_names(&self.head.io)
+        onnx_genai_model_io::GraphIo::output_names(&self.head.io)
     }
 }
 fn proposer_backend_error(
     component: &str,
     operation: &str,
     error: anyhow::Error,
-) -> onnx_genai_ort::OrtError {
-    onnx_genai_ort::OrtError::BackendExecution {
+) -> onnx_genai_model_io::ModelIoError {
+    onnx_genai_model_io::ModelIoError::BackendExecution {
         backend: "Native",
         operation: format!("proposer component '{component}' {operation}"),
         source: error.into_boxed_dyn_error(),
     }
 }
-impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
-    fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_ort::Result<Vec<Value>> {
-        use onnx_genai_ort::GraphIo;
+impl onnx_genai_model_io::ProposerGraphExecution for NativeProposerExecution {
+    fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_model_io::Result<Vec<Value>> {
+        use onnx_genai_model_io::GraphIo;
         let component = &self.head.component_name;
         let mut components = self.head.components.lock().map_err(|_| {
-            onnx_genai_ort::OrtError::InvalidArgument(format!(
+            onnx_genai_model_io::ModelIoError::InvalidArgument(format!(
                 "Native component '{component}' workspace lock was poisoned; rebuild its head session"
             ))
         })?;
         if let Some(reason) = &components.semantic_owners.poisoned {
-            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+            return Err(onnx_genai_model_io::ModelIoError::InvalidArgument(format!(
                 "Native component '{component}' physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
             )));
         }
@@ -1592,9 +1595,9 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
             .map_err(|error| proposer_backend_error(component, "execute graph", error))?;
         components.completed_executions = next_execution;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
-        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("Native component '{component}' did not produce declared output '{name}'; repair the graph output mapping")))).collect()
+        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_model_io::ModelIoError::InvalidArgument(format!("Native component '{component}' did not produce declared output '{name}'; repair the graph output mapping")))).collect()
     }
-    fn materialize_f32_on_host(&self, value: &Value) -> onnx_genai_ort::Result<Vec<f32>> {
+    fn materialize_f32_on_host(&self, value: &Value) -> onnx_genai_model_io::Result<Vec<f32>> {
         let component = &self.head.component_name;
         if value.is_host_resident().map_err(|error| {
             proposer_backend_error(
@@ -1614,7 +1617,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
         #[cfg(feature = "native-cuda")]
         if let Some(ordinal) = self.head.cuda_ordinal {
             let device = i32::try_from(ordinal).map_err(|_| {
-                onnx_genai_ort::OrtError::InvalidArgument(format!(
+                onnx_genai_model_io::ModelIoError::InvalidArgument(format!(
                     "Native component '{component}' CUDA ordinal {ordinal} exceeds i32; select a valid device"
                 ))
             })?;
@@ -1629,7 +1632,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
                     )
                 });
         }
-        Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+        Err(onnx_genai_model_io::ModelIoError::InvalidArgument(format!(
             "Native component '{component}' requested a Host hidden/state vector from a device tensor on {:?}, but no matching host-transfer adapter is available; use its declared native device",
             self.head.cuda_ordinal
         )))
@@ -1645,7 +1648,7 @@ impl NativeProposerGraph {
     }
     pub(crate) fn read_owned_host_tensor(
         &self,
-        dtype: onnx_genai_ort::DataType,
+        dtype: onnx_genai_model_io::DataType,
         shape: Vec<usize>,
         reader: &mut impl std::io::Read,
         publication: crate::native_file_publication::NativeFileReadLease,
@@ -1662,7 +1665,7 @@ impl NativeProposerGraph {
             (allocator, physical.semantic_payload_scope()?.clone())
         };
         publication.verify_scope(&scope)?;
-        let tensor = allocator.fill(ir_dtype_from_ort(dtype), shape, |bytes| {
+        let tensor = allocator.fill(dtype, shape, |bytes| {
             reader.read_exact(bytes).map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         }).context("read the exact Native Eagle cache tensor through its original governed Host allocator; restore an intact frame or release Host headroom")?;
         native_tensor_to_value_inner("eagle_head", "portable_cache", tensor, Some(publication))
@@ -2321,13 +2324,13 @@ impl NativeComponentSet {
     }
     pub(crate) fn loaded_graph_io(
         &self,
-    ) -> anyhow::Result<BTreeMap<String, onnx_genai_ort::GraphIoMetadata>> {
+    ) -> anyhow::Result<BTreeMap<String, onnx_genai_model_io::GraphIoMetadata>> {
         self.components
             .iter()
             .map(|(name, component)| {
                 Ok((
                     name.clone(),
-                    onnx_genai_ort::graph_io_from_ir(component.session.graph())?,
+                    onnx_genai_model_io::graph_io_from_ir(component.session.graph())?,
                 ))
             })
             .collect()

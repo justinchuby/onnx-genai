@@ -7,7 +7,7 @@ use onnx_genai_engine::{
     reasoning::{ReasoningBudget, ReasoningBudgetSpec},
     response_template::{ReasoningBoundary, ResponseTemplate},
 };
-use onnx_genai_ort::{TokenizationOptions, Tokenizer};
+use onnx_genai_model_io::{TokenizationOptions, Tokenizer};
 use serde::Deserialize;
 use std::sync::Arc;
 

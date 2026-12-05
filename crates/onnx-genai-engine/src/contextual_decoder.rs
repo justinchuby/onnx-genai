@@ -5,7 +5,7 @@
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
 use anyhow::{Context, ensure};
 use fancy_regex::budget::ExecutionBudget;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{
     collections::BTreeSet,
     sync::{Arc, OnceLock},

@@ -92,7 +92,7 @@ use onnx_runtime_cuda_memory::virtual_memory::{PhysicalHandlePool, PhysicalLocat
 use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use onnx_runtime_ep_api::{ExpertWeightGroup, ResidencyDecision, ResidencyPlan};
 use onnx_runtime_ir::ValueId;
-use onnx_runtime_loader::WeightRegionCatalog;
+use onnx_runtime_ir::weight_layout::WeightRegionCatalog;
 
 #[cfg(any(test, feature = "gpu-tests"))]
 use crate::granule_transition::transition_granule_range_with_phase8_faults;

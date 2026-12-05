@@ -11,8 +11,9 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Graph, GraphView, GraphViewCache};
-use onnx_runtime_optimizer::{DeadNodeElimination, OptimizationPass, PassContext};
+use onnx_runtime_optimizer::DeadNodeElimination;
 use onnx_runtime_tracer::Args;
 
 use crate::compute::ShapeInference;

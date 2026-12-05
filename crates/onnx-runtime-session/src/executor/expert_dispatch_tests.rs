@@ -7,7 +7,8 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
     let _test_context = (!use_mlx).then(isolated_test_body_context);
     use onnx_runtime_ep_api::routed_experts::{ExpertRoutes, RouteDecision};
     use onnx_runtime_ir::routed_moe::expert_body::SelectedExpertBody;
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     use std::{mem::MaybeUninit, num::NonZeroUsize};
     let fixture = fixture_banks(3, 48, 48, [None, None]);
@@ -1214,7 +1215,8 @@ impl Kernel for ZeroExpertBody {
 #[test]
 fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_support() {
     let _test_context = isolated_test_body_context();
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     let fixture = onnx_runtime_ort_testkit::routed_moe::fixture_banks(
         1,
         32,
@@ -1307,7 +1309,8 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
 #[test]
 fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
     let _test_context = isolated_test_body_context();
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     let mut graph =
         onnx_runtime_ort_testkit::routed_moe::fixture_banks(0, 48, 48, [None, None]).graph;
     onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion

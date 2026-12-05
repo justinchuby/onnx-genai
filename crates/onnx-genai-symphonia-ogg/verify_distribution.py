@@ -185,12 +185,12 @@ def validate(path: Path, root: Path) -> dict:
                 )
             distribution = BytesParser().parsebytes(files[metadata[0]])["Name"]
             modules = {
-                "onnx-genai": "onnx_genai",
+                "nxrt": "nxrt",
                 "onnx-genai-server": "onnx_genai_server",
             }
             if distribution not in modules:
                 raise ValueError(
-                    f"unsupported distribution {distribution!r}; inspect GenAI binding/CLI artifacts only"
+                    f"unsupported distribution {distribution!r}; inspect nxrt binding/CLI-server artifacts only"
                 )
             prefix = f"{modules[distribution]}/_third_party/{PACKAGE}-{version}/"
             marker = prefix + "SOURCE_VERSION"

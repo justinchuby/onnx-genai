@@ -86,7 +86,7 @@ flowchart TD
 | 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
 | 追踪与性能分析 | `crates/onnx-runtime-tracer` 与 engine 的 `runtime_trace` |
 | 分布式 collective | `crates/onnx-runtime-comm` |
-| Python/C/DLPack 绑定 | `onnx-genai-python`、`onnx-runtime-python`、`*-capi`、`onnx-runtime-dlpack` |
+| Python/C/DLPack 绑定 | `onnx-runtime-python`（含 `nxrt.genai`）、`*-capi`、`onnx-runtime-dlpack` |
 
 ## 按问题查找文档
 

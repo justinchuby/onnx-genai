@@ -451,13 +451,13 @@ fn typed_keyed_graph(
 struct TypedGraphMappingPolicy {
     maps: std::sync::atomic::AtomicUsize,
 }
-impl onnx_runtime_loader::ExternalMappingAdmission for TypedGraphMappingPolicy {
+impl onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission for TypedGraphMappingPolicy {
     fn reserve(
         &self,
         _path: &Path,
         _bytes: u64,
     ) -> Result<
-        Box<dyn onnx_runtime_loader::ExternalMappingLease>,
+        Box<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingLease>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
         self.maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

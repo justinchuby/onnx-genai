@@ -2428,7 +2428,7 @@ struct RouteWeightReservation {
 
 struct RouteReservationSet {
     by_key: HashMap<u64, Arc<RouteWeightReservation>>,
-    catalogs: HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    catalogs: HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     allocators: HashMap<ValueId, Arc<crate::vmm_allocator::CudaVmmAllocator>>,
     device_pool: Arc<onnx_runtime_cuda_memory::virtual_memory::PhysicalHandlePool>,
     host_pool: Arc<onnx_runtime_cuda_memory::virtual_memory::PhysicalHandlePool>,
@@ -2955,7 +2955,7 @@ impl RouteReservationHealth {
 
 #[derive(Clone)]
 pub struct RouteReservationAuthorities {
-    pub catalogs: HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    pub catalogs: HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     pub allocators: HashMap<ValueId, Arc<crate::vmm_allocator::CudaVmmAllocator>>,
     pub device_pool: Arc<onnx_runtime_cuda_memory::virtual_memory::PhysicalHandlePool>,
     pub host_pool: Arc<onnx_runtime_cuda_memory::virtual_memory::PhysicalHandlePool>,
@@ -4443,7 +4443,7 @@ impl CudaWeightResidency {
         plan: &onnx_runtime_ep_api::ResidencyPlan,
         catalogs: &std::collections::HashMap<
             onnx_runtime_ir::ValueId,
-            onnx_runtime_loader::WeightRegionCatalog,
+            onnx_runtime_ir::weight_layout::WeightRegionCatalog,
         >,
         allocators: &std::collections::HashMap<
             onnx_runtime_ir::ValueId,
@@ -4477,7 +4477,7 @@ impl CudaWeightResidency {
         plan: &onnx_runtime_ep_api::ResidencyPlan,
         catalogs: &std::collections::HashMap<
             onnx_runtime_ir::ValueId,
-            onnx_runtime_loader::WeightRegionCatalog,
+            onnx_runtime_ir::weight_layout::WeightRegionCatalog,
         >,
         allocators: &std::collections::HashMap<
             onnx_runtime_ir::ValueId,
@@ -4520,7 +4520,7 @@ impl CudaWeightResidency {
     pub fn acquire_routed_residency(
         self: &Arc<Self>,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> RoutedResidencyGuard {
         let proof = onnx_runtime_ep_api::prove_routed_residency(requirement, catalog);
         self.routed_guards_active.fetch_add(1, Ordering::SeqCst);
@@ -4536,7 +4536,7 @@ impl CudaWeightResidency {
         executor: ExecutorInstanceId,
         device_ordinal: u32,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
         health: Arc<RouteReservationHealth>,
     ) -> Result<RoutedResidencyGuard, String> {
         let generation = health.generation().ok_or_else(|| {
@@ -9407,14 +9407,14 @@ mod tests {
             static_pin_keys: None,
             static_pin_config: None,
         };
-        let layout = onnx_runtime_loader::ExpertTensorLayout {
+        let layout = onnx_runtime_ir::weight_layout::ExpertTensorLayout {
             version: 1,
             source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,
-            order: onnx_runtime_loader::ExpertStorageOrder::ExpertMajor,
-            quantization: Some(onnx_runtime_loader::ExpertQuantization {
+            order: onnx_runtime_ir::weight_layout::ExpertStorageOrder::ExpertMajor,
+            quantization: Some(onnx_runtime_ir::weight_layout::ExpertQuantization {
                 bits: 4,
                 block_size: 16,
                 blocks_per_row: 1,
@@ -9431,7 +9431,8 @@ mod tests {
                 layout.storage_elements_per_row,
             ],
         };
-        let catalog = onnx_runtime_loader::WeightRegionCatalog::classify(&weight, layout);
+        let catalog =
+            onnx_runtime_ir::weight_layout::WeightRegionCatalog::classify(&weight, layout);
         let input = onnx_runtime_ep_api::ResidencyPolicyInput {
             value_id: onnx_runtime_ir::ValueId(0),
             boundary: LazyWeightBoundary::QMoe,
@@ -9668,22 +9669,22 @@ mod tests {
 
     // -- RoutedResidencyGuard / acquire_routed_residency --
 
-    fn expert_catalog(pageable: bool) -> onnx_runtime_loader::WeightRegionCatalog {
-        let mut layout = onnx_runtime_loader::ExpertTensorLayout {
+    fn expert_catalog(pageable: bool) -> onnx_runtime_ir::weight_layout::WeightRegionCatalog {
+        let mut layout = onnx_runtime_ir::weight_layout::ExpertTensorLayout {
             version: 1,
             source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,
-            order: onnx_runtime_loader::ExpertStorageOrder::ExpertMajor,
-            quantization: Some(onnx_runtime_loader::ExpertQuantization {
+            order: onnx_runtime_ir::weight_layout::ExpertStorageOrder::ExpertMajor,
+            quantization: Some(onnx_runtime_ir::weight_layout::ExpertQuantization {
                 bits: 4,
                 block_size: 16,
                 blocks_per_row: 1,
             }),
         };
         if !pageable {
-            layout.order = onnx_runtime_loader::ExpertStorageOrder::Interleaved;
+            layout.order = onnx_runtime_ir::weight_layout::ExpertStorageOrder::Interleaved;
         }
         let weight = onnx_runtime_ir::WeightRef::External {
             path: std::path::PathBuf::from("/nonexistent/weights.bin"),
@@ -9696,7 +9697,7 @@ mod tests {
                 layout.storage_elements_per_row,
             ],
         };
-        onnx_runtime_loader::WeightRegionCatalog::classify(&weight, layout)
+        onnx_runtime_ir::weight_layout::WeightRegionCatalog::classify(&weight, layout)
     }
 
     /// A held guard always proves whole-bank today (no kernel surfaces

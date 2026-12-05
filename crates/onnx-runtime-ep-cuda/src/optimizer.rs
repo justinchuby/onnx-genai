@@ -6,9 +6,9 @@ use onnx_runtime_optimizer::RecognitionRule;
 use onnx_runtime_optimizer::recognition::{
     MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
 };
-use onnx_runtime_optimizer::{
-    OptimizationPass, OptimizerError, PassContext, Result as OptimizerResult,
-};
+
+use onnx_runtime_ir::graph_rewrite::Result as OptimizerResult;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use std::sync::LazyLock;
 
 static QUANTIZED_PROJECTION: LazyLock<Pattern> = LazyLock::new(|| {

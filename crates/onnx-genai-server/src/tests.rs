@@ -74,12 +74,12 @@ fn tiny_fim_state() -> (tempfile::TempDir, AppState) {
         format: onnx_genai_engine::InfillOrder::Psm,
     };
     let tokenizer =
-        onnx_genai_ort::Tokenizer::from_file(scratch.path().join("tokenizer.json")).unwrap();
+        onnx_genai_model_io::Tokenizer::from_file(scratch.path().join("tokenizer.json")).unwrap();
     assert_eq!(
         tokenizer
             .encode_with_options(
                 &config.format_prompt("hello", "world"),
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: false,
                     parse_special: true
                 }
@@ -881,7 +881,7 @@ mod gbnf_wire {
 
     #[test]
     fn gbnf_public_request_builders_reject_conflicting_controls() {
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
         )
@@ -6211,7 +6211,8 @@ fn install_workflow_text_tokenizer(fixtures: &std::path::Path, package: &std::pa
     );
     let width = *widths.first().unwrap();
     workflow_tokenizer_fixture::install(fixtures, package, width).unwrap();
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(package.join("tokenizer.json")).unwrap();
+    let tokenizer =
+        onnx_genai_model_io::Tokenizer::from_file(package.join("tokenizer.json")).unwrap();
     assert!(
         tokenizer.contiguous_token_id_prefix_len() >= width,
         "all real graph output IDs must have tokenizer spellings"
@@ -8209,8 +8210,8 @@ async fn every_session_refusal_reports_a_status_and_a_type_a_client_can_branch_o
     drop(busy);
 }
 
-fn fixture_tokenizer() -> onnx_genai_ort::Tokenizer {
-    onnx_genai_ort::Tokenizer::from_file(
+fn fixture_tokenizer() -> onnx_genai_model_io::Tokenizer {
+    onnx_genai_model_io::Tokenizer::from_file(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
     )
@@ -15161,7 +15162,7 @@ mod systemone_images {
     #[tokio::test]
     async fn systemone_image_expansion_limit_is_an_actionable_client_error() {
         let tokenizer =
-            onnx_genai_ort::Tokenizer::from_file(root().join("tokenizer.json")).unwrap();
+            onnx_genai_model_io::Tokenizer::from_file(root().join("tokenizer.json")).unwrap();
         let count = tokenizer
             .inner()
             .encode("\"hello\" the", true)

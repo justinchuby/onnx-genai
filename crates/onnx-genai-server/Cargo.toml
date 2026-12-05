@@ -64,6 +64,7 @@ cuda-13000 = [
 native-backend = ["onnx-genai-engine/native-backend"]
 
 [dependencies]
+onnx-genai-model-io = { workspace = true }
 onnx-runtime-loader = { workspace = true }
 onnx-genai-cache-fs = { path = "../onnx-genai-cache-fs", version = "=0.1.0-dev.6" }
 cap-std = "4.0.3"

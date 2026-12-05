@@ -4,7 +4,7 @@ use crate::response_template::{
     PrefixOutput, ResponseParser, ResponseProjection, ResponseTemplate,
 };
 use anyhow::{Context, ensure};
-use onnx_genai_ort::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
+use onnx_genai_model_io::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,

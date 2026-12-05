@@ -1,10 +1,8 @@
 //! Confined, pinned source capabilities for foreign-model preparation.
 //! An open handle prevents path replacement from changing the loaded source; it
 //! does not prevent in-place mutation. Artifacts must stay immutable while live.
-use crate::{
-    LoaderError,
-    weights::{ExternalMappingAdmission, RetainedExternalMapping},
-};
+use crate::{LoaderError, weights::RetainedExternalMapping};
+use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},

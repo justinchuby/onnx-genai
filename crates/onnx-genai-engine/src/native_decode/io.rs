@@ -1,22 +1,22 @@
 use super::*;
-use onnx_genai_ort::io_roles::{
+use onnx_genai_model_io::io_roles::{
     is_rank_one_or_two_sequence, is_rank_one_to_three_output, is_rank_three_sequence, resolve_port,
 };
 
 pub(crate) fn role_tensor_info(
     tensors: &[onnx_runtime_session::IoMeta],
-) -> Vec<onnx_genai_ort::TensorInfo> {
+) -> Vec<onnx_genai_model_io::TensorInfo> {
     tensors
         .iter()
-        .map(|tensor| onnx_genai_ort::TensorInfo {
+        .map(|tensor| onnx_genai_model_io::TensorInfo {
             name: tensor.name.clone(),
             dtype: match tensor.dtype {
-                onnx_runtime_ir::DataType::Float32 => onnx_genai_ort::DataType::Float32,
-                onnx_runtime_ir::DataType::Float16 => onnx_genai_ort::DataType::Float16,
-                onnx_runtime_ir::DataType::BFloat16 => onnx_genai_ort::DataType::BFloat16,
-                onnx_runtime_ir::DataType::Int32 => onnx_genai_ort::DataType::Int32,
-                onnx_runtime_ir::DataType::Int64 => onnx_genai_ort::DataType::Int64,
-                _ => onnx_genai_ort::DataType::Bool,
+                onnx_runtime_ir::DataType::Float32 => onnx_genai_model_io::DataType::Float32,
+                onnx_runtime_ir::DataType::Float16 => onnx_genai_model_io::DataType::Float16,
+                onnx_runtime_ir::DataType::BFloat16 => onnx_genai_model_io::DataType::BFloat16,
+                onnx_runtime_ir::DataType::Int32 => onnx_genai_model_io::DataType::Int32,
+                onnx_runtime_ir::DataType::Int64 => onnx_genai_model_io::DataType::Int64,
+                _ => onnx_genai_model_io::DataType::Bool,
             },
             shape: tensor
                 .shape
@@ -38,7 +38,7 @@ pub(crate) enum StructuralRole {
     None,
 }
 
-fn structurally_matches(role: StructuralRole, info: &onnx_genai_ort::TensorInfo) -> bool {
+fn structurally_matches(role: StructuralRole, info: &onnx_genai_model_io::TensorInfo) -> bool {
     match role {
         StructuralRole::IntegerSequence => is_rank_one_or_two_sequence(info),
         StructuralRole::EmbeddingSequence => is_rank_three_sequence(info),
@@ -48,7 +48,7 @@ fn structurally_matches(role: StructuralRole, info: &onnx_genai_ort::TensorInfo)
 }
 
 pub(crate) fn declared_or_detected_input(
-    inputs: &[onnx_genai_ort::TensorInfo],
+    inputs: &[onnx_genai_model_io::TensorInfo],
     declared: Option<&str>,
     structural_role: StructuralRole,
     metadata_scope: &str,
@@ -71,7 +71,7 @@ pub(crate) fn declared_or_detected_input(
 }
 
 pub(crate) fn optional_declared_or_detected_input(
-    inputs: &[onnx_genai_ort::TensorInfo],
+    inputs: &[onnx_genai_model_io::TensorInfo],
     declared: Option<&str>,
     structural_role: StructuralRole,
     metadata_scope: &str,
@@ -88,7 +88,7 @@ pub(crate) fn optional_declared_or_detected_input(
 }
 
 pub(crate) fn declared_or_detected_output(
-    outputs: &[onnx_genai_ort::TensorInfo],
+    outputs: &[onnx_genai_model_io::TensorInfo],
     declared: Option<&str>,
     structural_role: StructuralRole,
     metadata_scope: &str,
@@ -111,7 +111,7 @@ pub(crate) fn declared_or_detected_output(
 }
 
 pub(crate) fn optional_declared_or_detected_output(
-    outputs: &[onnx_genai_ort::TensorInfo],
+    outputs: &[onnx_genai_model_io::TensorInfo],
     declared: Option<&str>,
     structural_role: StructuralRole,
     metadata_scope: &str,
@@ -140,7 +140,7 @@ pub(crate) fn optional_declared_or_detected_output(
 /// decoder still builds `[1, S]`, a rank-3 mrope decoder builds `[rank, 1, S]`,
 /// with no model-name gate and no hardcoded rank.
 pub(crate) fn declared_position_rank(
-    inputs: &[onnx_genai_ort::TensorInfo],
+    inputs: &[onnx_genai_model_io::TensorInfo],
     position_ids: Option<&str>,
 ) -> anyhow::Result<usize> {
     let Some(name) = position_ids else {

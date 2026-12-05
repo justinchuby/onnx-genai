@@ -68,13 +68,13 @@ type ScopedOutputs = SmallVec<[Option<SessionOutput>; 16]>;
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ep_cpu::strided::view_in_bounds;
 use onnx_runtime_ir::Attribute;
+use onnx_runtime_ir::graph_rewrite::InitializerResolver;
 use onnx_runtime_ir::{
     DataType, DeviceType, Dim, Graph, Node, NodeId, Shape, SymbolId, TensorLayout, ValueId,
     WeightRef, as_static_shape, broadcast_shapes, compute_contiguous_strides, read_scalar_le,
 };
 use onnx_runtime_loader::WeightStore;
 use onnx_runtime_memory::{PlanOptions, PlanStatus, ViewMap, plan_activations};
-use onnx_runtime_optimizer::InitializerResolver;
 use onnx_runtime_shape_inference::{
     DimExpr, InferenceRegistry, MAX_SHAPE_DATA_ELEMS, MergePolicy, NodeIo, ShapeData,
     SymbolInterner, TypeInfo,

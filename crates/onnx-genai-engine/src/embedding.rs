@@ -3,7 +3,9 @@
 use crate::decode::{DecodeState, run_decode_step};
 use crate::{Engine, TokenId};
 use anyhow::Context;
-use onnx_genai_ort::{DataType, Session, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::Session;
 
 /// Pooling strategy applied to per-token hidden states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -247,7 +249,7 @@ fn resolve_hidden_state_output<'a>(
     )
 }
 
-fn validate_hidden_output(output: &onnx_genai_ort::TensorInfo) -> anyhow::Result<()> {
+fn validate_hidden_output(output: &onnx_genai_model_io::TensorInfo) -> anyhow::Result<()> {
     if !matches!(output.dtype, DataType::Float32 | DataType::Float16) {
         anyhow::bail!(
             "hidden-state output '{}' must be Float32 or Float16, got {:?}",

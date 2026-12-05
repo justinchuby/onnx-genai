@@ -281,8 +281,8 @@ fn native_mtp_indexed_import_numeric_bounds_and_nonliteral_refuse_before_install
         let mut values = Vec::new();
         for (i, value) in old.0.values.iter().enumerate() {
             let replacement;
-            let source: &onnx_genai_ort::Value = if i == slot {
-                replacement = onnx_genai_ort::Value::from_slice_i64(&[bad], &[1])?;
+            let source: &onnx_genai_model_io::Value = if i == slot {
+                replacement = onnx_genai_model_io::Value::from_slice_i64(&[bad], &[1])?;
                 &replacement
             } else {
                 value
@@ -298,7 +298,7 @@ fn native_mtp_indexed_import_numeric_bounds_and_nonliteral_refuse_before_install
     for (i, value) in old.0.values.iter().enumerate() {
         if i == 1 {
             values.push(WorkflowStateValue::capture(
-                &onnx_genai_ort::Value::from_slice_i64(&[4], &[1])?,
+                &onnx_genai_model_io::Value::from_slice_i64(&[4], &[1])?,
                 &f.scope,
             )?);
         } else {

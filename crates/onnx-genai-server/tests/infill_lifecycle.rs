@@ -107,7 +107,7 @@ fn package(order: &str) -> tempfile::TempDir {
     // reordered file, omitted context, or incorrectly serialized SPM frame.
     let expected = expected_prompt(order, false);
     let tokenizer =
-        onnx_genai_ort::Tokenizer::from_file(package.path().join("tokenizer.json")).unwrap();
+        onnx_genai_model_io::Tokenizer::from_file(package.path().join("tokenizer.json")).unwrap();
     let ids = tokenizer.encode(&expected).unwrap();
     let path = package.path().join("model.onnx.textproto");
     let graph = std::fs::read_to_string(&path).unwrap();
@@ -205,7 +205,7 @@ async fn success(order: &str) {
     let package = package(order);
     let router = router(package.path());
     let tokenizer =
-        onnx_genai_ort::Tokenizer::from_file(package.path().join("tokenizer.json")).unwrap();
+        onnx_genai_model_io::Tokenizer::from_file(package.path().join("tokenizer.json")).unwrap();
     for reversed in [false, true] {
         let expected_ids = tokenizer.encode(&expected_prompt(order, reversed)).unwrap();
         let response = post(router.clone(), request(reversed, false, 1)).await;

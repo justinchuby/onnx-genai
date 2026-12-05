@@ -13,7 +13,8 @@ use onnx_genai_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, KvDType, MappedGrowthMetrics,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
 };
-use onnx_genai_ort::{ChatTemplate, ModelDirectory, PipelineModelDirectory};
+use onnx_genai_model_io::ChatTemplate;
+use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory};
 
 #[cfg(test)]
 use onnx_genai_engine::FimConfig;

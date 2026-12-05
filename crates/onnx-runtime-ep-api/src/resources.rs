@@ -350,14 +350,16 @@ impl ExecutionResources {
     /// Unknown/custom receipts are not certified and remain eligible for copying.
     /// The original context and its scopes remain unchanged. Existing sources
     /// are preserved without repeating funding or creating grants or arenas.
-    pub fn with_initializer_sources(
+    pub fn with_initializer_sources<
+        M: onnx_runtime_memory_api::source_mapping::ImmutableSourceMapping + 'static,
+    >(
         &self,
-        store: &onnx_runtime_loader::WeightStore,
+        mappings: impl IntoIterator<Item = M>,
     ) -> Result<Self> {
         Ok(Self {
             domain: self.domain.clone(),
             scopes: self.scopes.clone(),
-            sources: self.sources.merged_from_store(&self.domain, store)?,
+            sources: self.sources.merged_mappings(&self.domain, mappings)?,
         })
     }
     pub fn input_source(

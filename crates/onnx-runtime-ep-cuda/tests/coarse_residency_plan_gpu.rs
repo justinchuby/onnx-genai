@@ -113,7 +113,8 @@ use onnx_runtime_ep_cuda::coarse_residency::{
 use onnx_runtime_ep_cuda::weight_paging::CudaWeightResidency;
 use onnx_runtime_ir::{DataType, TensorData, WeightRef};
 use onnx_runtime_ir::{NodeId, ValueId};
-use onnx_runtime_loader::{
+
+use onnx_runtime_ir::weight_layout::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
 };
 use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, MemoryRole};

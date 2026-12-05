@@ -237,14 +237,14 @@ fn optimized_if_preserves_a_computed_outer_capture() {
     register(&mut graph, owner, "then_branch", if_branch("Add"));
     register(&mut graph, owner, "else_branch", if_branch("Sub"));
     graph.add_output(out);
-    let passes: Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> = vec![
+    let passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = vec![
         Box::new(onnx_runtime_optimizer::ConstantFolding),
         Box::new(onnx_runtime_optimizer::DeadNodeElimination),
     ];
     onnx_runtime_optimizer::run_passes(
         &mut graph,
         &passes,
-        &onnx_runtime_optimizer::PassContext::new(),
+        &onnx_runtime_ir::graph_rewrite::PassContext::new(),
     )
     .unwrap();
     let mut session = InferenceSession::from_graph(graph).expect("compile optimized capture graph");

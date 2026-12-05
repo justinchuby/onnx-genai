@@ -1,12 +1,12 @@
+use onnx_runtime_ir::graph_rewrite::Result as OptimizerResult;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
+use onnx_runtime_optimizer::OpFusion;
 use onnx_runtime_optimizer::RecognitionRule;
 use onnx_runtime_optimizer::recognition::{
     MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
-};
-use onnx_runtime_optimizer::{
-    OpFusion, OptimizationPass, OptimizerError, PassContext, Result as OptimizerResult,
 };
 use std::sync::LazyLock;
 
@@ -1373,7 +1373,8 @@ mod tests {
     use super::checked_combined_initializer_len;
     use super::{CpuSiluFusion, MICROSOFT_DOMAIN, MatMulNBitsBiasFusion};
     use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, static_shape};
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
     #[test]
     fn fused_initializer_capacity_rejects_overflow_and_isize_excess() {

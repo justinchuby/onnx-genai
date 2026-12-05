@@ -1,0 +1,18 @@
+[package]
+name = "onnx-runtime-ep-nxrt-export"
+description = "Rust provider exporter for the native nxrt wire ABI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+onnx-runtime-ep-nxrt-abi = { workspace = true }
+onnx-runtime-ep-api = { workspace = true }
+onnx-runtime-ir = { workspace = true }
+
+[dev-dependencies]
+onnx-runtime-ep-cpu = { workspace = true }
+
+[lints]
+workspace = true

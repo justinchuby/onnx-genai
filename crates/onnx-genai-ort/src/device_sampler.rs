@@ -39,7 +39,7 @@ use cudarc::driver::sys::CUdeviceptr;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::error::{OrtError, Result};
-use crate::value::DataType;
+use onnx_genai_model_io::DataType;
 
 use crate::decode::DeviceSampleParams;
 

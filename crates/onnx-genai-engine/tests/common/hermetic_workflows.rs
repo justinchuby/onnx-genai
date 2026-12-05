@@ -4,7 +4,8 @@ use anyhow::ensure;
 use onnx_genai_engine::{
     AdapterSelection, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 
 fn options(max_new_tokens: usize) -> GenerateOptions {
     GenerateOptions {

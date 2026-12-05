@@ -61,7 +61,7 @@ fn unicode_probability_fixture() -> (tempfile::TempDir, axum::Router, String) {
         json!({"type":"Replace","pattern":{"String":""},"content":"|"});
     std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
     // Independent canonical tokenizer oracle, not the streaming transform.
-    let canonical = onnx_genai_ort::Tokenizer::from_file(&path)
+    let canonical = onnx_genai_model_io::Tokenizer::from_file(&path)
         .unwrap()
         .decode(&[22, 23, 24])
         .unwrap();

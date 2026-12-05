@@ -8,9 +8,6 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-const DEFAULT_SPEC_PROMPT: &str = "Once upon a time, there was a small robot who";
-const DEFAULT_MB_PROMPT: &str = "<bos>The capital of France is";
-
 /// An execution provider requested through `ONNX_GENAI_EP`.
 ///
 /// Provider names are normalized but otherwise opaque. Provider-specific
@@ -245,28 +242,6 @@ pub struct RuntimeConfig {
     pub profile: bool,
     /// `ONNX_GENAI_TRACE` (`PathBuf`, default: unset): writes a Perfetto timeline to this non-empty path.
     pub trace: Option<PathBuf>,
-    /// `ONNX_GENAI_FIM_MODEL_DIR` (`PathBuf`, default: unset): selects the manual FIM test model directory.
-    pub fim_model_dir: Option<PathBuf>,
-    /// `ONNX_GENAI_SPEC_TARGET` (`PathBuf`, default: unset): overrides the speculative benchmark target model.
-    pub spec_target: Option<PathBuf>,
-    /// `ONNX_GENAI_SPEC_DRAFT` (`PathBuf`, default: unset): overrides the speculative benchmark draft model.
-    pub spec_draft: Option<PathBuf>,
-    /// `ONNX_GENAI_SPEC_PROMPT` (`String`, default: built-in TinyStories prompt): sets the speculative benchmark prompt.
-    pub spec_prompt: String,
-    /// `ONNX_GENAI_SPEC_MAX_NEW_TOKENS` (`usize`, default: 32): sets the speculative benchmark token budget.
-    pub spec_max_new_tokens: usize,
-    /// `ONNX_GENAI_SPEC_K` (`usize`, default: 4, minimum: 1): sets speculative tokens per draft step.
-    pub spec_k: usize,
-    /// `ONNX_GENAI_SPEC_ALLOW_SLOW` (`bool`, default: false): disables the speculative speedup assertion when present.
-    pub spec_allow_slow: bool,
-    /// `ONNX_GENAI_MB_FULL` (`PathBuf`, default: unset): selects the merged Milestone B model package.
-    pub mb_full: Option<PathBuf>,
-    /// `ONNX_GENAI_MB_TARGET` (`PathBuf`, default: unset): selects the target-only Milestone B model package.
-    pub mb_target: Option<PathBuf>,
-    /// `ONNX_GENAI_MB_PROMPT` (`String`, default: built-in capital-of-France prompt): sets the Milestone B prompt.
-    pub mb_prompt: String,
-    /// `ONNX_GENAI_MB_MAX` (`usize`, default: 64): sets the Milestone B token budget.
-    pub mb_max: usize,
 }
 
 impl RuntimeConfig {
@@ -399,19 +374,6 @@ impl RuntimeConfig {
             ),
             trace: env_utf8_path(&lookup, "ONNX_GENAI_TRACE")
                 .filter(|path| !path.as_os_str().is_empty()),
-            fim_model_dir: env_utf8_path(&lookup, "ONNX_GENAI_FIM_MODEL_DIR"),
-            spec_target: env_path(&lookup, "ONNX_GENAI_SPEC_TARGET"),
-            spec_draft: env_path(&lookup, "ONNX_GENAI_SPEC_DRAFT"),
-            spec_prompt: env_string(&lookup, "ONNX_GENAI_SPEC_PROMPT")
-                .unwrap_or_else(|| DEFAULT_SPEC_PROMPT.to_owned()),
-            spec_max_new_tokens: env_usize(&lookup, "ONNX_GENAI_SPEC_MAX_NEW_TOKENS", 32),
-            spec_k: env_usize(&lookup, "ONNX_GENAI_SPEC_K", 4).max(1),
-            spec_allow_slow: lookup("ONNX_GENAI_SPEC_ALLOW_SLOW").is_some(),
-            mb_full: env_utf8_path(&lookup, "ONNX_GENAI_MB_FULL"),
-            mb_target: env_utf8_path(&lookup, "ONNX_GENAI_MB_TARGET"),
-            mb_prompt: env_string(&lookup, "ONNX_GENAI_MB_PROMPT")
-                .unwrap_or_else(|| DEFAULT_MB_PROMPT.to_owned()),
-            mb_max: env_usize(&lookup, "ONNX_GENAI_MB_MAX", 64),
         }
     }
 }
@@ -632,15 +594,6 @@ where
         .unwrap_or(default)
 }
 
-fn env_usize<F>(lookup: &F, name: &str, default: usize) -> usize
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    env_string(lookup, name)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
 fn env_i64<F>(lookup: &F, name: &str, default: i64) -> i64
 where
     F: Fn(&str) -> Option<OsString>,
@@ -849,20 +802,6 @@ mod tests {
         assert_eq!(actual.ort_lib_dir, None);
         assert!(!actual.profile);
         assert_eq!(actual.trace, None);
-        assert_eq!(actual.fim_model_dir, None);
-        assert_eq!(actual.spec_target, None);
-        assert_eq!(actual.spec_draft, None);
-        assert_eq!(
-            actual.spec_prompt,
-            "Once upon a time, there was a small robot who"
-        );
-        assert_eq!(actual.spec_max_new_tokens, 32);
-        assert_eq!(actual.spec_k, 4);
-        assert!(!actual.spec_allow_slow);
-        assert_eq!(actual.mb_full, None);
-        assert_eq!(actual.mb_target, None);
-        assert_eq!(actual.mb_prompt, "<bos>The capital of France is");
-        assert_eq!(actual.mb_max, 64);
     }
 
     #[test]
@@ -1118,24 +1057,15 @@ mod tests {
         let actual = config(&[
             ("ONNX_GENAI_CUDA_DEVICE", " 3 "),
             ("ONNX_GENAI_INTRA_OP_THREADS", " 8 "),
-            ("ONNX_GENAI_SPEC_MAX_NEW_TOKENS", "48"),
-            ("ONNX_GENAI_SPEC_K", "0"),
-            ("ONNX_GENAI_MB_MAX", "96"),
             ("ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE", "1250"),
         ]);
         assert_eq!(actual.cuda_device, CudaDevice::Id(3));
         assert_eq!(actual.intra_op_threads, IntraOpThreads::Count(8));
-        assert_eq!(actual.spec_max_new_tokens, 48);
-        assert_eq!(actual.spec_k, 1);
-        assert_eq!(actual.mb_max, 96);
         assert_eq!(actual.plugin_fusion_min_net_score, 1250);
 
         let invalid = config(&[
             ("ONNX_GENAI_CUDA_DEVICE", "-1"),
             ("ONNX_GENAI_INTRA_OP_THREADS", "0"),
-            ("ONNX_GENAI_SPEC_MAX_NEW_TOKENS", " 48 "),
-            ("ONNX_GENAI_SPEC_K", "bad"),
-            ("ONNX_GENAI_MB_MAX", "-1"),
             ("ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE", "not-an-int"),
         ]);
         assert_eq!(invalid.cuda_device, CudaDevice::Invalid("-1".to_owned()));
@@ -1143,9 +1073,6 @@ mod tests {
             invalid.intra_op_threads,
             IntraOpThreads::Invalid("0".to_owned())
         );
-        assert_eq!(invalid.spec_max_new_tokens, 32);
-        assert_eq!(invalid.spec_k, 4);
-        assert_eq!(invalid.mb_max, 64);
         assert_eq!(invalid.plugin_fusion_min_net_score, 0);
     }
 
@@ -1158,14 +1085,6 @@ mod tests {
             ("CONDA_PREFIX", "/opt/conda/envs/ort"),
             ("VIRTUAL_ENV", "/opt/venv"),
             ("ONNX_GENAI_TRACE", "trace.json"),
-            ("ONNX_GENAI_FIM_MODEL_DIR", ""),
-            ("ONNX_GENAI_SPEC_TARGET", "target"),
-            ("ONNX_GENAI_SPEC_DRAFT", "draft"),
-            ("ONNX_GENAI_SPEC_PROMPT", ""),
-            ("ONNX_GENAI_SPEC_ALLOW_SLOW", ""),
-            ("ONNX_GENAI_MB_FULL", "full"),
-            ("ONNX_GENAI_MB_TARGET", "target-only"),
-            ("ONNX_GENAI_MB_PROMPT", "prompt"),
         ]);
         assert_eq!(
             actual.metal_ep_lib,
@@ -1182,14 +1101,6 @@ mod tests {
         );
         assert_eq!(actual.virtual_env, Some(PathBuf::from("/opt/venv")));
         assert_eq!(actual.trace, Some(PathBuf::from("trace.json")));
-        assert_eq!(actual.fim_model_dir, Some(PathBuf::new()));
-        assert_eq!(actual.spec_target, Some(PathBuf::from("target")));
-        assert_eq!(actual.spec_draft, Some(PathBuf::from("draft")));
-        assert_eq!(actual.spec_prompt, "");
-        assert!(actual.spec_allow_slow);
-        assert_eq!(actual.mb_full, Some(PathBuf::from("full")));
-        assert_eq!(actual.mb_target, Some(PathBuf::from("target-only")));
-        assert_eq!(actual.mb_prompt, "prompt");
 
         let empty = config(&[
             ("ONNX_GENAI_METAL_EP_LIB", ""),

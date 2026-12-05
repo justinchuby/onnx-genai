@@ -252,7 +252,7 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
         let original = Arc::new(
             ExecutionResources::new(domain, vec![])
                 .unwrap()
-                .with_initializer_sources(&store)
+                .with_initializer_sources(store.retained_external_mappings())
                 .unwrap(),
         );
         drop(store);
@@ -344,7 +344,7 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
         let original = Arc::new(
             ExecutionResources::new(domain, vec![])
                 .unwrap()
-                .with_initializer_sources(&store)
+                .with_initializer_sources(store.retained_external_mappings())
                 .unwrap(),
         );
         drop(store);

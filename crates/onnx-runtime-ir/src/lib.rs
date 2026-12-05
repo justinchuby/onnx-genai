@@ -64,6 +64,8 @@ pub mod eye_like;
 pub mod gemm;
 mod graph;
 mod graph_extraction;
+pub mod graph_io;
+pub mod graph_rewrite;
 mod graph_view;
 pub mod int16_quantization;
 mod layout;
@@ -93,6 +95,7 @@ pub mod space_depth;
 pub mod standard_math;
 pub mod topk;
 pub mod trig;
+pub mod weight_layout;
 
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =

@@ -77,6 +77,7 @@ cuda-13000 = [
 ]
 
 [dependencies]
+onnx-genai-model-io = { workspace = true }
 onnx-genai = { path = "../onnx-genai", version = "=0.1.0-dev.6", default-features = false }
 serde_json = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false }

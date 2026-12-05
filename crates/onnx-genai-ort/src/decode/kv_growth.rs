@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "cuda")]
+use crate::value::OrtValueExt as _;
 pub(super) use onnx_genai_kv::kv_capacity_bucket;
 
 /// Where a shared-KV buffer lives, selecting the prefix-copy transfer used when
@@ -55,17 +57,17 @@ fn grow_kv_value_host(
         DataType::Float32 => {
             let src = old.to_vec_f32()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_f32(grown, new_shape)
+            Value::from_vec_f32(grown, new_shape).map_err(Into::into)
         }
         DataType::Float16 => {
             let src = old.to_vec_f16_bits()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_f16_bits(grown, new_shape)
+            Value::from_vec_f16_bits(grown, new_shape).map_err(Into::into)
         }
         DataType::BFloat16 => {
             let src = old.to_vec_bf16_bits()?;
             let grown = copy_seq_prefix(&src, old.shape(), new_shape, seq_axis, valid_len);
-            Value::from_vec_bf16_bits(grown, new_shape)
+            Value::from_vec_bf16_bits(grown, new_shape).map_err(Into::into)
         }
         dtype => Err(OrtError::InvalidArgument(format!(
             "cannot grow shared KV buffer with dtype {dtype:?}"
@@ -100,8 +102,13 @@ fn grow_kv_value_cuda(
             )));
         }
         let dst = Value::empty_in(new_shape, dtype, device_allocator)?;
-        let plan =
-            plan_kv_prefix_copy(old.shape(), new_shape, seq_axis, valid_len, dtype.size_of());
+        let plan = plan_kv_prefix_copy(
+            old.shape(),
+            new_shape,
+            seq_axis,
+            valid_len,
+            dtype.byte_size(),
+        );
 
         let src_addr = old.data_ptr_addr()?;
         let dst_addr = dst.data_ptr_addr()?;
@@ -110,17 +117,18 @@ fn grow_kv_value_cuda(
         // device, but the KV lives on the EP's configured device (which may be
         // non-zero via ONNX_GENAI_CUDA_DEVICE); without this the barriers could
         // target the wrong device. Restored on drop.
-        let _device_guard =
-            crate::cuda_rt::DeviceGuard::set(device_allocator.memory_info().device_id())?;
+        let _device_guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(
+            device_allocator.memory_info().device_id(),
+        )?;
         // The prior decode step's KV writes run on the ORT CUDA EP's stream and
         // may still be in flight; block until they land before we read the old
         // buffer, so the copied prefix is complete rather than partially written.
-        crate::cuda_rt::device_synchronize()?;
+        onnx_genai_model_io::cuda_rt::device_synchronize()?;
         // Define the whole destination first, then overwrite the valid prefix
         // blocks — cheaper to reason about than zeroing only the gaps.
-        crate::cuda_rt::memset_zero(dst_addr, plan.total_bytes)?;
+        onnx_genai_model_io::cuda_rt::memset_zero(dst_addr, plan.total_bytes)?;
         for seg in &plan.segments {
-            crate::cuda_rt::memcpy_device_to_device(
+            onnx_genai_model_io::cuda_rt::memcpy_device_to_device(
                 dst_addr + seg.dst_offset,
                 src_addr + seg.src_offset,
                 seg.len,
@@ -129,7 +137,7 @@ fn grow_kv_value_cuda(
         // Our memset/memcpy run on the default stream; block until they finish
         // so the next ORT Run (on the EP's stream) reads a fully populated
         // buffer rather than racing our copy.
-        crate::cuda_rt::device_synchronize()?;
+        onnx_genai_model_io::cuda_rt::device_synchronize()?;
         Ok(dst)
     }
     #[cfg(not(feature = "cuda"))]

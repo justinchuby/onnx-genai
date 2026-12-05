@@ -130,9 +130,9 @@ engine.generate(
     prompt,
     *,
     max_tokens=128,
-    temperature=1.0,
-    top_p=1.0,
-    top_k=0,
+    temperature=None,
+    top_p=None,
+    top_k=None,
     seed=None,
     stop=None,
 ) -> nxrt.genai.GenerateResult
@@ -176,3 +176,17 @@ may add a dedicated completion event.
 re-entrant. Concurrent calls, including calls made by a generation callback,
 raise `RuntimeError` immediately. Serialize calls or use one `Engine` per
 thread.
+
+`nxrt.genai` is the single Python generation API. Omitted sampling controls use
+the runtime's greedy fallback. Explicit positive `temperature`, `top_p`, positive
+`top_k`, or `seed` requests sampling; `temperature=0` forces greedy even with
+other controls. `generate_stream(prompt, callback, **options)` uses the same
+options and calls `callback(text, token_id, finish_reason)`. Callback exceptions
+are returned unchanged, and recursive/concurrent calls on the same Engine fail
+fast with an actionable error. The `!Send` engine is constructed, used and
+dropped on its owner thread; loading and generation release the caller's GIL.
+
+The independent `onnx-genai-server` distribution provides the CLI/server, not a
+second Python Engine API. Optional reference libraries are selected/configured
+explicitly through the shared backend configuration; importing `nxrt` does not
+import ORT or an MLX Python package.

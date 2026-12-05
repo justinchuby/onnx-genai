@@ -468,7 +468,7 @@ mod error {
         Graph(#[from] onnx_runtime_ir::GraphError),
 
         #[error(transparent)]
-        Optimize(#[from] onnx_runtime_optimizer::OptimizerError),
+        Optimize(#[from] onnx_runtime_ir::graph_rewrite::OptimizerError),
 
         #[error(transparent)]
         ShapeInfer(#[from] onnx_runtime_shape_inference::ShapeInferError),
@@ -605,7 +605,7 @@ impl OptimizationLevel {
 
     /// The optimizer passes this level enables, in pipeline order. Empty for
     /// [`OptimizationLevel::None`].
-    fn passes(self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn passes(self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination};
         match self {
             Self::None => Vec::new(),
@@ -672,8 +672,9 @@ pub struct SessionBuilder {
     model_graph: Option<ModelGraphSource>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
-    external_mapping_admission:
-        Option<std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    external_mapping_admission: Option<
+        std::sync::Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    >,
     device: DevicePreference,
     execution_providers: Option<ExecutionProviderOrder>,
     fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
@@ -707,7 +708,9 @@ impl SessionBuilder {
     /// The mapping retains its returned lease until the final shared store is dropped.
     pub fn external_weight_mapping_admission(
         mut self,
-        admission: std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+        admission: std::sync::Arc<
+            dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission,
+        >,
     ) -> Self {
         self.external_mapping_admission = Some(admission);
         self
@@ -1260,7 +1263,7 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
         onnx_runtime_optimizer::run_passes(
             graph,
             &passes,
-            &onnx_runtime_optimizer::PassContext::new(),
+            &onnx_runtime_ir::graph_rewrite::PassContext::new(),
         )?;
         if let Some(span) = span.as_mut() {
             span.set_args(

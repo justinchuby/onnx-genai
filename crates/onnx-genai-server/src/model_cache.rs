@@ -1124,14 +1124,14 @@ impl Stage {
             })?;
             if self.plan.is_executable() {
                 let selection = self.plan.model().package_selection();
-                if onnx_genai_ort::PipelineModelDirectory::load_if_declared_with_selection(
+                if onnx_genai_model_io::PipelineModelDirectory::load_if_declared_with_selection(
                     &self.path,
                     &selection,
                     &onnx_genai_engine::OnnxLoadLimits::default(),
                 )?
                 .is_none()
                 {
-                    onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                    onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                         &self.path, &selection,
                     )
                     .context("validate downloaded model package before publication")?;

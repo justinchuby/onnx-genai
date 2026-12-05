@@ -10,7 +10,7 @@ use super::session_tables::{PreparedSessionKey, SessionTable, StagedSessionWrite
 use crate::ProcessorAllocationScope;
 use anyhow::Context;
 use onnx_genai_metadata::{ResolvedStatePlan, StateIdentity};
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use std::collections::BTreeMap;
 
 use super::{OutputSequence, OutputStreamId, WorkflowStateValue};

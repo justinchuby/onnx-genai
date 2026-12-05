@@ -4587,7 +4587,7 @@ impl Engine {
                         .map(|tensor| {
                             Ok((
                                 tensor.name.clone(),
-                                onnx_genai_ort::Value::from_raw_bytes(
+                                onnx_genai_model_io::Value::from_raw_bytes(
                                     tensor.bytes.clone(),
                                     &tensor.shape,
                                     tensor.dtype,
@@ -8454,7 +8454,7 @@ mod tests {
             for axis in (0..strides.len() - 1).rev() {
                 strides[axis] = strides[axis + 1] * source.shape[axis + 1] as usize;
             }
-            let size = source.dtype.size_of();
+            let size = source.dtype.byte_size();
             let mut expected = Vec::new();
             for mut linear in 0..tensor.numel() {
                 let mut offset = 0;
@@ -9564,7 +9564,7 @@ mod tests {
         request.request.options.stop_on_eos = false;
         let request = request.with_input(
             "pixel_values",
-            onnx_genai_ort::Value::from_slice_i64(&[0], &[1])?,
+            onnx_genai_model_io::Value::from_slice_i64(&[0], &[1])?,
         );
 
         // Assert the precondition rather than trusting the test's name: a
@@ -9633,8 +9633,8 @@ mod tests {
         // refusals are equally consistent with a path that admits correctly and
         // with one that refuses everything it cannot recognise, and only an arm
         // that must be *accepted* tells those apart.
-        fn bound_tensor() -> anyhow::Result<onnx_genai_ort::Value> {
-            Ok(onnx_genai_ort::Value::from_slice_i64(&[0], &[1])?)
+        fn bound_tensor() -> anyhow::Result<onnx_genai_model_io::Value> {
+            Ok(onnx_genai_model_io::Value::from_slice_i64(&[0], &[1])?)
         }
         let arms = vec![
             ("prompt-only (control)", 10u64, true, over_budget_request()),

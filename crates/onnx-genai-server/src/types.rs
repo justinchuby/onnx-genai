@@ -927,8 +927,8 @@ impl ChatMessageContent {
     pub(crate) fn template_content(
         &self,
         image_placeholder: Option<&str>,
-    ) -> anyhow::Result<onnx_genai_ort::TemplateContent> {
-        use onnx_genai_ort::{TemplateContent, TemplateContentPart};
+    ) -> anyhow::Result<onnx_genai_model_io::TemplateContent> {
+        use onnx_genai_model_io::{TemplateContent, TemplateContentPart};
         if !self.has_tool_references() {
             return self.render(image_placeholder).map(TemplateContent::Text);
         }

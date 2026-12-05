@@ -8,10 +8,8 @@ use onnx_genai_mobius::{
 };
 use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::{
-    AdmittedWeightSource, ExternalMappingAdmission, ExternalMappingLease, KeyedWeightFile,
-    OpenedWeightSource, gguf_index,
-};
+use onnx_runtime_loader::{AdmittedWeightSource, KeyedWeightFile, OpenedWeightSource, gguf_index};
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_memory_api::{DeviceKey, MemoryError, Tier};
 use onnx_runtime_memory_governor::{
     HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,

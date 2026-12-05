@@ -2,9 +2,8 @@
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
 use onnx_genai_mobius::gguf::{self, BuildOptions};
 use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{
-    ExternalMappingAdmission, ExternalMappingLease, KeyedWeightFile, OpenedWeightSource,
-};
+use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,

@@ -97,7 +97,7 @@ use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
     GenerateResult, NativeDecodeDevice, PipelineGenerateRequest,
 };
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 const DEFAULT_QMOE_DIR: &str = "/home/justinchu/qwen36-35b-a3b-qmoe-artifacts";
 const DEFAULT_DENSE_DIR: &str = "/home/justinchu/qwen36-35b-a3b-artifacts";

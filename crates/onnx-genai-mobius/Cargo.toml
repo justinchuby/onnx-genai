@@ -13,7 +13,6 @@ onnx-runtime-loader = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
 onnx-genai-metadata = { workspace = true }
-onnx-genai-genai-config = { workspace = true }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
 serde = { workspace = true }

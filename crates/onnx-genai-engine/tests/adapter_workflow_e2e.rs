@@ -5,7 +5,7 @@ use onnx_genai_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, GeneratePrompt, GenerateRequest,
     PipelineGenerateRequest,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 fn package(metadata: &str, red: &[u8], blue: &[u8]) -> anyhow::Result<PathBuf> {
     let root =

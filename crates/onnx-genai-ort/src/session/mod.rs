@@ -1,5 +1,6 @@
 //! ORT Session — represents a loaded model.
 
+use crate::value::OrtValueExt as _;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr::NonNull;
@@ -48,81 +49,7 @@ use cuda::{
 #[cfg(test)]
 use providers::{append_execution_provider, named_provider_options, provider_is_available};
 
-/// Tensor metadata for a model input or output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TensorInfo {
-    pub name: String,
-    pub dtype: DataType,
-    /// ORT uses negative dimensions for dynamic axes.
-    pub shape: Vec<i64>,
-}
-
-/// Backend-neutral view of a graph's declared input/output tensor metadata.
-///
-/// An ORT [`Session`] and a native (nxrt) component expose the exact same
-/// name/dtype/shape records, so the decode-time contract (I/O port roles, paged
-/// KV layout, and fixed-state budget) can be resolved from either backend
-/// through this seam. This is what lets a pipeline whose decoder carries
-/// native-only operators — a QMoE artifact that ORT's op type-checker rejects at
-/// load, for example — resolve its decode contract from the native loader
-/// instead of a redundant ORT session that would never execute.
-pub trait GraphIo {
-    /// Declared input tensor metadata.
-    fn inputs(&self) -> &[TensorInfo];
-    /// Declared output tensor metadata.
-    fn outputs(&self) -> &[TensorInfo];
-    /// Declared input names, in graph order.
-    fn input_names(&self) -> &[String];
-    /// Declared output names, in graph order.
-    fn output_names(&self) -> &[String];
-}
-
-/// A standalone, session-free [`GraphIo`] carrying only a graph's declared
-/// input/output tensor metadata.
-///
-/// Built from a native component (or straight from an ONNX graph's value-info)
-/// so decode resolution can run without instantiating an ORT session for a
-/// component the ORT backend will never execute.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphIoMetadata {
-    input_names: Vec<String>,
-    output_names: Vec<String>,
-    inputs: Vec<TensorInfo>,
-    outputs: Vec<TensorInfo>,
-}
-
-impl GraphIoMetadata {
-    /// Build from declared input and output tensor metadata; names are derived
-    /// from each record in graph order.
-    pub fn new(inputs: Vec<TensorInfo>, outputs: Vec<TensorInfo>) -> Self {
-        let input_names = inputs.iter().map(|info| info.name.clone()).collect();
-        let output_names = outputs.iter().map(|info| info.name.clone()).collect();
-        Self {
-            input_names,
-            output_names,
-            inputs,
-            outputs,
-        }
-    }
-}
-
-impl GraphIo for GraphIoMetadata {
-    fn inputs(&self) -> &[TensorInfo] {
-        &self.inputs
-    }
-
-    fn outputs(&self) -> &[TensorInfo] {
-        &self.outputs
-    }
-
-    fn input_names(&self) -> &[String] {
-        &self.input_names
-    }
-
-    fn output_names(&self) -> &[String] {
-        &self.output_names
-    }
-}
+use onnx_genai_model_io::{GraphIo, TensorInfo};
 
 impl GraphIo for Session {
     fn inputs(&self) -> &[TensorInfo] {
@@ -1275,7 +1202,7 @@ impl Session {
         }
         #[cfg(feature = "cuda")]
         {
-            crate::cuda_rt::device_synchronize()
+            onnx_genai_model_io::cuda_rt::device_synchronize().map_err(Into::into)
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -1617,7 +1544,7 @@ fn tensor_info_from_type_info(
     let mut dtype = onnx_genai_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     // SAFETY: `tensor_info` is borrowed from `type_info` and valid here.
     crate::error::check_status(unsafe { get_type(tensor_info, &mut dtype) })?;
-    let dtype = DataType::from_onnx(dtype)?;
+    let dtype = DataType::from_onnx(dtype as i32).filter(|&d| onnx_genai_model_io::dtype::require_workflow_dtype(d).is_ok()).ok_or_else(||OrtError::InvalidArgument(format!("unsupported workflow port dtype {dtype}; use an explicitly supported fixed-width tensor port")))?;
 
     let mut dim_count = 0usize;
     // SAFETY: `tensor_info` is valid and `dim_count` is an out-parameter.

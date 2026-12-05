@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use onnx_genai_ort::{DataType, Environment, Session, SessionOptions};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{Environment, Session, SessionOptions};
 
 fn tiny_scatter_llm() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1,6 +1,7 @@
 //! Cold complete-source selection. No tensor decoder or runtime family dispatch.
 use anyhow::{Context, ensure};
-use onnx_runtime_loader::{AdmittedWeightSource, ExternalMappingAdmission, OpenedWeightSource};
+use onnx_runtime_loader::{AdmittedWeightSource, OpenedWeightSource};
+use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
 use std::{path::Path, sync::Arc};
 fn open(
     path: &Path,

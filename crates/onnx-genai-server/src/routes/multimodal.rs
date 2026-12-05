@@ -169,7 +169,7 @@ pub(crate) async fn audio_transcriptions(
             prompt.as_deref(),
             onnx_genai_engine::transcription::generative::PromptLimits {
                 max_input_tokens: input_limit,
-                template: onnx_genai_ort::TemplateLimits {
+                template: onnx_genai_model_io::TemplateLimits {
                     max_output_bytes: state.config.max_transcription_prompt_bytes,
                     max_operations: state.config.max_transcription_template_operations,
                 },

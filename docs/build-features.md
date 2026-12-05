@@ -50,7 +50,8 @@ with.
 | `onnx-genai-engine` | `ort-cuda`, `native-cuda` |
 | `onnx-genai-bench` | `ort-cuda`, `native-cuda` |
 | `onnx-genai-capi` | `ort-cuda` only — the C ABI has no native path |
-| `onnx-genai`, `onnx-genai-python` | `cuda` — ONNX Runtime, no alternative |
+| `onnx-genai` (Rust) | `cuda` — ONNX Runtime reference support |
+| `onnx-runtime-python` (`nxrt.genai`) | Default `genai` uses Native CPU; `cuda` enables Native CUDA, `ort-cuda` enables explicit ORT CUDA reference support |
 | `onnx-genai-ort` | `cuda` — it *is* the ONNX Runtime binding |
 | `onnx-runtime-session`, `onnx-runtime-ep-cuda`, `onnx-runtime-python` | `cuda` — native only, no alternative |
 

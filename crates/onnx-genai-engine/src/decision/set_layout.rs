@@ -48,15 +48,15 @@ pub struct SetLayout {
 /// Defined tokenizer IDs intersected with an explicit actual output-head width.
 /// This is not a sampler/grammar mask, and high input-only IDs are excluded.
 pub struct OutputLabelAuthority {
-    ids: onnx_genai_ort::tokenizer::TokenIdInventory,
+    ids: onnx_genai_model_io::tokenizer::TokenIdInventory,
 }
 impl OutputLabelAuthority {
     pub(super) fn for_fixed_head(
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         width: std::num::NonZeroUsize,
     ) -> Self {
         Self {
-            ids: onnx_genai_ort::tokenizer::TokenIdInventory::from_ids(
+            ids: onnx_genai_model_io::tokenizer::TokenIdInventory::from_ids(
                 tokenizer
                     .token_id_inventory()
                     .ids()

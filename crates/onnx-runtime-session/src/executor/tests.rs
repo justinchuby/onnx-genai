@@ -6262,7 +6262,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         &self,
         _key: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>>
     {
         self.routed_residency_calls.fetch_add(1, Ordering::Relaxed);
@@ -7564,7 +7564,8 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
 #[test]
 fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_compile() {
     use onnx_runtime_ir::dequantize_packed::Format;
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     for formats in [[None, None], [Some(Format::Q4_0), Some(Format::Q8_0)]] {
         let mut graph =
             onnx_runtime_ort_testkit::routed_moe::fixture_banks(3, 32, 32, formats).graph;
@@ -17811,8 +17812,8 @@ fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handle
     let catalog = &executor.expert_region_candidates()[&packed_value];
     assert_eq!(
         catalog.pageability(),
-        &onnx_runtime_loader::Pageability::NonPageable(
-            onnx_runtime_loader::NonPageableReason::ExternalLengthMismatch {
+        &onnx_runtime_ir::weight_layout::Pageability::NonPageable(
+            onnx_runtime_ir::weight_layout::NonPageableReason::ExternalLengthMismatch {
                 expected: 24,
                 actual: 23
             }

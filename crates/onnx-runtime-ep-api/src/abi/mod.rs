@@ -259,7 +259,7 @@ impl PluginExecutionPlan {
     /// foreign Compute scratch callbacks; clones preserve its resource domain.
     pub fn compile(
         graph: &Graph,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         host_provider: Arc<dyn ExecutionProvider>,
@@ -277,7 +277,7 @@ impl PluginExecutionPlan {
     /// Like [`Self::compile`], but uses `device_label` in fused-dispatch trace spans.
     pub fn compile_with_device_label(
         graph: &Graph,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
@@ -299,7 +299,7 @@ impl PluginExecutionPlan {
     /// invoking plugin Compile; runtime input declarations are prepared by the caller.
     pub fn compile_tensor_body(
         graph: &Graph,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
@@ -322,7 +322,7 @@ impl PluginExecutionPlan {
 
     fn compile_checked(
         graph: &Graph,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
         library_path: &Path,
         registration_name: Option<&CStr>,
         device_label: String,
@@ -774,7 +774,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         &self,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     ) -> Result<Vec<SubgraphClaim>> {
         let library_path = library_path.as_ref();
         let graph = self.view.graph();

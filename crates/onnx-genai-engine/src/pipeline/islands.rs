@@ -1,3 +1,4 @@
+use onnx_genai_ort::OrtValueExt as _;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -11,7 +12,8 @@ use onnx_genai_metadata::{
     ComponentImplementation, StateAliasing, StatePortAccess, WorkflowComponent, WorkflowNode,
     WorkflowSpec,
 };
-use onnx_genai_ort::{Allocator, IoBinding, Session, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Allocator, IoBinding, Session};
 
 use super::runtime_state::{GraphCaptureId, GraphCaptureIdAllocator, PassId};
 use onnx_runtime_loader::proto::onnx::{
@@ -673,7 +675,7 @@ impl ExecutionIsland {
             let Some(device_id) = self.session.cuda_device_id() else {
                 return;
             };
-            let Ok(memory) = onnx_genai_ort::cuda_rt::device_memory_info(device_id) else {
+            let Ok(memory) = onnx_genai_model_io::cuda_rt::device_memory_info(device_id) else {
                 return;
             };
             let free = memory.free_bytes as u64;
@@ -698,12 +700,13 @@ impl ExecutionIsland {
     fn record_host_copy(&self, value: &Value) {
         self.host_to_host_copies
             .set(self.host_to_host_copies.get() + 1);
-        self.host_to_host_bytes
-            .set(self.host_to_host_bytes.get() + (value.numel() * value.dtype().size_of()) as u64);
+        self.host_to_host_bytes.set(
+            self.host_to_host_bytes.get() + (value.numel() * value.dtype().byte_size()) as u64,
+        );
     }
 
     fn record_copy(&self, source: &Value, destination: &Value) -> anyhow::Result<()> {
-        let bytes = (source.numel() * source.dtype().size_of()) as u64;
+        let bytes = (source.numel() * source.dtype().byte_size()) as u64;
         match (source.is_host_resident()?, destination.is_host_resident()?) {
             (true, true) => {
                 self.host_to_host_copies
@@ -739,7 +742,7 @@ impl ExecutionIsland {
         let bytes = inputs
             .iter()
             .chain(outputs)
-            .map(|(_, value)| value.numel() * value.dtype().size_of())
+            .map(|(_, value)| value.numel() * value.dtype().byte_size())
             .sum::<usize>() as u64;
         self.stable_binding_bytes
             .set(self.stable_binding_bytes.get() + bytes);
@@ -1088,8 +1091,8 @@ fn pure_onnx_device(
 
 fn component_with_inferred_ports(
     declaration: &WorkflowComponent,
-    inputs: &[onnx_genai_ort::TensorInfo],
-    outputs: &[onnx_genai_ort::TensorInfo],
+    inputs: &[onnx_genai_model_io::TensorInfo],
+    outputs: &[onnx_genai_model_io::TensorInfo],
 ) -> Option<WorkflowComponent> {
     let mut resolved = declaration.clone();
     if resolved.ports.inputs.is_empty() && resolved.ports.outputs.is_empty() {
@@ -1144,14 +1147,15 @@ fn receives_fixed_capacity_destinations(workflow: &WorkflowSpec, component: &str
 /// schema way. `None` means shape alone cannot prove a safe layout, so the
 /// component must remain outside an execution island.
 fn session_tensor_contract(
-    tensor: &onnx_genai_ort::TensorInfo,
+    tensor: &onnx_genai_model_io::TensorInfo,
 ) -> Option<onnx_genai_metadata::TensorContract> {
-    use onnx_genai_ort::DataType;
+    use onnx_genai_model_io::DataType;
+    onnx_genai_model_io::dtype::require_workflow_dtype(tensor.dtype).ok()?;
     let dtype = match tensor.dtype {
         DataType::Float32 => "float32",
         DataType::Float16 => "float16",
         DataType::BFloat16 => "bfloat16",
-        DataType::Float8E4M3 => "float8_e4m3fn",
+        DataType::Float8E4M3FN => "float8_e4m3fn",
         DataType::Float8E5M2 => "float8_e5m2",
         DataType::Int8 => "int8",
         DataType::Int16 => "int16",
@@ -1162,6 +1166,8 @@ fn session_tensor_contract(
         DataType::Uint32 => "uint32",
         DataType::Uint64 => "uint64",
         DataType::Bool => "bool",
+        // A canonical IR dtype outside the workflow contract cannot form an island.
+        _ => return None,
     };
     let batch_layout = match tensor.shape.first().copied() {
         None => onnx_genai_metadata::BatchLayout::Shared,
@@ -2654,11 +2660,37 @@ pipeline:
     }
 
     #[test]
+    fn inferred_island_contract_refuses_unsupported_workflow_dtype() {
+        for dtype in [
+            onnx_genai_model_io::DataType::String,
+            onnx_genai_model_io::DataType::Float64,
+            onnx_genai_model_io::DataType::Uint4,
+        ] {
+            let inferred = onnx_genai_model_io::TensorInfo {
+                name: "unsupported".into(),
+                dtype,
+                shape: vec![1, 4],
+            };
+            assert!(session_tensor_contract(&inferred).is_none());
+            assert!(
+                component_with_inferred_ports(
+                    &component(ComponentImplementation::Onnx {
+                        artifact: "unsupported.onnx".into(),
+                    }),
+                    &[inferred],
+                    &[],
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn inferred_shared_layout_requires_static_singleton_or_scalar_shape() {
         for shape in [vec![], vec![1], vec![1, 4]] {
-            let inferred = onnx_genai_ort::TensorInfo {
+            let inferred = onnx_genai_model_io::TensorInfo {
                 name: "constant".into(),
-                dtype: onnx_genai_ort::DataType::Int64,
+                dtype: onnx_genai_model_io::DataType::Int64,
                 shape,
             };
             assert!(matches!(
@@ -2677,9 +2709,9 @@ pipeline:
         }
 
         for shape in [vec![2, 4], vec![1, -1]] {
-            let inferred = onnx_genai_ort::TensorInfo {
+            let inferred = onnx_genai_model_io::TensorInfo {
                 name: "ambiguous".into(),
-                dtype: onnx_genai_ort::DataType::Float32,
+                dtype: onnx_genai_model_io::DataType::Float32,
                 shape,
             };
             assert!(session_tensor_contract(&inferred).is_none());

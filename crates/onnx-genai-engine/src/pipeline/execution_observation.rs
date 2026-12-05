@@ -403,7 +403,7 @@ fn decoder_facts(
     workflow: &onnx_genai_metadata::WorkflowSpec,
     component: &str,
     declaration: &onnx_genai_metadata::WorkflowComponent,
-    resolved: &[(&str, &onnx_genai_ort::Value)],
+    resolved: &[(&str, &onnx_genai_model_io::Value)],
     values: &super::PipelineTensors,
     bindings: &BTreeMap<String, String>,
     contexts: &BTreeMap<String, LogicalContextReceipt>,
@@ -479,7 +479,7 @@ fn decoder_facts(
                     "state '{name}' valid lengths are not on Host; metrics never implicitly downloads control data"
                 );
                 ensure!(
-                    value.dtype() == onnx_genai_ort::DataType::Int64 && value.numel() == 1,
+                    value.dtype() == onnx_genai_model_io::DataType::Int64 && value.numel() == 1,
                     "state '{name}' must expose one actual int64 valid row length"
                 );
                 let bytes: [u8; 8] = value
@@ -566,7 +566,7 @@ impl WorkflowExecutionObservation {
         workflow: &onnx_genai_metadata::WorkflowSpec,
         components: (&str, &str),
         declaration: &onnx_genai_metadata::WorkflowComponent,
-        resolved: &[(&str, &onnx_genai_ort::Value)],
+        resolved: &[(&str, &onnx_genai_model_io::Value)],
         bindings: &BTreeMap<String, String>,
         values: &super::PipelineTensors,
     ) -> ProviderObservation {
@@ -864,8 +864,9 @@ mod tests {
                 .values()
                 .map(|alias| alias.input.clone())
                 .collect::<Vec<_>>();
-        let tokens = onnx_genai_ort::Value::from_vec_i64(vec![4], &[1, 1]).unwrap();
-        let capacity = onnx_genai_ort::Value::from_vec_f32(vec![0.0; 16], &[1, 1, 16, 1]).unwrap();
+        let tokens = onnx_genai_model_io::Value::from_vec_i64(vec![4], &[1, 1]).unwrap();
+        let capacity =
+            onnx_genai_model_io::Value::from_vec_f32(vec![0.0; 16], &[1, 1, 16, 1]).unwrap();
         let mut resolved = vec![("input_ids", &tokens)];
         for name in &names {
             resolved.push((name.as_str(), &capacity));
@@ -920,7 +921,7 @@ mod tests {
                 .logical_lengths = Some("actual.logical_context".into());
             values.insert(
                 "actual.logical_context".into(),
-                onnx_genai_ort::Value::from_vec_i64(vec![2], &[1]).unwrap(),
+                onnx_genai_model_io::Value::from_vec_i64(vec![2], &[1]).unwrap(),
             );
             assert!(
                 decoder_facts(
@@ -937,7 +938,7 @@ mod tests {
             );
             values.insert(
                 "actual.logical_context".into(),
-                onnx_genai_ort::Value::from_vec_i64(vec![0], &[1]).unwrap(),
+                onnx_genai_model_io::Value::from_vec_i64(vec![0], &[1]).unwrap(),
             );
             assert!(
                 decoder_facts(
@@ -978,7 +979,7 @@ mod tests {
             );
             values.insert(
                 "actual.logical_context".into(),
-                onnx_genai_ort::Value::from_vec_i64(vec![2], &[1]).unwrap(),
+                onnx_genai_model_io::Value::from_vec_i64(vec![2], &[1]).unwrap(),
             );
             for source in bindings.values() {
                 contexts.insert(
@@ -1016,7 +1017,7 @@ mod tests {
         group.update = Some(StateUpdate::Append);
         group.logical_lengths = None;
         let emptied_window =
-            onnx_genai_ort::Value::from_vec_f32(Vec::new(), &[1, 1, 0, 1]).unwrap();
+            onnx_genai_model_io::Value::from_vec_f32(Vec::new(), &[1, 1, 0, 1]).unwrap();
         let mut zero_window_inputs = vec![("input_ids", &tokens)];
         for port in &names {
             zero_window_inputs.push((port.as_str(), &emptied_window));

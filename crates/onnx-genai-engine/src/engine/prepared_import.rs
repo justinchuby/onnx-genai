@@ -80,10 +80,10 @@ impl PreparedModel {
         kv_inputs: &[String],
         kv_outputs: &[String],
         limits: &onnx_runtime_loader::OnnxLoadLimits,
-    ) -> anyhow::Result<onnx_genai_ort::GraphIoMetadata> {
+    ) -> anyhow::Result<onnx_genai_model_io::GraphIoMetadata> {
         match &self.imported {
-            Some(imported) => Ok(onnx_genai_ort::graph_io_from_ir(&imported.graph)?),
-            None => Ok(onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(
+            Some(imported) => Ok(onnx_genai_model_io::graph_io_from_ir(&imported.graph)?),
+            None => Ok(onnx_genai_model_io::graph_io_from_model_path_for_kv_pairs(
                 &self.directory.model_path,
                 kv_inputs,
                 kv_outputs,
@@ -92,7 +92,7 @@ impl PreparedModel {
         }
     }
     /// Borrow actual prepared workflow contracts without reading source siblings.
-    pub fn pipeline_directory(&self) -> Option<&onnx_genai_ort::PipelineModelDirectory> {
+    pub fn pipeline_directory(&self) -> Option<&onnx_genai_model_io::PipelineModelDirectory> {
         #[cfg(feature = "native-backend")]
         if let Some(workflow) = self
             .imported
@@ -151,7 +151,7 @@ impl PreparedModel {
             false
         }
     }
-    pub fn chat_template(&self) -> Option<&onnx_genai_ort::ChatTemplate> {
+    pub fn chat_template(&self) -> Option<&onnx_genai_model_io::ChatTemplate> {
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return imported.chat_template.as_ref();
@@ -326,11 +326,11 @@ pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
     pub(super) tokenizer: Tokenizer,
-    chat_template: Option<onnx_genai_ort::ChatTemplate>,
+    chat_template: Option<onnx_genai_model_io::ChatTemplate>,
     pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     pub(crate) keyed_files: Vec<onnx_runtime_loader::KeyedWeightFile>,
     pub(super) planning: super::governor::HostPlanningDomain,
-    pub(super) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+    pub(super) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
     pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
@@ -418,7 +418,7 @@ impl PreparedImport {
         } else {
             TokenizerArtifactFormat::GgufVocabulary
         };
-        let asset = onnx_genai_ort::TokenizerAsset {
+        let asset = onnx_genai_model_io::TokenizerAsset {
             path: source.source().path().to_path_buf(),
             format,
         };
@@ -438,7 +438,7 @@ impl PreparedImport {
                     .and_then(|id| tokenizer.inner().id_to_token(id));
                 let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
                 Some(
-                    onnx_genai_ort::ChatTemplate::from_source_with_special_tokens(
+                    onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
                         *template, bos, eos,
                     ),
                 )
@@ -449,7 +449,7 @@ impl PreparedImport {
         };
         let byte_level = matches!(
             tokenizer.inner().get_model(),
-            onnx_genai_ort::RuntimeModel::GgufByteBpe(_)
+            onnx_genai_model_io::RuntimeModel::GgufByteBpe(_)
         ) || tokenizer
             .inner()
             .get_decoder()

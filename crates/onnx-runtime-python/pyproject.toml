@@ -4,7 +4,7 @@
 # buildable with any interpreter >= 3.10. Free-threaded `abi3t` wheels are a
 # separate build path — see README.md "abi3 vs abi3t" and docs/genai/PIPELINE.md §12.4.
 [build-system]
-requires = ["maturin>=1.7,<2"]
+requires = ["maturin>=1.14.1,<2"]
 build-backend = "maturin"
 
 [project]
@@ -29,6 +29,10 @@ dynamic = ["version"]
 [project.optional-dependencies]
 # bfloat16 numpy interop (nxrt only needs this to *return* bf16 outputs).
 bfloat16 = ["ml_dtypes"]
+# Explicit reference execution only; Native generation needs neither package.
+ort = ["onnxruntime>=1.32,<2"]
+ort-cuda = ["onnxruntime-gpu[cuda,cudnn]>=1.32,<2 ; platform_system == 'Windows' or platform_system == 'Linux'"]
+mlx = ["onnxruntime-ep-mlx>=0.27 ; platform_system == 'Darwin'"]
 # Runtime NVIDIA libraries for CUDA wheels, so `nxrt[cuda]` needs no CUDA
 # toolkit. `requirements-cuda-dev.txt` is the authoritative lock;
 # `.github/scripts/verify_cuda_runtime_dependencies.py` requires this extra and
@@ -51,6 +55,8 @@ cuda = [
 repository = "https://github.com/justinchuby/onnx-genai"
 
 [tool.maturin]
+# Retain notices and corresponding maintained source for the linked genai stack.
+include = [{ path = "onnx-genai-engine-notices/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-engine" }, { path = "onnx-genai-symphonia-isomp4-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-isomp4" }, { path = "onnx-genai-symphonia-mkv-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-mkv" }, { path = "onnx-genai-symphonia-ogg-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-ogg" }, { path = "onnx-genai-regex-automata-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-regex-automata" }, { path = "onnx-genai-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-tokenizers" }, { path = "onnx-genai-toktrie-hf-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-toktrie-hf-tokenizers" }, { path = "onnx-genai-fancy-regex-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-fancy-regex" }, { path = "onnx-genai-minijinja-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja" }, { path = "onnx-genai-minijinja-contrib-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja-contrib" }]
 # The importable module is `nxrt` (set via [lib].name in Cargo.toml).
 manifest-path = "Cargo.toml"
 # Build the stable-ABI wheel. `abi3-py310` pins Py_LIMITED_API to 3.10 so the
@@ -60,10 +66,11 @@ strip = true
 
 [tool.cibuildwheel]
 # One stable-ABI build per platform; maturin emits cp310-abi3 from this CPython
-# 3.10 build, and that wheel remains installable on later CPython versions.
-build = "cp310-*"
+# 3.12 build, and that wheel remains installable on CPython 3.10+.
+build = "cp312-*"
 skip = "*-musllinux_*"
-test-command = 'python -c "import nxrt"'
+test-requires = ["pytest>=7"]
+test-command = 'python "{project}/tests/python_wheel_smoke.py" "{project}/../../tests/fixtures/tiny-llm" && python -m pytest "{project}/tests/test_genai.py" -q'
 
 [tool.cibuildwheel.linux]
 # Linux wheel builds run inside a manylinux container, so provision bindgen's

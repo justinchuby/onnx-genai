@@ -86,7 +86,6 @@ pub use kernel::{
     record_kernel_metrics, record_kernel_variant_selection, record_kernel_variant_stage_selection,
     structural_input_bytes,
 };
-pub use onnx_runtime_optimizer::OptimizationPass as OptimizerPass;
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
     DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,

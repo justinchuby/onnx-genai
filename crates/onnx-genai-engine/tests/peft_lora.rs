@@ -5,7 +5,7 @@ use onnx_genai_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, EngineDecodeBackend,
     GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice, PipelineGenerateRequest,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 

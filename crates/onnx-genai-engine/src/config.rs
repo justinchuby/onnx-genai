@@ -2325,7 +2325,7 @@ impl GenerateOptions {
     }
     pub fn processor_admission_requirement(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
     ) -> anyhow::Result<ProcessorAdmissionRequirement> {
         Ok(
             if self.response_projection.is_some()
@@ -2340,7 +2340,10 @@ impl GenerateOptions {
     }
     /// Resolve request-local processor capabilities before admitting generation.
     /// The decoder builds its own mutable chain when execution starts.
-    pub fn validate_processors(&self, tokenizer: &onnx_genai_ort::Tokenizer) -> anyhow::Result<()> {
+    pub fn validate_processors(
+        &self,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
+    ) -> anyhow::Result<()> {
         // Standalone preflight owns its allocations under an explicit finite
         // request-derived bound. Engine execution supplies its actual domain.
         let bytes=self.max_constraint_bytes.checked_add(self.max_new_tokens.checked_mul(16).context("processor validation history bound overflow; shorten max_new_tokens")?).and_then(|bytes|bytes.checked_add(tokenizer.inner().get_vocab_size(true).checked_mul(64)?)).context("processor validation payload bound overflow; shorten generation or tokenizer vocabulary")?;
@@ -2376,7 +2379,10 @@ impl GenerateOptions {
     }
 
     /// Validate explicit token biases against the admitted model vocabulary.
-    pub fn validate_logit_bias(&self, tokenizer: &onnx_genai_ort::Tokenizer) -> anyhow::Result<()> {
+    pub fn validate_logit_bias(
+        &self,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
+    ) -> anyhow::Result<()> {
         for id in self.logit_bias.keys() {
             anyhow::ensure!(
                 tokenizer.inner().id_to_token(*id).is_some(),
@@ -2640,7 +2646,7 @@ impl GrammarActivation {
     }
     pub fn validate_with_tokenizer(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         max_bytes: usize,
         preserved: &BTreeSet<TokenId>,
     ) -> anyhow::Result<()> {
@@ -2650,7 +2656,7 @@ impl GrammarActivation {
     /// upstream raw-Lark path intentionally ignores lazy pattern/token effects.
     pub fn validate_words_with_tokenizer(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         preserved: &BTreeSet<TokenId>,
     ) -> anyhow::Result<()> {
         crate::gbnf::lazy::validate_words(tokenizer, self, preserved)
@@ -2731,7 +2737,7 @@ pub enum GenerateConstraint {
 impl GenerateOptions {
     pub(crate) fn prepare_text_execution(
         &mut self,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         scope: &crate::ProcessorAllocationScope,
         demand: crate::text_execution::TextExecutionDemand,
     ) -> anyhow::Result<Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>> {
@@ -2772,7 +2778,7 @@ impl GenerateOptions {
     /// Validate output token selection against the actual model vocabulary.
     pub fn validate_preserved_tokens(
         &self,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
     ) -> anyhow::Result<()> {
         if let Some(projection) = &self.response_projection
             && projection.prepared().is_some()
@@ -3815,7 +3821,7 @@ mod processor_admission_tests {
     #[test]
     fn constraints_require_actual_driver_scope_while_standalone_validation_still_checks_semantics()
     -> anyhow::Result<()> {
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(concat!(
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/tiny-llm/tokenizer.json"
         ))?;

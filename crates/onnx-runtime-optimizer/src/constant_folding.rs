@@ -44,8 +44,8 @@ use onnx_runtime_ir::{
     checked_numel, is_fully_static, read_vec_le, static_shape,
 };
 
-use crate::error::Result;
-use crate::pass::{OptimizationPass, PassContext};
+use onnx_runtime_ir::graph_rewrite::Result;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 /// Upper bound on the number of elements this pass will materialize for
 /// `Shape`/`Add`/`Sub`/`Mul`/`Concat`. Keeps folding limited to

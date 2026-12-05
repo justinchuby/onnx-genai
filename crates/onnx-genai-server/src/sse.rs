@@ -274,7 +274,7 @@ pub(crate) fn buffered_workflow_publication(
             TurnAbortReason::CommitFailure => "commit_failure",
         }
     }
-    fn payload(value: &onnx_genai_ort::Value) -> anyhow::Result<serde_json::Value> {
+    fn payload(value: &onnx_genai_model_io::Value) -> anyhow::Result<serde_json::Value> {
         Ok(serde_json::json!({
             "dtype": format!("{:?}", value.dtype()),
             "shape": value.shape(),
@@ -760,8 +760,9 @@ mod reasoning_wire_tests {
                 finality: OutputFinality::Final,
             })
         };
-        let payload =
-            |value| Some(onnx_genai_ort::Value::from_slice_i64(&[value], &[1]).expect("payload"));
+        let payload = |value| {
+            Some(onnx_genai_model_io::Value::from_slice_i64(&[value], &[1]).expect("payload"))
+        };
         let publications = [
             publication(
                 "analysis",
@@ -827,7 +828,7 @@ mod reasoning_wire_tests {
             base: OutputLineage(0),
             operation: TypedRevisionOperation::Append,
             payload: Some(
-                onnx_genai_ort::Value::from_slice_i64(&[7], &[1]).expect("revision payload"),
+                onnx_genai_model_io::Value::from_slice_i64(&[7], &[1]).expect("revision payload"),
             ),
             finality: OutputFinality::Provisional,
         });

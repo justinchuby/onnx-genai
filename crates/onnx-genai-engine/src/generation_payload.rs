@@ -412,12 +412,12 @@ impl TokenIds {
 
     pub fn from_i64_value(
         scope: ProcessorAllocationScope,
-        value: &onnx_genai_ort::Value,
+        value: &onnx_genai_model_io::Value,
         output: &str,
         role: ProcessorAllocationRole,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            value.dtype() == onnx_genai_ort::DataType::Int64,
+            value.dtype() == onnx_genai_model_io::DataType::Int64,
             "generation output '{output}' has dtype {:?}, expected Int64 token IDs; repair its declared graph output contract",
             value.dtype()
         );
@@ -1152,24 +1152,24 @@ mod tests {
     fn token_tensor_materializes_directly_into_admitted_u32_owner_and_invalid_values_release_capacity()
     -> anyhow::Result<()> {
         let scope = ProcessorAllocationScope::standalone(64);
-        let input = onnx_genai_ort::Value::from_slice_i64(&[0, u32::MAX as i64, 42], &[1, 3])?;
+        let input = onnx_genai_model_io::Value::from_slice_i64(&[0, u32::MAX as i64, 42], &[1, 3])?;
         let pressure = scope.allocate::<u8>(64, ROLE)?;
         assert!(TokenIds::from_i64_value(scope.clone(), &input, "tokens", ROLE).is_err());
         assert_eq!(input.to_vec_i64()?, [0, u32::MAX as i64, 42]);
         drop(pressure);
-        let wrong_dtype = onnx_genai_ort::Value::from_slice_f32(&[1.], &[1])?;
+        let wrong_dtype = onnx_genai_model_io::Value::from_slice_f32(&[1.], &[1])?;
         let error = TokenIds::from_i64_value(scope.clone(), &wrong_dtype, "chosen_tokens", ROLE)
             .unwrap_err();
         assert!(format!("{error:#}").contains("chosen_tokens"));
         assert!(format!("{error:#}").contains("Int64"));
-        let negative = onnx_genai_ort::Value::from_slice_i64(&[1, -1], &[1, 2])?;
+        let negative = onnx_genai_model_io::Value::from_slice_i64(&[1, -1], &[1, 2])?;
         let error =
             TokenIds::from_i64_value(scope.clone(), &negative, "chosen_tokens", ROLE).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("chosen_tokens"));
         assert!(message.contains("token 1"));
         assert!(message.contains("-1"));
-        let overflow = onnx_genai_ort::Value::from_slice_i64(&[u32::MAX as i64 + 1], &[1])?;
+        let overflow = onnx_genai_model_io::Value::from_slice_i64(&[u32::MAX as i64 + 1], &[1])?;
         assert!(TokenIds::from_i64_value(scope.clone(), &overflow, "tokens", ROLE).is_err());
         assert_eq!(
             scope.allocate::<u8>(64, ROLE)?.len(),

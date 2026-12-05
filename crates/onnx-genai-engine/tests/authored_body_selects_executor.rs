@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 const DECODE_CONTRACT: &str = "onnx-genai.autoregressive-decode";
 const POLICY_CONTRACT: &str = "onnx-genai.token-policy";

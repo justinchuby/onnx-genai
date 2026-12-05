@@ -33,7 +33,7 @@ use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 const NATIVE_DECODER_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER";
 const NATIVE_DECODER_DEVICE_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER_DEVICE";
