@@ -176,11 +176,11 @@ jobs:
           publish_crate onnx-runtime-ir
           publish_crate onnx-model-package
           publish_crate onnx-runtime-shape-inference
+          publish_crate onnx-runtime-cpuinfo
+          publish_crate onnx-runtime-memory-api
           publish_crate onnx-runtime-loader
           publish_crate onnx-std
           publish_crate onnx-runtime-optimizer
-          publish_crate onnx-runtime-cpuinfo
-          publish_crate onnx-runtime-memory-api
           publish_crate onnx-runtime-memory-governor
           publish_crate onnx-runtime-virtual-memory
           publish_crate onnx-runtime-memory
@@ -191,11 +191,7 @@ jobs:
           publish_crate onnx-runtime-ep-cpu
           publish_crate onnx-runtime-eager
           publish_crate onnx-runtime-cuda-memory
-          publish_crate onnx-genai-paged-attention
-          publish_crate onnx-runtime-ep-cuda
           publish_crate onnx-genai-metadata
-          publish_crate onnx-runtime-session
-          publish_crate onnx-runtime-capi
           publish_crate onnx-genai-symphonia-mkv
           publish_crate onnx-genai-symphonia-isomp4
           publish_crate onnx-genai-symphonia-ogg
@@ -211,13 +207,20 @@ jobs:
           publish_crate onnx-genai-tokenizers
           publish_crate onnx-genai-minijinja
           publish_crate onnx-genai-minijinja-contrib
-          publish_crate onnx-genai-mobius
-          publish_crate onnx-genai-ort
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
+          publish_crate onnx-genai-cache-fs
+          publish_crate onnx-genai-model-io
+          publish_crate onnx-runtime-ep-nxrt-abi
+          publish_crate onnx-runtime-ep-nxrt-export
+          publish_crate onnx-runtime-paged-attention-conformance
+          publish_crate onnx-runtime-ep-cuda
+          publish_crate onnx-runtime-session
+          publish_crate onnx-runtime-capi
+          publish_crate onnx-genai-mobius
+          publish_crate onnx-genai-ort
           publish_crate onnx-genai-engine
           publish_crate onnx-genai
-          publish_crate onnx-genai-cache-fs
           publish_crate onnx-genai-server
 
 
