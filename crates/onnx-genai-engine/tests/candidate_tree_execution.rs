@@ -1960,7 +1960,11 @@ fn candidate_tree_waits_for_budget_boundary_across_complete_call_blocks() -> any
         PipelineGenerateRequest::new(greedy_request(5)).with_tool_call_policy(ToolCallPolicy::Auto),
     )?;
     assert_eq!(result.token_ids, vec![2, 4, 0, 2, 4]);
-    assert_eq!(result.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        result.finish_reason,
+        FinishReason::MaxTokens,
+        "complete tool-call syntax does not replace the actual exhausted request budget"
+    );
     assert_eq!(
         result
             .tool_calls
@@ -1968,6 +1972,25 @@ fn candidate_tree_waits_for_budget_boundary_across_complete_call_blocks() -> any
             .map(|call| call.name.as_str())
             .collect::<Vec<_>>(),
         ["two", "four", "zero", "two", "four"]
+    );
+    // The same real candidate tree ends through EOS with spare budget in the
+    // positive arm. Token zero is ordinary tokenizer text (not a registered
+    // special token), so its complete call remains in the committed output.
+    let mut request = greedy_request(5);
+    request.options.stop_on_eos = true;
+    request.options.eos_token_ids = vec![0];
+    let eos = engine.generate_with_pipeline_request(
+        PipelineGenerateRequest::new(request).with_tool_call_policy(ToolCallPolicy::Auto),
+    )?;
+    assert_eq!(eos.token_ids, vec![2, 4, 0]);
+    assert_eq!(eos.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        eos.tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect::<Vec<_>>(),
+        ["two", "four", "zero"],
+        "ordinary EOS text still belongs to its committed complete call"
     );
     Ok(())
 }
