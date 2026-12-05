@@ -936,30 +936,6 @@ pub(crate) fn diagnose_native_failure(session: &InferenceSession, error: &str) -
     String::new()
 }
 
-/// Faithful ORT→IR element-type mapping for a value entering a native graph.
-///
-/// Total over the ORT dtype vocabulary: every `Value` the interpreter can hold
-/// has a native equivalent, so this never fails.
-pub(crate) fn ir_dtype_from_ort(dtype: onnx_genai_model_io::DataType) -> onnx_runtime_ir::DataType {
-    match dtype {
-        onnx_genai_model_io::DataType::Float32 => onnx_runtime_ir::DataType::Float32,
-        onnx_genai_model_io::DataType::Float16 => onnx_runtime_ir::DataType::Float16,
-        onnx_genai_model_io::DataType::BFloat16 => onnx_runtime_ir::DataType::BFloat16,
-        // ORT's single-precision f8 spellings are the ONNX FN/(non-UZ) variants.
-        onnx_genai_model_io::DataType::Float8E4M3FN => onnx_runtime_ir::DataType::Float8E4M3FN,
-        onnx_genai_model_io::DataType::Float8E5M2 => onnx_runtime_ir::DataType::Float8E5M2,
-        onnx_genai_model_io::DataType::Int8 => onnx_runtime_ir::DataType::Int8,
-        onnx_genai_model_io::DataType::Int16 => onnx_runtime_ir::DataType::Int16,
-        onnx_genai_model_io::DataType::Int32 => onnx_runtime_ir::DataType::Int32,
-        onnx_genai_model_io::DataType::Int64 => onnx_runtime_ir::DataType::Int64,
-        onnx_genai_model_io::DataType::Uint8 => onnx_runtime_ir::DataType::Uint8,
-        onnx_genai_model_io::DataType::Uint16 => onnx_runtime_ir::DataType::Uint16,
-        onnx_genai_model_io::DataType::Uint32 => onnx_runtime_ir::DataType::Uint32,
-        onnx_genai_model_io::DataType::Uint64 => onnx_runtime_ir::DataType::Uint64,
-        onnx_genai_model_io::DataType::Bool => onnx_runtime_ir::DataType::Bool,
-    }
-}
-
 #[cfg(test)]
 mod kv_convert_tests {
     use super::{f32_slice_to_dtype_bytes, kv_dtype_to_f32};

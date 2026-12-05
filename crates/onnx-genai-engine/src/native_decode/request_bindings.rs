@@ -59,7 +59,7 @@ impl NativeRequestInputValues {
     ) -> anyhow::Result<Self> {
         let inputs = inputs.into_iter().map(|(name, value)| -> anyhow::Result<_> {
             let shape = value.shape().iter().map(|&extent| usize::try_from(extent).with_context(|| format!("request-static Native input '{name}' has negative/overflowing concrete extent {extent}; supply a materialized Host value"))).collect::<anyhow::Result<Vec<_>>>()?;
-            let dtype = ir_dtype_from_ort(value.dtype());
+            let dtype = value.dtype();
             anyhow::ensure!(value.is_host_resident().with_context(|| format!("inspect request-static Native input '{name}' storage location"))?, "request-static Native input '{name}' resides off Host; request an explicit Host transfer or use a supported device workflow");
             Ok(NativeRequestInputValue { name, dtype, shape, payload: NativeRequestPayload::Pipeline(value) })
         }).collect::<anyhow::Result<Vec<_>>>()?;

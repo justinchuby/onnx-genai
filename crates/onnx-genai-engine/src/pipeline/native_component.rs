@@ -55,7 +55,7 @@ use onnx_genai_model_io::Value;
 use onnx_runtime_ir::DataType as IrDataType;
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 
-use crate::native_decode::{NativeDecodeDevice, ir_dtype_from_ort};
+use crate::native_decode::NativeDecodeDevice;
 
 /// Faithful IR→ORT element-type mapping for a native output re-entering the
 /// interpreter's value pool.
@@ -65,14 +65,17 @@ use crate::native_decode::{NativeDecodeDevice, ir_dtype_from_ort};
 /// currency does not. Rather than coerce silently (Rule 4), an out-of-vocabulary
 /// output fails with an actionable diagnostic naming the component, port, and
 /// observed type.
-fn ort_dtype_from_ir(component: &str, port: &str, dtype: IrDataType) -> anyhow::Result<DataType> {
-    super::device_ops::value_dtype_from_ir(dtype).with_context(|| {
+fn workflow_output_dtype(
+    component: &str,
+    port: &str,
+    dtype: IrDataType,
+) -> anyhow::Result<DataType> {
+    super::device_ops::workflow_value_dtype(dtype).with_context(|| {
         format!(
             "native workflow component '{component}' output '{port}' has element type {dtype:?}, \
              which the workflow value currency does not carry; the pipeline value pool supports \
              float{{32,16}}, bfloat16, float8{{e4m3fn,e5m2}}, int{{8,16,32,64}}, \
-             uint{{8,16,32,64}}, and bool. Run this component on the ORT backend (decode_backend \
-             = Ort) or narrow the graph's output dtype."
+             uint{{8,16,32,64}}, and bool. Convert this graph output explicitly to a supported workflow dtype before crossing the component boundary."
         )
     })
 }
@@ -192,7 +195,7 @@ fn host_value_to_tensor(
     value: &Value,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<Tensor> {
-    let dtype = ir_dtype_from_ort(value.dtype());
+    let dtype = value.dtype();
     let shape = native_shape(component, port, value.shape())?;
     let bytes = value.as_raw_bytes().with_context(|| {
         format!("native workflow component '{component}' could not read input '{port}' bytes")
@@ -231,7 +234,7 @@ fn native_tensor_to_value_inner(
         "native workflow component '{component}' output '{port}' is on {:?}; use its device-owning value boundary rather than implicit Host transfer",
         tensor.tensor().device()
     );
-    let dtype = ort_dtype_from_ir(component, port, tensor.tensor().dtype)?;
+    let dtype = workflow_output_dtype(component, port, tensor.tensor().dtype)?;
     let tensor = onnx_runtime_session::PendingHostTensor::new(tensor.publish().into_owned_host_contiguous()
         .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?);
     let shape = tensor.tensor().shape.iter().map(|&dim| i64::try_from(dim))
@@ -816,7 +819,7 @@ fn run_native_component_cuda(
              {value_device}, but this component runs on CUDA device {device_id}; cross-device \
              workflow edges are not supported (route both components to the same native device)"
         );
-        let dtype = ir_dtype_from_ort(value.dtype());
+        let dtype = value.dtype();
         let shape = native_shape(component, port, value.shape())?;
         let numel: usize = shape.iter().product();
         let len_bytes = numel
@@ -989,7 +992,7 @@ fn value_from_output_binding(
     binding.allocator().sync().with_context(|| {
         format!("native workflow component '{component}' could not synchronize output '{port}'")
     })?;
-    let dtype = ort_dtype_from_ir(component, port, binding.dtype)?;
+    let dtype = workflow_output_dtype(component, port, binding.dtype)?;
     let shape_usize = binding.physical_shape().to_vec();
     let shape: Vec<i64> = shape_usize.iter().map(|&dim| dim as i64).collect();
     let numel: usize = shape_usize.iter().product();
@@ -1051,7 +1054,7 @@ fn device_tensor_to_value(
     if tensor.device().is_host_accessible() {
         return native_tensor_to_value(component, port, tensor);
     }
-    let dtype = ort_dtype_from_ir(component, port, tensor.dtype)?;
+    let dtype = workflow_output_dtype(component, port, tensor.dtype)?;
     let shape: Vec<i64> = tensor.shape.iter().map(|&dim| dim as i64).collect();
     let numel = tensor.numel();
     // A zero-element device tensor has no allocation to alias (its device
@@ -1351,7 +1354,7 @@ impl NativeProposerGraph {
         let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_model_io::TensorInfo>> {
             ports.iter().map(|port| Ok(onnx_genai_model_io::TensorInfo {
                 name: port.name.clone(),
-                dtype: ort_dtype_from_ir(component_name, &port.name, port.dtype)?,
+                dtype: workflow_output_dtype(component_name, &port.name, port.dtype)?,
                 shape: port.shape.iter().map(|dim| match dim {
                     onnx_runtime_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("Native proposer graph port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
                     onnx_runtime_ir::Dim::Symbolic(_) => Ok(-1),
@@ -1662,7 +1665,7 @@ impl NativeProposerGraph {
             (allocator, physical.semantic_payload_scope()?.clone())
         };
         publication.verify_scope(&scope)?;
-        let tensor = allocator.fill(ir_dtype_from_ort(dtype), shape, |bytes| {
+        let tensor = allocator.fill(dtype, shape, |bytes| {
             reader.read_exact(bytes).map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         }).context("read the exact Native Eagle cache tensor through its original governed Host allocator; restore an intact frame or release Host headroom")?;
         native_tensor_to_value_inner("eagle_head", "portable_cache", tensor, Some(publication))
