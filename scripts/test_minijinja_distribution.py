@@ -3,6 +3,8 @@
 No Cargo, model runtime or real wheel acceptance is claimed by these fixtures.
 """
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -37,6 +39,43 @@ class MaintainedTemplateDistribution(unittest.TestCase):
             with self.subTest(member=member),tempfile.TemporaryDirectory() as folder:
                 path=Path(folder)/'fixture.whl';self.write_wheel(path,lambda package,name,data:(None if name=='LICENSE' else data+b'\n// changed source\n') if (package,name)==(target,member) else data)
                 with self.assertRaisesRegex(ValueError,'omits|changed'):self.modules[NAMES.index(target)].verify_artifact(ROOT,path)
+    def test_actual_contrib_stager_retains_all_tests_and_wheel_refuses_any_missing(self):
+        package = NAMES[1]
+        source = ROOT / 'crates' / package
+        module = self.modules[1]
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            executable = folder / 'stage-contrib'
+            subprocess.run(['rustc', '+1.98.0', '--edition=2021', str(source / 'build.rs'),
+                            '-o', str(executable)], check=True, capture_output=True)
+            output = folder / 'out'
+            output.mkdir()
+            subprocess.run([str(executable)], check=True, capture_output=True, env={
+                **os.environ, 'CARGO_MANIFEST_DIR': str(source), 'OUT_DIR': str(output),
+                'CARGO_PKG_NAME': package, 'CARGO_PKG_VERSION': self.version,
+            })
+            staged = output / f'{package}-{self.version}'
+            expected = self.expected[package]
+            self.assertEqual({str(p.relative_to(staged)) for p in staged.rglob('*') if p.is_file()},
+                             set(expected))
+            for member, data in expected.items():
+                self.assertEqual((staged / member).read_bytes(), data, member)
+            wheel = folder / 'staged.whl'
+            def write_staged(missing=None):
+                with zipfile.ZipFile(wheel, 'w') as archive:
+                    for member in expected:
+                        if member != missing:
+                            archive.write(staged / member, f'nxrt/_third_party/{staged.name}/{member}')
+            write_staged()
+            module.verify_artifact(ROOT, wheel)
+            tests = [member for member in expected if member.startswith('tests/')]
+            self.assertEqual(len(tests), 5)
+            for missing in tests:
+                with self.subTest(missing=missing):
+                    write_staged(missing)
+                    with self.assertRaisesRegex(ValueError, 'omits template source: tests/'):
+                        module.verify_artifact(ROOT, wheel)
+
     def test_packaged_contrib_cannot_fall_back_to_original_registry_core(self):
         module=self.modules[1];original=self.expected[NAMES[1]]['Cargo.toml']
         # Removing a local path is legitimate registry normalization. Changing
