@@ -4355,7 +4355,7 @@ fn env_lock() -> &'static std::sync::Mutex<()> {
 /// axis count.
 #[test]
 fn declared_position_rank_maps_graph_shape() {
-    use onnx_genai_ort::{DataType, TensorInfo};
+    use onnx_genai_model_io::{DataType, TensorInfo};
 
     let inputs = vec![
         TensorInfo {

@@ -5,8 +5,9 @@ use onnx_genai_metadata::{
     LiteralValue, PipelineSpec, PixelValueRange, RuntimeInputRole, ScalarValue, SemanticInputRole,
     TensorContract, WorkflowInputSource, WorkflowOutputRole,
 };
+use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_ort::Value;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ImageInputBinding {

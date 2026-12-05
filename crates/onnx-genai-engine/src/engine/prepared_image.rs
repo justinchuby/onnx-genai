@@ -667,7 +667,7 @@ impl PreparedModel {
             onnx_genai_ort::Value::from_raw_bytes(
                 encoded.to_vec(),
                 &[i64::try_from(encoded.len())?],
-                onnx_genai_ort::DataType::Uint8,
+                onnx_genai_model_io::DataType::Uint8,
             )?,
         );
         self.admit_image_request(&mut request)?;
@@ -707,7 +707,8 @@ impl PreparedModel {
         if has_image {
             let insertion=request.inputs.get("image.insert_at").context("paired image request needs its structured insertion boundary; use image_request instead of scanning a marker string")?;
             anyhow::ensure!(
-                insertion.dtype() == onnx_genai_ort::DataType::Int64 && insertion.shape() == [1],
+                insertion.dtype() == onnx_genai_model_io::DataType::Int64
+                    && insertion.shape() == [1],
                 "image.insert_at must be an int64 [1] token boundary, got {:?} {:?}",
                 insertion.dtype(),
                 insertion.shape()
@@ -724,7 +725,7 @@ impl PreparedModel {
                 .get("image.encoded")
                 .context("paired image request lost encoded image bytes")?;
             anyhow::ensure!(
-                image.dtype() == onnx_genai_ort::DataType::Uint8
+                image.dtype() == onnx_genai_model_io::DataType::Uint8
                     && matches!(image.shape(),[n] if *n>0),
                 "image.encoded must be one nonempty uint8 byte vector, got {:?} {:?}",
                 image.dtype(),

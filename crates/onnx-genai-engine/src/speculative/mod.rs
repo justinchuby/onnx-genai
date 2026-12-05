@@ -1832,7 +1832,7 @@ fn block_flag(value: bool) -> anyhow::Result<onnx_genai_ort::Value> {
     onnx_genai_ort::Value::from_raw_bytes(
         vec![u8::from(value)],
         &[1],
-        onnx_genai_ort::DataType::Bool,
+        onnx_genai_model_io::DataType::Bool,
     )
     .map_err(Into::into)
 }

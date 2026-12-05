@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::Context;
 use onnx_genai_engine::PipelineGenerateRequest;
 use onnx_genai_metadata::{RuntimeInputRole, SemanticInputRole, TensorDimension};
-use onnx_genai_ort::{DataType, PipelineModelDirectory, PipelineModels, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{PipelineModelDirectory, PipelineModels, Value};
 
 pub use crate::audio_input::{AudioInputSpec, AudioTensor, preprocess_audio, preprocess_samples};
 pub use crate::media_input::MAX_EXPANDED_PROMPT_TOKENS;

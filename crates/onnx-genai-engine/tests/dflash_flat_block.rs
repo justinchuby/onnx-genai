@@ -1576,7 +1576,8 @@ fn qwen_geometry_binds_five_real_taps_and_each_changes_proposer_output() -> anyh
 #[ignore = "explicit ORT reference test; requires ORT runtime"]
 fn ort_reference_every_required_block_input_independently_changes_the_proposer_output()
 -> anyhow::Result<()> {
-    use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
+    use onnx_genai_model_io::DataType;
+    use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
     fn run_proposer(
         session: &Session,
         target_features: &[f32],

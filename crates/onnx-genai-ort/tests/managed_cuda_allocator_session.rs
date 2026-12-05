@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use onnx_genai_model_io::DataType;
 use onnx_genai_ort::{
-    DataType, Environment, ManagedCudaAllocatorConfig, Session, SessionOptions, Value,
+    Environment, ManagedCudaAllocatorConfig, Session, SessionOptions, Value,
     available_execution_providers, ep_selection,
 };
 use onnx_runtime_memory_api::DeviceKey;

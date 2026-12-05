@@ -20,7 +20,8 @@ use onnx_genai_engine::pipeline::speculative::{ChainedProposal, ChainedProposalO
 use onnx_genai_engine::{
     GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, PipelineTensors,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 
 /// Backbone hidden width `H`; the fused proposer input is `2H`.
 pub const HIDDEN: usize = 16;

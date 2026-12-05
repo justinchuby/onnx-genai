@@ -40,8 +40,9 @@ use onnx_genai_metadata::decoder_workflow::{
     TOKEN_POLICY_CONTRACT,
 };
 use onnx_genai_metadata::{WorkflowSpec, WorkflowStep};
+use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_ort::Value;
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{

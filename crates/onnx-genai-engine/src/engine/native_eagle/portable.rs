@@ -14,21 +14,21 @@ enum CacheDtype {
     Bfloat16,
 }
 impl CacheDtype {
-    fn from_loaded(dtype: onnx_genai_ort::DataType) -> anyhow::Result<Self> {
+    fn from_loaded(dtype: onnx_genai_model_io::DataType) -> anyhow::Result<Self> {
         Ok(match dtype {
-            onnx_genai_ort::DataType::Float32 => Self::Float32,
-            onnx_genai_ort::DataType::Float16 => Self::Float16,
-            onnx_genai_ort::DataType::BFloat16 => Self::Bfloat16,
+            onnx_genai_model_io::DataType::Float32 => Self::Float32,
+            onnx_genai_model_io::DataType::Float16 => Self::Float16,
+            onnx_genai_model_io::DataType::BFloat16 => Self::Bfloat16,
             other => anyhow::bail!(
                 "Native EAGLE cache dtype {other:?} has no admitted portable CPU codec; export a supported floating cache"
             ),
         })
     }
-    fn loaded(&self) -> onnx_genai_ort::DataType {
+    fn loaded(&self) -> onnx_genai_model_io::DataType {
         match self {
-            Self::Float32 => onnx_genai_ort::DataType::Float32,
-            Self::Float16 => onnx_genai_ort::DataType::Float16,
-            Self::Bfloat16 => onnx_genai_ort::DataType::BFloat16,
+            Self::Float32 => onnx_genai_model_io::DataType::Float32,
+            Self::Float16 => onnx_genai_model_io::DataType::Float16,
+            Self::Bfloat16 => onnx_genai_model_io::DataType::BFloat16,
         }
     }
 }

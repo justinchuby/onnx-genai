@@ -80,7 +80,7 @@ impl PreparedModel {
         kv_inputs: &[String],
         kv_outputs: &[String],
         limits: &onnx_runtime_loader::OnnxLoadLimits,
-    ) -> anyhow::Result<onnx_genai_ort::GraphIoMetadata> {
+    ) -> anyhow::Result<onnx_genai_model_io::GraphIoMetadata> {
         match &self.imported {
             Some(imported) => Ok(onnx_genai_ort::graph_io_from_ir(&imported.graph)?),
             None => Ok(onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(

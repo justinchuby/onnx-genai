@@ -10,7 +10,8 @@ use onnx_genai_kv::{
     KvCacheOps, KvDType, KvLayerPayload, KvPayload, KvPayloadDtype, LayerKv, LayerTensorConfig,
     PageId, PageTensorConfig, PagedKvCache,
 };
-use onnx_genai_ort::{DataType, GraphIo, Session, TensorInfo, Value};
+use onnx_genai_model_io::{DataType, GraphIo, TensorInfo};
+use onnx_genai_ort::{Session, Value};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -1556,7 +1557,7 @@ mod tests {
 
     #[test]
     fn native_kv_specs_retain_asymmetric_past_tensor_geometry_and_dtype() -> anyhow::Result<()> {
-        let graph = onnx_genai_ort::GraphIoMetadata::new(
+        let graph = onnx_genai_model_io::GraphIoMetadata::new(
             vec![
                 TensorInfo {
                     name: "past_key_values.0.key".into(),

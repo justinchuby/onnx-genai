@@ -46,7 +46,8 @@
 //! copies for a device tensor. Neither case crosses the bus.
 
 use anyhow::Context as _;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 
 /// The workflow value currency's element type for a graph element type.
 ///

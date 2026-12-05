@@ -4,7 +4,8 @@ use std::path::Path;
 mod dflash_admission_fixture;
 
 use dflash_admission_fixture::{PROPOSER_FILE, TARGET_FILE, check, documents};
-use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
 
 fn fixture_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dflash-admission")

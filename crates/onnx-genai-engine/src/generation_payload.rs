@@ -417,7 +417,7 @@ impl TokenIds {
         role: ProcessorAllocationRole,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            value.dtype() == onnx_genai_ort::DataType::Int64,
+            value.dtype() == onnx_genai_model_io::DataType::Int64,
             "generation output '{output}' has dtype {:?}, expected Int64 token IDs; repair its declared graph output contract",
             value.dtype()
         );

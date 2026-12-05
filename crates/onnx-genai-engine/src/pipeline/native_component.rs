@@ -50,7 +50,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 use onnx_runtime_ir::DataType as IrDataType;
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 
@@ -1269,7 +1270,7 @@ pub(crate) struct NativeProposerGraphLoad<'a> {
 pub(crate) struct NativeProposerGraph {
     components: std::sync::Mutex<NativeProposerPhysical>,
     initial_state: std::sync::OnceLock<NativeGraphExecutionState>,
-    io: onnx_genai_ort::GraphIoMetadata,
+    io: onnx_genai_model_io::GraphIoMetadata,
     component_name: String,
     cuda_ordinal: Option<u32>,
     portable_identity: Option<[u8; 32]>,
@@ -1350,8 +1351,8 @@ impl NativeProposerGraph {
             .get(component_name)
             .context("Native proposer graph head session was not admitted; reload the head graph")?
             .session;
-        let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_ort::TensorInfo>> {
-            ports.iter().map(|port| Ok(onnx_genai_ort::TensorInfo {
+        let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_model_io::TensorInfo>> {
+            ports.iter().map(|port| Ok(onnx_genai_model_io::TensorInfo {
                 name: port.name.clone(),
                 dtype: ort_dtype_from_ir(component_name, &port.name, port.dtype)?,
                 shape: port.shape.iter().map(|dim| match dim {
@@ -1360,7 +1361,7 @@ impl NativeProposerGraph {
                 }).collect::<anyhow::Result<_>>()?,
             })).collect()
         };
-        let io = onnx_genai_ort::GraphIoMetadata::new(
+        let io = onnx_genai_model_io::GraphIoMetadata::new(
             convert(compiled.inputs())?,
             convert(compiled.outputs())?,
         );
@@ -1538,18 +1539,18 @@ impl NativeProposerGraph {
 struct NativeProposerExecution {
     head: Arc<NativeProposerGraph>,
 }
-impl onnx_genai_ort::GraphIo for NativeProposerExecution {
-    fn inputs(&self) -> &[onnx_genai_ort::TensorInfo] {
-        onnx_genai_ort::GraphIo::inputs(&self.head.io)
+impl onnx_genai_model_io::GraphIo for NativeProposerExecution {
+    fn inputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
+        onnx_genai_model_io::GraphIo::inputs(&self.head.io)
     }
-    fn outputs(&self) -> &[onnx_genai_ort::TensorInfo] {
-        onnx_genai_ort::GraphIo::outputs(&self.head.io)
+    fn outputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
+        onnx_genai_model_io::GraphIo::outputs(&self.head.io)
     }
     fn input_names(&self) -> &[String] {
-        onnx_genai_ort::GraphIo::input_names(&self.head.io)
+        onnx_genai_model_io::GraphIo::input_names(&self.head.io)
     }
     fn output_names(&self) -> &[String] {
-        onnx_genai_ort::GraphIo::output_names(&self.head.io)
+        onnx_genai_model_io::GraphIo::output_names(&self.head.io)
     }
 }
 fn proposer_backend_error(
@@ -1565,7 +1566,7 @@ fn proposer_backend_error(
 }
 impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
     fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_ort::Result<Vec<Value>> {
-        use onnx_genai_ort::GraphIo;
+        use onnx_genai_model_io::GraphIo;
         let component = &self.head.component_name;
         let mut components = self.head.components.lock().map_err(|_| {
             onnx_genai_ort::OrtError::InvalidArgument(format!(
@@ -1645,7 +1646,7 @@ impl NativeProposerGraph {
     }
     pub(crate) fn read_owned_host_tensor(
         &self,
-        dtype: onnx_genai_ort::DataType,
+        dtype: onnx_genai_model_io::DataType,
         shape: Vec<usize>,
         reader: &mut impl std::io::Read,
         publication: crate::native_file_publication::NativeFileReadLease,
@@ -2321,7 +2322,7 @@ impl NativeComponentSet {
     }
     pub(crate) fn loaded_graph_io(
         &self,
-    ) -> anyhow::Result<BTreeMap<String, onnx_genai_ort::GraphIoMetadata>> {
+    ) -> anyhow::Result<BTreeMap<String, onnx_genai_model_io::GraphIoMetadata>> {
         self.components
             .iter()
             .map(|(name, component)| {

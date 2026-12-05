@@ -92,7 +92,7 @@ fn media_input(endpoint: &str, bytes: &[u8]) -> anyhow::Result<Value> {
     data.try_reserve_exact(bytes.len())
         .with_context(|| format!("allocate admitted decision media input {endpoint:?}"))?;
     data.extend_from_slice(bytes);
-    let owned = Value::from_raw_bytes(data, &[length], onnx_genai_ort::DataType::Uint8)?;
+    let owned = Value::from_raw_bytes(data, &[length], onnx_genai_model_io::DataType::Uint8)?;
     Ok(Value::into_alias_with_shape(owned, &[length])?)
 }
 fn layout_inputs(

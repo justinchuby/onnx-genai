@@ -3939,7 +3939,7 @@ fn validate_native_mtp_hidden_output(
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     let hidden_name = mtp_config.public_config.target_hidden_output.clone();
-    use onnx_genai_ort::GraphIo as _;
+    use onnx_genai_model_io::GraphIo as _;
     let graph_io = onnx_genai_ort::graph_io_from_model_path_for_names(
         model_path,
         &[],

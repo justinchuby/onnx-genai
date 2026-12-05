@@ -5,8 +5,9 @@ use onnx_genai_engine::{
     NativeDecodeDevice, PipelineGenerateRequest,
     transcription::generative::{GenerativeTranscription, PromptLimits},
 };
+use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_ort::Value;
 use std::{num::NonZeroUsize, path::PathBuf};
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

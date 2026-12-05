@@ -219,7 +219,7 @@ output {name:"mtp_hidden" type {tensor_type {elem_type:1 shape {dim {dim_value:1
 #[derive(Debug, PartialEq, Eq)]
 struct CacheRecord {
     shape: Vec<i64>,
-    dtype: onnx_genai_ort::DataType,
+    dtype: onnx_genai_model_io::DataType,
     bytes: Vec<u8>,
 }
 fn cache_bytes(snapshot: &MtpPastSnapshot) -> anyhow::Result<BTreeMap<String, CacheRecord>> {
@@ -257,7 +257,7 @@ fn native_mtp_cache_nonempty_mixed_ports_and_actual_kernel_undo_match_independen
     assert_eq!(original["past_key_values.1.key"].shape, [1, 1, 1, 5]);
     assert_eq!(
         original["past_key_values.0.value"].dtype,
-        onnx_genai_ort::DataType::Float16
+        onnx_genai_model_io::DataType::Float16
     );
     let second = f.forward(&mut session, &mut owner, 2., 1)?;
     let expected = f.forward(&mut ref_session, &mut ref_owner, 2., 1)?;
@@ -800,11 +800,11 @@ struct PanicAfterActualHead {
     inner: Box<dyn onnx_genai_ort::ProposerGraphExecution>,
     armed: Rc<std::cell::Cell<bool>>,
 }
-impl onnx_genai_ort::GraphIo for PanicAfterActualHead {
-    fn inputs(&self) -> &[onnx_genai_ort::TensorInfo] {
+impl onnx_genai_model_io::GraphIo for PanicAfterActualHead {
+    fn inputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
         self.inner.inputs()
     }
-    fn outputs(&self) -> &[onnx_genai_ort::TensorInfo] {
+    fn outputs(&self) -> &[onnx_genai_model_io::TensorInfo] {
         self.inner.outputs()
     }
     fn input_names(&self) -> &[String] {

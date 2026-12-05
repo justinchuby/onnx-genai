@@ -10,7 +10,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use onnx_genai_metadata::{BatchLayout, TensorDimension, WorkflowComponent, WorkflowSpec};
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 use onnx_genai_scheduler::{
     AdmittedBatch, BatchAdmissionError, BatchContribution, BatchDimensionAggregation, BatchPolicy,
     MaterializedBudget, group_batch_contributions, validate_materialized_footprint,

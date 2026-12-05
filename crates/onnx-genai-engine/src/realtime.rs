@@ -670,7 +670,7 @@ impl RealtimeSession<'_> {
             let value = if let Some(mask) = &mask {
                 mask.wire_value()?
             } else {
-                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_ort::DataType::Bool)?
+                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_model_io::DataType::Bool)?
             };
             request = request.with_input(endpoint, value);
         }

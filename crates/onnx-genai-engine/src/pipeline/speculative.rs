@@ -35,7 +35,8 @@ use onnx_genai_metadata::{
     SpeculativeProposalExecution, SpeculativeRecurrenceBinding, StatePortAccess, WorkflowSpec,
     WorkflowStep,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
 

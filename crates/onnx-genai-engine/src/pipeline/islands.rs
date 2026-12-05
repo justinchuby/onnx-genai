@@ -1088,8 +1088,8 @@ fn pure_onnx_device(
 
 fn component_with_inferred_ports(
     declaration: &WorkflowComponent,
-    inputs: &[onnx_genai_ort::TensorInfo],
-    outputs: &[onnx_genai_ort::TensorInfo],
+    inputs: &[onnx_genai_model_io::TensorInfo],
+    outputs: &[onnx_genai_model_io::TensorInfo],
 ) -> Option<WorkflowComponent> {
     let mut resolved = declaration.clone();
     if resolved.ports.inputs.is_empty() && resolved.ports.outputs.is_empty() {
@@ -1144,9 +1144,9 @@ fn receives_fixed_capacity_destinations(workflow: &WorkflowSpec, component: &str
 /// schema way. `None` means shape alone cannot prove a safe layout, so the
 /// component must remain outside an execution island.
 fn session_tensor_contract(
-    tensor: &onnx_genai_ort::TensorInfo,
+    tensor: &onnx_genai_model_io::TensorInfo,
 ) -> Option<onnx_genai_metadata::TensorContract> {
-    use onnx_genai_ort::DataType;
+    use onnx_genai_model_io::DataType;
     let dtype = match tensor.dtype {
         DataType::Float32 => "float32",
         DataType::Float16 => "float16",
@@ -2656,9 +2656,9 @@ pipeline:
     #[test]
     fn inferred_shared_layout_requires_static_singleton_or_scalar_shape() {
         for shape in [vec![], vec![1], vec![1, 4]] {
-            let inferred = onnx_genai_ort::TensorInfo {
+            let inferred = onnx_genai_model_io::TensorInfo {
                 name: "constant".into(),
-                dtype: onnx_genai_ort::DataType::Int64,
+                dtype: onnx_genai_model_io::DataType::Int64,
                 shape,
             };
             assert!(matches!(
@@ -2677,9 +2677,9 @@ pipeline:
         }
 
         for shape in [vec![2, 4], vec![1, -1]] {
-            let inferred = onnx_genai_ort::TensorInfo {
+            let inferred = onnx_genai_model_io::TensorInfo {
                 name: "ambiguous".into(),
-                dtype: onnx_genai_ort::DataType::Float32,
+                dtype: onnx_genai_model_io::DataType::Float32,
                 shape,
             };
             assert!(session_tensor_contract(&inferred).is_none());

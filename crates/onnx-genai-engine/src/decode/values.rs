@@ -458,7 +458,8 @@ mod clone_value_tests {
 #[cfg(test)]
 mod empty_value_clone_tests {
     use super::clone_value;
-    use onnx_genai_ort::{DataType, Value};
+    use onnx_genai_model_io::DataType;
+    use onnx_genai_ort::Value;
 
     #[test]
     fn cloning_an_empty_raw_bytes_tensor_succeeds_for_every_dispatched_dtype() {

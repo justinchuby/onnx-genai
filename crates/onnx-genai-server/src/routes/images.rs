@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_metadata::{PixelValueRange, TensorDimension};
-use onnx_genai_ort::DataType;
+use onnx_genai_model_io::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 

@@ -36,7 +36,8 @@ use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 
 const DEFAULT_DIR: &str = "/home/justinchu/mobius/.scratch/gemma4-e2b-native";
 const NATIVE_DECODER_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER";

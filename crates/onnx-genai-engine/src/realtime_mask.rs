@@ -2,7 +2,8 @@
 //! exact physical wire ownership transferred to the workflow Value.
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray};
 use anyhow::Context as _;
-use onnx_genai_ort::{DataType, MemoryInfo, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{MemoryInfo, Value};
 use std::{ops::Deref, sync::Arc};
 
 pub(super) struct RealtimeMask {

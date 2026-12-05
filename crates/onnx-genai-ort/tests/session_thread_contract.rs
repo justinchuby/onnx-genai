@@ -24,10 +24,11 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use onnx_genai_model_io::DataType;
 use onnx_genai_ort::{
-    Allocator, ConcurrentRunSupport, DataType, DecodeSession, DecodeSessionOptions,
-    Eagle3DecodeOptions, Eagle3DecodeSession, Environment, IoBinding, Session, SessionOptions,
-    ThreadAccess, ThreadAffinity, Value,
+    Allocator, ConcurrentRunSupport, DecodeSession, DecodeSessionOptions, Eagle3DecodeOptions,
+    Eagle3DecodeSession, Environment, IoBinding, Session, SessionOptions, ThreadAccess,
+    ThreadAffinity, Value,
 };
 
 // ---------------------------------------------------------------------------

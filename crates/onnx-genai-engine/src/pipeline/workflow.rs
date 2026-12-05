@@ -9452,8 +9452,8 @@ steps:
 
         #[derive(Default)]
         struct ConversionHost {
-            prefill_inputs: Vec<onnx_genai_ort::DataType>,
-            decode_inputs: Vec<onnx_genai_ort::DataType>,
+            prefill_inputs: Vec<onnx_genai_model_io::DataType>,
+            decode_inputs: Vec<onnx_genai_model_io::DataType>,
         }
 
         impl WorkflowNodeHost for ConversionHost {
@@ -9529,21 +9529,21 @@ steps:
             let committed = state
                 .get(&("conversion-session".to_string(), "memory".to_string()))
                 .context("converted session state commits")?;
-            assert_eq!(committed.dtype(), onnx_genai_ort::DataType::Float32);
+            assert_eq!(committed.dtype(), onnx_genai_model_io::DataType::Float32);
             assert_eq!(committed.to_vec_f32()?, vec![expected]);
         }
         assert_eq!(
             host.prefill_inputs,
             vec![
-                onnx_genai_ort::DataType::Float32,
-                onnx_genai_ort::DataType::Float32
+                onnx_genai_model_io::DataType::Float32,
+                onnx_genai_model_io::DataType::Float32
             ]
         );
         assert_eq!(
             host.decode_inputs,
             vec![
-                onnx_genai_ort::DataType::Float16,
-                onnx_genai_ort::DataType::Float16
+                onnx_genai_model_io::DataType::Float16,
+                onnx_genai_model_io::DataType::Float16
             ]
         );
         Ok(())

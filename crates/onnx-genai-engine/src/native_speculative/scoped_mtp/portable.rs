@@ -30,40 +30,40 @@ enum ScalarType {
     Bool,
 }
 impl ScalarType {
-    fn from_loaded(dtype: onnx_genai_ort::DataType) -> Self {
+    fn from_loaded(dtype: onnx_genai_model_io::DataType) -> Self {
         match dtype {
-            onnx_genai_ort::DataType::Float32 => Self::Float32,
-            onnx_genai_ort::DataType::Float16 => Self::Float16,
-            onnx_genai_ort::DataType::BFloat16 => Self::BFloat16,
-            onnx_genai_ort::DataType::Float8E4M3 => Self::Float8E4M3,
-            onnx_genai_ort::DataType::Float8E5M2 => Self::Float8E5M2,
-            onnx_genai_ort::DataType::Int8 => Self::Int8,
-            onnx_genai_ort::DataType::Int16 => Self::Int16,
-            onnx_genai_ort::DataType::Int32 => Self::Int32,
-            onnx_genai_ort::DataType::Int64 => Self::Int64,
-            onnx_genai_ort::DataType::Uint8 => Self::Uint8,
-            onnx_genai_ort::DataType::Uint16 => Self::Uint16,
-            onnx_genai_ort::DataType::Uint32 => Self::Uint32,
-            onnx_genai_ort::DataType::Uint64 => Self::Uint64,
-            onnx_genai_ort::DataType::Bool => Self::Bool,
+            onnx_genai_model_io::DataType::Float32 => Self::Float32,
+            onnx_genai_model_io::DataType::Float16 => Self::Float16,
+            onnx_genai_model_io::DataType::BFloat16 => Self::BFloat16,
+            onnx_genai_model_io::DataType::Float8E4M3 => Self::Float8E4M3,
+            onnx_genai_model_io::DataType::Float8E5M2 => Self::Float8E5M2,
+            onnx_genai_model_io::DataType::Int8 => Self::Int8,
+            onnx_genai_model_io::DataType::Int16 => Self::Int16,
+            onnx_genai_model_io::DataType::Int32 => Self::Int32,
+            onnx_genai_model_io::DataType::Int64 => Self::Int64,
+            onnx_genai_model_io::DataType::Uint8 => Self::Uint8,
+            onnx_genai_model_io::DataType::Uint16 => Self::Uint16,
+            onnx_genai_model_io::DataType::Uint32 => Self::Uint32,
+            onnx_genai_model_io::DataType::Uint64 => Self::Uint64,
+            onnx_genai_model_io::DataType::Bool => Self::Bool,
         }
     }
-    fn loaded(self) -> onnx_genai_ort::DataType {
+    fn loaded(self) -> onnx_genai_model_io::DataType {
         match self {
-            Self::Float32 => onnx_genai_ort::DataType::Float32,
-            Self::Float16 => onnx_genai_ort::DataType::Float16,
-            Self::BFloat16 => onnx_genai_ort::DataType::BFloat16,
-            Self::Float8E4M3 => onnx_genai_ort::DataType::Float8E4M3,
-            Self::Float8E5M2 => onnx_genai_ort::DataType::Float8E5M2,
-            Self::Int8 => onnx_genai_ort::DataType::Int8,
-            Self::Int16 => onnx_genai_ort::DataType::Int16,
-            Self::Int32 => onnx_genai_ort::DataType::Int32,
-            Self::Int64 => onnx_genai_ort::DataType::Int64,
-            Self::Uint8 => onnx_genai_ort::DataType::Uint8,
-            Self::Uint16 => onnx_genai_ort::DataType::Uint16,
-            Self::Uint32 => onnx_genai_ort::DataType::Uint32,
-            Self::Uint64 => onnx_genai_ort::DataType::Uint64,
-            Self::Bool => onnx_genai_ort::DataType::Bool,
+            Self::Float32 => onnx_genai_model_io::DataType::Float32,
+            Self::Float16 => onnx_genai_model_io::DataType::Float16,
+            Self::BFloat16 => onnx_genai_model_io::DataType::BFloat16,
+            Self::Float8E4M3 => onnx_genai_model_io::DataType::Float8E4M3,
+            Self::Float8E5M2 => onnx_genai_model_io::DataType::Float8E5M2,
+            Self::Int8 => onnx_genai_model_io::DataType::Int8,
+            Self::Int16 => onnx_genai_model_io::DataType::Int16,
+            Self::Int32 => onnx_genai_model_io::DataType::Int32,
+            Self::Int64 => onnx_genai_model_io::DataType::Int64,
+            Self::Uint8 => onnx_genai_model_io::DataType::Uint8,
+            Self::Uint16 => onnx_genai_model_io::DataType::Uint16,
+            Self::Uint32 => onnx_genai_model_io::DataType::Uint32,
+            Self::Uint64 => onnx_genai_model_io::DataType::Uint64,
+            Self::Bool => onnx_genai_model_io::DataType::Bool,
         }
     }
 }
@@ -76,7 +76,7 @@ struct TensorLayout {
     bytes: u64,
 }
 impl TensorLayout {
-    fn dtype(&self) -> onnx_genai_ort::DataType {
+    fn dtype(&self) -> onnx_genai_model_io::DataType {
         self.dtype.loaded()
     }
     fn validate(&self) -> anyhow::Result<()> {

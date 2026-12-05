@@ -1,7 +1,8 @@
 //! Shared task-owned encoded-media staging with retained memory ownership.
 use crate::Engine;
 use anyhow::Context;
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 use std::sync::Arc;
 impl Engine {
     pub(crate) fn encoded_media_value(

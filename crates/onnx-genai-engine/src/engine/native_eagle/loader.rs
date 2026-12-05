@@ -73,9 +73,9 @@ impl NativeEagleExecutor {
         for name in &config.target_hidden_outputs {
             let output=target.inference_session().outputs().iter().find(|port|port.name==*name).with_context(||format!("Native EAGLE target graph omits declared hidden output '{name}'; export every configured anchor port"))?;
             let dtype = match output.dtype {
-                onnx_runtime_ir::DataType::Float32 => onnx_genai_ort::DataType::Float32,
-                onnx_runtime_ir::DataType::Float16 => onnx_genai_ort::DataType::Float16,
-                onnx_runtime_ir::DataType::BFloat16 => onnx_genai_ort::DataType::BFloat16,
+                onnx_runtime_ir::DataType::Float32 => onnx_genai_model_io::DataType::Float32,
+                onnx_runtime_ir::DataType::Float16 => onnx_genai_model_io::DataType::Float16,
+                onnx_runtime_ir::DataType::BFloat16 => onnx_genai_model_io::DataType::BFloat16,
                 other => anyhow::bail!(
                     "Native EAGLE target hidden output '{name}' dtype {other:?} is unsupported; export a floating activation port matching the head"
                 ),

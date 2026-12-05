@@ -20,7 +20,8 @@ use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     PipelineGenerateRequest, pipeline::WorkflowOutputRole,
 };
-use onnx_genai_ort::{Allocator, DataType, Environment, IoBinding, Session, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{Allocator, Environment, IoBinding, Session, SessionOptions, Value};
 
 const BATCH: usize = 32;
 const VOCAB: usize = 32_768;

@@ -227,7 +227,7 @@ impl AdapterSelection {
                     Value::from_raw_bytes(
                         vec![1; self.rows.len()],
                         &[batch],
-                        onnx_genai_ort::DataType::Bool,
+                        onnx_genai_model_io::DataType::Bool,
                     )?,
                     Arc::clone(&lease),
                 )?,

@@ -479,7 +479,7 @@ fn decoder_facts(
                     "state '{name}' valid lengths are not on Host; metrics never implicitly downloads control data"
                 );
                 ensure!(
-                    value.dtype() == onnx_genai_ort::DataType::Int64 && value.numel() == 1,
+                    value.dtype() == onnx_genai_model_io::DataType::Int64 && value.numel() == 1,
                     "state '{name}' must expose one actual int64 valid row length"
                 );
                 let bytes: [u8; 8] = value

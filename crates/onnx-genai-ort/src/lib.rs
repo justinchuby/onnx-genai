@@ -88,13 +88,13 @@ pub use onnx_model_package::{
     SelectionRequest as ModelPackageSelection, is_model_package_directory,
 };
 pub use session::{
-    ConcurrentRunSupport, CudaAttentionMode, EpCapabilities, ExecutionProviderStatus, GraphIo,
-    GraphIoMetadata, HardwareKind, ResolvedEp, RunPhaseError, Session, SessionOptions,
-    SkippedExecutionProvider, TensorInfo, USE_ENV_ALLOCATORS, available_execution_providers,
-    capability, ep_selection, resolve_execution_provider, selectable_execution_providers,
+    ConcurrentRunSupport, CudaAttentionMode, EpCapabilities, ExecutionProviderStatus, HardwareKind,
+    ResolvedEp, RunPhaseError, Session, SessionOptions, SkippedExecutionProvider,
+    USE_ENV_ALLOCATORS, available_execution_providers, capability, ep_selection,
+    resolve_execution_provider, selectable_execution_providers,
 };
 pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
-pub use value::{DataType, Value};
+pub use value::Value;
 
 /// Human-readable report of the ONNX Runtime shared library selected for this process.
 ///
@@ -129,3 +129,5 @@ pub use pipeline_admission::validate_prepared_graph_admission;
 
 // Private shared contracts used by the ORT adapters.
 use onnx_genai_model_io::{Tokenizer, TokenizerAsset};
+
+use onnx_genai_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};

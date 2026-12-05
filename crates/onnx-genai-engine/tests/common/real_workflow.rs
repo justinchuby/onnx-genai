@@ -36,7 +36,8 @@ use onnx_genai_engine::{
     PipelineTensors,
 };
 use onnx_genai_metadata::{ComponentImplementation, TensorDimension, WorkflowSpec, WorkflowStep};
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 
 /// How an application input this harness does not otherwise know is filled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

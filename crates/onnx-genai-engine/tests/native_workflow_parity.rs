@@ -17,7 +17,8 @@ use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, PipelineGenerateRequest, pipeline::WorkflowOutputRole,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 
 #[path = "common/chained.rs"]
 mod chained;

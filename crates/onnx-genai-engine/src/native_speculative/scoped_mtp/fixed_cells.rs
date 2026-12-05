@@ -3,7 +3,8 @@ use crate::pipeline::WorkflowStateValue;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
 use onnx_genai_metadata::{ShapeRecurrence, TensorDimension};
-use onnx_genai_ort::{DataType, MtpDecodeSession, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{MtpDecodeSession, Value};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]

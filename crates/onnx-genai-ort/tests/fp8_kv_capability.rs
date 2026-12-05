@@ -13,7 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
-use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
 
 fn fixture(stem: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

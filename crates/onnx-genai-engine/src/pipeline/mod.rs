@@ -18,8 +18,9 @@ use onnx_genai_metadata::{
     TensorContract, TensorDimension, WorkflowEmitMode, WorkflowInputSource, WorkflowNode,
     WorkflowSpec,
 };
+use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{DataType, PipelineModelDirectory, PipelineModels, SessionOptions, Value};
+use onnx_genai_ort::{PipelineModelDirectory, PipelineModels, SessionOptions, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -2470,7 +2471,7 @@ impl WorkflowRuntime {
         let value = session_state_tensor::SessionStateTensor::read_from(
             &mut &source[..],
             &[1, rows],
-            onnx_genai_ort::DataType::Int64,
+            onnx_genai_model_io::DataType::Int64,
             scope,
         )?
         .into_state_value()?;
@@ -2923,9 +2924,8 @@ mod tests {
             DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineConfig, GeneratePrompt,
             GenerateRequest, MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
         };
-        use onnx_genai_ort::{
-            DataType, SessionOptions, Value, available_execution_providers, ep_selection,
-        };
+        use onnx_genai_model_io::DataType;
+        use onnx_genai_ort::{SessionOptions, Value, available_execution_providers, ep_selection};
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Mutex, OnceLock};

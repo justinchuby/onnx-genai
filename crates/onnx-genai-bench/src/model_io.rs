@@ -6,7 +6,8 @@
 //! different tolerances can disagree about whether the same kernel is correct.
 
 use anyhow::{Context, Result, bail};
-use onnx_genai_ort::{DataType as OrtDataType, Session, Value};
+use onnx_genai_model_io::DataType as OrtDataType;
+use onnx_genai_ort::{Session, Value};
 use onnx_runtime_ir::{DataType as NativeDataType, Dim};
 use onnx_runtime_session::{InferenceSession, Tensor};
 

@@ -3,7 +3,8 @@ use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
 };
 use anyhow::Context;
-use onnx_genai_ort::{DataType, MemoryInfo, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::{MemoryInfo, Value};
 use std::io::Read;
 
 /// Owns initialized numeric bytes and their exact allocation authority. The

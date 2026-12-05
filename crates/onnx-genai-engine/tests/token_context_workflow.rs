@@ -9,7 +9,8 @@ use onnx_genai_engine::{
     DevicePolicy, Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     PipelineGenerateRequest, SessionForkParticipantKind, SessionPosition,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_ort::Value;
 use serde::Deserialize;
 
 #[derive(Clone, Copy)]

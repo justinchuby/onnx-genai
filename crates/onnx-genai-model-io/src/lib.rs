@@ -24,3 +24,7 @@ pub use token_event_decode::{
 pub use tokenizer::{TokenIdInventory, TokenizationOptions, Tokenizer, TokenizerProgram};
 pub use tokenizer_asset::{PreparedGgufTokenizer, TokenizerAsset};
 pub use tokenizer_model::{RuntimeModel, RuntimeTrainer};
+mod dtype;
+pub use dtype::DataType;
+pub mod ports;
+pub use ports::{GraphIo, GraphIoMetadata, TensorInfo};

@@ -12,12 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use onnx_genai_model_io::DataType;
 use onnx_genai_ort::governed_allocator::{
     AllocationRoles, GovernedAllocator, register_governed_allocator,
 };
-use onnx_genai_ort::{
-    DataType, Environment, MemoryInfo, Session, SessionOptions, USE_ENV_ALLOCATORS, Value,
-};
+use onnx_genai_ort::{Environment, MemoryInfo, Session, SessionOptions, USE_ENV_ALLOCATORS, Value};
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 

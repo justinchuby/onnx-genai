@@ -1605,14 +1605,14 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
             .iter()
             .any(|(name, dtype, axis)| name.ends_with("key")
                 && *axis == 1
-                && *dtype == onnx_genai_ort::DataType::Float32)
+                && *dtype == onnx_genai_model_io::DataType::Float32)
     );
     assert!(
         actual
             .iter()
             .any(|(name, dtype, axis)| name.ends_with("value")
                 && *axis == 2
-                && *dtype == onnx_genai_ort::DataType::Float16)
+                && *dtype == onnx_genai_model_io::DataType::Float16)
     );
     let mut target = fixture.decoder(0)?;
     let context = [0, 1];
@@ -1708,7 +1708,7 @@ fn eagle_cache_axis_missing_or_ambiguous_metadata_refuses_without_rank_fallback(
         } else {
             key.shape[2] = 1;
         }
-        let metadata = onnx_genai_ort::GraphIoMetadata::new(inputs, outputs);
+        let metadata = onnx_genai_model_io::GraphIoMetadata::new(inputs, outputs);
         let error = Eagle3DecodeSession::detect(&metadata).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("past_key_values.0.key"));
