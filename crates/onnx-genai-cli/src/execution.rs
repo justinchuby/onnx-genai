@@ -3,11 +3,12 @@ use super::profile;
 use anyhow::Context as _;
 use onnx_genai::engine::{EngineDecodeBackend, PipelineGenerateRequest, is_missing_required_input};
 use onnx_genai::metadata::GenerationDefaults;
-use onnx_genai::ort::{ChatTemplate, SessionOptions, Tokenizer};
+use onnx_genai::ort::SessionOptions;
 use onnx_genai::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateTokenCallback,
 };
+use onnx_genai_model_io::{ChatTemplate, Tokenizer};
 use onnx_genai_server::multimodal::{self, MultimodalInput, MultimodalSpecs};
 use std::fmt;
 use std::path::{Path, PathBuf};

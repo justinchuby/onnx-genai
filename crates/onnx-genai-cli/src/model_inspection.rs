@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use onnx_genai::metadata::load_metadata;
-use onnx_genai::ort::{ModelDirectory, PipelineModelDirectory};
+use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory};
 use onnx_genai_server::from_models_dir;
 
 use super::resolve_model_dir;

@@ -8,7 +8,6 @@ use onnx_genai_metadata::{
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
 use onnx_genai_model_io::Value;
-use onnx_genai_ort::OrtValueExt as _;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ImageInputBinding {

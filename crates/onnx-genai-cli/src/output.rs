@@ -4,9 +4,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use onnx_genai::ort::{ChatMessage, ChatTemplate};
 use onnx_genai::reasoning::{ReasoningChunk, ReasoningMarkers, ReasoningStream};
 use onnx_genai::{GenerateToken, GenerationBudgetCap};
+use onnx_genai_model_io::{ChatMessage, ChatTemplate};
 
 use super::execution::{Backend, GENERATING, INTERRUPT_REQUESTED, Interrupted, TurnInput};
 use super::profile;

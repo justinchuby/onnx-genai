@@ -1,6 +1,5 @@
 //! Generic media binding for workflow package inputs.
 
-use onnx_genai_ort::OrtValueExt as _;
 use std::path::Path;
 
 use anyhow::Context;
