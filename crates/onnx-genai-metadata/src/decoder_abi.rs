@@ -30,9 +30,9 @@
 use std::collections::BTreeMap;
 
 use crate::schema::{
-    DecoderAbi, DecoderStateGroup, DecoderStatePort, KvCacheLayout, KvOwnership, LoopStatePair,
-    PortRole, SequenceInputKind, StateGroupContract, StateKind, StatePortRole, StateUpdate,
-    StaticCacheIoSpec, WorkflowSpec,
+    DecoderAbi, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort, KvCacheLayout,
+    KvOwnership, LoopStatePair, PortRole, SequenceInputKind, StateGroupContract, StateKind,
+    StatePortRole, StateUpdate, StaticCacheIoSpec, WorkflowSpec,
 };
 
 /// Ordered per-layer view of one state group's port bindings for a component.
@@ -201,8 +201,6 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                     state_pairs.push(LoopStatePair {
                         input: input.to_string(),
                         output: output.to_string(),
-                        init: None,
-                        update: None,
                     });
                 }
             }
@@ -250,8 +248,6 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 state_pairs.push(LoopStatePair {
                     input: input.to_string(),
                     output: output.to_string(),
-                    init: None,
-                    update: None,
                 });
             }
         }
@@ -294,7 +290,41 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                     alias.access == crate::schema::StatePortAccess::ReadWrite
                 })
                 .filter_map(|(_, _, cell, alias)| {
+                    let state = workflow.state.get(*cell)?;
+                    let initial = workflow.inputs.get(&state.initializer);
+                    let initializer = initial
+                        .filter(|input| {
+                            input.source == crate::schema::WorkflowInputSource::Literal
+                                && !input.externally_suppliable
+                        })
+                        .and_then(|input| {
+                            input.default.as_ref().map(|value| DecoderStateInitializer {
+                                contract: input.contract.clone(),
+                                value: value.clone(),
+                            })
+                        });
+                    let maximum_extent = match &state.recurrence {
+                        crate::schema::ShapeRecurrence::Bounded { max, .. } => workflow
+                            .inputs
+                            .get(max)
+                            .filter(|input| {
+                                input.source == crate::schema::WorkflowInputSource::Literal
+                                    && !input.externally_suppliable
+                            })
+                            .and_then(|input| input.default.as_ref())
+                            .and_then(|value| match value {
+                                crate::schema::LiteralValue::Scalar(
+                                    crate::schema::ScalarValue::Integer(n),
+                                ) => usize::try_from(*n).ok(),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
                     Some(DecoderStatePort {
+                        contract: state.contract.clone(),
+                        recurrence: state.recurrence.clone(),
+                        maximum_extent,
+                        initializer,
                         role: alias.role,
                         layer: alias.layer,
                         batch_axis: workflow

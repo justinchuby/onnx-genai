@@ -153,6 +153,22 @@ impl HubModel {
             .transpose()?;
         Ok(self)
     }
+    /// Override only automatic projector selection; preserve every other
+    /// explicit sidecar and the automatic-versus-explicit distinction.
+    pub(crate) fn with_mmproj_auto(mut self, enabled: bool) -> Self {
+        match &mut self.sidecars {
+            None if !enabled => self.sidecars = Some(Vec::new()),
+            None => {}
+            Some(kinds) if enabled => {
+                if !kinds.contains(&SidecarKind::Mmproj) {
+                    kinds.push(SidecarKind::Mmproj);
+                    kinds.sort_unstable();
+                }
+            }
+            Some(kinds) => kinds.retain(|kind| *kind != SidecarKind::Mmproj),
+        }
+        self
+    }
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -1400,6 +1416,46 @@ pub(crate) mod tests {
             }
             transfer.cancel().unwrap();
             task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod mmproj_auto_sidecar_policy_tests {
+    use super::*;
+    #[test]
+    fn projector_policy_preserves_unrelated_explicit_sidecars_and_automatic_default() {
+        let base = HubModel::new("owner/repo:Q4_K_M".into(), "commit123".into()).unwrap();
+        assert_eq!(base.clone().with_mmproj_auto(true), base);
+        assert_eq!(base.clone().with_mmproj_auto(false).sidecars, Some(vec![]));
+        for original in [
+            vec![],
+            vec![SidecarKind::Mtp],
+            vec![SidecarKind::Mmproj, SidecarKind::Eagle3],
+            vec![SidecarKind::Mtp, SidecarKind::Dflash, SidecarKind::Dspark],
+        ] {
+            let mut input = base.clone();
+            input.sidecars = Some(original.clone());
+            for enabled in [false, true] {
+                let actual = input.clone().with_mmproj_auto(enabled);
+                let mut expected = original.clone();
+                expected.retain(|kind| *kind != SidecarKind::Mmproj);
+                if enabled {
+                    expected.push(SidecarKind::Mmproj);
+                }
+                expected.sort_unstable();
+                assert_eq!(actual.sidecars, Some(expected));
+                assert_eq!(actual.id, base.id);
+                assert_eq!(actual.repository, base.repository);
+                assert_eq!(actual.variant, base.variant);
+                assert_eq!(actual.revision, base.revision);
+                assert_eq!(actual.file, base.file);
+                assert_eq!(
+                    actual.clone().with_mmproj_auto(enabled),
+                    actual,
+                    "idempotent narrow policy"
+                );
+            }
         }
     }
 }

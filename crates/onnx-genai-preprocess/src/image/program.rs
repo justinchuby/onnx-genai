@@ -87,6 +87,7 @@ struct ImageTransformMetadata {
     size: Option<ImageSize>,
     mode: Option<String>,
     interpolation: Option<String>,
+    resize_pad_rgb: Option<[u8; 3]>,
     min_pixels: Option<usize>,
     max_pixels: Option<usize>,
     size_multiple: Option<usize>,
@@ -311,6 +312,7 @@ impl ImagePreprocessor {
             }),
             mode: transform.mode.clone(),
             interpolation: transform.interpolation.clone(),
+            resize_pad_rgb: transform.resize_pad_rgb,
             min_pixels: transform.min_pixels,
             max_pixels: transform.max_pixels,
             size_multiple: transform.size_multiple,
@@ -706,12 +708,22 @@ fn typed_program_from_metadata(
     let mut pad_value = None;
     let mut target_length = None;
     let mut dynamic_resize = None;
+    let mut resize_pad_rgb = [0; 3];
     let mut dynamic_hd = None;
     let mut decoded = false;
     let mut flattened = false;
     let mut patchified = false;
     let mut padded = false;
     for transform in metadata.transforms {
+        if transform.resize_pad_rgb.is_some()
+            && (transform.op != "resize"
+                || !matches!(
+                    transform.mode.as_deref(),
+                    Some("pad" | "longest_edge_pad" | "longest_edge_pad_ceil")
+                ))
+        {
+            anyhow::bail!("resize_pad_rgb is valid only on an explicitly padded resize operation");
+        }
         match transform.op.as_str() {
             "decode" | "decode_rgb" => {
                 if decoded || resize.is_some() || !value_ops.is_empty() || patchified || padded {
@@ -735,6 +747,9 @@ fn typed_program_from_metadata(
                         "resize must occur once and before tile, rescale, normalize, patchify, or pad"
                     );
                 }
+                if let Some(rgb) = transform.resize_pad_rgb {
+                    resize_pad_rgb = rgb;
+                }
                 let mode_name = transform.mode.as_deref().unwrap_or("stretch");
                 let mode = match mode_name {
                     "stretch" | "fixed" | "fixed_size" => ResizeMode::Fixed,
@@ -742,6 +757,7 @@ fn typed_program_from_metadata(
                         ResizeMode::ShortestEdgeCenterCrop
                     }
                     "pad" | "longest_edge_pad" => ResizeMode::LongestEdgePad,
+                    "longest_edge_pad_ceil" => ResizeMode::LongestEdgePadCeil,
                     "pixel_area" => {
                         let min_pixels = transform
                             .min_pixels
@@ -1072,6 +1088,7 @@ fn typed_program_from_metadata(
             width,
             height,
             resize_mode,
+            resize_pad_rgb,
             interpolation,
             tiling,
             // Typed programs execute value transforms in declared order.
@@ -1498,6 +1515,7 @@ fn content_accepts_kind(
 fn parse_interpolation(value: Option<&str>) -> anyhow::Result<Interpolation> {
     match value.unwrap_or("bicubic") {
         "bicubic" => Ok(Interpolation::Bicubic),
+        "pillow_bicubic" => Ok(Interpolation::PillowBicubic),
         "bilinear" => Ok(Interpolation::Bilinear),
         "lanczos" | "lanczos3" => Ok(Interpolation::Lanczos3),
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
@@ -1558,6 +1576,7 @@ fn preprocessing_from_metadata(
         .unwrap_or("bicubic")
     {
         "bicubic" => Interpolation::Bicubic,
+        "pillow_bicubic" => Interpolation::PillowBicubic,
         "bilinear" => Interpolation::Bilinear,
         "lanczos" | "lanczos3" => Interpolation::Lanczos3,
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
@@ -1584,6 +1603,7 @@ fn preprocessing_from_metadata(
         width,
         height,
         resize_mode,
+        resize_pad_rgb: [0; 3],
         interpolation,
         tiling,
         normalization,

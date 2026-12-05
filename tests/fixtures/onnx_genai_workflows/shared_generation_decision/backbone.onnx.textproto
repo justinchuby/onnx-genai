@@ -1,0 +1,21 @@
+ir_version:11
+opset_import { domain:"" version:24 }
+graph { name:"shared_feature_backbone"
+node { input:"input_ids" output:"ids.float" op_type:"Cast" attribute {name:"to" i:1 type:INT} }
+node { input:"ids.float" input:"state_index" output:"state" op_type:"Gather" attribute {name:"axis" i:1 type:INT} }
+node { input:"ids.float" input:"option_indices" output:"options" op_type:"Gather" attribute {name:"axis" i:1 type:INT} }
+node { input:"options" input:"state" output:"difference" op_type:"Sub" }
+node { input:"difference" output:"distance" op_type:"Abs" }
+node { input:"distance" output:"negative" op_type:"Neg" }
+node { input:"negative" input:"feature_gain" output:"weighted" op_type:"Mul" }
+node { output:"noise" op_type:"RandomUniform"
+ attribute {name:"shape" ints:1 ints:2 type:INTS}
+ attribute {name:"low" f:-0.05 type:FLOAT} attribute {name:"high" f:0.05 type:FLOAT}
+ attribute {name:"seed" f:17 type:FLOAT} attribute {name:"dtype" i:1 type:INT} }
+node { input:"weighted" input:"noise" output:"features" op_type:"Add" }
+input {name:"input_ids" type {tensor_type {elem_type:7 shape {dim {dim_param:"batch"} dim {dim_param:"sequence"}}}}}
+output {name:"features" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:2}}}}}
+initializer {name:"state_index" data_type:7 dims:1 int64_data:1}
+initializer {name:"option_indices" data_type:7 dims:2 int64_data:3 int64_data:4}
+initializer {name:"feature_gain" data_type:1 dims:1 dims:2 float_data:0.7 float_data:1.3}
+}

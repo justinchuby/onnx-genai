@@ -114,6 +114,22 @@ impl Engine {
     }
 
     fn validate_native_cpu_worker(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        if let Some(imported) = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.import())
+            && imported.paired_workflow.is_some()
+        {
+            anyhow::ensure!(
+                self.decode_backend == EngineDecodeBackend::Native
+                    && imported.device == crate::NativeDecodeDevice::Cpu
+                    && self.holds_decode_core()
+                    && self.workflow.native_component_run_count().is_some(),
+                "parallel prepared image owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
+            );
+            return Ok(());
+        }
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
             "parallel Native workers require a contracted single-decoder Native engine; use --parallel 1 or a supported decoder package"
@@ -423,7 +439,16 @@ impl Engine {
         let hosted_directory = onnx_genai_ort::PipelineModelDirectory {
             root: model_directory.root.clone(),
             metadata_path: model_directory.metadata_path.clone(),
-            spec: onnx_genai_metadata::PipelineSpec { workflow },
+            spec: onnx_genai_metadata::PipelineSpec {
+                additional_workflows: self
+                    .metadata
+                    .pipeline
+                    .as_ref()
+                    .expect("declared pipeline")
+                    .additional_workflows
+                    .clone(),
+                workflow,
+            },
             adapters: None,
             metadata: Some(self.metadata.clone()),
             preprocessing: None,
@@ -580,6 +605,12 @@ impl Engine {
             )?;
         crate::pipeline::validate_generation_workflow(&workflow)?;
         let spec = onnx_genai_metadata::PipelineSpec {
+            additional_workflows: metadata
+                .pipeline
+                .as_ref()
+                .expect("declared pipeline")
+                .additional_workflows
+                .clone(),
             workflow: workflow.clone(),
         };
         let directory = onnx_genai_ort::PipelineModelDirectory {
@@ -759,6 +790,17 @@ impl Engine {
         )
     }
 
+    /// Prepare an explicit complete GGUF role. No alternate model path is accepted.
+    pub fn prepare_gguf_source(
+        source: &crate::GgufSourceSelection,
+        config: &EngineConfig,
+        provider: Option<SharedMemoryAuthorityProvider>,
+        control: crate::ModelLoadControl,
+    ) -> anyhow::Result<Arc<PreparedModel>> {
+        let options = session_options_with_load_limits(config.onnx_load_limits);
+        PreparedModel::resolve_gguf(source, config, &options, provider.as_ref(), control)
+    }
+
     pub fn from_prepared(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
@@ -829,6 +871,20 @@ impl Engine {
             &session_options,
             config.package_variant.as_deref(),
         );
+        #[cfg(feature = "native-backend")]
+        if let Some(product) = prepared
+            .import()
+            .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            product.hosted_decoder()?;
+            anyhow::ensure!(
+                prepared
+                    .inference_metadata()
+                    .and_then(|metadata| metadata.decoder_io())
+                    .is_some(),
+                "prepared hosted decoder has no resolved role-derived ABI; declare its sequence/logits/state ports before loading the Native executor"
+            );
+        }
         let interpreted = if prepared.is_imported() {
             false
         } else {
@@ -1236,6 +1292,7 @@ impl Engine {
             &governor,
             &config.onnx_load_limits,
         )?;
+        workflow.admit_named_programs()?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),
             workflow,
@@ -1350,7 +1407,19 @@ impl Engine {
                 || native_device == crate::native_decode::NativeDecodeDevice::Cpu,
             "--lora/--lora-scaled startup registration requires Native CPU, received device {native_device:?}; explicitly select --device cpu instead of an implicit device fallback"
         );
-        let native_adapter_service = admit_native_adapter_discovery(&metadata, &native_device)?;
+        let native_adapter_service = match prepared
+            .import()
+            .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            Some(product) => {
+                // The full hosted interpreter owns every auxiliary semantic
+                // extension. The core consumes only its selected graph ABI.
+                let io = product.admit_hosted_decoder_io()?;
+                metadata.set_derived_decoder_io(io);
+                None
+            }
+            None => admit_native_adapter_discovery(&metadata, &native_device)?,
+        };
         let native_adapter_service = if config.startup_lora.is_empty() {
             native_adapter_service
         } else {
@@ -1451,7 +1520,14 @@ impl Engine {
             // The original admitted file already includes every keyed region.
             // The ordinary ONNX estimator adds declared external lengths, so
             // adding that estimate would count GGUF payload storage twice.
-            Some(imported) => imported.source.source().length(),
+            Some(imported) => match &imported.paired_workflow {
+                Some(workflow) => workflow.source_bytes,
+                None => imported.sources.iter().try_fold(0u64, |total, source| {
+                    total
+                        .checked_add(source.source().length())
+                        .context("original GGUF source group length overflows")
+                })?,
+            },
             None => {
                 device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?
             }
@@ -1476,7 +1552,7 @@ impl Engine {
                 .context("load Native CPU planning graph with pre-admitted external Host backing")
             })
             .transpose()?;
-        let graph_memory = match &cpu_planning {
+        let mut graph_memory = match &cpu_planning {
             Some(planning) => match planning.graph() {
                 Ok(graph) => analyze_graph_memory(graph),
                 Err(error) => GraphMemoryEvidence {
@@ -1491,6 +1567,18 @@ impl Engine {
                 &config.onnx_load_limits,
             )?,
         };
+        if let Some(product) = prepared
+            .import()
+            .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            graph_memory = combine_graph_memory(
+                product
+                    .graphs
+                    .values()
+                    .map(|model| analyze_graph_memory(&model.graph)),
+                false,
+            );
+        }
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
             .iter()
@@ -1576,7 +1664,7 @@ impl Engine {
                     graph,
                 ))
         };
-        let resident_f32_cache_bytes = if native_cuda_load {
+        let mut resident_f32_cache_bytes = if native_cuda_load {
             0
         } else if let Some(planning) = &cpu_planning {
             planning.graph().map_or(0, retained_bytes)
@@ -1593,6 +1681,19 @@ impl Engine {
                 Err(_) => 0,
             }
         };
+        if !native_cuda_load
+            && let Some(product) = prepared
+                .import()
+                .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            let decoder = product.hosted_decoder()?;
+            for (name, model) in &product.graphs {
+                if name != decoder {
+                    resident_f32_cache_bytes = resident_f32_cache_bytes.checked_add(retained_bytes(&model.graph))
+                        .context("prepared auxiliary weight-cache planning overflows; reduce the selected workflow")?;
+                }
+            }
+        }
         // These borrowed descriptors are planning-only. Release their actual
         // backing before final SessionBuilder opens its own admitted store.
         drop(cpu_planning);
@@ -1743,9 +1844,14 @@ impl Engine {
         let requires_history_replay = resolved_native_proposer
             .as_ref()
             .is_some_and(ResolvedMtpConfig::needs_target_history_replay);
-        let target_cpu_resources = if requires_history_replay {
+        let named_private_host = metadata.pipeline.as_ref().is_some_and(|pipeline| {
+            pipeline.additional_workflows.values().any(|program| {
+                program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+            })
+        });
+        let target_cpu_resources = if requires_history_replay || named_private_host {
             governor.managed_cpu_memory_resources(cache_retention.clone())
-                .context("bind original Host payload ownership required by the selected historical-replay contract before loading the target")?
+                .context("bind original Host payload ownership required by historical replay or a declared private named program before loading the target")?
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
@@ -2206,14 +2312,28 @@ impl Engine {
         let scheduler =
             Scheduler::with_byte_budget(scheduler_config, governor.byte_budget_after_native_load());
 
-        let workflow = Self::hosted_workflow_runtime(
-            &model_directory,
-            &metadata,
-            EngineDecodeBackend::Native,
-            &memory_strategy_plan,
-            &governor,
-            &config.onnx_load_limits,
-        )?;
+        let workflow = match prepared
+            .import()
+            .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            Some(product) => Box::new(crate::pipeline::WorkflowRuntime::hosted_prepared(
+                product,
+                native_device.clone(),
+                &memory_strategy_plan,
+                &governor,
+                &config,
+            )?),
+            None => Self::hosted_workflow_runtime(
+                &model_directory,
+                &metadata,
+                EngineDecodeBackend::Native,
+                &memory_strategy_plan,
+                &governor,
+                &config.onnx_load_limits,
+            )?,
+        };
+        workflow.install_hosted_program_sources(&native_session)?;
+        workflow.admit_named_programs()?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),
             workflow,

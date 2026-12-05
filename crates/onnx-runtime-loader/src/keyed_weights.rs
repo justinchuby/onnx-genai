@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 mod gguf;
+mod gguf_group;
 pub use gguf::header::{GgufHeaderSource, scan_gguf_header};
+pub use gguf_group::{
+    GgufGroupIndex, GgufSplitInfo, gguf_group_index, gguf_split_filename, gguf_split_info,
+};
 mod safetensors;
 
 #[derive(Clone, Copy, Debug)]

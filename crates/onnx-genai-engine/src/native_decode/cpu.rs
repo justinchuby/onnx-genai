@@ -991,6 +991,37 @@ impl NativeDecodeSession {
         ))
     }
 
+    /// Sequence positions come from the declared sequence input. An embedding
+    /// producer may insert media rows without inventing tokenizer IDs.
+    fn invocation_sequence_rows(
+        &self,
+        token_ids: &[TokenId],
+        supplied: &[(String, Tensor)],
+    ) -> anyhow::Result<usize> {
+        let Some(name) = self.step_input_name(NativeStepInputSource::InputsEmbeds) else {
+            return Ok(token_ids.len());
+        };
+        let embeddings = supplied.iter().find(|(port, _)| port == name)
+            .map(|(_, tensor)| tensor).with_context(|| format!("Native inputs_embeds port '{name}' has no actual sequence tensor; bind the current producer output"))?;
+        let rows = match embeddings.shape.as_slice() {
+            [1, rows, _] if *rows > 0 => *rows,
+            shape => anyhow::bail!(
+                "Native inputs_embeds '{name}' requires nonempty single-sequence [1,S,H], got {shape:?}; batch requests through the declared batching contract"
+            ),
+        };
+        if self
+            .step_input_name(NativeStepInputSource::TokenIds)
+            .is_some()
+        {
+            anyhow::ensure!(
+                rows == token_ids.len(),
+                "Native graph declares both token and embedding sequence inputs with different lengths ({} token IDs, {rows} embedding rows); bind position-aligned sequences",
+                token_ids.len()
+            );
+        }
+        Ok(rows)
+    }
+
     pub(super) fn decode_cpu(
         &mut self,
         token_ids: &[TokenId],
@@ -999,8 +1030,9 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
+        let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let total_len = past_len
-            .checked_add(token_ids.len())
+            .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
         let mut next_past = PendingPastMap::new(
             self.semantic_payload_scope.as_ref(),
@@ -1046,7 +1078,7 @@ impl NativeDecodeSession {
         drop(prepare_span);
 
         let execution = crate::execution_metrics::ForwardObservation::new(
-            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::ExecutedTokens(sequence_rows),
             crate::execution_metrics::SequenceLength(total_len),
             crate::execution_metrics::ForwardRows(1),
         );
@@ -1072,7 +1104,7 @@ impl NativeDecodeSession {
                     self.session.run(&bindings).map_err(anyhow::Error::from)
                 }
             };
-            if token_ids.len() == 1 && !self.has_plugin_fused {
+            if sequence_rows == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
                 onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, &mut run)
             } else {
@@ -1104,16 +1136,9 @@ impl NativeDecodeSession {
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
-                // Fixed-size recurrent states (conv_state / recurrent_state) are
-                // replaced wholesale each step and carry a static feature dim on
-                // the penultimate axis, so the growable-KV sequence-length check
-                // does not apply to them.
-                let recurrent = self
-                    .session
-                    .inputs()
-                    .iter()
-                    .find(|meta| &meta.name == past)
-                    .is_some_and(|meta| is_recurrent_state_shape(&meta.shape));
+                // Canonical resolved bindings distinguish whole replacement
+                // from append, including low-rank and dynamically bounded state.
+                // Typed compressed records retain their separate transition rule.
                 let compressed_transition = compressed_state_enabled
                     .then(|| self.compressed_state.transition_for_present(&metadata.name))
                     .flatten();
@@ -1189,7 +1214,26 @@ impl NativeDecodeSession {
                             .telemetry_updates
                             .saturating_add(1);
                     }
-                    None if !recurrent => {
+                    None if self.state_bindings.get(past).is_some() => {
+                        self.state_bindings.get(past).unwrap().validate_shape(
+                            past,
+                            tensor.dtype,
+                            &tensor.shape,
+                            total_len,
+                        )?;
+                        if let Some(prior) = bindings
+                            .iter()
+                            .find(|(name, _)| *name == past)
+                            .map(|(_, tensor)| *tensor)
+                        {
+                            self.state_bindings.get(past).unwrap().validate_transition(
+                                past,
+                                &prior.shape,
+                                &tensor.shape,
+                            )?;
+                        }
+                    }
+                    None => {
                         let seq_axis = tensor.shape.len().checked_sub(2).with_context(|| {
                             format!("native present tensor '{}' rank is below 2", metadata.name)
                         })?;
@@ -1202,7 +1246,6 @@ impl NativeDecodeSession {
                             );
                         }
                     }
-                    None => {}
                 }
                 let rank = self
                     .session
@@ -1247,8 +1290,9 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
+        let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let total_len = past_len
-            .checked_add(token_ids.len())
+            .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
         // Outgrowing the current capacity re-binds a larger cache rather than
         // failing the decode: capacity is a buffer-sizing decision, not a model
@@ -1306,7 +1350,7 @@ impl NativeDecodeSession {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("decode_cpu_inplace requires CPU KV state"))?;
         let execution = crate::execution_metrics::ForwardObservation::new(
-            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::ExecutedTokens(sequence_rows),
             crate::execution_metrics::SequenceLength(total_len),
             crate::execution_metrics::ForwardRows(1),
         );
@@ -1346,7 +1390,7 @@ impl NativeDecodeSession {
                     }
                     .map_err(anyhow::Error::from)
                 })
-            } else if token_ids.len() == 1 && !self.has_plugin_fused {
+            } else if sequence_rows == 1 && !self.has_plugin_fused {
                 onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
                     match &scoped_inputs {
                         Some(inputs) => self

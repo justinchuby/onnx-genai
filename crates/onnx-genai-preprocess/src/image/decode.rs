@@ -4,6 +4,42 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use super::{MAX_IMAGE_PIXELS, MAX_TENSOR_ELEMENTS};
 
+/// A malformed or unsupported client-supplied encoded image, not a backend failure.
+#[derive(Debug)]
+pub struct InvalidEncodedImage {
+    index: usize,
+    source: image::ImageError,
+}
+impl std::fmt::Display for InvalidEncodedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "encoded image {} is malformed or unsupported: {}; supply a complete image in a supported format",
+            self.index, self.source
+        )
+    }
+}
+impl std::error::Error for InvalidEncodedImage {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+fn classify_encoded_error(source: image::ImageError, index: usize) -> anyhow::Error {
+    let invalid = match &source {
+        image::ImageError::Decoding(_) | image::ImageError::Unsupported(_) => true,
+        image::ImageError::IoError(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ),
+        _ => false,
+    };
+    if invalid {
+        InvalidEncodedImage { index, source }.into()
+    } else {
+        source.into()
+    }
+}
+
 pub(super) struct ImageDecodeBudget {
     remaining_bytes: usize,
 }
@@ -21,6 +57,7 @@ impl ImageDecodeBudget {
             .with_guessed_format()
             .with_context(|| format!("identify encoded image {index}"))?
             .into_decoder()
+            .map_err(|error| classify_encoded_error(error, index))
             .with_context(|| format!("read encoded image {index} header"))?;
         let (width, height) = decoder.dimensions();
         let pixels = u64::from(width)
@@ -38,6 +75,7 @@ impl ImageDecodeBudget {
             self.remaining_bytes
         );
         let image = DynamicImage::from_decoder(decoder)
+            .map_err(|error| classify_encoded_error(error, index))
             .with_context(|| format!("decode admitted image {index}"))?;
         ensure!(
             image.as_bytes().len() <= required,
@@ -51,6 +89,21 @@ impl ImageDecodeBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_image_preserves_typed_codec_cause_and_healthy_retry() {
+        let mut budget = ImageDecodeBudget::new();
+        let before = budget.remaining_bytes;
+        let error = budget.decode(b"not an image", 0).unwrap_err();
+        assert!(error.is::<InvalidEncodedImage>(), "{error:#}");
+        assert!(error.chain().any(|cause| cause.is::<image::ImageError>()));
+        assert_eq!(budget.remaining_bytes, before);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        assert!(budget.decode(bytes.get_ref(), 1).is_ok());
+    }
 
     #[test]
     fn actual_png_headers_fund_the_complete_retained_batch_before_decode() {

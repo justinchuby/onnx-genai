@@ -13,7 +13,9 @@ pub struct CompiledWorkflow {
     pub state_plan: ResolvedStatePlan,
 }
 
-pub fn compile_workflow(workflow: &WorkflowSpec) -> Result<CompiledWorkflow, String> {
+pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {
+    let resolved = view.resolved_program();
+    let workflow = &resolved;
     let state_plan = resolve_state_plan(workflow);
     let mut compiler = Compiler {
         workflow,
@@ -21,7 +23,15 @@ pub fn compile_workflow(workflow: &WorkflowSpec) -> Result<CompiledWorkflow, Str
         next_token: 1,
     };
     let mut domains = BTreeSet::new();
-    for component in workflow.components.values() {
+    // Only actual Invokes import component effects. Other programs may use
+    // effectful components from this same registry without importing their state.
+    let mut invoked = BTreeSet::new();
+    collect_invoked(&workflow.steps, &mut invoked);
+    for name in invoked {
+        let component = workflow
+            .components
+            .get(name)
+            .ok_or_else(|| format!("workflow invoke references unknown component '{name}'"))?;
         domains.extend(component.effects.iter().cloned());
     }
     domains.extend(workflow.effects.keys().cloned());
@@ -321,5 +331,26 @@ fn contains_emit(step: &WorkflowStep) -> bool {
         }
         WorkflowStep::Emit { .. } => true,
         WorkflowStep::Invoke { .. } => false,
+    }
+}
+
+fn collect_invoked<'a>(steps: &'a [WorkflowStep], names: &mut BTreeSet<&'a str>) {
+    for step in steps {
+        match step {
+            WorkflowStep::Invoke { component, .. } => {
+                names.insert(component);
+            }
+            WorkflowStep::Sequence { steps } => collect_invoked(steps, names),
+            WorkflowStep::Loop { setup, steps, .. } => {
+                collect_invoked(setup, names);
+                collect_invoked(steps, names);
+            }
+            WorkflowStep::Branch { cases, default, .. } => {
+                for step in cases.values().chain(default.iter().map(AsRef::as_ref)) {
+                    collect_invoked(std::slice::from_ref(step), names);
+                }
+            }
+            WorkflowStep::Emit { .. } => {}
+        }
     }
 }

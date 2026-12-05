@@ -295,6 +295,17 @@ pub(crate) async fn apply_template(
 ) -> Result<Json<Value>, ApiError> {
     let handle = resolve_model(&state.registry, &request.model).await?;
     validate_extensions(&request)?;
+    if let Some(preview) = super::completions::render_model_media_preview(
+        &request,
+        &handle,
+        state.config.default_reasoning_effort,
+    )
+    .map_err(|e| ApiError::invalid_request(format!("apply-template image span failed: {e:#}")))?
+    {
+        return Ok(Json(serde_json::to_value(preview).map_err(|e| {
+            ApiError::internal(format!("serialize typed image preview: {e}"))
+        })?));
+    }
     let prompt = super::completions::render_model_prompt(
         &request,
         &handle,

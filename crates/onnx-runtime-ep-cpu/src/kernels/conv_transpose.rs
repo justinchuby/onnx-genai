@@ -1,7 +1,7 @@
 //! N-dimensional `ConvTranspose` for the CPU execution provider.
 
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{Attribute, Node};
+use onnx_runtime_ir::{Attribute, DataType, Node};
 
 use crate::dispatch_float;
 use crate::dtype::{ComputeDomain, NumericElem, to_dense, write_dense};
@@ -269,8 +269,10 @@ impl ConvTransposeKernel {
                 "ConvTranspose: X, W, and Y must have the same dtype".into(),
             ));
         }
-        if inputs.len() == 3
-            && (inputs[2].dtype != inputs[0].dtype || inputs[2].shape != [output_channels])
+        let bias = inputs
+            .get(2)
+            .filter(|view| view.dtype != DataType::Undefined);
+        if bias.is_some_and(|bias| bias.dtype != inputs[0].dtype || bias.shape != [output_channels])
         {
             return Err(EpError::KernelFailed(format!(
                 "ConvTranspose: B must have shape [{output_channels}] and match X dtype"
@@ -279,11 +281,7 @@ impl ConvTransposeKernel {
 
         let x = to_dense::<T>(&inputs[0])?;
         let w = to_dense::<T>(&inputs[1])?;
-        let bias = if inputs.len() == 3 {
-            Some(to_dense::<T>(&inputs[2])?)
-        } else {
-            None
-        };
+        let bias = bias.map(|view| to_dense::<T>(view)).transpose()?;
         let output_spatial_size = numel(&output_spatial);
         let input_spatial_size = numel(input_spatial);
         let kernel_size = numel(&self.kernel_shape);
@@ -393,6 +391,53 @@ mod tests {
             output_shape: None,
             pads: vec![0; rank * 2],
             strides: vec![1; rank],
+        }
+    }
+
+    #[test]
+    fn explicit_missing_bias_is_absent_and_real_bad_bias_still_refuses_even_empty() {
+        for batch in [1, 0] {
+            let x = Owned::f32(&[batch, 1, 2], if batch == 1 { &[1., 2.] } else { &[] });
+            let w = Owned::f32(&[1, 1, 2], &[2., -1.]);
+            let absent = Owned::f32(&[0], &[]);
+            let mut missing = absent.view();
+            missing.dtype = DataType::Undefined;
+            let mut y = Owned::zeros_f32(&[batch, 1, 3]);
+            let kernel = kernel(1, vec![2], 1);
+            kernel
+                .execute(&[x.view(), w.view(), missing], &mut [y.view_mut()])
+                .unwrap();
+            assert_eq!(
+                y.to_f32(),
+                if batch == 1 {
+                    vec![2., 3., -2.]
+                } else {
+                    vec![]
+                }
+            );
+            let bias = Owned::f32(&[1], &[3.]);
+            kernel
+                .execute(&[x.view(), w.view(), bias.view()], &mut [y.view_mut()])
+                .unwrap();
+            assert_eq!(
+                y.to_f32(),
+                if batch == 1 { vec![5., 6., 1.] } else { vec![] }
+            );
+            let bad = Owned::f32(&[2], &[0., 0.]);
+            let error = kernel
+                .execute(&[x.view(), w.view(), bad.view()], &mut [y.view_mut()])
+                .unwrap_err();
+            assert!(error.to_string().contains("B must"), "{error}");
+            let mut wrong_dtype = bias.view();
+            wrong_dtype.dtype = DataType::Int32;
+            assert!(
+                kernel
+                    .execute(&[x.view(), w.view(), wrong_dtype], &mut [y.view_mut()])
+                    .is_err()
+            );
+            kernel
+                .execute(&[x.view(), w.view()], &mut [y.view_mut()])
+                .unwrap();
         }
     }
 

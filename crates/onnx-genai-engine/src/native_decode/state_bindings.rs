@@ -1,0 +1,446 @@
+//! Once-resolved native state facts lowered from the canonical workflow.
+use super::*;
+use onnx_genai_metadata::{LiteralValue, ShapeRecurrence, StateKind, StateUpdate, TensorDimension};
+
+pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
+pub(super) struct NativeStateBinding {
+    pub update: StateUpdate,
+    pub sequence_axis: Option<usize>,
+    batch_axis: Option<usize>,
+    shape: Vec<Dim>,
+    dtype: DataType,
+    bounded: Option<(usize, usize)>,
+    seed_shape: Vec<usize>,
+    seed: SeedBytes,
+}
+enum SeedBytes {
+    Scalar(Vec<u8>),
+    Elements(Tensor),
+}
+impl NativeStateBindings {
+    pub fn resolve(
+        session: &InferenceSession,
+        io: Option<&DecoderAbi>,
+        pairs: &HashMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        let mut bindings = HashMap::new();
+        let explicit_replace = io
+            .and_then(|io| io.state_pairs.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|p| p.input.as_str())
+            .collect::<HashSet<_>>();
+        for (output, input) in pairs {
+            let meta = session
+                .inputs()
+                .iter()
+                .find(|meta| &meta.name == input)
+                .with_context(|| format!("declared state input '{input}' is absent"))?;
+            let mut declared_ports =
+                io.into_iter()
+                    .flat_map(|io| &io.state_groups)
+                    .flat_map(|group| {
+                        group
+                            .ports
+                            .iter()
+                            .filter(move |port| &port.input == input)
+                            .map(move |port| (group, port))
+                    });
+            let declared = declared_ports.next();
+            anyhow::ensure!(
+                declared_ports.next().is_none(),
+                "state '{input}' is assigned to multiple state groups; declare one actual owner/update contract"
+            );
+            if let Some((_, port)) = declared {
+                anyhow::ensure!(
+                    &port.output == output,
+                    "state '{input}' past/present pairing conflicts with its canonical group; bind its actual output '{}' instead of '{output}'",
+                    port.output
+                );
+            }
+            // Keep specialized indexed/compressed binding validation authoritative.
+            if declared.is_some_and(|(group, _)| {
+                group.kind == StateKind::CompressedAttention
+                    || matches!(group.update, Some(StateUpdate::IndexedScatter { .. }))
+            }) {
+                continue;
+            }
+            let update = declared
+                .and_then(|(g, _)| g.update.clone())
+                .unwrap_or_else(|| {
+                    if explicit_replace.contains(input.as_str()) {
+                        StateUpdate::Replace
+                    } else {
+                        StateUpdate::Append
+                    }
+                });
+            if matches!(update, StateUpdate::Replace) {
+                anyhow::ensure!(
+                    declared.is_none_or(|(group, _)| group.sequence_axis.is_none()),
+                    "state '{input}' whole replacement must not claim a prefix-reuse sequence axis"
+                );
+                anyhow::ensure!(
+                    !declared.is_some_and(|(_, port)| matches!(
+                        port.recurrence,
+                        ShapeRecurrence::Growing { .. }
+                    )),
+                    "state '{input}' whole replacement needs invariant or bounded recurrence, not growing append semantics"
+                );
+            }
+            let sequence_axis = if matches!(update, StateUpdate::Replace) {
+                None
+            } else {
+                declared
+                    .and_then(|(g, _)| g.sequence_axis)
+                    .or_else(|| meta.shape.len().checked_sub(2))
+            };
+            let batch_axis = declared
+                .map(|(_, p)| p.batch_axis)
+                .unwrap_or_else(|| (!meta.shape.is_empty()).then_some(0));
+            let mut effective_shape = meta.shape.clone();
+            if let Some((_, port)) = declared {
+                let kind = crate::pipeline::workflow_value_dtype(input, &port.contract.dtype)?;
+                anyhow::ensure!(
+                    tensor::ir_dtype_from_ort(kind) == meta.dtype
+                        && port.contract.shape.len() == meta.shape.len(),
+                    "state '{input}' canonical contract dtype/rank differs from its actual graph input"
+                );
+                for (axis, (contract, actual)) in
+                    port.contract.shape.iter().zip(&meta.shape).enumerate()
+                {
+                    if let TensorDimension::Fixed(expected) = contract {
+                        let expected=usize::try_from(*expected).with_context(||format!("state '{input}' contract axis {axis} is negative or exceeds Host address space"))?;
+                        if let Dim::Static(actual) = actual {
+                            anyhow::ensure!(
+                                expected == *actual,
+                                "state '{input}' canonical extent {expected} at axis {axis} differs from actual graph extent {actual}"
+                            );
+                        }
+                        effective_shape[axis] = Dim::Static(expected);
+                    }
+                }
+            }
+            let bounded = match declared.map(|(_,p)|&p.recurrence) {
+                Some(ShapeRecurrence::Bounded{axis,..}) => Some((*axis,declared.and_then(|(_,p)|p.maximum_extent).with_context(||format!("state '{input}' bounded maximum is not a resolved integer literal; declare the real prepared context bound before Native admission"))?)),
+                _=>None,
+            };
+            let initial = declared.and_then(|(_, p)| p.initializer.as_ref());
+            anyhow::ensure!(
+                declared.is_none() || initial.is_some(),
+                "state '{input}' has no resolved workflow literal initializer; use an actual typed literal seed rather than silently zeroing runtime/application data"
+            );
+            let mut seed_shape = Vec::new();
+            if let Some(initial) = initial {
+                let declared_dtype =
+                    crate::pipeline::workflow_value_dtype(input, &initial.contract.dtype)?;
+                anyhow::ensure!(
+                    tensor::ir_dtype_from_ort(declared_dtype) == meta.dtype,
+                    "state '{input}' initializer dtype differs from the actual graph port"
+                );
+                anyhow::ensure!(
+                    initial.contract.shape.len() == meta.shape.len(),
+                    "state '{input}' initializer rank differs from the actual graph input"
+                );
+                for (axis, dim) in initial.contract.shape.iter().enumerate() {
+                    let extent=match dim {
+                        TensorDimension::Fixed(n)=>usize::try_from(*n).with_context(||format!("state '{input}' initializer axis {axis} is negative or exceeds Host address space"))?,
+                        _ if Some(axis)==batch_axis=>1,
+                        _ if Some(axis)==sequence_axis && matches!(update,StateUpdate::Append)=>0,
+                        _ if matches!(effective_shape[axis], Dim::Static(_))=>effective_shape[axis].as_static().unwrap(),
+                        _=>bail!("state '{input}' initializer axis {axis} is unresolved; declare its actual initial extent (zero for an empty bounded table)"),
+                    };
+                    seed_shape.push(extent);
+                }
+            } else {
+                // Direct graph ABI pairs have zero initialization semantics.
+                // Resolve that existing default once, not at each decode/reset.
+                for (axis, dim) in meta.shape.iter().enumerate() {
+                    seed_shape.push(match dim {
+                    _ if Some(axis)==batch_axis=>1,
+                    Dim::Static(n)=>*n,
+                    _ if Some(axis)==sequence_axis=>0,
+                    _=>bail!("state '{input}' has an unresolved non-batch/non-append dimension {axis}; supply an explicit workflow initializer"),
+                });
+                }
+            }
+            let seed = match initial.map(|i| &i.value) {
+                Some(LiteralValue::Scalar(value)) => {
+                    let (bytes, dtype) = crate::pipeline::literal_element_bytes(
+                        value,
+                        &initial.unwrap().contract.dtype,
+                    )
+                    .with_context(|| {
+                        format!("resolve literal initializer for Native state '{input}'")
+                    })?;
+                    anyhow::ensure!(
+                        tensor::ir_dtype_from_ort(dtype) == meta.dtype,
+                        "state '{input}' initializer dtype differs from the actual graph port"
+                    );
+                    SeedBytes::Scalar(bytes)
+                }
+                Some(LiteralValue::Elements(values)) => {
+                    let expected = seed_shape
+                        .iter()
+                        .try_fold(1usize, |a, b| a.checked_mul(*b))
+                        .context("state initializer element count overflow")?;
+                    anyhow::ensure!(
+                        values.len() == expected,
+                        "state '{input}' initializer elements do not fill the actual initial shape"
+                    );
+                    let element_bytes = meta
+                        .dtype
+                        .checked_storage_bytes(1)
+                        .context("state initializer dtype has no element storage width")?;
+                    let prototype = tensor::host_tensors_for_session(session)?.fill(
+                        meta.dtype,
+                        seed_shape.clone(),
+                        |output| {
+                            for (slot, value) in output.chunks_exact_mut(element_bytes).zip(values)
+                            {
+                                let (part, _) = crate::pipeline::literal_element_bytes(
+                                    value,
+                                    &initial.unwrap().contract.dtype,
+                                )
+                                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+                                slot.copy_from_slice(&part);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    SeedBytes::Elements(prototype)
+                }
+                None => SeedBytes::Scalar(vec![
+                    0;
+                    meta.dtype.checked_storage_bytes(1).context(
+                        "state zero seed dtype has no numeric storage width"
+                    )?
+                ]),
+            };
+            if let Some((axis, _)) = bounded {
+                anyhow::ensure!(
+                    axis < meta.shape.len(),
+                    "state '{input}' bounded recurrence axis is outside its actual rank"
+                );
+            }
+            if let Some(axis) = batch_axis {
+                anyhow::ensure!(
+                    axis < meta.shape.len(),
+                    "state '{input}' request batch axis is outside its actual rank"
+                );
+            }
+            if let Some(axis) = sequence_axis {
+                anyhow::ensure!(
+                    axis < meta.shape.len(),
+                    "state '{input}' append sequence axis is outside its actual rank"
+                );
+            }
+            let binding = NativeStateBinding {
+                update,
+                sequence_axis,
+                batch_axis,
+                shape: effective_shape,
+                dtype: meta.dtype,
+                bounded,
+                seed_shape,
+                seed,
+            };
+            binding.validate_shape(input, meta.dtype, &binding.seed_shape, 0)?;
+            if let SeedBytes::Elements(bytes) = &binding.seed {
+                let n = binding
+                    .seed_shape
+                    .iter()
+                    .try_fold(1usize, |a, b| a.checked_mul(*b))
+                    .context("state initializer element count overflow")?;
+                anyhow::ensure!(
+                    meta.dtype.checked_storage_bytes(n) == Some(bytes.as_bytes().len()),
+                    "state '{input}' initializer elements do not fill the declared initial shape"
+                );
+            }
+            let out = session
+                .outputs()
+                .iter()
+                .find(|meta| &meta.name == output)
+                .with_context(|| format!("state '{input}' present output '{output}' is absent"))?;
+            anyhow::ensure!(
+                out.dtype == meta.dtype && out.shape.len() == meta.shape.len(),
+                "state '{input}' past/present dtype or rank differs"
+            );
+            bindings.insert(input.clone(), binding);
+        }
+        Ok(Self(bindings))
+    }
+    pub fn get(&self, name: &str) -> Option<&NativeStateBinding> {
+        self.0.get(name)
+    }
+    pub fn replacements(&self) -> impl Iterator<Item = &String> {
+        self.0
+            .iter()
+            .filter(|(_, b)| matches!(b.update, StateUpdate::Replace))
+            .map(|(name, _)| name)
+    }
+}
+impl NativeStateBinding {
+    pub fn validate_shape(
+        &self,
+        name: &str,
+        dtype: DataType,
+        shape: &[usize],
+        logical_len: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            dtype == self.dtype && shape.len() == self.shape.len(),
+            "Native state '{name}' dtype/rank differs from its resolved graph contract"
+        );
+        for (axis, (actual, declared)) in shape.iter().zip(&self.shape).enumerate() {
+            if let Some((bound_axis, max)) = self.bounded
+                && axis == bound_axis
+            {
+                if let Dim::Static(expected) = declared {
+                    anyhow::ensure!(
+                        actual == expected,
+                        "Native bounded state '{name}' axis {axis} contradicts its fixed graph extent {expected}"
+                    );
+                }
+                anyhow::ensure!(
+                    *actual <= max,
+                    "Native state '{name}' axis {axis} extent {actual} exceeds declared bounded maximum {max}"
+                );
+                continue;
+            }
+            if Some(axis) == self.sequence_axis && matches!(self.update, StateUpdate::Append) {
+                anyhow::ensure!(
+                    *actual == logical_len,
+                    "Native append state '{name}' axis {axis} extent {actual} differs from actual logical length {logical_len}"
+                );
+                continue;
+            }
+            if let Dim::Static(expected) = declared {
+                anyhow::ensure!(
+                    actual == expected,
+                    "Native state '{name}' axis {axis} extent {actual} differs from declared {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn seed(&self, session: &InferenceSession, batch: usize) -> anyhow::Result<Tensor> {
+        let mut shape = self.seed_shape.clone();
+        if let Some(axis) = self.batch_axis {
+            shape[axis] = batch;
+        }
+        let allocator = tensor::host_tensors_for_session(session)?;
+        Ok(allocator.fill(self.dtype,shape,|output|{
+            match &self.seed {
+                SeedBytes::Scalar(pattern)=>{for chunk in output.chunks_exact_mut(pattern.len()){chunk.copy_from_slice(pattern);}},
+                SeedBytes::Elements(bytes)=>{
+                    let bytes=bytes.as_bytes();
+                    if output.len()!=bytes.len(){return Err(std::io::Error::other("explicit state initializer elements cannot be broadcast to a different batch; declare a scalar seed or the exact admitted batch").into());}
+                    output.copy_from_slice(bytes);
+                }
+            }Ok(())
+        })?)
+    }
+}
+impl NativeStateBindings {
+    pub fn requires_host_seed(&self) -> bool {
+        self.0
+            .values()
+            .filter(|binding| matches!(binding.update, StateUpdate::Replace))
+            .any(|binding| {
+                binding.bounded.is_some()
+                    || binding.shape.len() < 3
+                    || match &binding.seed {
+                        SeedBytes::Scalar(bytes) => bytes.iter().any(|byte| *byte != 0),
+                        SeedBytes::Elements(tensor) => {
+                            tensor.as_bytes().iter().any(|byte| *byte != 0)
+                        }
+                    }
+            })
+    }
+    pub fn payload_bytes(&self, append: bool, max_context: usize) -> anyhow::Result<u64> {
+        self.0
+            .iter()
+            .filter(|(_, binding)| matches!(binding.update, StateUpdate::Append) == append)
+            .try_fold(0u64, |sum, (name, binding)| {
+                let mut shape = binding.seed_shape.clone();
+                if let Some(axis) = binding.batch_axis {
+                    shape[axis] = 1;
+                }
+                if append {
+                    let axis = binding
+                        .sequence_axis
+                        .with_context(|| format!("append state '{name}' has no sequence axis"))?;
+                    shape[axis] = max_context;
+                }
+                if let Some((axis, max)) = binding.bounded {
+                    shape[axis] = max;
+                }
+                let count = shape
+                    .iter()
+                    .try_fold(1usize, |a, b| a.checked_mul(*b))
+                    .with_context(|| format!("state '{name}' major numeric extent overflow"))?;
+                let bytes = binding
+                    .dtype
+                    .checked_storage_bytes(count)
+                    .with_context(|| format!("state '{name}' numeric payload overflow"))?;
+                sum.checked_add(u64::try_from(bytes)?)
+                    .context("Native state numeric payload totals exceed u64")
+            })
+    }
+}
+impl NativeStateBinding {
+    pub fn validate_transition(
+        &self,
+        name: &str,
+        before: &[usize],
+        after: &[usize],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            before.len() == after.len(),
+            "Native state '{name}' changed rank across its declared update"
+        );
+        for (axis, (old, new)) in before.iter().zip(after).enumerate() {
+            let varying = if matches!(self.update, StateUpdate::Append) {
+                self.sequence_axis
+            } else {
+                self.bounded.map(|(axis, _)| axis)
+            };
+            if varying == Some(axis) {
+                continue;
+            }
+            anyhow::ensure!(
+                old == new,
+                "Native state '{name}' changed invariant axis {axis} from {old} to {new}; declare the actual bounded recurrence instead of guessing from shape"
+            );
+        }
+        Ok(())
+    }
+}
+impl NativeDecodeSession {
+    pub(super) fn initial_replacement_map(&self) -> anyhow::Result<NativePastMap> {
+        let names = self.state_bindings.replacements().collect::<Vec<_>>();
+        let mut next = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            names.iter().map(|name| {
+                Ok((
+                    name.as_str(),
+                    self.state_bindings.get(name).unwrap().shape.len(),
+                    true,
+                ))
+            }),
+        )?;
+        for name in names {
+            let tensor = self
+                .state_bindings
+                .get(name)
+                .unwrap()
+                .seed(&self.session, 1)
+                .with_context(|| {
+                    format!("stage actual initial tensor for Native state '{name}'")
+                })?;
+            let rank = tensor.shape.len();
+            next.insert_owned(name, tensor, rank)?;
+        }
+        next.finish()
+    }
+}

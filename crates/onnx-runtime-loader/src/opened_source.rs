@@ -374,3 +374,6 @@ impl<C: FnMut() -> Result<(), SourceCheckError>> crate::GgufHeaderSource
         self.position
     }
 }
+
+mod gguf_group;
+pub use gguf_group::AdmittedGgufGroup;

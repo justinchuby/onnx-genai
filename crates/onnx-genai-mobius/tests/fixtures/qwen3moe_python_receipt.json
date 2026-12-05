@@ -1,0 +1,98 @@
+{
+  "source": "/private/tmp/nxrt-qwen3moe-python-reference-gate-r1/qwen3moe-original-f32.gguf",
+  "source_sha256": "f99ffd42733e3ec3debdd4312e508f9fafb3c29baea9122c50caa8d77bc31f24",
+  "chunks": [
+    [
+      1,
+      3
+    ],
+    [
+      2
+    ],
+    [
+      5
+    ]
+  ],
+  "oracle": "independent NumPy original-GGUF split-half basis plus actual Python Mobius execution",
+  "wrong_no_renorm_max_abs": {
+    "logits": 0.025756001472473145
+  },
+  "max_errors": [
+    {
+      "step": 0,
+      "name": "logits",
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "step": 0,
+      "name": "present.0.key",
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "step": 0,
+      "name": "present.0.value",
+      "max_abs": 9.5367431640625e-07
+    },
+    {
+      "step": 0,
+      "name": "present.1.key",
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "step": 0,
+      "name": "present.1.value",
+      "max_abs": 9.5367431640625e-07
+    },
+    {
+      "step": 1,
+      "name": "logits",
+      "max_abs": 9.5367431640625e-07
+    },
+    {
+      "step": 1,
+      "name": "present.0.key",
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "step": 1,
+      "name": "present.0.value",
+      "max_abs": 9.5367431640625e-07
+    },
+    {
+      "step": 1,
+      "name": "present.1.key",
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "step": 1,
+      "name": "present.1.value",
+      "max_abs": 1.1920928955078125e-06
+    },
+    {
+      "step": 2,
+      "name": "logits",
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "step": 2,
+      "name": "present.0.key",
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "step": 2,
+      "name": "present.0.value",
+      "max_abs": 9.5367431640625e-07
+    },
+    {
+      "step": 2,
+      "name": "present.1.key",
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "step": 2,
+      "name": "present.1.value",
+      "max_abs": 1.1920928955078125e-06
+    }
+  ],
+  "status": "passed"
+}

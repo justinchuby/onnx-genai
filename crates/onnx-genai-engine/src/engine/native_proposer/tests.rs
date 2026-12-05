@@ -54,7 +54,7 @@ impl Fixture {
             ..DecoderAbi::default()
         };
         let mut decoder = NativeDecodeSession::load_with_resources(
-            crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
+            crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
                 onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
@@ -601,7 +601,9 @@ fn draft_directory_with_limit(
     }
     let workflow = onnx_genai_metadata::decoder_workflow::decoder_workflow(
         &io,
-        "package-draft.onnx.textproto",
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: "package-draft.onnx.textproto".into(),
+        },
         &onnx_genai_metadata::decoder_workflow::DecoderFacts {
             max_sequence_length: Some(limit),
             port_contracts,

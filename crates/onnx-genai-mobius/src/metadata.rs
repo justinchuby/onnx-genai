@@ -58,8 +58,8 @@ pub fn decoder_metadata(
     decoder: DecoderAbi,
     batch_axis: usize,
     graph: &ModelGraphInfo,
-    artifact: &str,
-    mut metadata: serde_json::Map<String, serde_json::Value>,
+    implementation: onnx_genai_metadata::ComponentImplementation,
+    metadata: serde_json::Map<String, serde_json::Value>,
     special_tokens: &TokenFacts,
 ) -> Result<MetadataProduct> {
     if special_tokens.eos_token_id.is_empty() {
@@ -123,15 +123,37 @@ pub fn decoder_metadata(
             )));
         }
     }
-    let mut workflow = decoder_workflow(
+    let workflow = decoder_workflow(
         &decoder,
-        artifact,
+        implementation,
         &DecoderFacts {
             max_sequence_length: Some(max_sequence_length),
             port_contracts: contracts,
         },
     )
     .map_err(invalid)?;
+    workflow_metadata(
+        workflow,
+        graph,
+        onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT,
+        metadata,
+        special_tokens,
+    )
+}
+/// Publish a complete authored multi-component workflow against the actual
+/// decoder graph ports. No ONNX path, template graph or fabricated input port.
+pub fn workflow_metadata(
+    mut workflow: onnx_genai_metadata::WorkflowSpec,
+    graph: &ModelGraphInfo,
+    decoder_component: &str,
+    mut metadata: serde_json::Map<String, serde_json::Value>,
+    special_tokens: &TokenFacts,
+) -> Result<MetadataProduct> {
+    if special_tokens.eos_token_id.is_empty() || metadata.contains_key("pipeline") {
+        return Err(invalid(
+            "complete workflow metadata needs actual EOS facts and no competing pipeline document",
+        ));
+    }
     // This renderer authors a new current-schema product, rather than an
     // offline migration that may retain pre-publication-protocol defaults.
     workflow.publication_mode_authored = true;
@@ -141,12 +163,9 @@ pub fn decoder_metadata(
     // The canonical builder accepts a partial fact set for offline migration.
     // An executable import has the actual graph and must not invent a missing
     // input or silently omit a graph port from its companion product.
-    let component = workflow
-        .components
-        .get(onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT)
-        .ok_or_else(|| {
-            invalid("canonical workflow builder did not produce its declared decoder component")
-        })?;
+    let component = workflow.components.get(decoder_component).ok_or_else(|| {
+        invalid("canonical workflow builder did not produce its declared decoder component")
+    })?;
     for (direction, actual, declared) in [
         (
             "input",

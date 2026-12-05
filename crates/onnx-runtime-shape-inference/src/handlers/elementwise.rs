@@ -115,8 +115,10 @@ pub fn binary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         ctx.set_output(0, dtype, shape);
     }
     // Shape-data: arithmetic on small integer shape vectors.
-    if let Some(sd) = binary_shape_data(ctx.op(), ctx.input_shape_data(0), ctx.input_shape_data(1))
-    {
+    let op = ctx.op().to_owned();
+    let a = ctx.input_shape_data(0).cloned();
+    let b = ctx.input_shape_data(1).cloned();
+    if let Some(sd) = binary_shape_data(&op, a.as_ref(), b.as_ref(), || ctx.fresh_dim()) {
         ctx.set_output_shape_data(0, sd);
     }
     Ok(())
@@ -167,11 +169,13 @@ pub fn variadic(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         ctx.set_output(0, dtype, shape);
     }
     // Shape-data for two-operand Min/Max on shape vectors.
-    if n == 2
-        && let Some(sd) =
-            binary_shape_data(ctx.op(), ctx.input_shape_data(0), ctx.input_shape_data(1))
-    {
-        ctx.set_output_shape_data(0, sd);
+    if n == 2 {
+        let op = ctx.op().to_owned();
+        let a = ctx.input_shape_data(0).cloned();
+        let b = ctx.input_shape_data(1).cloned();
+        if let Some(sd) = binary_shape_data(&op, a.as_ref(), b.as_ref(), || ctx.fresh_dim()) {
+            ctx.set_output_shape_data(0, sd);
+        }
     }
     Ok(())
 }
@@ -192,20 +196,40 @@ pub fn where_op(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// Elementwise arithmetic on two shape-data operands, with scalar broadcasting.
 /// Returns `None` unless both operands are present, integer, and the op yields
-/// an exactly-representable result for every element.
-fn binary_shape_data(op: &str, a: Option<&ShapeData>, b: Option<&ShapeData>) -> Option<ShapeData> {
+/// a representable value for every element. A valid non-polynomial symbolic
+/// quotient gets an unknown element, retaining the other shape-vector facts.
+fn binary_shape_data(
+    op: &str,
+    a: Option<&ShapeData>,
+    b: Option<&ShapeData>,
+    mut fresh: impl FnMut() -> DimExpr,
+) -> Option<ShapeData> {
     let (a, b) = (a?, b?);
     if a.float_elems.is_some() || b.float_elems.is_some() {
         return None;
     }
-    let apply = |x: &DimExpr, y: &DimExpr| -> Option<DimExpr> {
+    let mut apply = |x: &DimExpr, y: &DimExpr| -> Option<DimExpr> {
         match op {
             "Add" => Some(x.add(y)),
             "Sub" => Some(x.sub(y)),
             "Mul" => Some(x.mul(y)),
-            "Div" => x.checked_div(y),
-            "Min" => const_binop(x, y, i64::min),
-            "Max" => const_binop(x, y, i64::max),
+            "Div" => match (x.as_const(), y.as_const()) {
+                // ONNX integer Div truncates toward zero; DimExpr::checked_div
+                // intentionally requires an exact polynomial quotient instead.
+                (Some(a), Some(b)) => a.checked_div(b).map(DimExpr::constant),
+                (_, Some(0)) => None,
+                _ => Some(x.checked_div(y).unwrap_or_else(&mut fresh)),
+            },
+            "Min" => Some(if x == y {
+                x.clone()
+            } else {
+                const_binop(x, y, i64::min).unwrap_or_else(&mut fresh)
+            }),
+            "Max" => Some(if x == y {
+                x.clone()
+            } else {
+                const_binop(x, y, i64::max).unwrap_or_else(&mut fresh)
+            }),
             _ => None,
         }
     };
@@ -344,11 +368,68 @@ mod tests {
     use onnx_runtime_ir::DataType;
 
     #[test]
+    fn integer_division_shape_data_truncates_and_keeps_symbolic_vector_members() {
+        let mut next = 100;
+        let mut fresh = || {
+            let d = DimExpr::symbol(onnx_runtime_ir::SymbolId(next));
+            next += 1;
+            d
+        };
+        let denominator = ShapeData::scalar(DataType::Int64, DimExpr::constant(3));
+        let numerator = ShapeData::vector(
+            DataType::Int64,
+            vec![
+                DimExpr::constant(8),
+                DimExpr::constant(-8),
+                DimExpr::constant(9),
+            ],
+        );
+        let result =
+            binary_shape_data("Div", Some(&numerator), Some(&denominator), &mut fresh).unwrap();
+        assert_eq!(
+            result
+                .elems
+                .iter()
+                .map(DimExpr::as_const)
+                .collect::<Vec<_>>(),
+            vec![Some(2), Some(-2), Some(3)]
+        );
+        let symbolic = ShapeData::vector(
+            DataType::Int64,
+            vec![
+                DimExpr::constant(2),
+                DimExpr::symbol(onnx_runtime_ir::SymbolId(1)).add(&DimExpr::constant(2)),
+                DimExpr::constant(9),
+            ],
+        );
+        let result =
+            binary_shape_data("Div", Some(&symbolic), Some(&denominator), &mut fresh).unwrap();
+        assert_eq!(result.elems[0].as_const(), Some(0));
+        assert!(result.elems[1].as_const().is_none());
+        assert_eq!(result.elems[2].as_const(), Some(3));
+        for (a, b) in [(8, 0), (i64::MIN, -1)] {
+            let a = ShapeData::scalar(DataType::Int64, DimExpr::constant(a));
+            let b = ShapeData::scalar(DataType::Int64, DimExpr::constant(b));
+            assert!(binary_shape_data("Div", Some(&a), Some(&b), &mut fresh).is_none());
+        }
+    }
+
+    #[test]
     fn shape_data_arithmetic_ignores_float_side_channels() {
         let float = ShapeData::float_scalar(DataType::Float32, 1.0);
         let integer = ShapeData::scalar(DataType::Int64, DimExpr::constant(2));
 
-        assert_eq!(binary_shape_data("Add", Some(&float), Some(&integer)), None);
-        assert_eq!(binary_shape_data("Add", Some(&integer), Some(&float)), None);
+        assert_eq!(
+            binary_shape_data("Add", Some(&float), Some(&integer), || panic!(
+                "float arithmetic must not mint shape facts"
+            )),
+            None
+        );
+        assert_eq!(
+            binary_shape_data("Add", Some(&integer), Some(&float), || panic!(
+                "float arithmetic must not mint shape facts"
+            )),
+            None
+        );
     }
 }

@@ -47,8 +47,10 @@ graph {
     let memory = CpuBufferMemory::governed(&manager, books.clone())?;
     let resources = CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
     let set = NativeComponentSet::load(
-        &BTreeMap::from([("opaque".into(), path)]),
-        &crate::keyed_weights::GraphWeightFiles::default(),
+        crate::pipeline::native_component::NativeComponentSources::Files {
+            models: &BTreeMap::from([("opaque".into(), path)]),
+            weights: &crate::keyed_weights::GraphWeightFiles::default(),
+        },
         &NativeDecodeDevice::Cpu,
         resources,
         None,

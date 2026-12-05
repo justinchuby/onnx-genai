@@ -1543,6 +1543,8 @@ pub struct EngineConfig {
     pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
     pub gguf_import: crate::GgufImportPolicy,
+    /// Explicit original vision GGUF companion. No model/marker name is inferred.
+    pub mmproj: Option<crate::GgufSourceSelection>,
     /// Ordered explicit startup LoRA files; source admission precedes publication.
     pub startup_lora: Vec<crate::StartupLoraAdapter>,
     /// Register and load startup files while initially selecting only base weights.
@@ -1650,6 +1652,7 @@ impl Default for EngineConfig {
         Self {
             onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
             gguf_import: crate::GgufImportPolicy::default(),
+            mmproj: None,
             startup_lora: Vec::new(),
             startup_lora_init_without_apply: false,
             #[cfg(feature = "workflow-test-support")]
@@ -2307,6 +2310,19 @@ pub enum ProcessorAdmissionRequirement {
 }
 
 impl GenerateOptions {
+    /// Model metadata is authoritative; request context is only its fallback.
+    /// A physical runtime capacity can narrow either source, never enlarge it.
+    pub(crate) fn effective_context_limit(
+        &self,
+        model_max: Option<usize>,
+        runtime_max: Option<usize>,
+    ) -> Option<usize> {
+        let configured = model_max.or(self.max_context);
+        match runtime_max {
+            Some(runtime) => Some(configured.map_or(runtime, |limit| limit.min(runtime))),
+            None => configured,
+        }
+    }
     pub fn processor_admission_requirement(
         &self,
         tokenizer: &onnx_genai_ort::Tokenizer,
@@ -3852,5 +3868,27 @@ mod probability_output_ownership_tests {
         assert_eq!(retry.token_id(), 9);
         assert_eq!(old.token_id(), 7);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod context_limit_tests {
+    use super::GenerateOptions;
+    #[test]
+    fn effective_context_uses_model_then_request_fallback_then_runtime_capacity() {
+        let options = GenerateOptions {
+            max_context: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(options.effective_context_limit(Some(32), None), Some(32));
+        assert_eq!(
+            options.effective_context_limit(Some(32), Some(16)),
+            Some(16)
+        );
+        assert_eq!(options.effective_context_limit(None, Some(16)), Some(8));
+        assert_eq!(options.effective_context_limit(None, None), Some(8));
+        let options = GenerateOptions::default();
+        assert_eq!(options.effective_context_limit(None, Some(16)), Some(16));
+        assert_eq!(options.effective_context_limit(None, None), None);
     }
 }

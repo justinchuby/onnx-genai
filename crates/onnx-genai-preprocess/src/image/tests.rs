@@ -229,6 +229,7 @@ fn bicubic_shortest_edge_resize_center_crops_to_target_dimensions() {
         width: 4,
         height: 4,
         resize_mode: ResizeMode::ShortestEdgeCenterCrop,
+        resize_pad_rgb: [0; 3],
         interpolation: Interpolation::Bicubic,
         tiling: ImageTilingConfig {
             mode: TilingMode::None,
@@ -266,6 +267,7 @@ fn clip_mean_std_normalization_matches_known_pixel() {
             width: 1,
             height: 1,
             resize_mode: ResizeMode::Fixed,
+            resize_pad_rgb: [0; 3],
             interpolation: Interpolation::Bicubic,
             tiling: ImageTilingConfig {
                 mode: TilingMode::None,
@@ -444,6 +446,7 @@ fn tiled_preprocessor(
             width: 2,
             height: 2,
             resize_mode: ResizeMode::Fixed,
+            resize_pad_rgb: [0; 3],
             interpolation: Interpolation::Bicubic,
             tiling: ImageTilingConfig {
                 mode,

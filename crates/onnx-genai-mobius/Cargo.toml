@@ -11,6 +11,7 @@ categories = ["science", "parser-implementations"]
 [dependencies]
 onnx-runtime-loader = { workspace = true }
 onnx-runtime-ir = { workspace = true }
+onnx-runtime-shape-inference = { workspace = true }
 onnx-genai-metadata = { workspace = true }
 onnx-genai-genai-config = { workspace = true }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
@@ -20,6 +21,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+onnx-runtime-ep-cpu = { workspace = true }
+onnx-runtime-memory-api = { workspace = true }
+onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-session = { workspace = true }
 half = { workspace = true }
 tempfile = "3"

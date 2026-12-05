@@ -1,7 +1,7 @@
 // Source-wire mutations/raw vocabulary for independent import boundary regressions.
 impl Fixture {
     pub fn bare_container_overriding_fact(&self, key: &str, kind: u32, value: Vec<u8>) -> Vec<u8> {
-        let mut facts = self.bare_facts();
+        let mut facts = self.bare_facts(128);
         if let Some(previous) = facts.iter_mut().find(|row| row.0 == key) {
             *previous = (key.into(), kind, value);
         } else {
@@ -12,7 +12,7 @@ impl Fixture {
 
     pub fn bare_raw_vocabulary_container(&self) -> Vec<u8> {
         assert_eq!(self.vocab, 259);
-        let mut facts = self.bare_facts();
+        let mut facts = self.bare_facts(128);
         facts.retain(|(key, _, _)| !key.starts_with("tokenizer."));
         let tokens = ["<unk>".to_owned(), "<s>".to_owned(), "</s>".to_owned()]
             .into_iter()

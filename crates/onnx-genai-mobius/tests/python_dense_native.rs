@@ -95,6 +95,7 @@ fn assert_same_python_source(
     let product = gguf::build(
         &index,
         BuildOptions {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             cache_dtype: DataType::Float32,
             max_layers: 8,
             max_tensors: 256,
@@ -106,7 +107,7 @@ fn assert_same_python_source(
     assert_eq!(product.input_vocab, expected_vocab);
     assert_eq!(product.output_vocab, expected_vocab);
     assert_eq!(
-        product.cache_bindings.len(),
+        product.decoder.kv_inputs.as_ref().unwrap().len(),
         4,
         "actual two layers with independent key/value bindings"
     );
@@ -143,7 +144,14 @@ fn assert_same_python_source(
         .unwrap();
         let expected = expected.as_object().unwrap();
         if step == 0 {
-            for (input, output) in &product.cache_bindings {
+            for (input, output) in product
+                .decoder
+                .kv_inputs
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(product.decoder.kv_outputs.as_ref().unwrap())
+            {
                 let mut shape = expected[output.as_str()]["shape"]
                     .as_array()
                     .unwrap()
@@ -239,5 +247,17 @@ fn assert_same_python_source(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,
         "source-only direct graph must not emit ONNX/cache artifacts"
+    );
+}
+
+#[test]
+fn direct_ir_native_qwen3moe_matches_frozen_actual_python_source_all_eighteen_arrays() {
+    assert_same_python_source(
+        include_bytes!("fixtures/qwen3moe_routed_f32.gguf"),
+        include_str!("fixtures/qwen3moe_routed_f32_golden.json"),
+        "original GGUF split-half Q/K with per-head RMS and full-softmax top-k selected expert renormalization; no basis permutation",
+        1,
+        4,
+        7,
     );
 }

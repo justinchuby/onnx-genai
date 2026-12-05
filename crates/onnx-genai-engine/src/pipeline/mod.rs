@@ -48,6 +48,10 @@ mod islands;
 mod native_component;
 #[cfg(all(test, feature = "native-backend"))]
 pub(crate) use native_component::observe_host_allocations;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_component::value_to_native_tensor;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_component::{NativeComponentGraph, NativeProgramSources};
 mod output;
 mod row_state;
 mod runtime_state;
@@ -65,7 +69,7 @@ pub(crate) mod token_policy;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
-#[cfg(feature = "native-backend")]
+pub(crate) use workflow::literal_element_bytes;
 pub(crate) use workflow::workflow_value_dtype;
 
 pub use adapters::{
@@ -944,7 +948,218 @@ fn shared_cuda_allocator_config(
     )?))
 }
 
+#[cfg(feature = "native-backend")]
+pub(crate) struct PreparedWorkflow {
+    pub(crate) directory: PipelineModelDirectory,
+    pub(crate) graphs: BTreeMap<String, native_component::NativeComponentGraph>,
+    pub(crate) tokenizer: onnx_genai_ort::Tokenizer,
+    pub(crate) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+    /// Unique original admitted container bytes, not a per-component sum.
+    pub(crate) source_bytes: u64,
+}
+
+#[cfg(feature = "native-backend")]
+impl PreparedWorkflow {
+    /// Admit the original full hosted program, then project only its selected
+    /// graph's canonical ABI for the Native decoder core. This never edits the
+    /// package's workflow, preprocessing or extension declarations.
+    pub(crate) fn admit_hosted_decoder_io(
+        &self,
+    ) -> anyhow::Result<onnx_genai_metadata::DecoderAbi> {
+        let metadata=self.directory.metadata.as_ref().context("prepared hosted workflow has no original full metadata to admit; retain its typed program and preprocessing contracts")?;
+        onnx_genai_metadata::validate_metadata(metadata).map_err(|errors| {
+            anyhow::anyhow!("invalid prepared hosted metadata: {}", errors.join("; "))
+        })?;
+        anyhow::ensure!(
+            metadata
+                .pipeline
+                .as_ref()
+                .is_some_and(|spec| spec.workflow == self.directory.spec.workflow
+                    && spec.additional_workflows == self.directory.spec.additional_workflows)
+                && metadata.preprocessing == self.directory.preprocessing,
+            "prepared hosted workflow disagrees with its full metadata program; retain one canonical source before selecting its decoder"
+        );
+        anyhow::ensure!(
+            metadata.adapters.is_none(),
+            "prepared hosted workflow has a top-level adapter service but no admitted hosted adapter-service owner; use its complete service executor instead of skipping that required extension"
+        );
+        let workflow = &self.directory.spec.workflow;
+        validate_workflow_adapter_support(workflow)?;
+        validate_generation_workflow(workflow)?;
+        onnx_genai_ort::validate_prepared_graph_admission(
+            &self.directory.spec,
+            self.graphs
+                .iter()
+                .map(|(name, model)| (name.as_str(), &model.graph)),
+        )?;
+        // Compile the exact declared image program using the same generic
+        // preprocessor as execution. No encoded image is decoded at admission.
+        for (name, component) in &workflow.components {
+            if let ComponentImplementation::Adapter { abi, .. } = &component.implementation
+                && abi == onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V1.identity
+            {
+                let image=metadata.preprocessing.as_ref().and_then(|spec|spec.image.as_ref()).with_context(||format!("hosted image adapter '{name}' requires its original preprocessing.image program"))?;
+                let pixels=image.outputs.iter().find(|output|output.content=="pixels").and_then(|output|output.contract.as_ref()).with_context(||format!("hosted image adapter '{name}' requires a declared pixels TensorContract"))?;
+                let shape=pixels.shape.iter().map(|dimension|match dimension{
+                    onnx_genai_metadata::TensorDimension::Fixed(n) => Ok(*n),
+                    other=>anyhow::bail!("hosted prepared image adapter '{name}' requires resolved pixels geometry at admission, got {other:?}; resolve the imported component's actual image dimensions before publishing its graph"),
+                }).collect::<anyhow::Result<Vec<_>>>()?;
+                onnx_genai_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
+                    name, &shape, image,
+                )
+                .with_context(|| {
+                    format!("admit original preprocessing.image for hosted adapter '{name}'")
+                })?;
+            }
+        }
+        let decoder = self.hosted_decoder()?;
+        anyhow::ensure!(
+            matches!(
+                workflow.components[decoder].implementation,
+                ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }
+            ),
+            "hosted decoder '{decoder}' is not an admitted graph implementation; a core cannot substitute for its adapter semantics"
+        );
+        onnx_genai_metadata::decoder_abi(workflow,decoder).with_context(||format!("hosted graph '{decoder}' has no canonical decoder ABI; declare its real sequence/logits/state roles"))
+    }
+
+    /// Resolve one hosted step, without claiming that its auxiliary graphs are a decoder.
+    pub(crate) fn hosted_decoder(&self) -> anyhow::Result<&str> {
+        let workflow = &self.directory.spec.workflow;
+        let name = onnx_genai_metadata::classify_workflow(workflow).decoder_component()
+            .context("prepared workflow needs exactly one decoder with sequence/logits or state roles; declare an unambiguous Native autoregressive target")?;
+        let declaration = &workflow.components[name];
+        anyhow::ensure!(
+            declaration
+                .contract
+                .as_ref()
+                .is_some_and(|contract| contract.id
+                    == onnx_genai_metadata::decoder_workflow::AUTOREGRESSIVE_DECODE_CONTRACT),
+            "prepared decoder '{name}' has no autoregressive-decode contract; declare its actual Native executor contract"
+        );
+        anyhow::ensure!(
+            self.graphs.contains_key(name),
+            "prepared decoder '{name}' has no original keyed graph source; retain the complete prepared product"
+        );
+        anyhow::ensure!(
+            workflow
+                .components
+                .iter()
+                .filter(|(_, component)| component
+                    .contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.id
+                        == onnx_genai_metadata::decoder_workflow::AUTOREGRESSIVE_DECODE_CONTRACT))
+                .count()
+                == 1,
+            "prepared workflow declares more than one autoregressive executor; select one hosted decoder explicitly"
+        );
+        Ok(name)
+    }
+}
+
+fn validate_workflow_adapter_support(workflow: &WorkflowSpec) -> anyhow::Result<()> {
+    for (component, declaration) in &workflow.components {
+        if let ComponentImplementation::Adapter { abi, version, .. } = &declaration.implementation
+            && !workflow::supports_workflow_adapter(abi, version)
+        {
+            anyhow::bail!(
+                "workflow adapter '{component}' requires unsupported ABI {abi}@{version}; select its registered workflow executor"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl WorkflowRuntime {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn hosted_prepared(
+        prepared: &PreparedWorkflow,
+        device: crate::NativeDecodeDevice,
+        memory_plan: &MemoryStrategyPlan,
+        governor: &EngineResourceGovernor,
+        config: &EngineConfig,
+    ) -> anyhow::Result<Self> {
+        let decoder = prepared.hosted_decoder()?;
+        let workflow = &prepared.directory.spec.workflow;
+        validate_generation_workflow(workflow)?;
+        onnx_genai_ort::validate_prepared_graph_admission(
+            &prepared.directory.spec,
+            prepared
+                .graphs
+                .iter()
+                .map(|(name, model)| (name.as_str(), &model.graph)),
+        )?;
+        let scope = crate::ProcessorAllocationScope::external_host(
+            Arc::new(governor.memory().clone()),
+            &governor.process_memory_manager(),
+        )?;
+        let mut models = PipelineModels::hosted(
+            prepared.directory.clone(),
+            SessionOptions::default(),
+            Some(prepared.tokenizer.clone()),
+        );
+        models.graph_io_metadata = prepared
+            .graphs
+            .iter()
+            .map(|(name, model)| {
+                Ok((
+                    name.clone(),
+                    onnx_genai_ort::graph_io_from_ir(&model.graph)?,
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let mut runtime = Self::hosted(
+            prepared.directory.root.clone(),
+            workflow.clone(),
+            EngineDecodeBackend::Native,
+            memory_plan.clone(),
+            models,
+            prepared
+                .directory
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.speculative.clone()),
+            scope.clone(),
+        )?;
+        let auxiliary = prepared
+            .graphs
+            .iter()
+            .filter(|(name, _)| name.as_str() != decoder)
+            .map(|(name, model)| {
+                (
+                    name.clone(),
+                    native_component::NativeComponentGraph {
+                        graph: model.graph.clone(),
+                        weights: model.weights.clone(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut components = native_component::NativeComponentSet::load(
+            native_component::NativeComponentSources::KeyedGraphs(&auxiliary),
+            &device,
+            governor.managed_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(
+                memory_plan.f32_weight_cache_admitted,
+            ))?,
+            Some(Arc::clone(&prepared.mapping)),
+            &config.onnx_load_limits,
+        )?;
+        components.bind_semantic_payload_scope(scope)?;
+        runtime.backend.native_components = Some(RefCell::new(components));
+        // Preprocessing is part of the same actual authored workflow, not a second pipeline.
+        let plan = Arc::get_mut(&mut runtime.plan)
+            .context("new prepared hosted workflow unexpectedly shares its initialization plan")?;
+        plan.preprocessing = prepared.directory.preprocessing.clone();
+        plan.audio_memory = Some(governor.memory_accounting());
+        plan.audio_decode_limits = config.audio_decode_limits;
+        #[cfg(feature = "workflow-test-support")]
+        {
+            plan.provider_test_observer = config.workflow_provider_test_observer.clone();
+        }
+        Ok(runtime)
+    }
+
     /// Load a workflow package.
     ///
     /// Returns the interpreter and the one resource governor built for it. The
@@ -1000,7 +1215,7 @@ impl WorkflowRuntime {
             decode_backend,
         );
         execution_admission.require_supported()?;
-        let compiled_workflow = onnx_genai_metadata::compile_workflow(&workflow)
+        let compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
         let movable_emit_values =
@@ -1113,16 +1328,7 @@ impl WorkflowRuntime {
             &authority_domain,
             config.limits.vram_limit,
         )?;
-        for (component, declaration) in &directory.spec.workflow.components {
-            if let ComponentImplementation::Adapter { abi, version, .. } =
-                &declaration.implementation
-                && !workflow::supports_workflow_adapter(abi, version)
-            {
-                anyhow::bail!(
-                    "workflow adapter '{component}' requires unsupported ABI {abi}@{version}"
-                );
-            }
-        }
+        validate_workflow_adapter_support(&directory.spec.workflow)?;
 
         #[cfg(feature = "native-backend")]
         let graph_weights = directory
@@ -1245,6 +1451,7 @@ impl WorkflowRuntime {
             managed_cuda_device_id.and_then(|device| u32::try_from(device).ok()),
             authority_provider.as_ref(),
             &authority_domain,
+            None,
         )?;
         if runtime_manages_initializer_residency {
             let available = onnx_runtime_memory_governor::MemoryGovernor::available(
@@ -1312,7 +1519,7 @@ impl WorkflowRuntime {
             .as_ref()
             .and_then(|metadata| metadata.speculative.clone());
         let workflow = directory.spec.workflow;
-        let mut compiled_workflow = onnx_genai_metadata::compile_workflow(&workflow)
+        let mut compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
         let movable_emit_values =
@@ -1443,14 +1650,18 @@ impl WorkflowRuntime {
                 .as_ref()
                 .expect("native device is resolved when the decode backend is Native");
             let mut components = native_component::NativeComponentSet::load(
-                &directory.model_paths,
-                &graph_weights,
+                native_component::NativeComponentSources::Files {
+                    models: &directory.model_paths,
+                    weights: &graph_weights,
+                },
                 device,
                 {
                     let retention = onnx_runtime_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
                     );
-                    match workflow.storage_policy {
+                    match if workflow.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+                        || directory.spec.additional_workflows.values().any(|program| program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost)
+                    { onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost } else { workflow.storage_policy } {
                         onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.managed_cpu_memory_resources(retention)
                             .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
                         onnx_genai_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
@@ -1521,40 +1732,39 @@ impl WorkflowRuntime {
             *worker.adapter_cache.borrow_mut() =
                 adapters::AdapterCache::new(std::rc::Rc::new(resource_governor.memory().clone()));
         }
-        Ok((
-            Self {
-                plan: Arc::new(runtime_state::WorkflowPlan {
-                    package_root: directory.root.clone(),
-                    #[cfg(feature = "workflow-test-support")]
-                    provider_test_observer: config.workflow_provider_test_observer.clone(),
-                    workflow,
-                    compiled_workflow,
-                    row_wise_outputs,
-                    movable_emit_values,
-                    device_bridge_components,
-                    memory_strategy_plan,
-                    audio_memory: Some(resource_governor.memory_accounting()),
-                    audio_decode_limits: config.audio_decode_limits,
-                    decode_backend,
-                    execution_admission,
-                    adapter_service: directory
-                        .adapters
-                        .map(adapters::WorkflowAdapterService::admit)
-                        .transpose()?,
-                    preprocessing: directory.preprocessing,
-                    speculative,
-                }),
-                worker,
-                backend: runtime_state::WorkerBackend::new(
-                    models,
-                    execution_islands,
-                    #[cfg(feature = "native-backend")]
-                    native_components,
-                ),
-                _ort_environment: ort_environment,
-            },
-            resource_governor,
-        ))
+        let runtime = Self {
+            plan: Arc::new(runtime_state::WorkflowPlan {
+                package_root: directory.root.clone(),
+                #[cfg(feature = "workflow-test-support")]
+                provider_test_observer: config.workflow_provider_test_observer.clone(),
+                workflow,
+                compiled_workflow,
+                row_wise_outputs,
+                movable_emit_values,
+                device_bridge_components,
+                memory_strategy_plan,
+                audio_memory: Some(resource_governor.memory_accounting()),
+                audio_decode_limits: config.audio_decode_limits,
+                decode_backend,
+                execution_admission,
+                adapter_service: directory
+                    .adapters
+                    .map(adapters::WorkflowAdapterService::admit)
+                    .transpose()?,
+                preprocessing: directory.preprocessing,
+                speculative,
+            }),
+            worker,
+            backend: runtime_state::WorkerBackend::new(
+                models,
+                execution_islands,
+                #[cfg(feature = "native-backend")]
+                native_components,
+            ),
+            _ort_environment: ort_environment,
+        };
+        runtime.admit_named_programs()?;
+        Ok((runtime, resource_governor))
     }
 
     pub fn decode_backend(&self) -> EngineDecodeBackend {
@@ -1639,6 +1849,17 @@ impl WorkflowRuntime {
     /// Number of native component invocations performed by this engine so far,
     /// or `None` when it is not running the native backend. Lets tests prove the
     /// native sessions — not an ORT fallback — executed a workflow.
+    #[cfg(feature = "native-backend")]
+    #[cfg(test)]
+    pub(crate) fn inspect_native_component_sessions(
+        &self,
+        inspect: &mut dyn FnMut(&str, &onnx_runtime_session::InferenceSession),
+    ) {
+        if let Some(components) = &self.backend.native_components {
+            components.borrow().inspect_sessions(inspect);
+        }
+    }
+
     #[cfg(feature = "native-backend")]
     pub fn native_component_run_count(&self) -> Option<u64> {
         self.backend
@@ -2096,6 +2317,7 @@ impl WorkflowRuntime {
             root: self.plan.package_root.clone(),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
+                additional_workflows: Default::default(),
                 workflow: variant.clone(),
             },
             adapters: None,
@@ -3345,6 +3567,7 @@ mod speculative_admission_tests {
             root: fixture(),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
+                additional_workflows: Default::default(),
                 workflow: workflow.clone(),
             },
             adapters: None,
@@ -3685,3 +3908,214 @@ pub(crate) use workflow::PreparedNativePublications;
 
 #[cfg(feature = "native-backend")]
 pub(crate) use workflow::workflow_literal_value_with_shape;
+
+impl WorkflowRuntime {
+    pub(crate) fn run_named_program_outputs(
+        &self,
+        name: &str,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        if let Some(control) = &request.generation_control {
+            control.check(GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let cached = self.worker.named_programs.borrow().get(name).cloned();
+        let runtime = match cached {
+            Some(runtime) => runtime,
+            None => {
+                let runtime = Rc::new(self.prepare_named_program(name)?);
+                self.worker
+                    .named_programs
+                    .borrow_mut()
+                    .insert(name.to_owned(), Rc::clone(&runtime));
+                runtime
+            }
+        };
+        // No cache RefCell borrow spans provider/observer callbacks. Execution
+        // state already lives in the program's private worker, as for iteration
+        // runtimes; the shared Rc owns the immutable program entry.
+        runtime
+            .reject_candidate_tree_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
+        runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
+        runtime.run_workflow_outputs(request)
+    }
+    #[cfg(not(feature = "native-backend"))]
+    fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
+        anyhow::bail!(
+            "named workflow '{name}' requires an admitted independent executor over original graph/weight owners; this build has no program-sibling capability"
+        )
+    }
+    #[cfg(feature = "native-backend")]
+    fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
+        let mut directory = self.backend.models.directory.clone();
+        let workflow = directory
+            .spec
+            .selected_workflow(Some(name))
+            .map_err(anyhow::Error::msg)?
+            .resolved_program();
+        let compiled_workflow =
+            onnx_genai_metadata::compile_workflow(workflow.view()).map_err(anyhow::Error::msg)?;
+        let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
+        let movable_emit_values =
+            workflow::compile_movable_emit_values(&compiled_workflow.graph, &workflow);
+        let device_bridge_components =
+            workflow::compile_device_bridge_components(&compiled_workflow.graph, &HashSet::new());
+        let execution_admission = WorkflowExecutionAdmission::from_speculative(
+            None,
+            Some(&workflow),
+            self.plan.decode_backend,
+        );
+        execution_admission.require_supported()?;
+        let mut names = std::collections::BTreeSet::new();
+        collect_program_components(&workflow.steps, &mut names);
+        #[cfg(feature = "native-backend")]
+        let native_components = {
+            let prepared = if let Some(source) =
+                self.worker.hosted_program_sources.borrow().as_ref()
+            {
+                source.subset(&names)
+            } else if let Some(source) = self.backend.native_components.as_ref() {
+                source.borrow().prepare_program_sources(&names)?
+            } else {
+                anyhow::bail!(
+                    "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
+                );
+            };
+            for name in &names {
+                if matches!(
+                    &workflow.components[name].implementation,
+                    ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+                ) {
+                    anyhow::ensure!(
+                        prepared.contains(name),
+                        "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
+                    );
+                }
+            }
+            Some(RefCell::new(prepared.build()?))
+        };
+        #[cfg(feature = "native-backend")]
+        {
+            directory.spec.workflow = workflow.clone();
+            let mut models = self.backend.models.session_free_sibling(directory);
+            if let Some(set) = &native_components {
+                models
+                    .graph_io_metadata
+                    .extend(set.borrow().loaded_graph_io()?);
+            }
+            let adapter_service = models
+                .directory
+                .adapters
+                .clone()
+                .map(adapters::WorkflowAdapterService::admit)
+                .transpose()?;
+            Ok(Self {
+                plan: Arc::new(runtime_state::WorkflowPlan {
+                    #[cfg(feature = "workflow-test-support")]
+                    provider_test_observer: self.plan.provider_test_observer.clone(),
+                    package_root: self.plan.package_root.clone(),
+                    workflow,
+                    compiled_workflow,
+                    row_wise_outputs,
+                    movable_emit_values,
+                    device_bridge_components,
+                    memory_strategy_plan: self.plan.memory_strategy_plan.clone(),
+                    audio_decode_limits: self.plan.audio_decode_limits,
+                    audio_memory: self.plan.audio_memory.clone(),
+                    decode_backend: self.plan.decode_backend,
+                    execution_admission,
+                    adapter_service,
+                    preprocessing: self.plan.preprocessing.clone(),
+                    speculative: None,
+                }),
+                worker: runtime_state::WorkerRuntimeState::new(
+                    self.worker.session_allocation_scope.clone(),
+                ),
+                backend: runtime_state::WorkerBackend::new(models, Vec::new(), native_components),
+                _ort_environment: None,
+            })
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+fn collect_program_components(
+    steps: &[onnx_genai_metadata::WorkflowStep],
+    names: &mut std::collections::BTreeSet<String>,
+) {
+    use onnx_genai_metadata::WorkflowStep;
+    for step in steps {
+        match step {
+            WorkflowStep::Invoke { component, .. } => {
+                names.insert(component.clone());
+            }
+            WorkflowStep::Sequence { steps } => collect_program_components(steps, names),
+            WorkflowStep::Loop { setup, steps, .. } => {
+                collect_program_components(setup, names);
+                collect_program_components(steps, names);
+            }
+            WorkflowStep::Branch { cases, default, .. } => {
+                for step in cases.values().chain(default.iter().map(AsRef::as_ref)) {
+                    collect_program_components(std::slice::from_ref(step), names);
+                }
+            }
+            WorkflowStep::Emit { .. } => {}
+        }
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod named_program_tests;
+
+impl WorkflowRuntime {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn install_hosted_program_sources(
+        &self,
+        native: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        if self
+            .backend
+            .models
+            .directory
+            .spec
+            .additional_workflows
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let classification = onnx_genai_metadata::classify_workflow(&self.plan.workflow);
+        let name = classification
+            .decoder_component()
+            .or_else(|| {
+                self.plan
+                    .speculative
+                    .as_ref()
+                    .map(|spec| spec.target.as_str())
+            })
+            .context("hosted named workflow has no declared original decoder component")?;
+        let mut sources = native.named_program_sources(name)?;
+        if let Some(auxiliary) = &self.backend.native_components {
+            let names = self.plan.workflow.components.keys().cloned().collect();
+            sources.include(auxiliary.borrow().prepare_program_sources(&names)?)?;
+        }
+        *self.worker.hosted_program_sources.borrow_mut() = Some(sources);
+        Ok(())
+    }
+    pub(crate) fn admit_named_programs(&self) -> anyhow::Result<()> {
+        // A model-authored selector is the authority, not a client request.
+        // Prepare the finite declared programs cold, before publishing an Engine.
+        for name in self
+            .backend
+            .models
+            .directory
+            .spec
+            .additional_workflows
+            .keys()
+        {
+            let runtime = Rc::new(self.prepare_named_program(name)?);
+            self.worker
+                .named_programs
+                .borrow_mut()
+                .insert(name.clone(), runtime);
+        }
+        Ok(())
+    }
+}

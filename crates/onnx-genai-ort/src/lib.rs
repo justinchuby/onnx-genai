@@ -147,3 +147,5 @@ pub fn onnxruntime_library_report() -> String {
 
 mod proposer_graph;
 pub use proposer_graph::ProposerGraphExecution;
+
+pub use pipeline_admission::validate_prepared_graph_admission;

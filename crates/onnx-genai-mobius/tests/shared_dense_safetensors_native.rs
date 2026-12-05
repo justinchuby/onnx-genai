@@ -1,8 +1,8 @@
 //! Actual format-independent dense topology consumption through public semantic
 //! roles and SafeTensors. This is not a complete Hugging Face input frontend.
+use onnx_genai_mobius::component::{LinearWeights, TensorBinding};
 use onnx_genai_mobius::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, GatedActivation,
-    LinearWeights, QueryKeyNorm, TensorBinding,
+    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, QueryKeyNorm,
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
@@ -97,15 +97,17 @@ fn definition(
                 key: projection(roles, &key("attn_k")),
                 value: projection(roles, &key("attn_v")),
                 attention_output: projection(roles, &key("attn_output")),
-                gate: projection(roles, &key("ffn_gate")),
-                up: projection(roles, &key("ffn_up")),
-                down: projection(roles, &key("ffn_down")),
+                feed_forward: dense::FeedForwardWeights::Gated {
+                    gate: projection(roles, &key("ffn_gate")),
+                    up: projection(roles, &key("ffn_up")),
+                    down: projection(roles, &key("ffn_down")),
+                },
             },
         });
     }
     DenseDefinition {
         embedding_gain: 1.,
-        gated_activation: GatedActivation::Silu,
+        gated_activation: onnx_genai_mobius::nn::Activation::Silu,
         hidden: fixture.hidden,
         max_sequence_length: 64,
         declared_input_vocab: Some(fixture.vocab),
@@ -118,7 +120,14 @@ fn definition(
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
             output_norm: roles["output_norm.weight"].clone(),
-            output: projection(roles, "output.weight"),
+            output: projection(
+                roles,
+                if roles.contains_key("output.weight") {
+                    "output.weight"
+                } else {
+                    "token_embd.weight"
+                },
+            ),
             rotary_factors: None,
         },
         layers,
@@ -131,8 +140,14 @@ fn execute(
     offset: usize,
     cache: &BTreeMap<String, Tensor>,
     head_widths: &[usize],
+    embeds: Option<&[f32]>,
 ) -> BTreeMap<String, Tensor> {
-    let input = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+    let input = match embeds {
+        None => Tensor::from_i64(&[1, ids.len()], ids).unwrap(),
+        Some(values) => {
+            Tensor::from_f32(&[1, ids.len(), values.len() / ids.len()], values).unwrap()
+        }
+    };
     let positions = Tensor::from_i64(
         &[1, ids.len()],
         &(offset..offset + ids.len())
@@ -151,7 +166,12 @@ fn execute(
             }
         }
     }
-    let mut inputs = vec![("input_ids", &input), ("position_ids", &positions)];
+    let name = if embeds.is_some() {
+        "inputs_embeds"
+    } else {
+        "input_ids"
+    };
+    let mut inputs = vec![(name, &input), ("position_ids", &positions)];
     inputs.extend(cold.iter().map(|(name, value)| (name.as_str(), value)));
     inputs.extend(cache.iter().map(|(name, value)| (name.as_str(), value)));
     let names = session
@@ -205,7 +225,16 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
     let path = dir.path().join("parameters.safetensors");
     let (bytes, sources, roles) = write_source(&fixture, &path);
     let spec = dense::resolve(definition(&fixture, &bytes, &sources, &roles), 8, 256).unwrap();
-    let model = dense::build(&spec, 2000, 65536).unwrap();
+    let module = dense::DenseDecoder::new(spec, 65536).unwrap();
+    let model = dense::CausalLMTask::default()
+        .build(
+            &module,
+            onnx_genai_mobius::builder::Limits {
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap();
     assert!(
         model
             .source_bindings
@@ -247,7 +276,14 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
         let offset = history.len();
         history.extend(chunk.iter().map(|&v| v as usize));
         let expected = fixture.reference(&history, 1., 1);
-        let outputs = execute(&mut session, chunk, offset, &cache, &fixture.head_dims);
+        let outputs = execute(
+            &mut session,
+            chunk,
+            offset,
+            &cache,
+            &fixture.head_dims,
+            None,
+        );
         assert_outputs(&outputs, &expected, &fixture, chunk.len(), history.len());
         cache = outputs
             .into_iter()
@@ -263,6 +299,7 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
         0,
         &BTreeMap::new(),
         &fixture.head_dims,
+        None,
     );
     assert_outputs(
         &full,
@@ -276,4 +313,158 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
         1,
         "only actual SafeTensors input, no ONNX/GGUF runtime artifact"
     );
+}
+
+#[test]
+fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
+    for (gain, tied) in [(1.0f32, false), (2.25, false), (1.0, true), (2.25, true)] {
+        let mut fixture = oracle::Fixture::new(24, vec![2, 4, 6]);
+        fixture.embedding_gain = gain;
+        if tied {
+            fixture.weights.remove("output.weight");
+            fixture.wire.retain(|tensor| tensor.0 != "output.weight");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parameters.safetensors");
+        let (bytes, sources, roles) = write_source(&fixture, &path);
+        let mut def = definition(&fixture, &bytes, &sources, &roles);
+        def.embedding_gain = gain;
+        let spec = dense::resolve(def, 8, 256).unwrap();
+        let module = dense::DenseDecoder::new(spec, 65536).unwrap();
+        let model = dense::CausalLMTask {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::InputsEmbeds,
+        }
+        .build(
+            &module,
+            onnx_genai_mobius::builder::Limits {
+                max_nodes: 2000,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            model
+                .source_bindings
+                .iter()
+                .filter(|binding| binding.name == roles["token_embd.weight"])
+                .count(),
+            1
+        );
+        let abi = model.decoder_abi();
+        assert_eq!(
+            abi.sequence_source,
+            Some(onnx_genai_metadata::SequenceInputKind::InputsEmbeds)
+        );
+        assert_eq!(abi.inputs_embeds_input.as_deref(), Some("inputs_embeds"));
+        assert!(abi.token_input.is_none());
+        let mut file = KeyedWeightFile::safetensors(&path);
+        for (initializer, source) in &sources {
+            // InputsEmbeds with an untied head does not consume the token table.
+            // Explicit remaps describe actual graph initializers, not the
+            // complete semantic parameter inventory shared by both tasks.
+            if model
+                .graph
+                .initializers
+                .keys()
+                .any(|id| model.graph.value(*id).name.as_deref() == Some(initializer.as_str()))
+            {
+                file = file.rename(source, initializer);
+            }
+        }
+        // The same resolved decoder modules are realized in a second graph,
+        // with only the task selecting lookup versus raw embedding inputs.
+        let token_model = dense::CausalLMTask::default()
+            .build(
+                &module,
+                onnx_genai_mobius::builder::Limits {
+                    max_nodes: 2000,
+                    max_inline_bytes: 65536,
+                },
+            )
+            .unwrap();
+        let mut token_session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                token_model.graph,
+                vec![{
+                    let mut source = KeyedWeightFile::safetensors(&path);
+                    for (initializer, original) in &sources {
+                        source = source.rename(original, initializer);
+                    }
+                    source
+                }],
+            )
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let mut token_cache = BTreeMap::new();
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(model.graph, vec![file])
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let mut cache = BTreeMap::new();
+        let mut history = vec![];
+        for chunk in [&[1i64, 3][..], &[2i64][..], &[5i64][..]] {
+            let offset = history.len();
+            history.extend(chunk.iter().map(|&v| v as usize));
+            let raw = &fixture.weights["token_embd.weight"];
+            let embeds = chunk
+                .iter()
+                .flat_map(|&id| {
+                    raw[id as usize * fixture.hidden..(id as usize + 1) * fixture.hidden]
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            let outputs = execute(
+                &mut session,
+                chunk,
+                offset,
+                &cache,
+                &fixture.head_dims,
+                Some(&embeds),
+            );
+            assert_outputs(
+                &outputs,
+                &fixture.reference(&history, 1., 1),
+                &fixture,
+                chunk.len(),
+                history.len(),
+            );
+            let token_outputs = execute(
+                &mut token_session,
+                chunk,
+                offset,
+                &token_cache,
+                &fixture.head_dims,
+                None,
+            );
+            assert_outputs(
+                &token_outputs,
+                &fixture.reference(&history, 1., 1),
+                &fixture,
+                chunk.len(),
+                history.len(),
+            );
+            // Both modes have independent KV ownership and execute all three
+            // chunks. All logits, hidden vectors and every KV value are checked.
+            token_cache = token_outputs
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    name.strip_prefix("present.")
+                        .map(|tail| (format!("past_key_values.{tail}"), value))
+                })
+                .collect();
+            cache = outputs
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    name.strip_prefix("present.")
+                        .map(|tail| (format!("past_key_values.{tail}"), value))
+                })
+                .collect();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

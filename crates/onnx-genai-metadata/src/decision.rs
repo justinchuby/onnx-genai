@@ -18,6 +18,9 @@ pub struct DecisionMediaInput {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionContract {
+    // Prepared inputs are bound to the selected authored program, not merely
+    // an equal profile name/output label in another program definition.
+    program: crate::WorkflowSpec,
     profile: String,
     input_policy: std::sync::Arc<crate::DecisionInputPolicy>,
     output: String,
@@ -33,6 +36,9 @@ pub struct DecisionContract {
 impl DecisionContract {
     pub fn input_policy(&self) -> &std::sync::Arc<crate::DecisionInputPolicy> {
         &self.input_policy
+    }
+    pub fn workflow(&self) -> Option<&str> {
+        self.spec.workflow.as_deref()
     }
     pub fn profile(&self) -> &str {
         &self.profile
@@ -264,11 +270,25 @@ pub fn decision_contract(
                 "profiles.{name} requires a nonempty prompt_template for v1-v3 or an authored set.recipe with omitted prompt_template for v4, and final probabilities without pooling/decoding"
             )));
         }
-        let workflow = &metadata
+        let pipeline = metadata
             .pipeline
             .as_ref()
-            .ok_or_else(|| invalid(format!("profiles.{name} requires pipeline.workflow")))?
-            .workflow;
+            .ok_or_else(|| invalid(format!("profiles.{name} requires pipeline.workflow")))?;
+        if spec.workflow.is_some() {
+            let version = crate::version::normalize(metadata.schema_version.as_deref())
+                .map_err(|error| invalid(error.to_string()))?;
+            crate::version::gate_feature_use(
+                version,
+                crate::version::SchemaFeature::NamedWorkflows,
+                &format!("profiles.{name}.decision.workflow"),
+            )
+            .map_err(invalid)?;
+        }
+        let selected = pipeline
+            .selected_workflow(spec.workflow.as_deref())
+            .map_err(invalid)?
+            .resolved_program();
+        let workflow = &selected;
         if workflow.outputs.values().any(|output| {
             matches!(
                 output.role,
@@ -509,6 +529,7 @@ pub fn decision_contract(
             sequence_length,
             option_count,
             label_output,
+            program: selected,
         });
     }
     Ok(result)
@@ -909,5 +930,125 @@ mod set_tests {
         );
         crate::validation::validate_pipeline_spec(spec, crate::version::SchemaVersion::new(1, 25))
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod named_program_tests {
+    use super::*;
+    fn document() -> InferenceMetadata {
+        crate::parse_metadata(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/onnx_genai_workflows/decision/inference_metadata.yaml"
+            )),
+            Some("yaml"),
+        )
+        .unwrap()
+    }
+    fn with_named(mut metadata: InferenceMetadata) -> InferenceMetadata {
+        metadata.schema_version = Some("v1.26".into());
+        let pipeline = metadata.pipeline.as_mut().unwrap();
+        let mut decision = pipeline.workflow.clone();
+        decision.components = Default::default();
+        pipeline
+            .additional_workflows
+            .insert("judge".into(), decision);
+        metadata
+            .profiles
+            .get_mut("decision_head")
+            .unwrap()
+            .decision
+            .as_mut()
+            .unwrap()
+            .workflow = Some("judge".into());
+        // Raising the authored version also authors the formerly implicit
+        // request rules; production admission never supplies this fallback.
+        metadata
+            .profiles
+            .get_mut("decision_head")
+            .unwrap()
+            .decision
+            .as_mut()
+            .unwrap()
+            .input_policy = Some(crate::DecisionInputPolicy::schema_v1_10());
+        // The root can now publish generation tokens. They must not invalidate
+        // the different decision program selected by this same package.
+        pipeline.workflow.outputs.values_mut().next().unwrap().role =
+            crate::WorkflowOutputRole::Tokens;
+        metadata
+    }
+    #[test]
+    fn named_decision_uses_selected_outputs_and_canonical_shared_registry() {
+        let metadata = with_named(document());
+        let contract = decision_contract(&metadata).unwrap().unwrap();
+        assert_eq!(contract.workflow(), Some("judge"));
+        let pipeline = metadata.pipeline.as_ref().unwrap();
+        let view = pipeline.selected_workflow(contract.workflow()).unwrap();
+        assert!(std::ptr::eq(view.components, &pipeline.workflow.components));
+        let program = view.resolved_program();
+        assert!(
+            program
+                .components
+                .shares_storage_with(&pipeline.workflow.components)
+        );
+        assert!(pipeline.additional_workflows["judge"].components.is_empty());
+        assert!(crate::compile_workflow(view).is_ok());
+    }
+    #[test]
+    fn named_decision_rejects_old_version_missing_selector_target_and_duplicate_registry_then_retries()
+     {
+        let mut metadata = with_named(document());
+        metadata.schema_version = Some("v1.25".into());
+        assert!(
+            decision_contract(&metadata)
+                .unwrap_err()
+                .to_string()
+                .contains("v1.26")
+        );
+        metadata.schema_version = Some("v1.26".into());
+        metadata
+            .profiles
+            .get_mut("decision_head")
+            .unwrap()
+            .decision
+            .as_mut()
+            .unwrap()
+            .workflow = Some("absent".into());
+        assert!(
+            decision_contract(&metadata)
+                .unwrap_err()
+                .to_string()
+                .contains("absent")
+        );
+        metadata
+            .profiles
+            .get_mut("decision_head")
+            .unwrap()
+            .decision
+            .as_mut()
+            .unwrap()
+            .workflow = Some("judge".into());
+        let pipeline = metadata.pipeline.as_mut().unwrap();
+        pipeline
+            .additional_workflows
+            .get_mut("judge")
+            .unwrap()
+            .components = pipeline.workflow.components.clone();
+        assert!(
+            decision_contract(&metadata)
+                .unwrap_err()
+                .to_string()
+                .contains("components")
+        );
+        metadata
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .additional_workflows
+            .get_mut("judge")
+            .unwrap()
+            .components = Default::default();
+        assert!(decision_contract(&metadata).is_ok());
     }
 }

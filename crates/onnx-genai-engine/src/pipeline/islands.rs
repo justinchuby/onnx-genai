@@ -2589,7 +2589,7 @@ pipeline:
 
         let models = onnx_genai_ort::PipelineModels::load(&root).unwrap();
         let workflow = models.directory.spec.workflow.clone();
-        let mut graph = onnx_genai_metadata::compile_workflow(&workflow)
+        let mut graph = onnx_genai_metadata::compile_workflow(workflow.view())
             .unwrap()
             .graph;
         let islands = plan_execution_islands(

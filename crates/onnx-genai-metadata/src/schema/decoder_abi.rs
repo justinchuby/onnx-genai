@@ -66,7 +66,7 @@ pub struct ModelCapabilities {
 /// dtype/shape signal; when the shape cannot disambiguate the port, the runtime
 /// fails with an actionable error naming the key to declare rather than
 /// interpreting a tensor name. A declared port is always authoritative.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecoderAbi {
     /// Which declared sequence port drives autoregressive execution.
@@ -186,9 +186,9 @@ pub struct DecoderAbi {
 
     /// Fixed-shape loop-carried recurrent state ports, distinct from KV cache.
     ///
-    /// Each pair binds an input port to its matching output port and declares
-    /// how the input is initialized and how the output feeds the next step
-    /// (`replace` semantics for fixed recurrent tensors). These are neither KV
+    /// Each pair binds an input port to its matching output port. The canonical
+    /// workflow state cell and owning group define the actual initializer,
+    /// recurrence and whole-replacement semantics. These are neither KV
     /// cache nor fixed conditioning; the sparse set of state ports comes from
     /// this declared list, never expanded from a layer count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,7 +224,7 @@ pub struct DecoderAbi {
 }
 
 /// One canonical state-service group resolved for a decoder component.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecoderStateGroup {
     pub name: String,
     pub kind: StateKind,
@@ -238,9 +238,23 @@ pub struct DecoderStateGroup {
     pub ports: Vec<DecoderStatePort>,
 }
 
+/// Actual literal seed lowered from the workflow initializer, never a second
+/// serialized model declaration. Its contract is the INITIAL tensor shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoderStateInitializer {
+    pub contract: TensorContract,
+    pub value: LiteralValue,
+}
+
 /// One read-write state port resolved from a canonical group.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecoderStatePort {
+    pub contract: TensorContract,
+    pub recurrence: ShapeRecurrence,
+    /// Resolved literal maximum for a bounded recurrence. A nonliteral maximum
+    /// remains unresolved and is refused by a Native fast path that needs it.
+    pub maximum_extent: Option<usize>,
+    pub initializer: Option<DecoderStateInitializer>,
     pub role: Option<StatePortRole>,
     pub layer: Option<usize>,
     /// Request-batch axis derived from the canonical state cell's
@@ -651,16 +665,6 @@ pub struct LoopStatePair {
     /// Graph output port that produces the next-step state.
     #[schemars(length(min = 1))]
     pub output: String,
-
-    /// How `input` is initialized before the first step (e.g. `zeros`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "schema_vocabulary::StateInitKind")]
-    pub init: Option<String>,
-
-    /// How `output` becomes the next step's `input` (fixed state uses `replace`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "schema_vocabulary::StateUpdateKind")]
-    pub update: Option<String>,
 }
 
 /// Build-time attention architecture and dimensions.

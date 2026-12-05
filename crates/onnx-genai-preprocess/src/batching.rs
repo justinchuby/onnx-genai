@@ -93,6 +93,10 @@ pub enum EncoderBatchingError {
     Preprocessing {
         detail: String,
     },
+    /// Preserve the actual client-media error chain through grouped preprocessing.
+    InvalidMedia {
+        source: anyhow::Error,
+    },
 }
 
 impl fmt::Display for EncoderBatchingError {
@@ -139,6 +143,9 @@ impl fmt::Display for EncoderBatchingError {
                 formatter,
                 "grouped preprocessing for component '{component}' is unsupported: {detail}"
             ),
+            Self::InvalidMedia { source } => {
+                write!(formatter, "grouped media preprocessing failed: {source:#}")
+            }
             Self::Preprocessing { detail } => {
                 write!(formatter, "grouped media preprocessing failed: {detail}")
             }
@@ -146,7 +153,14 @@ impl fmt::Display for EncoderBatchingError {
     }
 }
 
-impl Error for EncoderBatchingError {}
+impl Error for EncoderBatchingError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidMedia { source } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Forms deterministic, stable groups under authored contracts and capacity bounds.
 ///

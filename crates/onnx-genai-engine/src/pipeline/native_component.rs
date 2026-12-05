@@ -38,6 +38,8 @@ mod fork;
 #[cfg(test)]
 mod host_ownership_tests;
 mod identity;
+#[cfg(test)]
+mod in_memory_source_tests;
 pub(super) mod portable;
 mod state;
 pub(crate) use execution_state::{NativeGraphExecutionState, NativeGraphPortableLayout};
@@ -104,7 +106,7 @@ fn native_shape(component: &str, port: &str, shape: &[i64]) -> anyhow::Result<Ve
 /// an actionable diagnostic rather than reading device memory as host bytes.
 /// The CUDA path never routes device inputs through this function — it binds
 /// them zero-copy instead (see [`run_native_component_cuda`]).
-fn value_to_native_tensor(
+pub(crate) fn value_to_native_tensor(
     component: &str,
     port: &str,
     value: &Value,
@@ -304,6 +306,7 @@ pub(super) enum NativeHostInvocationStorage {
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
 /// iteration reuses one session.
 pub(crate) struct NativeComponentSet {
+    reload: crate::native_model_source::NativeExecutorContext,
     execution_state_origin: Arc<()>,
     pub(super) portable_identity: Option<[u8; 32]>,
     semantic_owners: state::ComponentSemanticOwners,
@@ -323,6 +326,29 @@ pub(crate) struct NativeComponentSet {
     /// Number of device-resident outputs a component produced and published as
     /// an owning device `Value` (kept on the device for the next component).
     device_outputs: u64,
+}
+
+/// Actual prepared component graph and original admitted keyed containers.
+/// No generated ONNX path or decoder ABI is needed for a stateless component.
+/// Immutable graph and the same original loaded initializer backing. Mutable
+/// executors are always freshly constructed for a different program.
+pub(crate) struct NativeBoundComponentGraph {
+    graph: onnx_runtime_ir::Graph,
+    weights: Arc<onnx_runtime_loader::WeightStore>,
+}
+pub(crate) struct NativeComponentGraph {
+    pub(crate) graph: onnx_runtime_ir::Graph,
+    pub(crate) weights: Vec<onnx_runtime_session::KeyedWeightFile>,
+}
+
+/// File packages and prepared graphs use the same configured Native executor.
+pub(crate) enum NativeComponentSources<'a> {
+    Files {
+        models: &'a BTreeMap<String, PathBuf>,
+        weights: &'a crate::keyed_weights::GraphWeightFiles,
+    },
+    KeyedGraphs(&'a BTreeMap<String, NativeComponentGraph>),
+    BoundGraphs(&'a BTreeMap<String, NativeBoundComponentGraph>),
 }
 
 impl NativeComponentSet {
@@ -370,36 +396,73 @@ impl NativeComponentSet {
         Ok(foreign)
     }
 
-    /// Load a native session for every component model file in the package,
-    /// bound to the resolved native `device` (and its execution provider) —
-    /// **not** ORT and **not** an auto-detected CPU EP.
-    ///
-    /// These are the same on-disk graphs the ORT `PipelineModels` inspects for
-    /// I/O, so the native and ORT backends execute byte-identical component
-    /// logic; only the executor differs.
+    /// Load each declared graph with the selected Native provider and the same
+    /// Host resource, mapping and state policies for file and in-memory sources.
     pub(crate) fn load(
-        model_paths: &BTreeMap<String, PathBuf>,
-        graph_weights: &crate::keyed_weights::GraphWeightFiles,
+        sources: NativeComponentSources<'_>,
         device: &NativeDecodeDevice,
         cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
         mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
-        let mut components = HashMap::with_capacity(model_paths.len());
-        for (component, path) in model_paths {
-            let files = graph_weights.for_graph(path)?;
+        let mut components = HashMap::new();
+        let mut admit = |component: &str,
+                         source: crate::native_model_source::NativeModelSource,
+                         weights: &[onnx_runtime_session::KeyedWeightFile]|
+         -> anyhow::Result<()> {
             let native = load_native_component(
                 component,
-                path,
-                files.map_or(&[][..], |files| files.containers.as_slice()),
+                source,
+                weights,
                 device,
                 cpu_resources.clone(),
                 mapping_admission.clone(),
                 limits,
             )?;
-            components.insert(component.clone(), native);
+            components.insert(component.to_owned(), native);
+            Ok(())
+        };
+        match sources {
+            NativeComponentSources::Files { models, weights } => {
+                for (component, path) in models {
+                    let files = weights.for_graph(path)?;
+                    admit(
+                        component,
+                        crate::native_model_source::NativeModelSource::File(path.clone()),
+                        files.map_or(&[][..], |files| files.containers.as_slice()),
+                    )?;
+                }
+            }
+            NativeComponentSources::BoundGraphs(graphs) => {
+                for (component, model) in graphs {
+                    admit(
+                        component,
+                        crate::native_model_source::NativeModelSource::BoundGraph {
+                            graph: Box::new(model.graph.clone()),
+                            weights: Arc::clone(&model.weights),
+                        },
+                        &[],
+                    )?;
+                }
+            }
+            NativeComponentSources::KeyedGraphs(graphs) => {
+                for (component, model) in graphs {
+                    admit(
+                        component,
+                        crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
+                            model.graph.clone(),
+                        )),
+                        &model.weights,
+                    )?;
+                }
+            }
         }
         Ok(Self {
+            reload: crate::native_model_source::NativeExecutorContext {
+                device: device.clone(),
+                cpu_resources,
+                limits: *limits,
+            },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
             semantic_owners: state::ComponentSemanticOwners::new(matches!(
@@ -475,7 +538,7 @@ impl NativeComponentSet {
     /// every declared graph output as a workflow value — the same
     /// `(name, Value)` contract the ORT plain-run path returns, so the caller's
     /// output routing is backend-independent.
-    pub(crate) fn run_component(
+    pub(super) fn run_component(
         &mut self,
         component: &str,
         resolved: &[(&str, &Value)],
@@ -1051,7 +1114,7 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
 /// device→EP selection the native decode path uses in `native_decode/load.rs`.
 fn load_native_component(
     component: &str,
-    path: &Path,
+    source: crate::native_model_source::NativeModelSource,
     keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
@@ -1093,16 +1156,17 @@ fn load_native_component(
         None => None,
     };
     let host_allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
-    let mut builder = InferenceSession::builder()
-        .sibling_executor_storage(sibling_storage)
-        .model(path)
+    let optimization = source.optimization_for("none");
+    let mut builder = source
+        .configure(
+            InferenceSession::builder().sibling_executor_storage(sibling_storage),
+            keyed_weight_files,
+        )
         .load_limits(*limits)
+        .option("optimization", optimization)
         .fallback_execution_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);
-    }
-    for file in keyed_weight_files {
-        builder = builder.keyed_weight_file(file.clone());
     }
     match device {
         NativeDecodeDevice::Cpu => {
@@ -1174,10 +1238,7 @@ fn load_native_component(
     }
     let session = builder.build().with_context(|| {
         format!(
-            "native workflow backend failed to load component '{component}' from '{}'. If this \
-             component uses operators the native backend does not implement, run the workflow on \
-             the ORT backend (decode_backend = Ort / ONNX_GENAI_BACKEND=ort).",
-            path.display()
+            "Native workflow component '{component}' failed to build its admitted graph; inspect the causal graph/input/source error and select an execution provider supporting its declared operators"
         )
     })?;
     let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
@@ -1275,8 +1336,10 @@ impl NativeProposerGraph {
             portable_files,
         } = load;
         let mut components = NativeComponentSet::load(
-            &BTreeMap::from([(component_name.into(), path.to_owned())]),
-            graph_weights,
+            crate::pipeline::native_component::NativeComponentSources::Files {
+                models: &BTreeMap::from([(component_name.into(), path.to_owned())]),
+                weights: graph_weights,
+            },
             device,
             resources,
             mapping_admission,
@@ -2232,3 +2295,137 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
 #[cfg(all(test, target_os = "macos"))]
 #[path = "native_plugin_arena_tests.rs"]
 mod native_plugin_arena_tests;
+
+impl NativeComponentSet {
+    pub(crate) fn prepare_program_sources(
+        &self,
+        names: &std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<NativeProgramSources> {
+        let mut graphs = BTreeMap::new();
+        for name in names {
+            if let Some(component) = self.components.get(name) {
+                graphs.insert(
+                    name.clone(),
+                    NativeBoundComponentGraph {
+                        graph: component.session.graph().clone(),
+                        weights: Arc::clone(component.session.initializer_store()),
+                    },
+                );
+            }
+        }
+        Ok(NativeProgramSources {
+            graphs,
+            reload: self.reload.clone(),
+            scope: self.semantic_payload_scope.clone(),
+        })
+    }
+    pub(crate) fn loaded_graph_io(
+        &self,
+    ) -> anyhow::Result<BTreeMap<String, onnx_genai_ort::GraphIoMetadata>> {
+        self.components
+            .iter()
+            .map(|(name, component)| {
+                Ok((
+                    name.clone(),
+                    onnx_genai_ort::graph_io_from_ir(component.session.graph())?,
+                ))
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn shares_program_weights(&self, other: &Self, name: &str) -> bool {
+        match (self.components.get(name), other.components.get(name)) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a.session.initializer_store(), b.session.initializer_store())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Cold owned sources: release the originating Set's RefCell borrow BEFORE
+/// provider factories/allocators can reenter while constructing new executors.
+pub(crate) struct NativeProgramSources {
+    graphs: BTreeMap<String, NativeBoundComponentGraph>,
+    reload: crate::native_model_source::NativeExecutorContext,
+    scope: Option<crate::ProcessorAllocationScope>,
+}
+impl NativeProgramSources {
+    pub(crate) fn include(&mut self, other: Self) -> anyhow::Result<()> {
+        for (name, graph) in other.graphs {
+            anyhow::ensure!(
+                !self.graphs.contains_key(&name),
+                "hosted workflow source '{name}' is declared twice; keep one actual executor per component"
+            );
+            self.graphs.insert(name, graph);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
+        let mut sibling = NativeComponentSet::load(
+            NativeComponentSources::BoundGraphs(&self.graphs),
+            &self.reload.device,
+            self.reload.cpu_resources,
+            None,
+            &self.reload.limits,
+        )?;
+        if let Some(scope) = self.scope {
+            sibling.bind_semantic_payload_scope(scope)?;
+        }
+        Ok(sibling)
+    }
+}
+
+impl NativeProgramSources {
+    pub(crate) fn from_loaded_session(
+        name: &str,
+        session: &InferenceSession,
+        reload: crate::native_model_source::NativeExecutorContext,
+        scope: Option<crate::ProcessorAllocationScope>,
+    ) -> Self {
+        Self {
+            graphs: BTreeMap::from([(
+                name.to_owned(),
+                NativeBoundComponentGraph {
+                    graph: session.graph().clone(),
+                    weights: Arc::clone(session.initializer_store()),
+                },
+            )]),
+            reload,
+            scope,
+        }
+    }
+    pub(crate) fn subset(&self, names: &std::collections::BTreeSet<String>) -> Self {
+        Self {
+            graphs: self
+                .graphs
+                .iter()
+                .filter(|(name, _)| names.contains(*name))
+                .map(|(name, model)| {
+                    (
+                        name.clone(),
+                        NativeBoundComponentGraph {
+                            graph: model.graph.clone(),
+                            weights: Arc::clone(&model.weights),
+                        },
+                    )
+                })
+                .collect(),
+            reload: self.reload.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn shares_loaded_weights(&self, set: &NativeComponentSet, name: &str) -> bool {
+        match (self.graphs.get(name), set.components.get(name)) {
+            (Some(source), Some(component)) => {
+                Arc::ptr_eq(&source.weights, component.session.initializer_store())
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.graphs.contains_key(name)
+    }
+}

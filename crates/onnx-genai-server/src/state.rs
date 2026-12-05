@@ -1036,10 +1036,14 @@ pub(crate) fn build_handle_with_authorities_and_control(
                 .backend
                 .unwrap_or(config.engine_config.decode_backend),
             device: preset.device,
+            mmproj: preset.mmproj.clone(),
             ..Default::default()
         };
         let selection = args.to_config().with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
         selected_config.engine_config.decode_backend = selection.decode_backend;
+        selected_config.engine_config.mmproj = preset
+            .resolved_mmproj(config.engine_config.mmproj.as_ref())
+            .with_context(|| format!("resolve mmproj source for model {:?}", spec.id))?;
         #[cfg(feature = "native-backend")]
         if preset.device.is_some() {
             selected_config.engine_config.native_device = selection.native_device;
@@ -1106,7 +1110,18 @@ fn build_selected_handle(
     };
     let model_dir = spec.path.as_ref();
     let model_id = spec.id.clone();
-    let prepared = if model_dir.is_file() {
+    let prepared = if let Some(source) = spec
+        .preset
+        .as_ref()
+        .and_then(|preset| preset.source_primary.as_ref())
+    {
+        Some(Engine::prepare_gguf_source(
+            source,
+            &config.engine_config,
+            Some(Arc::clone(&authorities) as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>),
+            control.clone(),
+        )?)
+    } else if model_dir.is_file() {
         Some(Engine::prepare_model_source(
             model_dir,
             &config.engine_config,
@@ -1163,21 +1178,30 @@ fn build_selected_handle(
             )
         })?
     };
-    let (multimodal, composite) = match declared_pipeline {
-        Some(directory)
-            if directory
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.pipeline.as_ref())
-                .is_some_and(|pipeline| {
-                    onnx_genai_metadata::is_single_decoder_workflow(&pipeline.workflow)
-                }) =>
-        {
-            let inputs = crate::multimodal::build(&directory)?;
-            ((!inputs.is_empty()).then_some(inputs), None)
+    let (multimodal, composite) = if let Some(prepared) = prepared.as_ref() {
+        (
+            crate::multimodal::build_from_prepared(prepared).with_context(|| {
+                format!("load prepared media contracts for model {:?}", spec.id)
+            })?,
+            None,
+        )
+    } else {
+        match declared_pipeline {
+            Some(directory)
+                if directory
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.pipeline.as_ref())
+                    .is_some_and(|pipeline| {
+                        onnx_genai_metadata::is_single_decoder_workflow(&pipeline.workflow)
+                    }) =>
+            {
+                let inputs = crate::multimodal::build(&directory)?;
+                ((!inputs.is_empty()).then_some(inputs), None)
+            }
+            Some(directory) => (None, Some(directory)),
+            None => (None, None),
         }
-        Some(directory) => (None, Some(directory)),
-        None => (None, None),
     };
     if let Some(directory) = composite {
         onnx_genai_engine::validate_pipeline_backend_request(config.engine_config.decode_backend)?;

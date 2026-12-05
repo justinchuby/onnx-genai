@@ -303,15 +303,22 @@ impl KernelFactory for ConvFactory {
 }
 
 impl ConvKernel {
-    fn validate_views(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
+    fn validate_views<'a, 'b>(
+        &self,
+        inputs: &'a [TensorView<'b>],
+        outputs: &[TensorMut],
+    ) -> Result<Option<&'a TensorView<'b>>> {
         check_arity(OP, inputs, outputs, 2, 3, 1)?;
         let dtype = outputs[0].dtype;
+        let bias = inputs
+            .get(2)
+            .filter(|view| view.dtype != DataType::Undefined);
         if !matches!(
             dtype,
             DataType::Float32 | DataType::Float16 | DataType::BFloat16
         ) || inputs[0].dtype != dtype
             || inputs[1].dtype != dtype
-            || inputs.get(2).is_some_and(|bias| bias.dtype != dtype)
+            || bias.is_some_and(|bias| bias.dtype != dtype)
         {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: X, W, optional B, and Y must share f32, f16, or bf16 dtype"
@@ -332,7 +339,7 @@ impl ConvKernel {
             )));
         }
         let output_channels = self.w_shape[0];
-        if let Some(bias) = inputs.get(2)
+        if let Some(bias) = bias
             && bias.shape != [output_channels]
         {
             return Err(EpError::KernelFailed(format!(
@@ -341,7 +348,7 @@ impl ConvKernel {
             )));
         }
 
-        Ok(())
+        Ok(bias)
     }
     fn run(
         &self,
@@ -349,10 +356,10 @@ impl ConvKernel {
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<()> {
-        self.validate_views(inputs, outputs)?;
+        let bias = self.validate_views(inputs, outputs)?;
         let plan = workspace::Plan::new(self)?;
         if matches!(plan, workspace::Plan::Empty) {
-            for (index, input) in inputs.iter().enumerate() {
+            for (index, input) in inputs[..2].iter().chain(bias).enumerate() {
                 crate::dtype::validate_f32_widen_input(OP,input).map_err(|error| EpError::KernelFailed(format!("Conv input {index} descriptor is invalid even with empty output: {error}; bind valid host-accessible X/W/B views")))?;
             }
             write_dense_f32_narrow(OP, &mut outputs[0], &[])?;
@@ -367,8 +374,7 @@ impl ConvKernel {
         };
         let x = to_dense_f32_widen(OP, &inputs[0])?;
         let weights = to_dense_f32_widen(OP, &inputs[1])?;
-        let bias = inputs
-            .get(2)
+        let bias = bias
             .map(|value| to_dense_f32_widen(OP, value))
             .transpose()?;
 
@@ -483,7 +489,7 @@ impl Kernel for ConvKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
-        self.validate_views(inputs, outputs)?;
+        let _ = self.validate_views(inputs, outputs)?;
         // The caller's matching metadata/context signature already carries
         // this factory-fixed bound. Execution still binds its complete plan.
         let requirement = match cached {
@@ -1402,6 +1408,47 @@ mod tests {
             .execute_prepared(&inputs, &mut [output.view_mut()])
             .unwrap();
         output.to_f32()
+    }
+
+    #[test]
+    fn explicit_missing_bias_is_absent_and_real_bad_bias_still_refuses_even_empty() {
+        for batch in [1, 0] {
+            let x_shape = [batch, 1, 3];
+            let x = Owned::f32(&x_shape, if batch == 1 { &[1., 2., 3.] } else { &[] });
+            let w = Owned::f32(&[1, 1, 2], &[2., -1.]);
+            let absent = Owned::f32(&[0], &[]);
+            let mut missing = absent.view();
+            missing.dtype = DataType::Undefined;
+            let node = Node::new(NodeId(0), OP, vec![], vec![]);
+            let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
+                .create(&node, &[x_shape.to_vec(), vec![1, 1, 2]])
+                .unwrap();
+            let mut y = Owned::zeros_f32(&[batch, 1, 2]);
+            kernel
+                .execute_prepared(&[x.view(), w.view(), missing], &mut [y.view_mut()])
+                .unwrap();
+            assert_eq!(y.to_f32(), if batch == 1 { vec![0., 1.] } else { vec![] });
+            let bias = Owned::f32(&[1], &[3.]);
+            kernel
+                .execute_prepared(&[x.view(), w.view(), bias.view()], &mut [y.view_mut()])
+                .unwrap();
+            assert_eq!(y.to_f32(), if batch == 1 { vec![3., 4.] } else { vec![] });
+            let bad = Owned::f32(&[2], &[0., 0.]);
+            let error = kernel
+                .execute_prepared(&[x.view(), w.view(), bad.view()], &mut [y.view_mut()])
+                .unwrap_err();
+            assert!(error.to_string().contains("bias"), "{error}");
+            let mut wrong_dtype = bias.view();
+            wrong_dtype.dtype = DataType::Int32;
+            assert!(
+                kernel
+                    .execute_prepared(&[x.view(), w.view(), wrong_dtype], &mut [y.view_mut()])
+                    .is_err()
+            );
+            kernel
+                .execute_prepared(&[x.view(), w.view()], &mut [y.view_mut()])
+                .unwrap();
+        }
     }
 
     #[test]

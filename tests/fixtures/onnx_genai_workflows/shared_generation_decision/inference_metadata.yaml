@@ -1,0 +1,96 @@
+schema_version: v1.26
+package:
+  tokenizer:
+    algorithm: word_level
+    vocab_size: 32
+    artifacts:
+    - location: tokenizer.json
+    special_tokens:
+      bos_token_id: 2
+      eos_token_id: [3]
+profiles:
+  decision_head:
+    kind: decision
+    version: '1'
+    outputs:
+      probabilities: decision.probabilities
+    decision:
+      workflow: judge
+      input_policy:
+        state: any
+        instructions: {kind: required, payload: any}
+        choice: {kind: dynamic, minimum: 1, order: lexical, descriptions: any, nonempty_keys: true}
+        score: {minimum: 2, maximum: 10, descriptions: any, legend: structured}
+        noul: {order: false_first, criteria: {kind: strict, descriptions: any}}
+      prompt_template: '{{ state }} {{ instructions }} {{ options[0].description }} {{ options[1].description }}'
+      max_options: 2
+      variants: direct
+      choice_confidence: uniform_margin
+      score_confidence: mode_distance
+      score: expected_level
+pipeline:
+  workflow:
+    manifest: {}
+    publication_mode: commit_only
+    inputs: &prompt_inputs
+      question.ids:
+        contract: {dtype: int64, shape: [batch, sequence], batch_layout: {kind: request_aligned, axis: 0}}
+        role: {kind: runtime, version: '1.0', role: prompt_tokens}
+        source: {kind: request}
+        required: true
+    outputs:
+      generation.tokens:
+        family: {kind: materialized}
+        contract: {dtype: int64, shape: [1, 1], batch_layout: {kind: request_aligned, axis: 0}}
+        role: tokens
+        stage: pre_adapter
+      generation.features:
+        family: {kind: materialized}
+        contract: {dtype: float32, shape: [1, 2], batch_layout: {kind: request_aligned, axis: 0}}
+        role: tensor
+        stage: pre_adapter
+    components:
+      backbone: {implementation: {kind: onnx, artifact: backbone.onnx.textproto}}
+      generation_head: {implementation: {kind: onnx, artifact: generation_head.onnx.textproto}}
+      decision_head: {implementation: {kind: onnx, artifact: decision_head.onnx.textproto}}
+    steps:
+    - kind: invoke
+      component: backbone
+      inputs: {input_ids: question.ids}
+      outputs: {features: shared.features}
+    - kind: invoke
+      component: generation_head
+      inputs: {features: shared.features}
+      outputs: {tokens: selected.tokens}
+    - kind: emit
+      value: selected.tokens
+      output: generation.tokens
+      mode: replace
+    - kind: emit
+      value: shared.features
+      output: generation.features
+      mode: replace
+  additional_workflows:
+    judge:
+      manifest: {}
+      publication_mode: commit_only
+      inputs: *prompt_inputs
+      outputs:
+        decision.probabilities:
+          family: {kind: materialized}
+          contract: {dtype: float32, shape: [1, 2], batch_layout: {kind: request_aligned, axis: 0}}
+          role: tensor
+          stage: pre_adapter
+      steps:
+      - kind: invoke
+        component: backbone
+        inputs: {input_ids: question.ids}
+        outputs: {features: shared.features}
+      - kind: invoke
+        component: decision_head
+        inputs: {features: shared.features}
+        outputs: {probabilities: classified.probabilities}
+      - kind: emit
+        value: classified.probabilities
+        output: decision.probabilities
+        mode: replace

@@ -25,6 +25,9 @@ pub struct PositionProgram {
 pub struct PipelineSpec {
     /// Required component-centric SSA workflow.
     pub workflow: WorkflowSpec,
+    /// Additional programs resolve every Invoke against workflow.components.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional_workflows: BTreeMap<String, WorkflowSpec>,
 }
 
 /// Declared, architecture-neutral input preprocessing programs.
@@ -64,7 +67,7 @@ pub struct PreprocessingSpec {
 /// One program type covers stills and clips, the way one audio program covers
 /// every audio family: a frame is an image, so a video program declares the
 /// same spatial work plus the temporal operations that select and pad frames.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct VisionPreprocessingProgram {
     /// Ordered list of generic transform operations applied to decoded pixels.
     #[serde(default)]
@@ -81,7 +84,7 @@ pub struct VisionPreprocessingProgram {
 /// are the parameters that operation reads (only the relevant ones are set).
 /// Every parameter is model DATA — concrete sizes, patch sizes, means, and so on
 /// live in a model's fixture, never as constants baked into this schema.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct VisionTransform {
     /// Generic operation selector (e.g. `resize`, `normalize`, `patchify`).
     #[schemars(with = "schema_vocabulary::VisionTransformOp")]
@@ -116,6 +119,11 @@ pub struct VisionTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub interpolation: Option<String>,
+
+    /// RGB uint8 canvas fill for an aspect-preserving padded resize.
+    /// Absent uses black; unrelated transforms must not declare this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_pad_rgb: Option<[u8; 3]>,
 
     /// Minimum pixel area for an aspect-preserving `pixel_area` resize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,8 +265,19 @@ pub struct VisionTransform {
     pub frame_stride: Option<usize>,
 }
 
+impl VisionTransform {
+    /// Start an explicitly named transform with no implicit model parameters.
+    /// The canonical program compiler validates all operation-specific fields.
+    pub fn new(op: impl Into<String>) -> Self {
+        Self {
+            op: op.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// A square size or an explicit width/height for a pixel transform.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum VisionSizeSpec {
     /// A single edge length applied to both dimensions.
@@ -276,7 +295,7 @@ pub enum VisionSizeSpec {
 ///
 /// The output binds a processor-local value to a typed workflow SSA name.
 /// Neither the name nor the content role is inferred from a model identity.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct VisionOutputBinding {
     /// Named processor-local value produced by a transform.
     #[schemars(length(min = 1))]
@@ -509,4 +528,29 @@ pub struct AudioOutputBinding {
     /// Whether the runtime may omit this output when a model does not need it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional: Option<bool>,
+}
+
+impl PipelineSpec {
+    pub fn root_workflow(&self) -> super::WorkflowView<'_> {
+        self.workflow.view()
+    }
+    pub fn selected_workflow(&self, name: Option<&str>) -> Result<super::WorkflowView<'_>, String> {
+        let Some(name) = name else {
+            return Ok(self.root_workflow());
+        };
+        if name.is_empty() || name.trim() != name {
+            return Err("decision.workflow must name a nonempty exact additional_workflows key; omit it to select the root program".into());
+        }
+        let program = self.additional_workflows.get(name).ok_or_else(|| format!(
+            "decision.workflow {name:?} is absent from pipeline.additional_workflows; declare that program or select an existing key"))?;
+        if !program.components.is_empty() {
+            return Err(format!(
+                "pipeline.additional_workflows.{name}.components must be omitted or empty; declare components once in pipeline.workflow.components"
+            ));
+        }
+        Ok(super::WorkflowView {
+            program,
+            components: &self.workflow.components,
+        })
+    }
 }

@@ -4,12 +4,14 @@
 //! owner. `graph_recipe` preserves the existing rendering implementation as a
 //! transitional regression oracle, not the final production lowering API.
 #![forbid(unsafe_code)]
+pub mod builder;
+pub mod component;
 pub mod gguf;
-mod graph_builder;
 pub mod graph_recipe;
 pub mod io;
 pub mod metadata;
 pub mod models;
+pub mod nn;
 pub use onnx_genai_genai_config::{GraphTensorInfo, ModelGraphInfo};
 
 #[derive(Debug, thiserror::Error)]

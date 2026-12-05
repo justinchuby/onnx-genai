@@ -847,7 +847,7 @@ pipeline:
     )
     .expect("nested workflow parses");
     validate_metadata(&metadata).expect("nested loops may emit request-aligned rows");
-    let graph = compile_workflow(&metadata.pipeline.expect("pipeline").workflow)
+    let graph = compile_workflow(metadata.pipeline.expect("pipeline").workflow.view())
         .expect("nested workflow lowers")
         .graph;
     let WorkflowNode::Sequence { nodes } = graph else {

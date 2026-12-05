@@ -443,7 +443,8 @@ pub struct WorkflowSpec {
     #[doc(hidden)]
     #[schemars(skip)]
     pub publication_mode_authored: bool,
-    pub components: BTreeMap<String, WorkflowComponent>,
+    #[schemars(with = "BTreeMap<String, WorkflowComponent>")]
+    pub components: WorkflowRegistry,
     #[serde(default)]
     pub state: BTreeMap<String, WorkflowStateCell>,
     /// Retry and speculation semantics of every declared external effect domain.
@@ -470,6 +471,7 @@ struct WorkflowSpecWire {
     outputs: BTreeMap<String, WorkflowOutput>,
     #[serde(default)]
     publication_mode: AuthoredWorkflowPublicationMode,
+    #[serde(default)]
     components: BTreeMap<String, WorkflowComponent>,
     #[serde(default)]
     state: BTreeMap<String, WorkflowStateCell>,
@@ -511,7 +513,7 @@ impl<'de> Deserialize<'de> for WorkflowSpec {
             outputs: wire.outputs,
             publication_mode: wire.publication_mode.value,
             publication_mode_authored: wire.publication_mode.authored,
-            components: wire.components,
+            components: wire.components.into(),
             state: wire.state,
             effects: wire.effects,
             serving: wire.serving,
@@ -1461,6 +1463,9 @@ impl EquivalenceClass {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComponentImplementation {
+    /// In-memory IR held by an admitted prepared product, bound by component key.
+    /// A file-only package loader must reject this declaration without that product.
+    Graph,
     Onnx {
         artifact: String,
     },
@@ -1938,7 +1943,7 @@ pub enum StateKind {
     /// Block-compressed causal attention records and their fixed compressor
     /// carries.
     CompressedAttention,
-    /// Fixed-size recurrent or state-space carry.
+    /// Recurrent/state-space carry, invariant or explicitly bounded in shape.
     Recurrent,
     /// Cross-attention state keyed by an encoder result.
     CrossAttention,
@@ -2018,7 +2023,8 @@ pub enum StateUpdate {
     /// The valid region is the whole tensor, so no write cursor is graph-visible
     /// and the buffer's shape carries the length.
     Append,
-    /// Each step replaces the complete fixed-size state tensor.
+    /// Each step replaces the complete state tensor. Its recurrence is either
+    /// invariant or explicitly bounded (schema 1.26+); it is not prefix-sliceable.
     ///
     /// This is the common discipline for recurrent accumulators, state-space
     /// carries, and causal-convolution history. The algorithm does not need a
@@ -2253,4 +2259,83 @@ pub enum WorkflowStoragePolicy {
     Reusable,
     /// Synchronous Host-only tensor workspace with original-owner restoration.
     PrivateHost,
+}
+
+/// One immutable component-declaration registry, shared by resolved programs.
+/// Serialization remains the existing plain component map. Mutation is a cold
+/// metadata-construction operation; loaded execution plans only borrow it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorkflowRegistry(std::sync::Arc<BTreeMap<String, WorkflowComponent>>);
+impl std::ops::Deref for WorkflowRegistry {
+    type Target = BTreeMap<String, WorkflowComponent>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for WorkflowRegistry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl From<BTreeMap<String, WorkflowComponent>> for WorkflowRegistry {
+    fn from(map: BTreeMap<String, WorkflowComponent>) -> Self {
+        Self(std::sync::Arc::new(map))
+    }
+}
+impl FromIterator<(String, WorkflowComponent)> for WorkflowRegistry {
+    fn from_iter<T: IntoIterator<Item = (String, WorkflowComponent)>>(items: T) -> Self {
+        BTreeMap::from_iter(items).into()
+    }
+}
+impl<'a> IntoIterator for &'a WorkflowRegistry {
+    type Item = (&'a String, &'a WorkflowComponent);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, WorkflowComponent>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl IntoIterator for WorkflowRegistry {
+    type Item = (String, WorkflowComponent);
+    type IntoIter = std::collections::btree_map::IntoIter<String, WorkflowComponent>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::try_unwrap(self.0)
+            .unwrap_or_else(|map| (*map).clone())
+            .into_iter()
+    }
+}
+impl serde::Serialize for WorkflowRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+/// Borrowed program and the package's sole component declaration authority.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkflowView<'a> {
+    pub program: &'a WorkflowSpec,
+    pub components: &'a WorkflowRegistry,
+}
+impl<'a> WorkflowView<'a> {
+    /// Make a cold owned program plan while retaining the SAME registry Arc.
+    /// Program state/steps are owned independently; no declarations are merged.
+    pub fn resolved_program(self) -> WorkflowSpec {
+        let mut program = self.program.clone();
+        program.components = self.components.clone();
+        program
+    }
+}
+impl WorkflowSpec {
+    pub fn view(&self) -> WorkflowView<'_> {
+        WorkflowView {
+            program: self,
+            components: &self.components,
+        }
+    }
+}
+
+impl WorkflowRegistry {
+    /// Actual immutable declaration storage identity; not executor/weight identity.
+    #[cfg(test)]
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }

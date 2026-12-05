@@ -143,7 +143,11 @@ pub(super) fn resize_rgb(
     interpolation: Interpolation,
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
+    if interpolation == Interpolation::PillowBicubic {
+        return super::pillow::resize(rgb, width, height);
+    }
     let filter = match interpolation {
+        Interpolation::PillowBicubic => unreachable!("handled above"),
         Interpolation::Bicubic => FilterType::CatmullRom,
         Interpolation::Bilinear => FilterType::Triangle,
         Interpolation::Lanczos3 => FilterType::Lanczos3,
@@ -159,14 +163,9 @@ pub(super) fn resize_image_to(
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
     let rgb = image.to_rgb8();
-    let filter = match config.interpolation {
-        Interpolation::Bicubic => FilterType::CatmullRom,
-        Interpolation::Bilinear => FilterType::Triangle,
-        Interpolation::Lanczos3 => FilterType::Lanczos3,
-    };
     match config.resize_mode {
         ResizeMode::Fixed | ResizeMode::PixelArea | ResizeMode::PatchBudget => {
-            Ok(image::imageops::resize(&rgb, width, height, filter))
+            resize_rgb(&rgb, width, height, config.interpolation)
         }
         ResizeMode::ShortestEdgeCenterCrop => {
             let scale =
@@ -178,7 +177,7 @@ pub(super) fn resize_image_to(
                 resized_height,
                 "center-crop intermediate image",
             )?;
-            let resized = image::imageops::resize(&rgb, resized_width, resized_height, filter);
+            let resized = resize_rgb(&rgb, resized_width, resized_height, config.interpolation)?;
             Ok(image::imageops::crop_imm(
                 &resized,
                 (resized_width - width) / 2,
@@ -188,13 +187,26 @@ pub(super) fn resize_image_to(
             )
             .to_image())
         }
-        ResizeMode::LongestEdgePad => {
+        ResizeMode::LongestEdgePad | ResizeMode::LongestEdgePadCeil => {
             let scale =
                 (width as f64 / rgb.width() as f64).min(height as f64 / rgb.height() as f64);
-            let resized_width = ((rgb.width() as f64 * scale).round() as u32).clamp(1, width);
-            let resized_height = ((rgb.height() as f64 * scale).round() as u32).clamp(1, height);
-            let resized = image::imageops::resize(&rgb, resized_width, resized_height, filter);
-            let mut padded = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
+            let (resized_width, resized_height) =
+                if config.resize_mode == ResizeMode::LongestEdgePadCeil {
+                    // PAD_CEIL declares float32 scale and floor centered offsets.
+                    let scale = (width as f32 / rgb.width() as f32)
+                        .min(height as f32 / rgb.height() as f32);
+                    (
+                        ((rgb.width() as f32 * scale).ceil() as u32).clamp(1, width),
+                        ((rgb.height() as f32 * scale).ceil() as u32).clamp(1, height),
+                    )
+                } else {
+                    (
+                        ((rgb.width() as f64 * scale).round() as u32).clamp(1, width),
+                        ((rgb.height() as f64 * scale).round() as u32).clamp(1, height),
+                    )
+                };
+            let resized = resize_rgb(&rgb, resized_width, resized_height, config.interpolation)?;
+            let mut padded = RgbImage::from_pixel(width, height, Rgb(config.resize_pad_rgb));
             image::imageops::replace(
                 &mut padded,
                 &resized,

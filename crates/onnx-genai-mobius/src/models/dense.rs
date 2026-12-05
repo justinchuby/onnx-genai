@@ -1,8 +1,16 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Shared typed dense causal topology, independent of input container/name scheme.
 //! Current structural contract is causal RMS/full declared-pairing RoPE with explicit gated activation and embedding gain.
-use crate::{MobiusError, Result, graph_builder::GraphBuilder};
-use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Shape, WeightRef};
+use super::decoder::{BuiltModel, head_major_decoder_abi};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    component::{LinearWeights, TensorBinding},
+    nn::{
+        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, Linear, RmsNorm, RoutedMlp, Routing,
+    },
+};
+use onnx_runtime_ir::{Attribute, DataType, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(field: &str, detail: impl std::fmt::Display) -> MobiusError {
@@ -14,22 +22,6 @@ fn require(field: &str, condition: bool, detail: &str) -> Result<()> {
     } else {
         Err(invalid(field, detail))
     }
-}
-/// Original keyed initializer geometry. Storage and decoded logical dimensions
-/// remain distinct; actual source offsets/authority belong to the input frontend
-/// and canonical loader, not the shared topology builder.
-#[derive(Clone, Debug)]
-pub struct TensorBinding {
-    pub name: String,
-    pub storage_dtype: DataType,
-    pub storage_shape: Vec<usize>,
-    pub logical_shape: Vec<usize>,
-    pub packed_format: Option<String>,
-}
-#[derive(Clone, Debug)]
-pub struct LinearWeights {
-    pub weight: String,
-    pub bias: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct DenseWeights {
@@ -49,6 +41,48 @@ pub enum QueryKeyNorm {
         epsilon: f32,
     },
 }
+/// Semantic FFN roles; no graph-owned handles or container-specific names.
+#[derive(Clone, Debug)]
+pub struct RoutedWeights {
+    pub router: LinearWeights,
+    pub gate: String,
+    pub up: String,
+    pub down: String,
+    pub experts: usize,
+    pub routing: Routing,
+}
+#[derive(Clone, Debug)]
+pub enum FeedForwardWeights {
+    Gated {
+        gate: LinearWeights,
+        up: LinearWeights,
+        down: LinearWeights,
+    },
+    Routed(RoutedWeights),
+}
+#[derive(Clone)]
+enum FeedForwardModule {
+    Gated(GatedMlp),
+    Routed(RoutedMlp),
+}
+impl std::fmt::Debug for FeedForwardModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Gated(_) => "GatedMlp",
+            Self::Routed(_) => "RoutedMlp",
+        })
+    }
+}
+impl Module for FeedForwardModule {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        match self {
+            Self::Gated(module) => module.forward(op, input),
+            Self::Routed(module) => module.forward(op, input),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct DenseLayerWeights {
     pub query_key_norm: QueryKeyNorm,
@@ -58,9 +92,7 @@ pub struct DenseLayerWeights {
     pub value: LinearWeights,
     pub attention_output: LinearWeights,
     pub feed_forward_norm: String,
-    pub gate: LinearWeights,
-    pub up: LinearWeights,
-    pub down: LinearWeights,
+    pub feed_forward: FeedForwardWeights,
 }
 /// Mathematical pairing of features inside each rotary head. Input frontends
 /// choose this from their actual source contract; model builders/kernels do not
@@ -78,12 +110,6 @@ impl RotaryLayout {
         }
     }
 }
-/// Activation on the gate branch, before multiplication by the up projection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GatedActivation {
-    Silu,
-    GeluTanh,
-}
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
@@ -97,8 +123,10 @@ pub struct DenseLayerDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct DenseDefinition {
+    /// InputsEmbeds supplies raw embedding vectors. The declared embedding
+    /// gain is applied inside this graph exactly once, as for token lookups.
     pub embedding_gain: f32,
-    pub gated_activation: GatedActivation,
+    pub gated_activation: Activation,
     pub hidden: usize,
     pub max_sequence_length: usize,
     pub declared_input_vocab: Option<usize>,
@@ -117,14 +145,13 @@ struct DenseLayer {
     query_heads: usize,
     kv_heads: usize,
     head_width: usize,
-    feed_forward: usize,
     weights: DenseLayerWeights,
+    mlp: FeedForwardModule,
 }
 /// Only resolve() constructs this private validated structural capability.
 #[derive(Clone, Debug)]
 pub struct ResolvedDenseModel {
     embedding_gain: f32,
-    gated_activation: GatedActivation,
     hidden: usize,
     max_sequence_length: usize,
     input_vocab: usize,
@@ -166,6 +193,90 @@ fn linear_shape(
         used.insert(bias.clone());
     }
     Ok((dims[0], dims[1]))
+}
+fn source_parameter(tensors: &BTreeMap<String, TensorBinding>, name: &str) -> Result<Parameter> {
+    tensors
+        .get(name)
+        .cloned()
+        .map(Parameter::new)
+        .ok_or_else(|| {
+            invalid(
+                name,
+                "required semantic parameter has no original source binding",
+            )
+        })
+}
+fn source_affine(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &LinearWeights,
+    used: &mut BTreeSet<String>,
+) -> Result<Linear> {
+    let linear = Linear::new(
+        source_parameter(tensors, &role.weight)?,
+        role.bias
+            .as_ref()
+            .map(|name| source_parameter(tensors, name))
+            .transpose()?,
+        DataType::Float32,
+    )?;
+    used.insert(role.weight.clone());
+    if let Some(bias) = &role.bias {
+        used.insert(bias.clone());
+    }
+    Ok(linear)
+}
+fn feed_forward(
+    tensors: &BTreeMap<String, TensorBinding>,
+    role: &FeedForwardWeights,
+    activation: Activation,
+    hidden: usize,
+    used: &mut BTreeSet<String>,
+) -> Result<(FeedForwardModule, usize)> {
+    match role {
+        FeedForwardWeights::Gated { gate, up, down } => {
+            let gate = source_affine(tensors, gate, used)?;
+            let up = source_affine(tensors, up, used)?;
+            let down = source_affine(tensors, down, used)?;
+            require(
+                "feed forward residual",
+                gate.input_width() == hidden && down.output_width() == hidden,
+                "gated MLP input/output widths must match the residual hidden width",
+            )?;
+            let width = gate.output_width();
+            Ok((
+                FeedForwardModule::Gated(GatedMlp::new(gate, up, down, activation)?),
+                width,
+            ))
+        }
+        FeedForwardWeights::Routed(weights) => {
+            let router = source_affine(tensors, &weights.router, used)?;
+            let gate = ExpertLinear::new(source_parameter(tensors, &weights.gate)?)?;
+            let up = ExpertLinear::new(source_parameter(tensors, &weights.up)?)?;
+            let down = ExpertLinear::new(source_parameter(tensors, &weights.down)?)?;
+            require(
+                "expert count",
+                weights.experts == gate.experts(),
+                "declared expert count differs from actual original bank geometry",
+            )?;
+            require(
+                "routed residual",
+                router.input_width() == hidden,
+                "router input width must match the actual residual hidden width",
+            )?;
+            let width = gate.output_width();
+            let module = RoutedMlp::new(
+                router,
+                ExpertGateUp::separate(gate, up)?,
+                down,
+                activation,
+                weights.routing,
+            )?;
+            for name in [&weights.gate, &weights.up, &weights.down] {
+                used.insert(name.clone());
+            }
+            Ok((FeedForwardModule::Routed(module), width))
+        }
+    }
 }
 /// The one geometry validator shared by all input frontends. Wire field typing,
 /// semantic-field closure and container source ranges are frontend obligations.
@@ -355,13 +466,12 @@ pub fn resolve(
             )?;
             used.insert(key.clone());
         }
-        let (ff, fi) = linear_shape(&def.tensors, &w.gate, &mut used)?;
-        let (up, ui) = linear_shape(&def.tensors, &w.up, &mut used)?;
-        let (down, di) = linear_shape(&def.tensors, &w.down, &mut used)?;
-        require(
-            "feed forward",
-            fi == def.hidden && up == ff && ui == def.hidden && down == def.hidden && di == ff,
-            "SwiGLU projection dimensions disagree",
+        let (mlp, ff) = feed_forward(
+            &def.tensors,
+            &w.feed_forward,
+            def.gated_activation,
+            def.hidden,
+            &mut used,
         )?;
         require(
             "declared feed forward",
@@ -380,8 +490,8 @@ pub fn resolve(
             query_heads: qh,
             kv_heads: kh,
             head_width: width,
-            feed_forward: ff,
             weights: layer.weights,
+            mlp,
         });
     }
     for key in def.tensors.keys() {
@@ -393,7 +503,6 @@ pub fn resolve(
     }
     Ok(ResolvedDenseModel {
         embedding_gain: def.embedding_gain,
-        gated_activation: def.gated_activation,
         hidden: def.hidden,
         max_sequence_length: def.max_sequence_length,
         input_vocab,
@@ -410,674 +519,439 @@ pub fn resolve(
     })
 }
 
-/// Complete graph plus keyed initializer inventory. The caller binds these
-/// descriptors to its original admitted sources through the canonical loader.
-pub struct BuiltModel {
-    pub graph: Graph,
-    pub source_bindings: Vec<TensorBinding>,
-    pub cache_bindings: Vec<(String, String)>,
-    pub input_vocab: usize,
-    pub output_vocab: usize,
-    pub max_sequence_length: usize,
+fn parameter(c: &ResolvedDenseModel, name: &str) -> Result<Parameter> {
+    c.tensors
+        .get(name)
+        .cloned()
+        .map(Parameter::new)
+        .ok_or_else(|| invalid(name, "validated parameter is absent"))
 }
-impl BuiltModel {
-    /// Actual graph ports are authoritative; no ONNX serialization is involved.
-    pub fn graph_info(&self) -> Result<crate::ModelGraphInfo> {
-        crate::io::model_graph_info(&self.graph)
-    }
-    pub fn decoder_abi(&self) -> onnx_genai_metadata::DecoderAbi {
-        use onnx_genai_metadata::{
-            DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
-        };
-        DecoderAbi {
-            sequence_source: Some(SequenceInputKind::TokenIds),
-            token_input: Some("input_ids".into()),
-            position_ids_input: Some("position_ids".into()),
-            logits_output: Some("logits".into()),
-            hidden_output: Some("last_hidden_state".into()),
-            kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
-            kv_inputs: Some(
-                self.cache_bindings
-                    .iter()
-                    .map(|(input, _)| input.clone())
-                    .collect(),
-            ),
-            kv_outputs: Some(
-                self.cache_bindings
-                    .iter()
-                    .map(|(_, output)| output.clone())
-                    .collect(),
-            ),
-            aliasing: Some(StateAliasing::Forbidden),
-            ..DecoderAbi::default()
-        }
-    }
-    /// Tokenizer artifacts, actual resolved special tokens and source labels are
-    /// supplied separately by the Engine's prepared tokenizer/source product.
-    pub fn metadata_facts(&self) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::from_iter([
-            ("schema_version".into(), serde_json::json!("v1.23")),
-            (
-                "model".into(),
-                serde_json::json!({"max_sequence_length":self.max_sequence_length,"vocab_size":self.output_vocab}),
-            ),
-        ])
-    }
-}
-
-fn wref(config: &ResolvedDenseModel, name: &str) -> String {
-    let t = &config.tensors[name];
-    if t.storage_dtype == DataType::Float32 && t.packed_format.is_none() {
-        name.into()
-    } else {
-        format!("decoded.{name}")
-    }
-}
-fn norm(
-    b: &mut GraphBuilder,
-    c: &ResolvedDenseModel,
-    input: &str,
-    stem: &str,
-    out: &str,
-    shape: Shape,
-) -> Result<()> {
-    b.op(
-        "RMSNormalization",
-        &[input, &wref(c, stem)],
-        &[(out, DataType::Float32, shape)],
-        vec![
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(c.epsilon)),
-        ],
+fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
+    Linear::new(
+        parameter(c, &binding.weight)?,
+        binding.bias.as_ref().map(|n| parameter(c, n)).transpose()?,
+        DataType::Float32,
     )
 }
-fn linear(
-    b: &mut GraphBuilder,
-    c: &ResolvedDenseModel,
-    input: &str,
-    binding: &LinearWeights,
-    out: &str,
-    mut shape: Shape,
-) -> Result<()> {
-    let name = &binding.weight;
-    let weight = &c.tensors[name];
-    let rows = weight.logical_shape[0];
-    let cols = weight.logical_shape[1];
-    let transpose = format!("transpose.{out}");
-    b.unary(
-        "Transpose",
-        &wref(c, name),
-        &transpose,
-        DataType::Float32,
-        vec![cols.into(), rows.into()],
-        vec![("perm", Attribute::Ints(vec![1, 0]))],
-    )?;
-    *shape
-        .last_mut()
-        .ok_or_else(|| invalid(name, "linear input must have a feature axis"))? = rows.into();
-    let has_bias = binding.bias.is_some();
-    let matmul_out = if has_bias {
-        format!("{out}.unbiased")
-    } else {
-        out.into()
-    };
-    b.op(
-        "MatMul",
-        &[input, &transpose],
-        &[(&matmul_out, DataType::Float32, shape.clone())],
-        vec![],
-    )?;
-    if let Some(bias) = &binding.bias {
-        b.binary("Add", &matmul_out, &wref(c, bias), out, shape)?;
-    }
-    Ok(())
+#[derive(Clone)]
+struct Rotary {
+    frequencies: TensorData,
+    factors: Option<Parameter>,
+    scale: f32,
+    width: i64,
+    layout: RotaryLayout,
 }
-/// Build shared causal dense topology from a validated semantic role product.
-/// Initializer keys are frontend-defined; only the canonical loader resolves
-/// their original admitted sources. Unresolved weights are never executable.
-pub fn build(
-    config: &ResolvedDenseModel,
-    max_nodes: usize,
-    max_inline_bytes: usize,
-) -> Result<BuiltModel> {
-    require(
-        "max_nodes",
-        max_nodes > 0,
-        "graph node limit must be positive",
-    )?;
-    // One coarse numeric-scratch preflight before any rotary buffer is built.
-    let inline_bytes = config.layers.iter().try_fold(
-        if config.embedding_gain == 1. {
-            12usize
-        } else {
-            16usize
-        },
-        |total, layer| {
-            (layer.head_width / 2)
-                .checked_mul(4)
-                .and_then(|bytes| {
-                    let shapes = if matches!(
-                        layer.weights.query_key_norm,
-                        QueryKeyNorm::PerHeadRms { .. }
-                    ) {
-                        112
-                    } else {
-                        0
-                    };
-                    bytes
-                        .checked_add(shapes)
-                        .and_then(|bytes| total.checked_add(bytes))
-                })
-                .ok_or_else(|| invalid("rotary constants", "numeric scratch size overflows"))
-        },
-    )?;
-    require(
-        "rotary constants",
-        inline_bytes <= max_inline_bytes,
-        "inline numeric constants exceed configured graph-construction byte limit",
-    )?;
-    let mut b = GraphBuilder::new(max_nodes, max_inline_bytes);
-    let batch = Dim::Symbolic(b.graph.intern_symbol("batch"));
-    let tokens = Dim::Symbolic(b.graph.intern_symbol("tokens"));
-    let past = Dim::Symbolic(b.graph.intern_symbol("past_tokens"));
-    let total = Dim::Symbolic(b.graph.intern_symbol("total_tokens"));
-    let hidden = vec![batch, tokens, config.hidden.into()];
-    b.input("input_ids", DataType::Int64, vec![batch, tokens])?;
-    b.input("position_ids", DataType::Int64, vec![batch, tokens])?;
-    b.constant(
-        "axes.last",
-        DataType::Int64,
-        vec![1],
-        (-1i64).to_le_bytes().to_vec(),
-    )?;
-    b.constant(
-        "rotary.scale",
-        DataType::Float32,
-        vec![],
-        config.rotary_scale.to_le_bytes().to_vec(),
-    )?;
-    b.unary(
-        "Cast",
-        "position_ids",
-        "positions.float",
-        DataType::Float32,
-        vec![batch, tokens],
-        vec![("to", Attribute::Int(1))],
-    )?;
-    b.binary(
-        "Div",
-        "positions.float",
-        "rotary.scale",
-        "positions.scaled",
-        vec![batch, tokens],
-    )?;
-    b.op(
-        "Unsqueeze",
-        &["positions.scaled", "axes.last"],
-        &[(
-            "positions.column",
-            DataType::Float32,
-            vec![batch, tokens, 1.into()],
-        )],
-        vec![],
-    )?;
-    for t in config.tensors.values() {
-        let value = b.declare(
-            &t.name,
-            t.storage_dtype,
-            t.storage_shape.iter().copied().map(Into::into).collect(),
+impl Rotary {
+    fn phases(&self, op: &mut OpBuilder<'_>, positions: &Value) -> Result<(Value, Value)> {
+        let positions = op.cast(positions, DataType::Float32)?;
+        let scaled = op.onnx(
+            "Div",
+            &[Input::Value(&positions), Input::F32(self.scale)],
+            &[],
         )?;
-        b.graph.set_initializer(
-            value,
-            WeightRef::Unresolved {
-                dtype: t.storage_dtype,
-                dims: t.storage_shape.clone(),
-            },
-        );
-        if let Some(format) = &t.packed_format {
-            let logical = t
-                .logical_shape
-                .iter()
-                .map(|&v| {
-                    i64::try_from(v)
-                        .map_err(|_| invalid(&t.name, "logical dimension exceeds ONNX int64"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            b.unary(
-                "DequantizePacked",
-                &t.name,
-                &format!("decoded.{}", t.name),
-                DataType::Float32,
-                t.logical_shape.iter().copied().map(Into::into).collect(),
-                vec![
-                    ("format", Attribute::String(format.as_bytes().to_vec())),
-                    ("shape", Attribute::Ints(logical)),
-                    ("output_dtype", Attribute::Int(1)),
+        let column = op.onnx(
+            "Unsqueeze",
+            &[Input::Value(&scaled), Input::Ints(&[-1])],
+            &[],
+        )?;
+        let mut frequencies = op.constant(&self.frequencies)?;
+        if let Some(factors) = &self.factors {
+            let factors = nn::read_parameter(op, factors, DataType::Float32)?;
+            frequencies = op.div(&frequencies, &factors)?;
+        }
+        let angles = op.mul(&column, &frequencies)?;
+        Ok((op.unary("Cos", &angles)?, op.unary("Sin", &angles)?))
+    }
+    fn rotate(
+        &self,
+        op: &mut OpBuilder<'_>,
+        value: &Value,
+        cos: &Value,
+        sin: &Value,
+        heads: usize,
+    ) -> Result<Value> {
+        op.onnx(
+            "RotaryEmbedding",
+            &[Input::Value(value), Input::Value(cos), Input::Value(sin)],
+            &[
+                ("num_heads", Attribute::Int(heads as i64)),
+                ("rotary_embedding_dim", Attribute::Int(self.width)),
+                ("interleaved", Attribute::Int(self.layout.interleaved())),
+            ],
+        )
+    }
+}
+#[derive(Clone)]
+struct HeadNorm {
+    query: RmsNorm,
+    key: RmsNorm,
+}
+impl HeadNorm {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: Value,
+        key: Value,
+        qh: usize,
+        kh: usize,
+        width: usize,
+    ) -> Result<(Value, Value)> {
+        let query = op.reshape_to(&query, &[0, 0, qh as i64, width as i64])?;
+        let query = self.query.forward(op, query)?;
+        let query = op.reshape_to(&query, &[0, 0, -1])?;
+        let key = op.reshape_to(&key, &[0, 0, kh as i64, width as i64])?;
+        let key = self.key.forward(op, key)?;
+        let key = op.reshape_to(&key, &[0, 0, -1])?;
+        Ok((query, key))
+    }
+}
+#[derive(Clone)]
+pub struct KvValues {
+    pub key: Value,
+    pub value: Value,
+}
+pub struct DenseInputs {
+    pub embeddings: Value,
+    pub positions: Value,
+    pub caches: Vec<KvValues>,
+}
+pub struct DenseOutputs {
+    pub logits: Value,
+    pub hidden: Value,
+    pub caches: Vec<KvValues>,
+}
+struct BlockInputs {
+    hidden: Value,
+    positions: Value,
+    cache: KvValues,
+}
+struct BlockOutputs {
+    hidden: Value,
+    cache: KvValues,
+}
+#[derive(Clone)]
+struct DenseBlock {
+    attention_norm: RmsNorm,
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    head_norm: Option<HeadNorm>,
+    rotary: Rotary,
+    feed_forward_norm: RmsNorm,
+    mlp: FeedForwardModule,
+    query_heads: usize,
+    kv_heads: usize,
+    width: usize,
+    cache_dtype: DataType,
+    attention_scale: Option<f32>,
+}
+impl Module for DenseBlock {
+    type Inputs = BlockInputs;
+    type Outputs = BlockOutputs;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: BlockInputs) -> Result<BlockOutputs> {
+        let normalized = self.attention_norm.forward(op, input.hidden.clone())?;
+        let mut query = self.query.forward(op, normalized.clone())?;
+        let mut key = self.key.forward(op, normalized.clone())?;
+        let mut value = self.value.forward(op, normalized)?;
+        if let Some(norm) = &self.head_norm {
+            (query, key) =
+                norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
+        }
+        let (cos, sin) = self.rotary.phases(op, &input.positions)?;
+        let query = self
+            .rotary
+            .rotate(op, &query, &cos, &sin, self.query_heads)?;
+        key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        let (mut past_key, mut past_value) = (input.cache.key, input.cache.value);
+        if self.cache_dtype != DataType::Float32 {
+            let stored = op.cast(&key, self.cache_dtype)?;
+            key = op.cast(&stored, DataType::Float32)?;
+            let stored = op.cast(&value, self.cache_dtype)?;
+            value = op.cast(&stored, DataType::Float32)?;
+            past_key = op.cast(&past_key, DataType::Float32)?;
+            past_value = op.cast(&past_value, DataType::Float32)?;
+        }
+        let mut attributes = vec![
+            ("is_causal", Attribute::Int(1)),
+            ("q_num_heads", Attribute::Int(self.query_heads as i64)),
+            ("kv_num_heads", Attribute::Int(self.kv_heads as i64)),
+        ];
+        if let Some(scale) = self.attention_scale {
+            attributes.push(("scale", Attribute::Float(scale)));
+        }
+        let mut attended = op
+            .onnx_multi(
+                "Attention",
+                3,
+                &[
+                    Input::Value(&query),
+                    Input::Value(&key),
+                    Input::Value(&value),
+                    Input::Missing,
+                    Input::Value(&past_key),
+                    Input::Value(&past_value),
                 ],
-            )?;
-        } else if t.storage_dtype != DataType::Float32 {
-            b.unary(
-                "Cast",
-                &t.name,
-                &format!("decoded.{}", t.name),
-                DataType::Float32,
-                t.logical_shape.iter().copied().map(Into::into).collect(),
-                vec![("to", Attribute::Int(1))],
-            )?;
+                &attributes,
+            )?
+            .into_iter();
+        let context = attended
+            .next()
+            .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
+        let mut key = attended
+            .next()
+            .ok_or_else(|| invalid("attention", "canonical operator omitted present key"))?;
+        let mut value = attended
+            .next()
+            .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
+        if self.cache_dtype != DataType::Float32 {
+            key = op.cast(&key, self.cache_dtype)?;
+            value = op.cast(&value, self.cache_dtype)?;
         }
+        let projected = self.output.forward(op, context)?;
+        let residual = op.add(&input.hidden, &projected)?;
+        let normalized = self.feed_forward_norm.forward(op, residual.clone())?;
+        let projected = self.mlp.forward(op, normalized)?;
+        Ok(BlockOutputs {
+            hidden: op.add(&residual, &projected)?,
+            cache: KvValues { key, value },
+        })
     }
-    b.op(
-        "Gather",
-        &[&wref(config, &config.weights.embedding), "input_ids"],
-        &[(
-            if config.embedding_gain == 1. {
-                "layer.0.input"
-            } else {
-                "embedding.lookup"
-            },
-            DataType::Float32,
-            hidden.clone(),
-        )],
-        vec![("axis", Attribute::Int(0))],
-    )?;
-    if config.embedding_gain != 1. {
-        b.constant(
-            "embedding.gain",
-            DataType::Float32,
-            vec![],
-            config.embedding_gain.to_le_bytes().to_vec(),
-        )?;
-        b.binary(
-            "Mul",
-            "embedding.lookup",
-            "embedding.gain",
-            "layer.0.input",
-            hidden.clone(),
-        )?;
-    }
-    let mut cache_bindings = Vec::new();
-    for (i, l) in config.layers.iter().enumerate() {
-        let layer = format!("layer.{i}");
-        let name = |suffix: &str| format!("{layer}.{suffix}");
-        for kind in ["key", "value"] {
-            let input = format!("past_key_values.{i}.{kind}");
-            let output = format!("present.{i}.{kind}");
-            b.input(
-                &input,
-                config.cache_dtype,
-                vec![batch, l.kv_heads.into(), past, l.head_width.into()],
-            )?;
-            cache_bindings.push((input, output));
-        }
-        let mut frequencies = Vec::new();
-        frequencies
-            .try_reserve_exact(
+}
+/// Mathematical decoder over raw embedding values. Token lookup, public names
+/// and representation selection belong to CausalLMTask.
+#[derive(Clone)]
+pub struct DenseDecoder {
+    pub input_embedding: Parameter,
+    blocks: Vec<DenseBlock>,
+    output_norm: RmsNorm,
+    output: Linear,
+    gain: f32,
+    hidden: usize,
+    input_vocab: usize,
+    output_vocab: usize,
+    max_sequence_length: usize,
+    cache_dtype: DataType,
+    source_bindings: Vec<TensorBinding>,
+}
+impl DenseDecoder {
+    pub fn new(c: ResolvedDenseModel, max_rotary_bytes: usize) -> Result<Self> {
+        let bytes = c
+            .layers
+            .iter()
+            .try_fold(0usize, |sum, l| {
                 (l.head_width / 2)
                     .checked_mul(4)
-                    .ok_or_else(|| invalid("rotary constants", "frequency byte count overflows"))?,
-            )
-            .map_err(|error| {
+                    .and_then(|n| sum.checked_add(n))
+            })
+            .ok_or_else(|| {
                 invalid(
                     "rotary constants",
-                    format!("allocate bounded numeric scratch: {error}"),
+                    "numeric frequency scratch size overflows",
                 )
             })?;
-        frequencies.extend((0..l.head_width / 2).flat_map(|f| {
-            (config
-                .rotary_base
-                .powf(-2. * f as f64 / l.head_width as f64) as f32)
-                .to_le_bytes()
-        }));
-        b.constant(
-            &name("inverse_frequencies"),
-            DataType::Float32,
-            vec![l.head_width / 2],
-            frequencies,
+        require(
+            "rotary constants",
+            bytes <= max_rotary_bytes,
+            "numeric frequency constants exceed the coarse construction byte limit",
         )?;
-        let freq = if let Some(factors) = &config.weights.rotary_factors {
-            b.binary(
-                "Div",
-                &name("inverse_frequencies"),
-                &wref(config, factors),
-                &name("factored_frequencies"),
-                vec![(l.head_width / 2).into()],
-            )?;
-            name("factored_frequencies")
-        } else {
-            name("inverse_frequencies")
-        };
-        let angles = vec![batch, tokens, (l.head_width / 2).into()];
-        b.binary(
-            "Mul",
-            "positions.column",
-            &freq,
-            &name("angles"),
-            angles.clone(),
-        )?;
-        for (op, out) in [("Cos", "cos"), ("Sin", "sin")] {
-            b.unary(
-                op,
-                &name("angles"),
-                &name(out),
-                DataType::Float32,
-                angles.clone(),
-                vec![],
-            )?;
-        }
-        norm(
-            &mut b,
-            config,
-            &name("input"),
-            &l.weights.attention_norm,
-            &name("normalized"),
-            hidden.clone(),
-        )?;
-        for (kind, binding) in [
-            ("q", &l.weights.query),
-            ("k", &l.weights.key),
-            ("v", &l.weights.value),
-        ] {
-            linear(
-                &mut b,
-                config,
-                &name("normalized"),
-                binding,
-                &name(kind),
-                hidden.clone(),
-            )?;
-        }
-        for (kind, heads) in [("q", l.query_heads), ("k", l.kv_heads)] {
-            let rotary_input = if let QueryKeyNorm::PerHeadRms {
-                query,
-                key,
-                epsilon,
-            } = &l.weights.query_key_norm
-            {
-                let scale = if kind == "q" { query } else { key };
-                let heads_shape = name(&format!("{kind}.heads_shape"));
-                b.constant(
-                    &heads_shape,
-                    DataType::Int64,
-                    vec![4],
-                    [0i64, 0, heads as i64, l.head_width as i64]
-                        .into_iter()
-                        .flat_map(i64::to_le_bytes)
-                        .collect(),
-                )?;
-                let shaped = name(&format!("{kind}.heads"));
-                let head_shape = vec![batch, tokens, heads.into(), l.head_width.into()];
-                b.op(
-                    "Reshape",
-                    &[&name(kind), &heads_shape],
-                    &[(&shaped, DataType::Float32, head_shape.clone())],
-                    vec![],
-                )?;
-                let normalized = name(&format!("{kind}.head_norm"));
-                b.op(
-                    "RMSNormalization",
-                    &[&shaped, &wref(config, scale)],
-                    &[(&normalized, DataType::Float32, head_shape)],
-                    vec![
-                        ("axis", Attribute::Int(-1)),
-                        ("epsilon", Attribute::Float(*epsilon)),
-                    ],
-                )?;
-                let flat_shape = name(&format!("{kind}.flat_shape"));
-                b.constant(
-                    &flat_shape,
-                    DataType::Int64,
-                    vec![3],
-                    [0i64, 0, (heads * l.head_width) as i64]
-                        .into_iter()
-                        .flat_map(i64::to_le_bytes)
-                        .collect(),
-                )?;
-                let flat = name(&format!("{kind}.head_norm_flat"));
-                b.op(
-                    "Reshape",
-                    &[&normalized, &flat_shape],
-                    &[(
-                        &flat,
-                        DataType::Float32,
-                        vec![batch, tokens, (heads * l.head_width).into()],
-                    )],
-                    vec![],
-                )?;
-                flat
-            } else {
-                name(kind)
+        let mut blocks = Vec::new();
+        for layer in &c.layers {
+            let mut frequencies = Vec::new();
+            frequencies
+                .try_reserve_exact(layer.head_width / 2 * 4)
+                .map_err(|e| {
+                    invalid(
+                        "rotary constants",
+                        format!("allocate bounded numeric scratch: {e}"),
+                    )
+                })?;
+            frequencies.extend((0..layer.head_width / 2).flat_map(|f| {
+                (c.rotary_base.powf(-2. * f as f64 / layer.head_width as f64) as f32).to_le_bytes()
+            }));
+            let weights = &layer.weights;
+            let head_norm = match &weights.query_key_norm {
+                QueryKeyNorm::None => None,
+                QueryKeyNorm::PerHeadRms {
+                    query,
+                    key,
+                    epsilon,
+                } => Some(HeadNorm {
+                    query: RmsNorm::new(parameter(&c, query)?, *epsilon, DataType::Float32)?,
+                    key: RmsNorm::new(parameter(&c, key)?, *epsilon, DataType::Float32)?,
+                }),
             };
-            b.op(
-                "RotaryEmbedding",
-                &[&rotary_input, &name("cos"), &name("sin")],
-                &[(
-                    &name(&format!("{kind}.rotated")),
+            blocks.push(DenseBlock {
+                attention_norm: RmsNorm::new(
+                    parameter(&c, &weights.attention_norm)?,
+                    c.epsilon,
                     DataType::Float32,
-                    vec![batch, tokens, (heads * l.head_width).into()],
-                )],
-                vec![
-                    ("num_heads", Attribute::Int(heads as i64)),
-                    ("rotary_embedding_dim", Attribute::Int(l.head_width as i64)),
-                    (
-                        "interleaved",
-                        Attribute::Int(config.rotary_layout.interleaved()),
+                )?,
+                query: affine(&c, &weights.query)?,
+                key: affine(&c, &weights.key)?,
+                value: affine(&c, &weights.value)?,
+                output: affine(&c, &weights.attention_output)?,
+                head_norm,
+                rotary: Rotary {
+                    frequencies: TensorData::from_raw(
+                        DataType::Float32,
+                        vec![layer.head_width / 2],
+                        frequencies,
                     ),
-                ],
-            )?;
-        }
-        if config.cache_dtype != DataType::Float32 {
-            for (kind, current) in [("key", name("k.rotated")), ("value", name("v"))] {
-                let current_shape = vec![batch, tokens, (l.kv_heads * l.head_width).into()];
-                b.unary(
-                    "Cast",
-                    &current,
-                    &name(&format!("{kind}.stored")),
-                    config.cache_dtype,
-                    current_shape.clone(),
-                    vec![(
-                        "to",
-                        Attribute::Int(i64::from(config.cache_dtype.to_onnx())),
-                    )],
-                )?;
-                b.unary(
-                    "Cast",
-                    &name(&format!("{kind}.stored")),
-                    &name(&format!("{kind}.compute")),
+                    factors: c
+                        .weights
+                        .rotary_factors
+                        .as_ref()
+                        .map(|name| parameter(&c, name))
+                        .transpose()?,
+                    scale: c.rotary_scale,
+                    width: layer.head_width as i64,
+                    layout: c.rotary_layout,
+                },
+                feed_forward_norm: RmsNorm::new(
+                    parameter(&c, &weights.feed_forward_norm)?,
+                    c.epsilon,
                     DataType::Float32,
-                    current_shape,
-                    vec![("to", Attribute::Int(1))],
-                )?;
-                b.unary(
-                    "Cast",
-                    &format!("past_key_values.{i}.{kind}"),
-                    &name(&format!("past.{kind}")),
-                    DataType::Float32,
-                    vec![batch, l.kv_heads.into(), past, l.head_width.into()],
-                    vec![("to", Attribute::Int(1))],
-                )?;
-            }
+                )?,
+                mlp: layer.mlp.clone(),
+                query_heads: layer.query_heads,
+                kv_heads: layer.kv_heads,
+                width: layer.head_width,
+                cache_dtype: c.cache_dtype,
+                attention_scale: c.attention_scale,
+            });
         }
-        let key = if config.cache_dtype == DataType::Float32 {
-            name("k.rotated")
-        } else {
-            name("key.compute")
-        };
-        let value = if config.cache_dtype == DataType::Float32 {
-            name("v")
-        } else {
-            name("value.compute")
-        };
-        let past_name = |kind: &str| {
-            if config.cache_dtype == DataType::Float32 {
-                format!("past_key_values.{i}.{kind}")
-            } else {
-                name(&format!("past.{kind}"))
-            }
-        };
-        let present_name = |kind: &str| {
-            if config.cache_dtype == DataType::Float32 {
-                format!("present.{i}.{kind}")
-            } else {
-                name(&format!("present.{kind}"))
-            }
-        };
-        let present_shape = vec![batch, l.kv_heads.into(), total, l.head_width.into()];
-        let mut attrs = vec![
-            ("is_causal", Attribute::Int(1)),
-            ("q_num_heads", Attribute::Int(l.query_heads as i64)),
-            ("kv_num_heads", Attribute::Int(l.kv_heads as i64)),
-        ];
-        if let Some(scale) = config.attention_scale {
-            attrs.push(("scale", Attribute::Float(scale)));
-        }
-        b.op(
-            "Attention",
-            &[
-                &name("q.rotated"),
-                &key,
-                &value,
-                "",
-                &past_name("key"),
-                &past_name("value"),
-            ],
-            &[
-                (
-                    &name("attention"),
-                    DataType::Float32,
-                    vec![batch, tokens, (l.query_heads * l.head_width).into()],
-                ),
-                (
-                    &present_name("key"),
-                    DataType::Float32,
-                    present_shape.clone(),
-                ),
-                (
-                    &present_name("value"),
-                    DataType::Float32,
-                    present_shape.clone(),
-                ),
-            ],
-            attrs,
-        )?;
-        if config.cache_dtype != DataType::Float32 {
-            for kind in ["key", "value"] {
-                b.unary(
-                    "Cast",
-                    &present_name(kind),
-                    &format!("present.{i}.{kind}"),
-                    config.cache_dtype,
-                    present_shape.clone(),
-                    vec![(
-                        "to",
-                        Attribute::Int(i64::from(config.cache_dtype.to_onnx())),
-                    )],
-                )?;
-            }
-        }
-        linear(
-            &mut b,
-            config,
-            &name("attention"),
-            &l.weights.attention_output,
-            &name("attention.output"),
-            hidden.clone(),
-        )?;
-        b.binary(
-            "Add",
-            &name("input"),
-            &name("attention.output"),
-            &name("residual"),
-            hidden.clone(),
-        )?;
-        norm(
-            &mut b,
-            config,
-            &name("residual"),
-            &l.weights.feed_forward_norm,
-            &name("ffn.normalized"),
-            hidden.clone(),
-        )?;
-        for (role, binding) in [("gate", &l.weights.gate), ("up", &l.weights.up)] {
-            linear(
-                &mut b,
-                config,
-                &name("ffn.normalized"),
-                binding,
-                &name(&format!("ffn.{role}")),
-                hidden.clone(),
-            )?;
-        }
-        let ffshape = vec![batch, tokens, l.feed_forward.into()];
-        let (activation, attributes) = match config.gated_activation {
-            GatedActivation::Silu => ("Swish", vec![]),
-            GatedActivation::GeluTanh => (
-                "Gelu",
-                vec![("approximate", Attribute::String(b"tanh".to_vec()))],
-            ),
-        };
-        b.unary(
-            activation,
-            &name("ffn.gate"),
-            &name("ffn.activated"),
-            DataType::Float32,
-            ffshape.clone(),
-            attributes,
-        )?;
-        b.binary(
-            "Mul",
-            &name("ffn.activated"),
-            &name("ffn.up"),
-            &name("ffn.product"),
-            ffshape,
-        )?;
-        linear(
-            &mut b,
-            config,
-            &name("ffn.product"),
-            &l.weights.down,
-            &name("ffn.output"),
-            hidden.clone(),
-        )?;
-        b.binary(
-            "Add",
-            &name("residual"),
-            &name("ffn.output"),
-            &format!("layer.{}.input", i + 1),
-            hidden.clone(),
-        )?;
+        Ok(Self {
+            input_embedding: parameter(&c, &c.weights.embedding)?,
+            output_norm: RmsNorm::new(
+                parameter(&c, &c.weights.output_norm)?,
+                c.epsilon,
+                DataType::Float32,
+            )?,
+            output: affine(&c, &c.weights.output)?,
+            gain: c.embedding_gain,
+            hidden: c.hidden,
+            input_vocab: c.input_vocab,
+            output_vocab: c.output_vocab,
+            max_sequence_length: c.max_sequence_length,
+            cache_dtype: c.cache_dtype,
+            source_bindings: c.tensors.values().cloned().collect(),
+            blocks,
+        })
     }
-    norm(
-        &mut b,
-        config,
-        &format!("layer.{}.input", config.layers.len()),
-        &config.weights.output_norm,
-        "last_hidden_state",
-        hidden.clone(),
-    )?;
-    linear(
-        &mut b,
-        config,
-        "last_hidden_state",
-        &config.weights.output,
-        "logits",
-        hidden,
-    )?;
-    b.output("logits")?;
-    b.output("last_hidden_state")?;
-    for (_, out) in &cache_bindings {
-        b.output(out)?;
+}
+impl Module for DenseDecoder {
+    type Inputs = DenseInputs;
+    type Outputs = DenseOutputs;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: DenseInputs) -> Result<DenseOutputs> {
+        op.type_info(&input.embeddings)?;
+        op.type_info(&input.positions)?;
+        for cache in &input.caches {
+            op.type_info(&cache.key)?;
+            op.type_info(&cache.value)?;
+        }
+        require(
+            "cache participants",
+            input.caches.len() == self.blocks.len(),
+            "every decoder layer requires its actual key/value pair",
+        )?;
+        let mut hidden = if self.gain == 1. {
+            input.embeddings
+        } else {
+            op.onnx(
+                "Mul",
+                &[Input::Value(&input.embeddings), Input::F32(self.gain)],
+                &[],
+            )?
+        };
+        let mut caches = Vec::new();
+        for (block, cache) in self.blocks.iter().zip(input.caches) {
+            let result = block.forward(
+                op,
+                BlockInputs {
+                    hidden,
+                    positions: input.positions.clone(),
+                    cache,
+                },
+            )?;
+            hidden = result.hidden;
+            caches.push(result.cache);
+        }
+        let hidden = self.output_norm.forward(op, hidden)?;
+        let logits = self.output.forward(op, hidden.clone())?;
+        Ok(DenseOutputs {
+            logits,
+            hidden,
+            caches,
+        })
     }
-    b.graph
-        .validate()
-        .map_err(|errors| invalid("constructed graph", format!("{errors:?}")))?;
-    Ok(BuiltModel {
-        graph: b.graph,
-        source_bindings: config.tensors.values().cloned().collect(),
-        cache_bindings,
-        input_vocab: config.input_vocab,
-        output_vocab: config.output_vocab,
-        max_sequence_length: config.max_sequence_length,
-    })
+}
+#[derive(Clone, Copy)]
+pub struct CausalLMTask {
+    pub sequence_source: onnx_genai_metadata::SequenceInputKind,
+}
+impl Default for CausalLMTask {
+    fn default() -> Self {
+        Self {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+        }
+    }
+}
+impl CausalLMTask {
+    pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let tokens = graph.symbol("tokens")?;
+        let past = graph.symbol("past_tokens")?;
+        let input = match self.sequence_source {
+            onnx_genai_metadata::SequenceInputKind::TokenIds => {
+                let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+                crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
+                    .forward(&mut graph.ops(), ids)?
+            }
+            onnx_genai_metadata::SequenceInputKind::InputsEmbeds => graph.input(
+                "inputs_embeds",
+                DataType::Float32,
+                vec![batch, tokens, module.hidden.into()],
+            )?,
+        };
+        let positions = graph.input("position_ids", DataType::Int64, vec![batch, tokens])?;
+        let mut caches = Vec::new();
+        let mut cache_bindings = Vec::new();
+        for (i, layer) in module.blocks.iter().enumerate() {
+            let key_name = format!("past_key_values.{i}.key");
+            let value_name = format!("past_key_values.{i}.value");
+            let shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
+            let key = graph.input(&key_name, module.cache_dtype, shape.clone())?;
+            let value = graph.input(&value_name, module.cache_dtype, shape)?;
+            caches.push(KvValues { key, value });
+            cache_bindings.push((key_name, format!("present.{i}.key")));
+            cache_bindings.push((value_name, format!("present.{i}.value")));
+        }
+        let result = module.forward(
+            &mut graph.ops(),
+            DenseInputs {
+                embeddings: input,
+                positions,
+                caches,
+            },
+        )?;
+        graph.output("logits", &result.logits)?;
+        graph.output("last_hidden_state", &result.hidden)?;
+        for (i, cache) in result.caches.into_iter().enumerate() {
+            graph.output(&format!("present.{i}.key"), &cache.key)?;
+            graph.output(&format!("present.{i}.value"), &cache.value)?;
+        }
+        Ok(BuiltModel {
+            input_embedding: module.input_embedding.binding().clone(),
+            decoder: head_major_decoder_abi(self.sequence_source, &cache_bindings),
+            graph: graph.finish()?,
+            source_bindings: module.source_bindings.clone(),
+            input_vocab: module.input_vocab,
+            output_vocab: module.output_vocab,
+            max_sequence_length: module.max_sequence_length,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1120,13 +994,15 @@ mod tests {
             value: projection(&mut tensors, "value matrix", 8, 16),
             attention_output: projection(&mut tensors, "mix heads", 16, 16),
             feed_forward_norm: tensor(&mut tensors, "ff scale", &[16]),
-            gate: projection(&mut tensors, "gate matrix", 24, 16),
-            up: projection(&mut tensors, "expand matrix", 24, 16),
-            down: projection(&mut tensors, "contract matrix", 16, 24),
+            feed_forward: FeedForwardWeights::Gated {
+                gate: projection(&mut tensors, "gate matrix", 24, 16),
+                up: projection(&mut tensors, "expand matrix", 24, 16),
+                down: projection(&mut tensors, "contract matrix", 16, 24),
+            },
         };
         DenseDefinition {
             embedding_gain: 1.,
-            gated_activation: GatedActivation::Silu,
+            gated_activation: Activation::Silu,
             hidden: 16,
             max_sequence_length: 64,
             declared_input_vocab: Some(13),
@@ -1154,10 +1030,24 @@ mod tests {
             tensors,
         }
     }
+    fn lower(
+        config: &ResolvedDenseModel,
+        max_nodes: usize,
+        max_inline_bytes: usize,
+    ) -> Result<BuiltModel> {
+        let module = DenseDecoder::new(config.clone(), max_inline_bytes)?;
+        CausalLMTask::default().build(
+            &module,
+            Limits {
+                max_nodes,
+                max_inline_bytes,
+            },
+        )
+    }
     #[test]
     fn shared_dense_semantic_roles_build_without_container_naming() -> Result<()> {
         let model = resolve(definition(), 4, 64)?;
-        let built = build(&model, 1024, 4096)?;
+        let built = lower(&model, 1024, 4096)?;
         assert_eq!((built.input_vocab, built.output_vocab), (13, 7));
         assert!(
             built
@@ -1173,7 +1063,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             model.tensors.keys().cloned().collect::<Vec<_>>()
         );
-        assert_eq!(built.cache_bindings.len(), 2);
+        assert_eq!(built.decoder.kv_inputs.as_ref().unwrap().len(), 2);
         assert!(
             built
                 .graph
@@ -1196,9 +1086,9 @@ mod tests {
         tensor(&mut wrong.tensors, "unclaimed semantic branch", &[16]);
         assert!(resolve(wrong, 4, 64).is_err());
         let model = resolve(definition(), 4, 64)?;
-        assert!(build(&model, 1024, 1).is_err());
-        assert!(build(&model, 1, 4096).is_err());
-        assert!(build(&model, 1024, 4096).is_ok());
+        assert!(lower(&model, 1024, 1).is_err());
+        assert!(lower(&model, 1, 4096).is_err());
+        assert!(lower(&model, 1024, 4096).is_ok());
         Ok(())
     }
 }

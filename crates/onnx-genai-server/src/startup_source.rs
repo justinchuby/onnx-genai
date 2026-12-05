@@ -189,7 +189,7 @@ impl SourceOverrides {
             });
         }
         if let Some(enabled) = self.projector {
-            request = request.with_sidecars((!enabled).then(Vec::new))?;
+            request = request.with_mmproj_auto(enabled);
         }
         Ok(request)
     }
@@ -630,7 +630,7 @@ pub(crate) async fn prepare_catalog(
             let parsed = ModelPresets::parse(&origin, &package.preset_bytes()?)?;
             eager_ids = install_preset_catalog(&state, Vec::new(), &parsed, invocation)?;
         } else {
-            let mut spec = package.executable_spec().context("startup Hub artifact download succeeded, but this source cannot execute; export an authored ONNX package or select a preset repository")?;
+            let mut spec = package.executable_spec().context("startup Hub download succeeded but this artifact selection cannot execute; select one complete supported primary GGUF, an authored nxrt package, or a preset repository")?;
             spec.id = alias.unwrap_or_else(|| package.id().to_owned());
             let runtime = output_mode.model_runtime(invocation)?;
             state.registry.set_startup_defaults(runtime.clone())?;
@@ -1836,6 +1836,16 @@ mod tests {
         );
     }
 
+    fn assert_invalid_gguf_header(error: &Value) {
+        assert!(
+            error["error"]["message"].as_str().is_some_and(|message| {
+                message.contains("invalid cached GGUF header")
+                    && message.contains("unsupported GGUF version")
+            }),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn lazy_artifact_catalog_preserves_429_and_retries_after_real_cache_cleanup() {
         let hub = source_hub(
@@ -1883,7 +1893,8 @@ mod tests {
             json!({"model":"one"}),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{error}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_invalid_gguf_header(&error);
         let managed_id = state.registry.cached_packages().unwrap()[0].id().to_owned();
         let (status, error) = call(
             router.clone(),
@@ -1932,7 +1943,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
         let (status, error) = call(router, "POST", "/models/load", json!({"model":"two"})).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{error}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_invalid_gguf_header(&error);
         assert!(state.registry.transfers().unwrap().is_empty());
         assert_eq!(
             hub.trace
@@ -2012,7 +2024,8 @@ mod tests {
             json!({"model":"owner/retry"}),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{error}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_invalid_gguf_header(&error);
         assert!(state.registry.transfers().unwrap().is_empty());
         assert_eq!(state.registry.cached_packages().unwrap().len(), 1);
         let trace = hub.trace.lock().unwrap();
@@ -2101,9 +2114,10 @@ mod tests {
         .await;
         assert_eq!(
             status,
-            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::BAD_REQUEST,
             "retry must reserve the refunded single slot: {error}"
         );
+        assert_invalid_gguf_header(&error);
         assert_eq!(state.registry.cached_packages().unwrap().len(), 1);
         assert_eq!(
             hub.trace
@@ -2207,9 +2221,10 @@ mod tests {
             .await;
             assert_eq!(
                 status,
-                StatusCode::NOT_IMPLEMENTED,
-                "independent artifact selection must succeed without pretending to execute: {error}"
+                StatusCode::BAD_REQUEST,
+                "independent artifact selection must retain its download while refusing corrupt GGUF execution: {error}"
             );
+            assert_invalid_gguf_header(&error);
         }
         let packages = state.registry.cached_packages().unwrap();
         assert_eq!(packages.len(), 2);
@@ -2292,7 +2307,8 @@ mod tests {
             json!({"model":"second"}),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{error}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_invalid_gguf_header(&error);
         assert_eq!(
             hub.trace.lock().unwrap().len(),
             before,
@@ -2368,5 +2384,69 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<RepositoryFile>(r#""../model""#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mmproj_source_override_sidecar_tests {
+    use super::*;
+    use crate::model_preset::{OptionOrigin, PresetOptions, PresetValue};
+    fn selection(values: Option<&[&str]>) -> Option<Vec<String>> {
+        values.map(|values| values.iter().map(|value| (*value).to_owned()).collect())
+    }
+    #[test]
+    fn parsed_projector_override_applies_narrowly_to_real_hub_request() {
+        let base =
+            crate::model_hub::HubModel::new("owner/repo:Q4_K_M".into(), "actual-revision".into())
+                .unwrap();
+        for (initial, off, on) in [
+            (None, Some(&[][..]), None),
+            (Some(&[][..]), Some(&[][..]), Some(&["mmproj"][..])),
+            (
+                Some(&["mtp"][..]),
+                Some(&["mtp"][..]),
+                Some(&["mmproj", "mtp"][..]),
+            ),
+            (
+                Some(&["mmproj", "eagle3"][..]),
+                Some(&["eagle3"][..]),
+                Some(&["mmproj", "eagle3"][..]),
+            ),
+        ] {
+            let initial = base.clone().with_sidecars(selection(initial)).unwrap();
+            assert_eq!(
+                SourceOverrides::from_options(&PresetOptions::new())
+                    .unwrap()
+                    .apply(initial.clone())
+                    .unwrap(),
+                initial
+            );
+            for (enabled, expected) in [("false", off), ("true", on)] {
+                let options = PresetOptions::from([(
+                    "mmproj-auto".into(),
+                    PresetValue {
+                        value: enabled.into(),
+                        origin: OptionOrigin::CommandLine,
+                    },
+                )]);
+                let actual = SourceOverrides::from_options(&options)
+                    .unwrap()
+                    .apply(initial.clone())
+                    .unwrap();
+                let expected = base.clone().with_sidecars(selection(expected)).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "auto={enabled} must preserve other requested roles and repository/quant/revision/file"
+                );
+            }
+        }
+        let invalid = PresetOptions::from([(
+            "mmproj-auto".into(),
+            PresetValue {
+                value: "occasionally".into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        )]);
+        assert!(SourceOverrides::from_options(&invalid).is_err());
     }
 }

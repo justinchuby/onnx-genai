@@ -402,7 +402,7 @@ impl ModelManager {
                 if sources
                     .iter()
                     .find(|package| package.id() == request.id())
-                    .is_some_and(|p| p.is_executable() || p.plan().is_preset())
+                    .is_some_and(|p| p.plan().is_executable() || p.plan().is_preset())
                 {
                     return Ok(());
                 }
@@ -950,6 +950,13 @@ impl TransferJob {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native-backend")]
+    mod paired_hub_http_tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/model_management/paired_hub_http_tests.rs"
+        ));
+    }
     use super::*;
     #[cfg(feature = "native-backend")]
     use crate::model_hub::tests::variant_hub;
@@ -1774,9 +1781,17 @@ mod tests {
             json!({"model":"owner/gguf:Q4_K_M"}),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{value}");
+        // The transfer/ownership fixture deliberately stores GGUF-prefixed
+        // non-model bytes. Real source-group framing now identifies their
+        // malformed header before any provider load, not a missing executor.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["type"], "invalid_request_error");
+        let message = value["error"]["message"].as_str().unwrap();
         assert!(
-            value.to_string().contains("explicitly imported ONNX graph"),
+            message.contains("invalid cached GGUF header")
+                && message.contains("unsupported GGUF version 1769107501")
+                && message.contains("restore the complete original little-endian source group")
+                && message.contains("use little-endian v2 or v3"),
             "{value}"
         );
         let before = trace.lock().unwrap().clone();

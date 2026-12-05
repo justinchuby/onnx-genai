@@ -1321,6 +1321,20 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "In-memory IR held by an admitted prepared product, bound by component key.\nA file-only package loader must reject this declaration without that product.",
+          "properties": {
+            "kind": {
+              "const": "graph",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "artifact": {
               "type": "string"
@@ -2552,6 +2566,13 @@
         },
         "variants": {
           "$ref": "#/$defs/DecisionVariants"
+        },
+        "workflow": {
+          "description": "Explicit package-authored program selector, available to every decision version.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3914,6 +3935,13 @@
       "additionalProperties": false,
       "description": "Executable package described by the universal typed workflow IR.",
       "properties": {
+        "additional_workflows": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkflowSpec"
+          },
+          "description": "Additional programs resolve every Invoke against workflow.components.",
+          "type": "object"
+        },
         "workflow": {
           "$ref": "#/$defs/WorkflowSpec",
           "description": "Required component-centric SSA workflow."
@@ -5683,7 +5711,7 @@
         },
         {
           "const": "recurrent",
-          "description": "Fixed-size recurrent or state-space carry.",
+          "description": "Recurrent/state-space carry, invariant or explicitly bounded in shape.",
           "type": "string"
         },
         {
@@ -5886,7 +5914,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Each step replaces the complete fixed-size state tensor.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
+          "description": "Each step replaces the complete state tensor. Its recurrence is either\ninvariant or explicitly bounded (schema 1.26+); it is not prefix-sliceable.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
           "properties": {
             "kind": {
               "const": "replace",
@@ -6546,6 +6574,7 @@
           "type": "array"
         },
         "transforms": {
+          "default": [],
           "description": "Ordered list of generic transform operations applied to decoded pixels.",
           "items": {
             "$ref": "#/$defs/VisionTransform"
@@ -6798,6 +6827,21 @@
           "minimum": 1,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "resize_pad_rgb": {
+          "description": "RGB uint8 canvas fill for an aspect-preserving padded resize.\nAbsent uses black; unrelated transforms must not declare this field.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
             "null"
           ]
         },

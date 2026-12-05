@@ -13,6 +13,7 @@ pub enum ResizeMode {
     ShortestEdgeCenterCrop,
     Fixed,
     LongestEdgePad,
+    LongestEdgePadCeil,
     PixelArea,
     PatchBudget,
 }
@@ -21,6 +22,8 @@ pub enum ResizeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interpolation {
     Bicubic,
+    /// Pillow a=-0.5 antialiased uint8 separable 22-bit resampling.
+    PillowBicubic,
     Bilinear,
     Lanczos3,
 }
@@ -117,6 +120,7 @@ pub struct ImagePreprocessConfig {
     pub height: u32,
     pub resize_mode: ResizeMode,
     pub interpolation: Interpolation,
+    pub resize_pad_rgb: [u8; 3],
     pub tiling: ImageTilingConfig,
     pub normalization: Normalization,
 }

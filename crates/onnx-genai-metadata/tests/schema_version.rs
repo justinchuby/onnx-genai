@@ -125,28 +125,28 @@ fn the_constant_an_emitter_stamps_is_the_one_it_already_stamped() {
         INITIAL_SCHEMA_VERSION
     );
     assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.25");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.26");
 }
 
 #[test]
 fn a_newer_document_is_refused_by_version_rather_than_by_the_first_field_it_uses() {
     // This is the whole point of reading the version first. The document below
-    // is well formed at 1.26 and merely unreadable here; without the gate the
+    // is well formed at 1.27 and merely unreadable here; without the gate the
     // reader would report `unknown field` and send someone hunting for a typo.
     let document =
-        format!("schema_version: \"1.26\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
-    let error = parse_metadata(&document, Some("yaml")).expect_err("1.26 is newer than this build");
+        format!("schema_version: \"1.27\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
+    let error = parse_metadata(&document, Some("yaml")).expect_err("1.27 is newer than this build");
     let unsupported = match &error {
         MetadataError::UnsupportedSchema(unsupported) => unsupported,
         other => panic!("future schema must be typed unsupported, got {other:?}"),
     };
     assert_eq!(unsupported.family, SchemaFamily::InferenceMetadata);
-    assert_eq!(unsupported.observed, SchemaVersion::new(1, 26));
+    assert_eq!(unsupported.observed, SchemaVersion::new(1, 27));
     assert_eq!(unsupported.supported, SUPPORTED_SCHEMA_VERSIONS);
     assert_eq!(unsupported.document, SchemaDocumentContext::InMemory);
     let error = error.to_string();
     assert!(
-        error.contains("schema version v1.26") && error.contains("reads up to v1.25"),
+        error.contains("schema version v1.27") && error.contains("reads up to v1.26"),
         "{error}"
     );
     assert!(
@@ -530,10 +530,10 @@ fn the_gate_is_on_the_path_a_file_takes() {
     // the real file entry point rather than the string one.
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("inference_metadata.yaml");
-    std::fs::write(&path, with_version(PLAIN, Some("1.26"))).expect("write the document");
+    std::fs::write(&path, with_version(PLAIN, Some("1.27"))).expect("write the document");
     let error =
-        onnx_genai_metadata::load_metadata(&path).expect_err("1.26 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.25"), "{error}");
+        onnx_genai_metadata::load_metadata(&path).expect_err("1.27 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.26"), "{error}");
 
     std::fs::write(&path, with_version(PLAIN, Some("v1"))).expect("write the document");
     onnx_genai_metadata::load_metadata(&path).expect("an old spelling still loads from a file");
@@ -544,9 +544,9 @@ fn the_gate_is_on_the_path_a_document_built_in_memory_takes() {
     // A lowering that builds its own document is exactly as capable of stamping
     // a version it does not mean as a file on disk is.
     let mut document = serde_json::json!({ "model": { "vocab_size": 32000 } });
-    document["schema_version"] = serde_json::json!("1.26");
-    let error = parse_metadata_json(&document).expect_err("1.26 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.25"), "{error}");
+    document["schema_version"] = serde_json::json!("1.27");
+    let error = parse_metadata_json(&document).expect_err("1.27 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.26"), "{error}");
 
     document["schema_version"] = serde_json::json!(SCHEMA_VERSION);
     parse_metadata_json(&document).expect("the canonical base version parses");
@@ -633,7 +633,7 @@ fn the_canonical_spelling_of_a_new_batching_document_carries_the_v() {
     // the newer one would leave one schema with two house styles.
     assert_eq!(SCHEMA_VERSION, "v1");
     assert_eq!(version::BATCHING_SCHEMA_VERSION.to_string(), "v1.1");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.25");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.26");
 
     // And it is the spelling the document is *told* to write, not merely one the
     // reader tolerates.
@@ -738,7 +738,7 @@ fn image_feature_port_roles_require_their_exact_core_floor_without_an_optional_f
         .remove("image_pixels");
     validate_metadata(&parse_metadata_json(&document).unwrap())
         .expect("absence of the new role does not force an old document to upgrade");
-    document["schema_version"] = serde_json::json!("v1.26");
+    document["schema_version"] = serde_json::json!("v1.27");
     document["future_nonexistent_field"] = serde_json::json!(true);
     assert!(
         matches!(
@@ -747,4 +747,215 @@ fn image_feature_port_roles_require_their_exact_core_floor_without_an_optional_f
         ),
         "future version is rejected before a typed unknown-field error"
     );
+}
+
+#[test]
+fn prepared_graph_declaration_requires_its_actual_schema_version() {
+    let body = r#"
+model: { vocab_size: 7 }
+pipeline:
+  workflow:
+    manifest: {}
+    publication_mode: commit_only
+    inputs:
+      x:
+        contract: { dtype: int64, shape: [1, 1], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: application, name: x }
+    outputs:
+      tokens:
+        contract: { dtype: int64, shape: [1, 1], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: tokens
+        family: { kind: materialized }
+        stage: pre_adapter
+    components:
+      actual:
+        implementation: { kind: graph }
+        ports:
+          inputs:
+            x: { dtype: int64, shape: [1, 1], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            y: { dtype: int64, shape: [1, 1], batch_layout: { kind: request_aligned, axis: 0 } }
+    steps:
+      - { kind: invoke, component: actual, inputs: { x: x }, outputs: { y: result } }
+      - { kind: emit, value: result, output: tokens, mode: replace }
+"#;
+    for hint in [Some("yaml"), None] {
+        let error = parse_metadata(&format!("schema_version: 'v1.25'\n{body}"), hint)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("v1.26") && error.contains("implementation"),
+            "{error}"
+        );
+        let metadata = parse_metadata(&format!("schema_version: 'v1.26'\n{body}"), hint).unwrap();
+        assert!(matches!(
+            metadata.pipeline.unwrap().workflow.components["actual"].implementation,
+            onnx_genai_metadata::ComponentImplementation::Graph
+        ));
+    }
+}
+
+#[test]
+fn no_filename_yaml_keeps_typed_field_cause_and_same_api_retries() {
+    let bad = "model:\n  vocab_size: not-a-number\n";
+    let explicit = parse_metadata(bad, Some("yaml")).unwrap_err().to_string();
+    let automatic = parse_metadata(bad, None).unwrap_err().to_string();
+    assert_eq!(automatic, explicit);
+    assert!(automatic.contains("model.vocab_size"), "{automatic}");
+    assert!(
+        !automatic.contains("expected value at line 1 column 1"),
+        "{automatic}"
+    );
+    let healthy = parse_metadata("model:\n  vocab_size: 7\n", None).unwrap();
+    assert_eq!(healthy.model.unwrap().vocab_size, Some(7));
+}
+#[test]
+fn no_filename_valid_json_keeps_json_typed_cause_and_same_api_retries() {
+    let bad = r#"{"model":{"vocab_size":"not-a-number"}}"#;
+    let explicit = parse_metadata(bad, Some("json")).unwrap_err().to_string();
+    let automatic = parse_metadata(bad, None).unwrap_err().to_string();
+    assert_eq!(automatic, explicit);
+    assert!(automatic.contains("model.vocab_size"), "{automatic}");
+    assert!(automatic.contains("line 1 column"), "{automatic}");
+    let healthy = parse_metadata(r#"{"model":{"vocab_size":7}}"#, None).unwrap();
+    assert_eq!(healthy.model.unwrap().vocab_size, Some(7));
+}
+#[test]
+fn no_filename_invalid_syntax_preserves_both_parser_locations_then_retries() {
+    let error = parse_metadata("{\n  \"model\": [\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("YAML:") && error.contains("JSON:"),
+        "{error}"
+    );
+    assert!(
+        error.contains("line") && error.contains("column"),
+        "{error}"
+    );
+    assert!(parse_metadata("model: {vocab_size: 7}", None).is_ok());
+}
+
+fn parse_unhinted_feature_document(
+    document: &serde_json::Value,
+) -> Vec<Result<InferenceMetadata, MetadataError>> {
+    let yaml = serde_yaml::to_string(document).unwrap();
+    vec![
+        parse_metadata(&yaml, Some("yaml")),
+        parse_metadata(&yaml, None),
+        parse_metadata(&document.to_string(), None),
+        parse_metadata_json(document),
+    ]
+}
+fn program_feature_document() -> serde_json::Value {
+    serde_json::json!({"schema_version":"v1.25","model":{"vocab_size":7},"pipeline":{"workflow":{"manifest":{},"publication_mode":"commit_only","steps":[]}}})
+}
+#[test]
+fn named_workflow_preparse_gates_nonempty_program_map_in_all_reader_modes() {
+    let mut document = program_feature_document();
+    document["pipeline"]["additional_workflows"] =
+        serde_json::json!({"judge":{"manifest":{},"publication_mode":"commit_only","steps":[]}});
+    for result in parse_unhinted_feature_document(&document) {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("pipeline.additional_workflows") && error.contains("v1.26"),
+            "{error}"
+        );
+    }
+    document["schema_version"] = serde_json::json!("v1.26");
+    for result in parse_unhinted_feature_document(&document) {
+        assert_eq!(
+            result.unwrap().pipeline.unwrap().additional_workflows.len(),
+            1
+        );
+    }
+    // Parser gating also inspects Graph declarations inside named program
+    // documents; full shared-registry admission remains the typed validator's job.
+    document["pipeline"]["additional_workflows"]["judge"]["components"] =
+        serde_json::json!({"actual":{"implementation":{"kind":"graph"}}});
+    for result in parse_unhinted_feature_document(&document) {
+        assert!(result.is_ok());
+    }
+    document["schema_version"] = serde_json::json!("v1.25");
+    for result in parse_unhinted_feature_document(&document) {
+        assert!(result.unwrap_err().to_string().contains("v1.26"));
+    }
+}
+#[test]
+fn named_workflow_selector_preparse_gates_nonnull_but_not_null_or_empty_map() {
+    let mut document = program_feature_document();
+    document["pipeline"]["additional_workflows"] = serde_json::json!({});
+    document["profiles"] = serde_json::json!({"judge":{"kind":"decision","version":"1","decision":{"workflow":null,"max_options":2,"variants":"direct","choice_confidence":"uniform_margin","score_confidence":"mode_distance","score":"expected_level"}}});
+    document["profiles"]["judge"]["decision"]["input_policy"] = serde_json::json!({
+        "state":"any",
+        "instructions":{"kind":"required","payload":"any"},
+        "choice":{"kind":"dynamic","minimum":1,"order":"lexical","descriptions":"any","nonempty_keys":true},
+        "score":{"minimum":2,"maximum":10,"descriptions":"any","legend":"structured"},
+        "noul":{"order":"false_first","criteria":{"kind":"strict","descriptions":"any"}}
+    });
+    for result in parse_unhinted_feature_document(&document) {
+        let metadata = result.unwrap();
+        assert!(metadata.pipeline.unwrap().additional_workflows.is_empty());
+        assert!(
+            metadata.profiles["judge"]
+                .decision
+                .as_ref()
+                .unwrap()
+                .workflow
+                .is_none()
+        );
+    }
+    document["profiles"]["judge"]["decision"]["workflow"] = serde_json::json!("judge");
+    for result in parse_unhinted_feature_document(&document) {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("profiles.judge.decision.workflow") && error.contains("v1.26"),
+            "{error}"
+        );
+    }
+    document["schema_version"] = serde_json::json!("v1.26");
+    for result in parse_unhinted_feature_document(&document) {
+        assert_eq!(
+            result.unwrap().profiles["judge"]
+                .decision
+                .as_ref()
+                .unwrap()
+                .workflow
+                .as_deref(),
+            Some("judge")
+        );
+    }
+}
+#[test]
+fn prepared_graph_preparse_json_tree_gate_matches_yaml_and_none() {
+    let mut document = program_feature_document();
+    document["pipeline"]["workflow"]["components"] =
+        serde_json::json!({"actual":{"implementation":{"kind":"graph"}}});
+    for result in parse_unhinted_feature_document(&document) {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("pipeline.workflow.components.actual.implementation")
+                && error.contains("v1.26"),
+            "{error}"
+        );
+    }
+    document["schema_version"] = serde_json::json!("v1.26");
+    for result in parse_unhinted_feature_document(&document) {
+        assert!(result.is_ok());
+    }
+}
+
+#[test]
+fn null_named_program_map_keeps_its_typed_error_without_a_false_feature_gate() {
+    let mut document = program_feature_document();
+    document["pipeline"]["additional_workflows"] = serde_json::Value::Null;
+    for result in parse_unhinted_feature_document(&document) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("additional_workflows"), "{error}");
+        assert!(
+            !error.contains("requires minimum schema version"),
+            "{error}"
+        );
+    }
 }

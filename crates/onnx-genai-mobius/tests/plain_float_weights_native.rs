@@ -338,6 +338,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
     let model = gguf::build(
         &index,
         BuildOptions {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             cache_dtype: DataType::Float32,
             max_layers: 16,
             max_tensors: 1000,
