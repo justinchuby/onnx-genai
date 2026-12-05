@@ -695,7 +695,7 @@ impl HostSupportInfo {
 
 /// Model metadata and lexical bindings inherited by one projected scope.
 struct HostGraphScope<'a> {
-    initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     resource_domain: Option<crate::resources::ResourceDomain>,
     opsets: &'a HashMap<String, u64>,
     values: &'a HashMap<String, *const ort::OrtValueInfo>,
@@ -764,7 +764,7 @@ impl HostGraph {
     pub(super) fn new(
         graph: &Graph,
         resource_domain: Option<crate::resources::ResourceDomain>,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     ) -> std::result::Result<Self, String> {
         let order = graph.topological_order().map_err(|err| {
             format!("cannot expose graph to plugin because topological ordering failed: {err}")
@@ -790,7 +790,7 @@ impl HostGraph {
         graph: &Graph,
         claim: &SubgraphClaim,
         resource_domain: Option<crate::resources::ResourceDomain>,
-        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     ) -> std::result::Result<Self, String> {
         let selected: HashSet<NodeId> = claim.node_ids.iter().copied().collect();
         let order = graph
@@ -3065,7 +3065,7 @@ mod tests {
     }
 
     struct ColdResolver(Arc<onnx_runtime_loader::WeightStore>);
-    impl onnx_runtime_optimizer::InitializerResolver for ColdResolver {
+    impl onnx_runtime_ir::graph_rewrite::InitializerResolver for ColdResolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
             self.0.bytes(weight)
         }

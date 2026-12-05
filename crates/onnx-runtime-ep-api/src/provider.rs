@@ -1256,7 +1256,7 @@ pub enum GraphKernelScope {
 /// Positional inputs retain ONNX slots; lexical captures follow them in stable
 /// value-ID order. The graph includes every sibling and recursively nested body.
 pub struct GraphKernelRequest<'a> {
-    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub scope: GraphKernelScope,
     pub graph: &'a Graph,
@@ -1278,7 +1278,7 @@ pub enum TensorBodyOutputStorage {
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
 pub struct TensorBodyRequest<'a> {
-    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub output_storage: TensorBodyOutputStorage,
     pub scope: GraphKernelScope,
@@ -2881,7 +2881,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// EP-specific optimization passes, run after the generic optimizer.
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         Vec::new()
     }
 

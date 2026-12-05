@@ -1,7 +1,8 @@
 //! Actual factory/dispatch acceptance. Costs are explicit test controls, not measurements.
 use super::*;
 use onnx_runtime_ep_api::{ExpertCostEstimate, ExpertPlacementPolicy};
-use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy)]

@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use onnx_runtime_loader::{EpContextDumpConfig, EpContextPartition, Model, dump_ep_context};
-use onnx_runtime_optimizer::{
-    ConstantFolding, DeadNodeElimination, OpFusion, OptimizationPass, PassContext,
-};
+use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination, OpFusion};
 use onnx_runtime_session::InferenceSession;
 use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
 

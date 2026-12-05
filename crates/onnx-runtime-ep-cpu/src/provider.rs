@@ -1143,7 +1143,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         factory.create(&versioned, shapes)
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes = cpu_optimization_passes();
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::softmax_first::OP,

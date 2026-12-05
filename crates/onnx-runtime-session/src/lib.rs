@@ -468,7 +468,7 @@ mod error {
         Graph(#[from] onnx_runtime_ir::GraphError),
 
         #[error(transparent)]
-        Optimize(#[from] onnx_runtime_optimizer::OptimizerError),
+        Optimize(#[from] onnx_runtime_ir::graph_rewrite::OptimizerError),
 
         #[error(transparent)]
         ShapeInfer(#[from] onnx_runtime_shape_inference::ShapeInferError),
@@ -605,7 +605,7 @@ impl OptimizationLevel {
 
     /// The optimizer passes this level enables, in pipeline order. Empty for
     /// [`OptimizationLevel::None`].
-    fn passes(self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn passes(self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination};
         match self {
             Self::None => Vec::new(),
@@ -1260,7 +1260,7 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
         onnx_runtime_optimizer::run_passes(
             graph,
             &passes,
-            &onnx_runtime_optimizer::PassContext::new(),
+            &onnx_runtime_ir::graph_rewrite::PassContext::new(),
         )?;
         if let Some(span) = span.as_mut() {
             span.set_args(

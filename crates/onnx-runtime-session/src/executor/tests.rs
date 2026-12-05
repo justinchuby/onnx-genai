@@ -7564,7 +7564,8 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
 #[test]
 fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_compile() {
     use onnx_runtime_ir::dequantize_packed::Format;
-    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     for formats in [[None, None], [Some(Format::Q4_0), Some(Format::Q8_0)]] {
         let mut graph =
             onnx_runtime_ort_testkit::routed_moe::fixture_banks(3, 32, 32, formats).graph;

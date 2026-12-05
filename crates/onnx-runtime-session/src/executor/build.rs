@@ -79,7 +79,8 @@ pub(super) fn run_ep_scoped_passes(
     }
 
     let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
-    let context = onnx_runtime_optimizer::PassContext::new().with_initializer_resolver(resolver);
+    let context =
+        onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
     onnx_runtime_optimizer::run_passes(graph, &passes, &context)?;
 
     // Best-effort shape refresh: the passes may have rewritten nodes whose

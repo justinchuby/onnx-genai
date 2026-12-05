@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
-use crate::error::Result;
-use crate::pass::{OptimizationPass, PassContext};
+use onnx_runtime_ir::graph_rewrite::Result;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 /// Removes nodes that do not contribute to any graph output.
 ///

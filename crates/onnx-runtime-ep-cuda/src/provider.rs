@@ -4810,7 +4810,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
         let mut passes = cuda_optimization_passes(Some(caps));
         if self.registry.supports(

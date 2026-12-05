@@ -1,6 +1,6 @@
 use super::host::{HostInitializer, HostTensorTypeAndShapeInfo};
+use onnx_runtime_ir::graph_rewrite::InitializerResolver;
 use onnx_runtime_ir::{DataType, WeightRef};
-use onnx_runtime_optimizer::InitializerResolver;
 use std::sync::Arc;
 
 /// Project original immutable storage only. ABI projection never opens a file,

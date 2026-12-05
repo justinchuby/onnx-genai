@@ -7,7 +7,8 @@ use onnx_runtime_memory_api::{DeviceKey, Tier};
 use onnx_runtime_memory_governor::{
     LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
 };
-use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 #[test]
 #[ignore = "requires resource-enabled MLX EP, actual Metal device and a fresh trace file"]

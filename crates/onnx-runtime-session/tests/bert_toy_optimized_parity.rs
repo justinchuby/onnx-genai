@@ -269,9 +269,8 @@ fn full_optimization_fusion_path_matches_reference_and_default() {
 /// linear-chain matcher rejected. The DAG-aware matcher now fuses it.
 #[test]
 fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
-    use onnx_runtime_optimizer::{
-        ConstantFolding, DeadNodeElimination, OpFusion, PassContext, run_passes,
-    };
+    use onnx_runtime_ir::graph_rewrite::PassContext;
+    use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination, OpFusion, run_passes};
 
     let model_path = fixture_dir().join("model.onnx.textproto");
     let mut graph = onnx_runtime_loader::load_model(
@@ -296,7 +295,7 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     );
     let expected_layernorms = ln_chains_before / 2;
 
-    let passes: Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> = vec![
+    let passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = vec![
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
         Box::new(OpFusion::new()),

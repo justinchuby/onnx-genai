@@ -1,4 +1,5 @@
 use super::*;
+use onnx_runtime_ir::graph_io::GraphTensorInfo;
 
 #[test]
 fn composite_compatibility_synthesis_is_rejected() {
