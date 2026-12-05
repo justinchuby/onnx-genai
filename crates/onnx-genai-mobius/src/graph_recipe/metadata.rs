@@ -65,7 +65,9 @@ pub fn render_decoder_metadata_into(
         product.decoder,
         product.batch_axis,
         graph,
-        artifact,
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: (artifact).into(),
+        },
         product.metadata,
         &special,
     )?;

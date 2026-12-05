@@ -43,6 +43,10 @@ pub enum SpeculationType {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    /// Original GGUF vision/projector companion for the selected decoder.
+    /// The Engine validates its complete graph and source contract at load time.
+    #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
+    pub mmproj: Option<std::path::PathBuf>,
     /// Speculative strategy. Other upstream strategies need their own execution participants.
     #[arg(long = "spec-type", value_enum)]
     pub spec_type: Option<SpeculationType>,
@@ -207,6 +211,10 @@ impl EngineArgs {
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
         let mut config = EngineConfig {
             decode_backend: self.backend,
+            mmproj: self
+                .mmproj
+                .clone()
+                .map(onnx_genai_engine::GgufSourceSelection::Discover),
             ..EngineConfig::default()
         };
         if let Some(limit) = self.vram_limit {
@@ -679,5 +687,27 @@ mod tests {
             EngineArgs::default().resolved_backend(),
             EngineDecodeBackend::Native
         );
+    }
+}
+
+#[cfg(test)]
+mod mmproj_cli_tests {
+    use super::*;
+    #[test]
+    fn explicit_mmproj_path_reaches_engine_without_path_rewriting() {
+        let command = EngineArgs::augment_args(clap::Command::new("nxrt"));
+        let matches = command
+            .try_get_matches_from(["nxrt", "--mmproj", "weights folder/mmproj-F16.gguf"])
+            .unwrap();
+        let args = <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
+        assert_eq!(
+            args.to_config()
+                .unwrap()
+                .mmproj
+                .as_ref()
+                .map(onnx_genai_engine::GgufSourceSelection::anchor),
+            Some(std::path::Path::new("weights folder/mmproj-F16.gguf"))
+        );
+        assert!(EngineArgs::default().to_config().unwrap().mmproj.is_none());
     }
 }

@@ -138,7 +138,24 @@ fn conv_pool(
 }
 
 /// `Conv`: output channels come from `W`'s first dim.
+// Presence is distinct from facts: an actual W with unknown shape is legal,
+// but an omitted mandatory operand must not become a fresh symbolic weight.
+fn require_convolution_inputs(ctx: &InferenceContext) -> Result<(), ShapeInferError> {
+    for (index, name) in [(0, "X"), (1, "W")] {
+        if ctx.node.inputs.get(index).is_none_or(Option::is_none) {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.op().into(),
+                detail: format!(
+                    "required input {name} at slot {index} is absent; bind its actual value (unknown shape is allowed) instead of omitting the operand"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    require_convolution_inputs(ctx)?;
     let channels = ctx
         .input_shape(1)
         .and_then(|w| w.first().cloned())
@@ -414,15 +431,12 @@ pub fn pad(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     }
 
     // pads: attribute (opset < 11) or input 1 shape-data (opset ≥ 11).
-    let pads: Option<Vec<i64>> = ctx
+    let pads: Option<Vec<DimExpr>> = ctx
         .node
         .attr("pads")
         .and_then(Attribute::as_ints)
-        .map(<[i64]>::to_vec)
-        .or_else(|| {
-            ctx.input_shape_data(1)
-                .and_then(|sd| sd.elems.iter().map(|e| e.as_const()).collect())
-        });
+        .map(|pads| pads.iter().copied().map(DimExpr::constant).collect())
+        .or_else(|| ctx.input_shape_data(1).map(|sd| sd.elems.clone()));
 
     // Opset 18 added the optional `axes` input. When present, the pads are
     // indexed by that subset rather than by every input axis.
@@ -497,8 +511,16 @@ pub fn pad(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
     let mut out = x;
     for (i, axis) in axes.into_iter().enumerate() {
-        let total_pad = i128::from(pads[i])
-            .checked_add(i128::from(pads[pads.len() / 2 + i]))
+        let begin = &pads[i];
+        let end = &pads[pads.len() / 2 + i];
+        let (Some(begin), Some(end)) = (begin.as_const(), end.as_const()) else {
+            // A runtime pad on one axis does not invalidate known zero pads
+            // or the batch/channel facts on every other axis.
+            out[axis] = out[axis].add(begin).add(end);
+            continue;
+        };
+        let total_pad = i128::from(begin)
+            .checked_add(i128::from(end))
             .ok_or_else(|| ShapeInferError::Invalid {
                 op: "Pad".into(),
                 detail: "total padding arithmetic overflowed".into(),
@@ -792,6 +814,7 @@ fn conv_transpose_dim(ctx: &mut InferenceContext, input: &DimExpr, p: &SpatialPa
 /// Output channels are `W.shape[1] * group`; each spatial extent follows the
 /// deconvolution formula, or the explicit `output_shape` attribute when given.
 pub fn conv_transpose(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    require_convolution_inputs(ctx)?;
     let Some(x) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };

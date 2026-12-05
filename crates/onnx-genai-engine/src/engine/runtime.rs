@@ -1,6 +1,8 @@
 //! Runtime session, generation, and prefix-connector APIs.
 
 use super::*;
+#[cfg(feature = "native-backend")]
+use crate::PipelineGenerateRequest;
 
 use super::session_state::{CheckedPosition, SessionLen, SessionStore};
 
@@ -793,7 +795,8 @@ impl NativeDecoderTurnParticipant {
         let active_before = engine.native_active_session;
         if active_before.is_some()
             && (active_before != Some(session_id)
-                || matches!(target, NativeSessionTarget::CachedRequest(_)))
+                || (matches!(target, NativeSessionTarget::CachedRequest(_))
+                    && matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)))
         {
             let native = engine.native_session.as_mut().context(
                 "cannot admit Native owner retention: the physical decoder is unavailable; reload the model",
@@ -817,7 +820,8 @@ impl NativeDecoderTurnParticipant {
             native.ensure_logical_state(identity)?;
         }
         let baseline = if active_before != Some(session_id)
-            || matches!(target, NativeSessionTarget::CachedRequest(_))
+            || (matches!(target, NativeSessionTarget::CachedRequest(_))
+                && matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix))
         {
             NativeTurnBaseline::Empty
         } else {
@@ -1744,6 +1748,35 @@ impl Engine {
                 control,
                 admission_callback,
                 callback,
+                None,
+            )
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(super) fn generate_native_pipeline_with_callbacks(
+        &mut self,
+        mut request: PipelineGenerateRequest,
+        admission_callback: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        let bindings = self.prepare_native_adapter_bindings(&mut request.request.options)?;
+        // The outer Native participant owns the one cancellation/commit race.
+        // Inner workflow nodes observe it through GenerationNodeHost only.
+        let control = request.generation_control.take();
+        let policy = request.tool_call_policy.clone();
+        let generation = GenerateRequest {
+            prompt: request.request.prompt.clone(),
+            options: request.request.options.clone(),
+        };
+        self.with_native_parameter_bindings(bindings, |engine| {
+            engine.generate_native_cold_with_callback_with_bound_adapters(
+                generation,
+                policy,
+                control.as_ref(),
+                admission_callback,
+                callback,
+                Some(request),
             )
         })
     }
@@ -1756,6 +1789,7 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
+        mut pipeline_request: Option<PipelineGenerateRequest>,
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.discard_committed_output_publications();
         self.resolve_native_speculation_options(&mut request.options);
@@ -1774,9 +1808,21 @@ impl Engine {
         }
         self.apply_eos_defaults(&mut options)?;
         let prompt_tokens = self.tokenize_prompt(&request.prompt)?;
-        if prompt_tokens.is_empty() {
+        if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
+        let prompt_positions = match pipeline_request.as_ref().and_then(|request| {
+            self._prepared_model
+                .as_ref()
+                .and_then(|model| model.image_input_contract())
+                .filter(|contract| request.inputs.contains_key(contract.encoded_input))
+        }) {
+            Some(contract) => prompt_tokens
+                .len()
+                .checked_add(contract.feature_positions)
+                .context("expanded Native prompt positions overflow")?,
+            None => prompt_tokens.len(),
+        };
         options.max_context = self.max_context_for_request(&options);
         let chain = self
             .build_governed_processor_chain(
@@ -1795,6 +1841,10 @@ impl Engine {
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
             .flatten();
+        anyhow::ensure!(
+            pipeline_request.is_none() || speculation_plan.is_none(),
+            "workflow producer inputs require ordinary per-step Native decode; disable speculative token blocks for this request"
+        );
         // Cold describes input reuse, not retirement of newly evaluated state.
         let retained = self.default_native_session()?;
         let next_version = self.next_native_commit_version(retained)?;
@@ -1824,7 +1874,7 @@ impl Engine {
         };
         let scheduled = self.admit_generate_request_with_scheduler(
             scheduler_session_id,
-            prompt_tokens.len(),
+            prompt_positions,
             options.max_new_tokens,
             Priority::Normal,
         )?;
@@ -1832,11 +1882,22 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let turn = match NativeDecoderTurnParticipant::admit(
-            self,
-            NativeSessionTarget::CachedRequest(scheduler_session_id),
-            &prompt_tokens,
-        ) {
+        let admitted_turn = if pipeline_request.is_some() {
+            // Media rows are physical positions, not tokenizer IDs. Preserve the
+            // actual old physical boundary rather than attempting token-prefix undo.
+            NativeDecoderTurnParticipant::admit_reset(
+                self,
+                NativeSessionTarget::CachedRequest(scheduler_session_id),
+                &prompt_tokens,
+            )
+        } else {
+            NativeDecoderTurnParticipant::admit(
+                self,
+                NativeSessionTarget::CachedRequest(scheduler_session_id),
+                &prompt_tokens,
+            )
+        };
+        let turn = match admitted_turn {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(scheduler_session_id);
@@ -1876,13 +1937,18 @@ impl Engine {
             options.max_new_tokens,
             options.max_context,
         );
-        if let Err(error) = self
-            .native_session
-            .as_mut()
-            .context("native decoder session is unavailable")?
-            .prepare_generation_workspace_for_query_rows(&prompt_tokens, workspace_query_rows)
-            .map(crate::native_decode::accept_eager_workspace_preparation)
-        {
+        let prepare_workspace = if pipeline_request.is_some() {
+            // No fake token or embedding is executed for planning. The actual
+            // invocation runs canonical shape/provider preparation with its producer.
+            Ok(())
+        } else {
+            self.native_session
+                .as_mut()
+                .context("native decoder session is unavailable")?
+                .prepare_generation_workspace_for_query_rows(&prompt_tokens, workspace_query_rows)
+                .map(crate::native_decode::accept_eager_workspace_preparation)
+        };
+        if let Err(error) = prepare_workspace {
             self.scheduler.complete(scheduler_session_id);
             return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
                 Ok(_) => Err(error),
@@ -2008,6 +2074,12 @@ impl Engine {
                         control,
                         tool_observer.as_mut(),
                         Some(&mut stage_token),
+                        pipeline_request.take().map(|mut request| {
+                            request.request.prompt =
+                                GeneratePrompt::TokenIds(prompt_tokens.clone());
+                            request.request.options = options.clone();
+                            request
+                        }),
                     )
                     .map(|result| NativeBufferedExecution::Direct(Box::new(result)))
             }
@@ -3589,6 +3661,8 @@ impl Engine {
                 },
                 tool_observer.as_mut(),
                 if record_timings { Some(&mut record_token) } else { None },
+
+                None,
             )
         })()
         .and_then(|mut result| {
@@ -4339,18 +4413,13 @@ impl Engine {
     }
 
     fn max_context_for_request(&self, options: &GenerateOptions) -> Option<usize> {
-        let configured = self
-            .metadata
-            .model
-            .as_ref()
-            .and_then(|model| model.max_sequence_length)
-            .or(options.max_context);
-        match self.decode_path_max_len() {
-            Some(runtime_max) => {
-                Some(configured.map_or(runtime_max, |limit| limit.min(runtime_max)))
-            }
-            None => configured,
-        }
+        options.effective_context_limit(
+            self.metadata
+                .model
+                .as_ref()
+                .and_then(|model| model.max_sequence_length),
+            self.decode_path_max_len(),
+        )
     }
 
     fn decode_path_max_len(&self) -> Option<usize> {

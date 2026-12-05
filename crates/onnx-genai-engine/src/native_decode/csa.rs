@@ -1316,6 +1316,10 @@ mod tests {
             ports: ports
                 .into_iter()
                 .map(|(role, input, output)| DecoderStatePort {
+                    contract: Default::default(),
+                    recurrence: onnx_genai_metadata::ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    initializer: None,
                     role: Some(role),
                     layer: Some(0),
                     batch_axis: Some(0),

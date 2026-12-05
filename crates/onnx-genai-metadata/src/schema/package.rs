@@ -402,6 +402,9 @@ impl RealtimeSelections {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionSpec {
+    /// Explicit package-authored program selector, available to every decision version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
     /// Independently tokenized typed sets with a real label/attention workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<DecisionSetSpec>,

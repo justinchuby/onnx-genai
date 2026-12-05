@@ -1626,7 +1626,7 @@ mod tests {
         let engine = engine()?;
         let workflow = engine.workflow.workflow_spec();
         let compiled =
-            onnx_genai_metadata::compile_workflow(workflow).map_err(anyhow::Error::msg)?;
+            onnx_genai_metadata::compile_workflow((workflow).view()).map_err(anyhow::Error::msg)?;
         assert!(
             !compiled.initial_effects.is_empty(),
             "the fixture must actually contain compiler-generated ordering domains"

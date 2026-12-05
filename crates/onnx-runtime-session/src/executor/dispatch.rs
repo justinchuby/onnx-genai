@@ -837,7 +837,7 @@ impl Executor {
                 )));
             }
         }
-        // A graph-backed control-flow kernel may discover its output extents
+        // An admitted graph kernel may discover its boundary output extents
         // while executing. Keep this opt-in path out of ordinary kernel dispatch.
         if graph_kernel && kernel.has_kernel_sized_outputs() {
             use onnx_runtime_ep_api::{

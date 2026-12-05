@@ -33,11 +33,15 @@ pub struct VisionInputSpec {
     /// package states no place in the token stream for its image features, and
     /// binding an image is refused rather than silently ignored.
     placeholder_token_id: Option<u32>,
+    structured_span: Option<onnx_genai_engine::ImageInputContract>,
     /// The package's own image program, used to size each placeholder run.
     program: Option<Box<onnx_genai_metadata::VisionPreprocessingProgram>>,
 }
 
 impl VisionInputSpec {
+    pub fn structured_span(&self) -> Option<onnx_genai_engine::ImageInputContract> {
+        self.structured_span
+    }
     pub fn placeholder_token_id(&self) -> Option<u32> {
         self.placeholder_token_id
     }
@@ -172,6 +176,39 @@ impl MultimodalInput {
         }
         self.tensors.extend(other.tensors);
         Ok(self)
+    }
+
+    pub fn from_structured_image(
+        spec: &VisionInputSpec,
+        image: Vec<u8>,
+        insertion: usize,
+    ) -> anyhow::Result<Self> {
+        let contract = spec
+            .structured_span
+            .context("vision input has no prepared structured-span contract")?;
+        anyhow::ensure!(
+            matches!(spec.binding, EncodedImageBinding::Single { .. }),
+            "prepared structured image span currently requires a single encoded image edge"
+        );
+        anyhow::ensure!(
+            spec.binding.input() == contract.encoded_input,
+            "prepared image byte edge differs from its typed media contract; rebuild the prepared product"
+        );
+        Ok(Self {
+            tensors: vec![
+                PreparedTensor::EncodedImage {
+                    name: contract.encoded_input.into(),
+                    bytes: image,
+                },
+                PreparedTensor::ImageOffsets {
+                    name: contract.insertion_input.into(),
+                    offsets: vec![
+                        i64::try_from(insertion)
+                            .context("image insertion token boundary exceeds int64")?,
+                    ],
+                },
+            ],
+        })
     }
 
     pub fn from_images(
@@ -395,6 +432,31 @@ pub fn tokenizer_asset(
         .context("workflow package requires tokenizer.json for text convenience APIs")
 }
 
+/// Inspect only the sealed in-memory component and preprocessing contracts.
+/// Never discover sibling metadata/tokenizers beside an imported GGUF source.
+pub fn build_from_prepared(
+    prepared: &onnx_genai_engine::PreparedModel,
+) -> anyhow::Result<Option<MultimodalSpecs>> {
+    let Some(directory) = prepared.pipeline_directory() else {
+        return Ok(None);
+    };
+    let mut specs = build(directory)?;
+    if let Some(contract) = prepared.image_input_contract() {
+        let vision = specs
+            .vision
+            .as_mut()
+            .context("prepared paired workflow has no declared encoded image preprocessing edge")?;
+        anyhow::ensure!(
+            vision.binding.input() == contract.encoded_input,
+            "prepared media contract names encoded edge '{}' but preprocessing consumes '{}'; retain one typed workflow",
+            contract.encoded_input,
+            vision.binding.input()
+        );
+        vision.structured_span = Some(contract);
+    }
+    Ok((!specs.is_empty()).then_some(specs))
+}
+
 pub fn build(directory: &PipelineModelDirectory) -> anyhow::Result<MultimodalSpecs> {
     if let Some(metadata) = directory.metadata.as_ref()
         && onnx_genai_metadata::transcription::transcription_contract(metadata)
@@ -609,7 +671,7 @@ fn encoded_preprocessing_endpoint<'a>(
             | WorkflowNode::ExecutionIsland { .. } => {}
         }
     }
-    let compiled = onnx_genai_metadata::compile_workflow(workflow)
+    let compiled = onnx_genai_metadata::compile_workflow((workflow).view())
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("resolve actual '{identity}' workflow attachment bindings"))?;
     let mut endpoints = BTreeSet::new();
@@ -719,6 +781,7 @@ fn derive_specs(
             binding,
             component: (*component).to_owned(),
             placeholder_token_id,
+            structured_span: None,
             program: Some(Box::new(program.clone())),
         })
     } else {

@@ -14,7 +14,7 @@ fn indexed_images_keep_declared_boundaries_and_component_local_output_scope() {
     let value = authored();
     let metadata: InferenceMetadata = serde_json::from_value(value).unwrap();
     validate_metadata(&metadata).unwrap();
-    compile_workflow(&metadata.pipeline.unwrap().workflow).unwrap();
+    compile_workflow(metadata.pipeline.unwrap().workflow.view()).unwrap();
     assert_eq!(
         PreprocessingOutputScope::for_adapter(
             IMAGE_PREPROCESS_V3.identity,

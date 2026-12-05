@@ -266,7 +266,8 @@ fn validate_workflow_signatures(
     signatures: &BTreeMap<String, ComponentSignature>,
 ) -> Result<()> {
     for (component, declaration) in &workflow.components {
-        let onnx_genai_metadata::ComponentImplementation::Onnx { .. } = &declaration.implementation
+        let (onnx_genai_metadata::ComponentImplementation::Onnx { .. }
+        | onnx_genai_metadata::ComponentImplementation::Graph) = &declaration.implementation
         else {
             continue;
         };
@@ -511,6 +512,7 @@ fn validate_workflow_invocations(
                 if matches!(
                     declaration.implementation,
                     onnx_genai_metadata::ComponentImplementation::Onnx { .. }
+                        | onnx_genai_metadata::ComponentImplementation::Graph
                 ) {
                     let signature = signatures.get(component).ok_or_else(|| {
                         OrtError::InvalidArgument(format!(
@@ -896,6 +898,86 @@ pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
         DataType::Float6E2M3 => "float6e2m3",
         DataType::Float6E3M2 => "float6e3m2",
     }
+}
+
+/// Validate actual in-memory graph interfaces with the same workflow checker
+/// used for file packages. No serialization, session or weight mapping occurs.
+pub fn validate_prepared_graph_admission<'a>(
+    spec: &PipelineSpec,
+    graphs: impl IntoIterator<Item = (&'a str, &'a onnx_std::ir::Graph)>,
+) -> Result<()> {
+    let mut signatures = BTreeMap::new();
+    for (name, graph) in graphs {
+        let declaration=spec.workflow.components.get(name).ok_or_else(||OrtError::InvalidArgument(format!("prepared graph '{name}' has no declared workflow component; bind the typed component registry exactly")))?;
+        if !matches!(
+            declaration.implementation,
+            onnx_genai_metadata::ComponentImplementation::Graph
+                | onnx_genai_metadata::ComponentImplementation::Onnx { .. }
+        ) {
+            return Err(OrtError::InvalidArgument(format!(
+                "prepared graph '{name}' is declared as a non-graph adapter/binding; fix its typed implementation contract"
+            )));
+        }
+        let io = crate::graph_io_from_ir(graph)?;
+        let ports = |ports: &[crate::TensorInfo]| {
+            ports
+                .iter()
+                .map(|port| {
+                    let element_type = i32::try_from(port.dtype.to_onnx()).map_err(|_| {
+                        OrtError::InvalidArgument(format!(
+                            "prepared graph {name:?} port {:?} has an unrepresentable ONNX element type; use a supported tensor dtype",
+                            port.name
+                        ))
+                    })?;
+                    let dtype = DataType::from_onnx(element_type).ok_or_else(|| {
+                        OrtError::InvalidArgument(format!(
+                            "prepared graph {name:?} port {:?} has unknown ONNX element type {element_type}; use a declared tensor dtype",
+                            port.name
+                        ))
+                    })?;
+                    Ok((
+                        port.name.clone(),
+                        PortSignature {
+                            dtype,
+                            shape: port
+                                .shape
+                                .iter()
+                                .map(|&dim| {
+                                    if dim < 0 {
+                                        Ok(PortDimension::Dynamic)
+                                    } else {
+                                        usize::try_from(dim).map(PortDimension::Static).map_err(|_| {
+                                            OrtError::InvalidArgument(format!(
+                                                "prepared graph {name:?} port {:?} dimension {dim} exceeds this host's address range; reduce its declared extent",
+                                                port.name
+                                            ))
+                                        })
+                                    }
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()
+        };
+        let signature = ComponentSignature {
+            inputs: ports(crate::GraphIo::inputs(&io))?,
+            outputs: ports(crate::GraphIo::outputs(&io))?,
+            defaulted_inputs: BTreeSet::new(),
+            initializers: graph
+                .initializers
+                .keys()
+                .filter_map(|&id| graph.try_value(id).and_then(|v| v.name.clone()))
+                .collect(),
+            reachable_outputs: BTreeMap::new(),
+        };
+        if signatures.insert(name.to_owned(), signature).is_some() {
+            return Err(OrtError::InvalidArgument(format!(
+                "prepared graph component '{name}' is duplicated; bind each component key once"
+            )));
+        }
+    }
+    validate_workflow_signatures(&spec.workflow, &signatures)
 }
 
 #[cfg(test)]

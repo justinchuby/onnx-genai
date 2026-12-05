@@ -1,15 +1,17 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
 mod dense;
+pub mod qwen4exp_facts;
+pub use crate::models::decoder::BuiltModel;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
-pub use model::BuiltModel;
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue};
 
 /// Coarse construction guards. No per-node credit or mutable budget owner.
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
+    pub sequence_source: onnx_genai_metadata::SequenceInputKind,
     pub cache_dtype: DataType,
     pub max_layers: usize,
     pub max_tensors: usize,
@@ -20,26 +22,100 @@ pub struct BuildOptions {
 /// Current direct production coverage is explicit dense causal LLAMA/Qwen2/Qwen3/Gemma profiles. Other
 /// Mobius architecture routes remain explicit work, not a generic fallback.
 pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    resolve(index, options)?.build(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+    )
+}
+/// A fully constructed topology, not a metadata-only architecture admission.
+pub struct ResolvedDecoder {
+    model: ResolvedKind,
+}
+enum ResolvedKind {
+    Dense(Box<model::DenseDecoder>),
+    Hybrid {
+        facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
+        module: Box<crate::models::hybrid::HybridBackbone>,
+    },
+}
+impl ResolvedDecoder {
+    pub fn build(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+    ) -> Result<BuiltModel> {
+        match &self.model {
+            ResolvedKind::Dense(module) => {
+                model::CausalLMTask { sequence_source }.build(module, limits)
+            }
+            ResolvedKind::Hybrid { facts, module } => {
+                if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
+                    return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
+                }
+                crate::models::hybrid_causal::HybridCausalLMTask.build(facts, module, limits)
+            }
+        }
+    }
+}
+pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedDecoder> {
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("qwen4exp"))
+    ) {
+        if options.cache_dtype != DataType::Float32 {
+            return Err(MobiusError::InvalidArgument("hybrid text task currently declares F32 KV/recurrent/convolution state; select Float32 state storage instead of silently changing its numerical contract".into()));
+        }
+        let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
+            index,
+            qwen4exp_facts::FactLimits {
+                max_layers: options.max_layers,
+                max_tensors: options.max_tensors,
+                max_array_values: options.max_tensors,
+            },
+        )?;
+        let module = qwen4exp::backbone(&facts)?;
+        Ok(ResolvedDecoder {
+            model: ResolvedKind::Hybrid {
+                facts: Box::new(facts),
+                module: Box::new(module),
+            },
+        })
+    } else {
+        Ok(ResolvedDecoder {
+            model: ResolvedKind::Dense(Box::new(resolve_dense(index, options)?)),
+        })
+    }
+}
+
+/// Resolve original parameter roles once; tasks choose their sequence input separately.
+fn resolve_dense(index: &GgufIndex<'_>, options: BuildOptions) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("llama")) => {
             let config = dense::resolve_dense(
                 index, dense::DenseProfile::Llama, options.cache_dtype, options.max_layers, options.max_tensors,
             )?;
-            model::build(&config, options.max_nodes, options.max_inline_bytes)
+            model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("qwen2")) => {
             let config=dense::resolve_dense(index,dense::DenseProfile::Qwen2,options.cache_dtype,options.max_layers,options.max_tensors)?;
-            model::build(&config,options.max_nodes,options.max_inline_bytes)
+            model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("qwen3")) => {
             let config = dense::resolve_dense(index, dense::DenseProfile::Qwen3,
                 options.cache_dtype, options.max_layers, options.max_tensors)?;
-            model::build(&config, options.max_nodes, options.max_inline_bytes)
+            model::DenseDecoder::new(config, options.max_inline_bytes)
+        }
+        Some(GgufMetadataValue::String("qwen3moe")) => {
+            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen3Moe,options.cache_dtype,options.max_layers,options.max_tensors)?;
+            model::DenseDecoder::new(config,options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("gemma")) => {
             let config = dense::resolve_dense(index, dense::DenseProfile::Gemma,
                 options.cache_dtype, options.max_layers, options.max_tensors)?;
-            model::build(&config, options.max_nodes, options.max_inline_bytes)
+            model::DenseDecoder::new(config, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String(architecture)) => Err(MobiusError::InvalidArgument(format!(
             "GGUF architecture {architecture:?} has no direct typed builder in this revision; implement its complete declared topology, tensor transforms and state contract rather than treating it as LLAMA"
@@ -50,12 +126,78 @@ pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel>
     }
 }
 /// Small source segments for the caller's existing framed identity digest.
-pub fn compiler_source_inputs() -> [(&'static str, &'static [u8]); 5] {
-    [
+pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
+    vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
         ("models/mod.rs", include_bytes!("../models/mod.rs")),
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
-        ("graph_builder.rs", include_bytes!("../graph_builder.rs")),
+        ("builder.rs", include_bytes!("../builder.rs")),
+        ("nn.rs", include_bytes!("../nn.rs")),
+        ("nn/routed.rs", include_bytes!("../nn/routed.rs")),
+        ("component.rs", include_bytes!("../component.rs")),
+        (
+            "models/embedding.rs",
+            include_bytes!("../models/embedding.rs"),
+        ),
+        ("gguf/qwen4exp.rs", include_bytes!("qwen4exp.rs")),
+        (
+            "gguf/qwen4exp_facts.rs",
+            include_bytes!("qwen4exp_facts.rs"),
+        ),
+        ("models/decoder.rs", include_bytes!("../models/decoder.rs")),
+        ("models/hybrid.rs", include_bytes!("../models/hybrid.rs")),
+        (
+            "models/hybrid_causal.rs",
+            include_bytes!("../models/hybrid_causal.rs"),
+        ),
+        ("nn/ngram.rs", include_bytes!("../nn/ngram.rs")),
+        (
+            "nn/conditioned_ngram.rs",
+            include_bytes!("../nn/conditioned_ngram.rs"),
+        ),
+        ("nn/stateful.rs", include_bytes!("../nn/stateful.rs")),
+        (
+            "nn/stream_residual.rs",
+            include_bytes!("../nn/stream_residual.rs"),
+        ),
+        (
+            "nn/projection_views.rs",
+            include_bytes!("../nn/projection_views.rs"),
+        ),
+        ("nn/gated_delta.rs", include_bytes!("../nn/gated_delta.rs")),
+        (
+            "nn/gated_delta_mixer.rs",
+            include_bytes!("../nn/gated_delta_mixer.rs"),
+        ),
+        (
+            "nn/routed_shared.rs",
+            include_bytes!("../nn/routed_shared.rs"),
+        ),
+        (
+            "nn/compression_groups.rs",
+            include_bytes!("../nn/compression_groups.rs"),
+        ),
+        (
+            "nn/compression_boundaries.rs",
+            include_bytes!("../nn/compression_boundaries.rs"),
+        ),
+        (
+            "nn/pooled_key_indexer.rs",
+            include_bytes!("../nn/pooled_key_indexer.rs"),
+        ),
+        (
+            "nn/grouped_selection.rs",
+            include_bytes!("../nn/grouped_selection.rs"),
+        ),
+        (
+            "nn/rank_to_physical.rs",
+            include_bytes!("../nn/rank_to_physical.rs"),
+        ),
     ]
 }
+
+/// Stateless vision frontend; not a decoder or complete chat package.
+pub mod clip;
+
+mod qwen4exp;

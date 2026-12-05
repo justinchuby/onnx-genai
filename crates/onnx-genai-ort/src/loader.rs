@@ -62,13 +62,42 @@ impl ModelDirectory {
     }
 
     fn load_flat(root: &Path) -> Result<Self> {
-        let model_path = resolve_model_path(root)?;
         let metadata_path = find_metadata_path(root);
-        let tokenizer_asset = declared_tokenizer_from_file(metadata_path.as_deref(), |location| {
-            onnx_genai_metadata::resolve_package_artifact(root, location, "package tokenizer")
+        let metadata = metadata_path.as_deref().map(load_metadata).transpose()
+            .map_err(|error| OrtError::InvalidArgument(format!(
+                "read executable and tokenizer declarations in '{}': {error}; correct the package metadata",
+                root.display()
+            )))?;
+        let resolve = |location: &str| {
+            onnx_genai_metadata::resolve_package_artifact(root, location, "package artifact")
                 .map_err(|error| OrtError::InvalidArgument(error.to_string()))
-        })?
-        .unwrap_or_else(|| TokenizerAsset::json_file(root.join("tokenizer.json")));
+        };
+        let declared_model = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pipeline.as_ref())
+            .and_then(|pipeline| {
+                let name = onnx_genai_metadata::classify_workflow(&pipeline.workflow)
+                    .contracted_single_decoder()?;
+                Some(&pipeline.workflow.components.get(name)?.implementation)
+            });
+        let model_path = match declared_model {
+            Some(onnx_genai_metadata::ComponentImplementation::Onnx { artifact }) => {
+                resolve(artifact)?
+            }
+            Some(onnx_genai_metadata::ComponentImplementation::Graph) => {
+                return Err(OrtError::InvalidArgument(format!(
+                    "package '{}' declares an in-memory decoder graph; load its admitted prepared graph source instead of selecting an unrelated ONNX file",
+                    root.display()
+                )));
+            }
+            _ => resolve_model_path(root)?,
+        };
+        let tokenizer_asset = metadata
+            .as_ref()
+            .map(|metadata| resolve_declared_tokenizer(metadata, resolve))
+            .transpose()?
+            .flatten()
+            .unwrap_or_else(|| TokenizerAsset::json_file(root.join("tokenizer.json")));
         if !tokenizer_asset.path.is_file() {
             return Err(OrtError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -553,6 +582,11 @@ impl PipelineModelDirectory {
         let mut model_paths = BTreeMap::new();
         for (name, component) in &spec.workflow.components {
             match &component.implementation {
+                onnx_genai_metadata::ComponentImplementation::Graph => {
+                    return Err(OrtError::InvalidArgument(format!(
+                        "workflow component '{name}' requires an admitted in-memory graph source; load its prepared model product rather than a file-only package directory"
+                    )));
+                }
                 onnx_genai_metadata::ComponentImplementation::Onnx { artifact } => {
                     model_paths.insert(
                         name.clone(),
@@ -836,6 +870,19 @@ impl PipelineModels {
         }
     }
 
+    /// New program-local metadata holder. No mutable ORT Session is shared;
+    /// the caller must supply its own admitted executor siblings.
+    pub fn session_free_sibling(&self, directory: PipelineModelDirectory) -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            graph_io_metadata: self.graph_io_metadata.clone(),
+            tokenizers: self.tokenizers.clone(),
+            shared_tokenizer: self.shared_tokenizer.clone(),
+            directory,
+            session_options: self.session_options.clone(),
+            environment: OnceLock::new(),
+        }
+    }
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.
     pub fn tokenizer_for(&self, component: &str) -> Option<&Tokenizer> {
         self.tokenizers

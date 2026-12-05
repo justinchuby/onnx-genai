@@ -3920,6 +3920,47 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_plugin_get_output_handles_zero_rows_and_failed_call_retry() {
+        // Each Compute owns its output context; a failed allocation is never
+        // published and cannot poison the next call's storage/shape.
+        for rows in [4i64, 1, 0, -1, 2] {
+            let mut context =
+                HostKernelContext::dynamic(&[], &[DataType::Float32], &[true]).unwrap();
+            let raw = (&raw mut context).cast::<ort::OrtKernelContext>();
+            let mut output = ptr::null_mut();
+            let status =
+                unsafe { host_kernel_context_get_output(raw, 0, [rows].as_ptr(), 1, &mut output) };
+            if rows < 0 {
+                assert!(!status.is_null());
+                release_status(status);
+                assert!(context.into_dynamic_outputs().is_err());
+                continue;
+            }
+            assert!(status.is_null() && !output.is_null());
+            let outputs = context.into_dynamic_outputs().unwrap();
+            let output = outputs[0].as_ref().unwrap();
+            assert_eq!(output.shape, [rows as usize]);
+            assert_eq!(output.dtype, DataType::Float32);
+            assert_eq!(output.bytes.len(), rows as usize * 4);
+        }
+    }
+
+    #[test]
+    fn dynamic_plugin_output_overflow_never_publishes_a_partial_payload() {
+        let mut context = HostKernelContext::dynamic(&[], &[DataType::Float32], &[true]).unwrap();
+        let raw = (&raw mut context).cast::<ort::OrtKernelContext>();
+        let mut output = ptr::null_mut();
+        let status = unsafe {
+            host_kernel_context_get_output(raw, 0, [i64::MAX, i64::MAX].as_ptr(), 2, &mut output)
+        };
+        assert!(!status.is_null());
+        release_status(status);
+        assert!(output.is_null());
+        assert_eq!(context.outputs[0].byte_len(), 0);
+        assert!(context.into_dynamic_outputs().is_err());
+    }
+
+    #[test]
     fn tensor_attribute_values_own_numeric_and_string_payloads() {
         for tensor in [
             onnx_runtime_ir::TensorData::from_raw(

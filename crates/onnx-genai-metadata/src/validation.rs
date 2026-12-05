@@ -1078,10 +1078,6 @@ fn validate_profiles(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
     if let Err(error) = crate::task_profiles::reranking_contract(metadata) {
         errors.push(error.to_string());
     }
-    let workflow = metadata
-        .pipeline
-        .as_ref()
-        .map(|pipeline| &pipeline.workflow);
     for (name, profile) in &metadata.profiles {
         let known = KNOWN_PROFILE_KINDS.contains(&profile.kind.as_str());
         if !known && profile.requirement == crate::schema::ProfileRequirement::Required {
@@ -1095,6 +1091,22 @@ fn validate_profiles(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
         if !known || crate::task_profiles::skip_unsupported_version(profile) {
             continue;
         }
+        let selected = metadata.pipeline.as_ref().map(|pipeline| {
+            pipeline.selected_workflow(
+                profile
+                    .decision
+                    .as_ref()
+                    .and_then(|spec| spec.workflow.as_deref()),
+            )
+        });
+        let workflow = match selected {
+            Some(Ok(view)) => Some(view.program),
+            Some(Err(error)) => {
+                errors.push(format!("profiles.{name}: {error}"));
+                continue;
+            }
+            None => None,
+        };
         for (role, output) in &profile.outputs {
             match workflow {
                 Some(workflow) if workflow.outputs.contains_key(output) => {}
@@ -1617,7 +1629,7 @@ fn validate_preprocessing_program(
             | WorkflowNode::ExecutionIsland { .. } => {}
         }
     }
-    let Ok(compiled) = crate::compile_workflow(workflow) else {
+    let Ok(compiled) = crate::compile_workflow((workflow).view()) else {
         return;
     };
     let mut invocations = Vec::new();
@@ -1734,6 +1746,31 @@ pub fn validate_pipeline_spec(
 ) -> Result<(), PipelineValidationError> {
     let mut errors = Vec::new();
     validate_workflow(&spec.workflow, version, &mut errors);
+    if !spec.additional_workflows.is_empty() {
+        if let Err(error) = crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::NamedWorkflows,
+            "pipeline.additional_workflows",
+        ) {
+            errors.push(error);
+        }
+        for name in spec.additional_workflows.keys() {
+            match spec.selected_workflow(Some(name)) {
+                Ok(view) => {
+                    let resolved = view.resolved_program();
+                    let mut named_errors = Vec::new();
+                    validate_workflow(&resolved, version, &mut named_errors);
+                    errors.extend(named_errors.into_iter().map(|error| {
+                        error.replace(
+                            "pipeline.workflow",
+                            &format!("pipeline.additional_workflows.{name}"),
+                        )
+                    }));
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -2541,7 +2578,7 @@ fn validate_workflow(
         }
     }
     validate_output_protocols(workflow, version, errors);
-    let compiled = match crate::compile_workflow(workflow) {
+    let compiled = match crate::compile_workflow((workflow).view()) {
         Ok(compiled) => compiled,
         Err(error) => {
             errors.push(format!("pipeline.workflow lowering failed: {error}"));
@@ -2770,6 +2807,15 @@ fn validate_workflow(
                          but the manifest does not pin that exact version"
                 )),
             },
+            crate::schema::ComponentImplementation::Graph => {
+                if let Err(error) = crate::version::gate_feature_use(
+                    version,
+                    crate::version::SchemaFeature::PreparedGraphs,
+                    &format!("workflow.components.{name}.implementation"),
+                ) {
+                    errors.push(error);
+                }
+            }
             crate::schema::ComponentImplementation::Binding => {}
         }
         for (port, contract) in &component.ports.inputs {
@@ -2883,6 +2929,7 @@ fn validate_workflow(
             && !matches!(
                 component.implementation,
                 crate::schema::ComponentImplementation::Onnx { .. }
+                    | crate::schema::ComponentImplementation::Graph
             )
         {
             errors.push(format!(
@@ -2955,7 +3002,15 @@ fn validate_workflow(
                          state service group '{group_name}' sequence_axis {sequence_axis}"
                     ));
                 }
-            } else if dynamic_axis.is_some() {
+            } else if dynamic_axis.is_some()
+                && !matches!(
+                    (&state.recurrence, &group.update),
+                    (
+                        crate::schema::ShapeRecurrence::Bounded { .. },
+                        Some(crate::schema::StateUpdate::Replace)
+                    )
+                )
+            {
                 errors.push(format!(
                     "workflow state '{name}' varies along axis {dynamic_axis:?}, but state \
                      service group '{group_name}' declares no sequence_axis"
@@ -3063,7 +3118,7 @@ fn validate_workflow(
                     errors,
                 );
             }
-            validate_state_update(group_name, group, workflow, errors);
+            validate_state_update(group_name, group, workflow, version, errors);
             validate_state_group_properties(group_name, group, workflow, errors);
             validate_state_port_layers(group_name, group, errors);
             validate_attention_component_declares_sequence_role(
@@ -3095,6 +3150,7 @@ fn validate_workflow(
                     && matches!(
                         component.implementation,
                         crate::schema::ComponentImplementation::Onnx { .. }
+                            | crate::schema::ComponentImplementation::Graph
                     );
                 for (cell_name, alias) in cells {
                     match workflow.state.get(cell_name) {
@@ -3336,7 +3392,15 @@ fn workflow_state_results(node: &WorkflowNode) -> BTreeMap<String, String> {
 /// is still unsafe to speculate unless it also declares clonable or rewindable
 /// speculation safety.
 fn validate_effect_declarations(workflow: &WorkflowSpec, errors: &mut Vec<String>) {
-    for (name, component) in &workflow.components {
+    let mut invoked = BTreeSet::new();
+    for step in &workflow.steps {
+        collect_invoked_components(step, &mut invoked);
+    }
+    for (name, component) in workflow
+        .components
+        .iter()
+        .filter(|(name, _)| invoked.contains(*name))
+    {
         for domain in &component.effects {
             if domain.trim().is_empty() {
                 errors.push(format!(
@@ -5614,6 +5678,7 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
             if !matches!(
                 component.implementation,
                 crate::schema::ComponentImplementation::Onnx { .. }
+                    | crate::schema::ComponentImplementation::Graph
             ) {
                 errors.push(format!(
                     "speculative.shared_weights initializer '{}' belongs to component '{}', which \
@@ -5950,7 +6015,12 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
                             crate::schema::ComponentImplementation::Onnx { artifact }
                                 if !artifact.trim().is_empty()
                         );
-                        if !names_onnx_artifact {
+                        if !names_onnx_artifact
+                            && !matches!(
+                                embedding_component.implementation,
+                                crate::schema::ComponentImplementation::Graph
+                            )
+                        {
                             errors.push(format!(
                                 "speculative token_embedding names table '{}' on component '{}', \
                                  which declares no ONNX model artifact for that initializer to \
@@ -6192,6 +6262,7 @@ fn validate_dflash_flat_block(
     if !matches!(
         proposer.implementation,
         crate::schema::ComponentImplementation::Onnx { .. }
+            | crate::schema::ComponentImplementation::Graph
     ) {
         errors.push(format!(
             "DFlash proposer '{}' must be an ONNX component; the drafter equations cannot live \
@@ -7252,6 +7323,7 @@ fn validate_workflow_node(
                 && matches!(
                     declaration.implementation,
                     crate::schema::ComponentImplementation::Onnx { .. }
+                        | crate::schema::ComponentImplementation::Graph
                 );
             for (port, value) in inputs {
                 if !inferred_onnx_ports && !declaration.ports.inputs.contains_key(port) {
@@ -8051,6 +8123,7 @@ fn validate_scatter_control_ports(
                     && matches!(
                         component.implementation,
                         crate::schema::ComponentImplementation::Onnx { .. }
+                            | crate::schema::ComponentImplementation::Graph
                     );
                 if !inferred_ports && !component.ports.inputs.contains_key(port) {
                     errors.push(format!(
@@ -8273,6 +8346,7 @@ fn validate_state_update(
     group_name: &str,
     group: &crate::schema::StateGroupContract,
     workflow: &crate::schema::WorkflowSpec,
+    version: crate::version::SchemaVersion,
     errors: &mut Vec<String>,
 ) {
     match &group.update {
@@ -8288,18 +8362,19 @@ fn validate_state_update(
         Some(crate::schema::StateUpdate::Replace) => {
             if group.sequence_axis.is_some() {
                 errors.push(format!(
-                    "state service group '{group_name}' uses replace for fixed-size state but \
-                     declares sequence_axis"
+                    "state service group '{group_name}' uses whole replacement but \
+                     declares prefix-reuse sequence_axis"
                 ));
             }
             for (cell_name, cell) in &workflow.state {
-                if cell.service_group.as_deref() == Some(group_name)
-                    && !matches!(cell.recurrence, crate::schema::ShapeRecurrence::Invariant)
-                {
-                    errors.push(format!(
-                        "workflow state '{cell_name}' binds replace-updated group '{group_name}' \
-                         but declares a varying shape; replacement state must remain fixed-size"
-                    ));
+                if cell.service_group.as_deref() == Some(group_name) {
+                    match &cell.recurrence {
+                        crate::schema::ShapeRecurrence::Invariant => {}
+                        crate::schema::ShapeRecurrence::Bounded { .. } => {
+                            if let Err(error) = crate::version::gate_feature_use(version, crate::version::SchemaFeature::BoundedReplacementState, &format!("workflow.state.{cell_name}.recurrence")) { errors.push(error); }
+                        }
+                        crate::schema::ShapeRecurrence::Growing { .. } => errors.push(format!("workflow state '{cell_name}' binds replace-updated group '{group_name}'; declare invariant or bounded recurrence, not growing append semantics")),
+                    }
                 }
             }
         }
@@ -9585,6 +9660,7 @@ fn validate_token_context_component(
     if !matches!(
         component.implementation,
         crate::schema::ComponentImplementation::Onnx { .. }
+            | crate::schema::ComponentImplementation::Graph
     ) {
         errors.push(format!(
             "workflow token-context component '{component_name}' must be an ONNX component; \
@@ -9733,6 +9809,7 @@ fn validate_attention_component_declares_sequence_role(
             matches!(
                 component.implementation,
                 crate::schema::ComponentImplementation::Onnx { .. }
+                    | crate::schema::ComponentImplementation::Graph
             )
         })
         .count();
@@ -9746,6 +9823,7 @@ fn validate_attention_component_declares_sequence_role(
         if !matches!(
             component.implementation,
             crate::schema::ComponentImplementation::Onnx { .. }
+                | crate::schema::ComponentImplementation::Graph
         ) {
             continue;
         }

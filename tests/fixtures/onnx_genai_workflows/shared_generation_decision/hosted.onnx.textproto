@@ -1,0 +1,35 @@
+ir_version:11
+opset_import {domain:"" version:24}
+graph {name:"hosted_shared_backbone_two_heads"
+node {input:"embedding" input:"input_ids" output:"backbone" op_type:"Gather" attribute {name:"axis" i:0 type:INT}}
+node {input:"backbone" input:"cache_head_axis" output:"current_features" op_type:"Unsqueeze"}
+node {input:"past_key_values.0.key" input:"current_features" output:"present.0.key" op_type:"Concat" attribute {name:"axis" i:2 type:INT}}
+node {input:"past_key_values.0.value" input:"current_features" output:"present.0.value" op_type:"Concat" attribute {name:"axis" i:2 type:INT}}
+node {input:"present.0.key" input:"cache_head_axis" output:"history" op_type:"Squeeze"}
+node {input:"present.0.value" output:"value_shape" op_type:"Shape"}
+node {input:"value_shape" input:"cache_sequence_axis" output:"total_sequence" op_type:"Gather" attribute {name:"axis" i:0 type:INT}}
+node {input:"total_sequence" input:"one" output:"last_position" op_type:"Sub"}
+node {input:"present.0.value" input:"last_position" output:"last_features" op_type:"Gather" attribute {name:"axis" i:2 type:INT}}
+node {input:"last_features" input:"generation_weight" output:"logits" op_type:"MatMul"}
+node {input:"history" input:"state_index" output:"state" op_type:"Gather" attribute {name:"axis" i:1 type:INT}}
+node {input:"state" input:"identity_axis" output:"state_id" op_type:"Gather" attribute {name:"axis" i:1 type:INT}}
+node {input:"state_id" input:"option_ids" output:"delta" op_type:"Sub"}
+node {input:"delta" output:"distance" op_type:"Abs"}
+node {input:"distance" output:"scores" op_type:"Neg"}
+node {input:"scores" output:"probabilities" op_type:"Softmax" attribute {name:"axis" i:-1 type:INT}}
+input {name:"input_ids" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"sequence"}}}}}
+output {name:"logits" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:32}}}}}
+output {name:"probabilities" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:2}}}}}
+input {name:"past_key_values.0.key" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_param:"past_sequence"} dim {dim_value:2}}}}}
+input {name:"past_key_values.0.value" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_param:"past_sequence"} dim {dim_value:2}}}}}
+output {name:"present.0.key" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_param:"total_sequence"} dim {dim_value:2}}}}}
+output {name:"present.0.value" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_param:"total_sequence"} dim {dim_value:2}}}}}
+initializer {name:"cache_head_axis" data_type:7 dims:1 int64_data:1}
+initializer {name:"cache_sequence_axis" data_type:7 int64_data:2}
+initializer {name:"one" data_type:7 int64_data:1}
+initializer {name:"state_index" data_type:7 int64_data:1}
+initializer {name:"identity_axis" data_type:7 dims:1 int64_data:1}
+initializer {name:"embedding" data_type:1 dims:32 dims:2 float_data:1.0 float_data:0.0 float_data:1.0 float_data:1.0 float_data:1.0 float_data:2.0 float_data:1.0 float_data:3.0 float_data:1.0 float_data:4.0 float_data:1.0 float_data:5.0 float_data:1.0 float_data:6.0 float_data:1.0 float_data:7.0 float_data:1.0 float_data:8.0 float_data:1.0 float_data:9.0 float_data:1.0 float_data:10.0 float_data:1.0 float_data:11.0 float_data:1.0 float_data:12.0 float_data:1.0 float_data:13.0 float_data:1.0 float_data:14.0 float_data:1.0 float_data:15.0 float_data:1.0 float_data:16.0 float_data:1.0 float_data:17.0 float_data:1.0 float_data:18.0 float_data:1.0 float_data:19.0 float_data:1.0 float_data:20.0 float_data:1.0 float_data:21.0 float_data:1.0 float_data:22.0 float_data:1.0 float_data:23.0 float_data:1.0 float_data:24.0 float_data:1.0 float_data:25.0 float_data:1.0 float_data:26.0 float_data:1.0 float_data:27.0 float_data:1.0 float_data:28.0 float_data:1.0 float_data:29.0 float_data:1.0 float_data:30.0 float_data:1.0 float_data:31.0 }
+initializer {name:"generation_weight" data_type:1 dims:2 dims:32 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:1.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 float_data:0.0 }
+initializer {name:"option_ids" data_type:1 dims:1 dims:2 float_data:4 float_data:5 }
+}

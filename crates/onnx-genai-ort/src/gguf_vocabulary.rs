@@ -41,11 +41,11 @@ fn profile(name: &str) -> Result<Profile> {
             (&[QWEN2], false, false, false)
         }
         "stablelm2" | "megrez" => (&[QWEN2], false, false, true),
-        "qwen35" => (
+        "qwen35" | "qwen4" => (
             &[
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             ],
-            false,
+            name == "qwen4",
             false,
             false,
         ),
@@ -491,4 +491,40 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
         facts: token_facts,
         primary_eos_token_id,
     })
+}
+
+#[cfg(test)]
+mod qwen4_profile_tests {
+    use super::*;
+    fn tokenizer(name: &str) -> Result<Tokenizer> {
+        let p = profile(name)?;
+        let mut pre = p.patterns.iter().map(|pattern| json!({"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false})).collect::<Vec<_>>();
+        pre.push(json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}));
+        let document = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,
+            "pre_tokenizer":{"type":"Sequence","pretokenizers":pre},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor":null,"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,
+            "ignore_merges":p.ignore_merges,"vocab":{"a":0,"b":1,"ab":2},"merges":[]}});
+        Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&document).unwrap(),
+            "explicit GGUF pre-tokenizer control",
+        )
+    }
+    #[test]
+    fn qwen4_profile_selects_whole_piece_before_merges_and_preserves_qwen35() -> Result<()> {
+        let qwen4 = profile("qwen4")?;
+        let qwen35 = profile("qwen35")?;
+        assert_eq!(qwen4.patterns, qwen35.patterns);
+        assert!(qwen4.ignore_merges && !qwen35.ignore_merges);
+        assert!(!qwen4.add_bos && !qwen4.clean_spaces);
+        // Actual vocab row ab exists but no merge path creates it. The flag
+        // must change real token IDs, not just serialized metadata.
+        let qwen4 = tokenizer("qwen4")?;
+        assert_eq!(qwen4.encode("ab")?, vec![2]);
+        assert_eq!(qwen4.decode(&[2])?, "ab");
+        assert_eq!(tokenizer("qwen35")?.encode("ab")?, vec![0, 1]);
+        assert!(profile("unknown-pre-profile").is_err());
+        assert_eq!(tokenizer("qwen4")?.encode("ab")?, vec![2]);
+        Ok(())
+    }
 }

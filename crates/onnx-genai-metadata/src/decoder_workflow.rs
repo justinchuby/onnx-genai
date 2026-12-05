@@ -68,6 +68,9 @@ pub enum BuildError {
     NoSequenceInput,
     /// A decoder loop needs a graph edge that produces each step's embeddings.
     InputsEmbedsNeedsEmbeddingProducer,
+    InvalidEmbeddingProducer(String),
+    InvalidDecoderImplementation(String),
+    InvalidStateContract(String),
     /// The ABI names no logits output, so nothing selects a token.
     NoLogitsOutput,
     /// State inputs and outputs disagree in length, so the pairs are ambiguous.
@@ -79,7 +82,9 @@ pub enum BuildError {
     /// The workflow declares no single generation loop to re-author.
     NoGenerationLoop,
     /// The generation loop does not declare the step this policy replaces.
-    MissingIterationStep { contract: &'static str },
+    MissingIterationStep {
+        contract: &'static str,
+    },
 }
 
 impl std::fmt::Display for BuildError {
@@ -88,6 +93,18 @@ impl std::fmt::Display for BuildError {
             Self::NoSequenceInput => formatter.write_str(
                 "this decoder names neither a token input nor an inputs_embeds input, so no \
                  workflow could say what drives its generation loop",
+            ),
+            Self::InvalidDecoderImplementation(detail) => write!(
+                formatter,
+                "invalid decoder implementation: {detail}; choose Graph for an admitted in-memory IR product or Onnx with its actual package artifact path"
+            ),
+            Self::InvalidStateContract(detail) => write!(
+                formatter,
+                "invalid decoder state contract: {detail}; declare the actual typed initializer and a representable bounded extent"
+            ),
+            Self::InvalidEmbeddingProducer(detail) => write!(
+                formatter,
+                "invalid embedding producer: {detail}; bind actual component ports and a complete per-step producer before publishing the workflow"
             ),
             Self::InputsEmbedsNeedsEmbeddingProducer => formatter.write_str(
                 "this decoder drives its graph through inputs_embeds, but a bare decoder ABI \
@@ -157,12 +174,68 @@ pub struct DecoderFacts {
 /// Nothing here is decoder-specific machinery: a multi-component workflow
 /// declares its components, state and loop with the same constructs.
 ///
-/// `artifact` is the decoder's ONNX artifact path, relative to the package.
+/// The explicit implementation names either admitted in-memory IR or the real
+/// package-relative ONNX artifact; it never fabricates a filename for Graph.
+/// Actual per-step embedding producer. Its port maps are complete graph
+/// bindings; additional workflow inputs/state/setup are authored by the caller
+/// and validated together with the resulting workflow before publication.
+#[derive(Debug, Clone)]
+pub struct EmbeddingProducer {
+    pub name: String,
+    pub component: WorkflowComponent,
+    pub token_input: String,
+    pub iteration_input: Option<String>,
+    pub embeddings_output: String,
+    pub inputs: BTreeMap<String, String>,
+    pub outputs: BTreeMap<String, String>,
+    /// Actual decoder input port -> actual producer output port (e.g. positions).
+    pub decoder_inputs: BTreeMap<String, String>,
+}
 pub fn decoder_workflow(
     abi: &DecoderAbi,
-    artifact: &str,
+    implementation: ComponentImplementation,
     facts: &DecoderFacts,
 ) -> Result<WorkflowSpec, BuildError> {
+    decoder_workflow_impl(abi, implementation, facts, None)
+}
+/// Build the same decoder workflow with an explicit per-step embedding
+/// producer. The bare ABI entry above continues to reject InputsEmbeds; both
+/// entries accept only actual Graph or Onnx decoder implementations.
+pub fn decoder_workflow_with_embedding_producer(
+    abi: &DecoderAbi,
+    implementation: ComponentImplementation,
+    facts: &DecoderFacts,
+    producer: EmbeddingProducer,
+) -> Result<WorkflowSpec, BuildError> {
+    decoder_workflow_impl(abi, implementation, facts, Some(producer))
+}
+fn decoder_workflow_impl(
+    abi: &DecoderAbi,
+    implementation: ComponentImplementation,
+    facts: &DecoderFacts,
+    producer: Option<EmbeddingProducer>,
+) -> Result<WorkflowSpec, BuildError> {
+    match &implementation {
+        ComponentImplementation::Graph => {}
+        ComponentImplementation::Onnx { artifact } if !artifact.is_empty() => {}
+        other => {
+            return Err(BuildError::InvalidDecoderImplementation(format!(
+                "{other:?} cannot name an executable decoder graph"
+            )));
+        }
+    }
+    for group in &abi.state_groups {
+        for port in &group.ports {
+            if let Some(maximum) = port.maximum_extent
+                && i64::try_from(maximum).is_err()
+            {
+                return Err(BuildError::InvalidStateContract(format!(
+                    "state '{}' bounded maximum {maximum} exceeds INT64",
+                    port.input
+                )));
+            }
+        }
+    }
     let sequence_port = sequence_port(abi)?.to_string();
     let logits = abi
         .logits_output
@@ -171,8 +244,13 @@ pub fn decoder_workflow(
         .to_string();
     let sequence_is_embeds = matches!(abi.sequence_source, Some(SequenceInputKind::InputsEmbeds))
         || (abi.token_input.is_none() && abi.inputs_embeds_input.is_some());
-    if sequence_is_embeds {
+    if sequence_is_embeds && producer.is_none() {
         return Err(BuildError::InputsEmbedsNeedsEmbeddingProducer);
+    }
+    if !sequence_is_embeds && producer.is_some() {
+        return Err(BuildError::InvalidEmbeddingProducer(
+            "the actual decoder ABI does not select InputsEmbeds".into(),
+        ));
     }
     // A fixed-capacity decoder states its KV through `static_cache` rather than
     // `kv_inputs`: the buffers are the same state, declared per half. Reading
@@ -244,7 +322,9 @@ pub fn decoder_workflow(
         .cloned()
         .unwrap_or(sequence_contract);
     builder.decoder_port_in(&sequence_port, sequence_contract, Some(sequence_role));
-    builder.bind_invoke_input(&sequence_port, REQUEST_TOKENS);
+    // Request tokens seed this cell once. The loop consumes its current value:
+    // the full prompt at prefill, then the actual token selected by policy.
+    builder.bind_invoke_input(&sequence_port, SEQUENCE_CELL);
 
     // A graph may consume both a raw token stream and a routed pre-embedded
     // one. Declaring both is explicit, so both are carried across; only the one
@@ -422,9 +502,7 @@ pub fn decoder_workflow(
     }
 
     let decoder = WorkflowComponent {
-        implementation: ComponentImplementation::Onnx {
-            artifact: artifact.to_string(),
-        },
+        implementation,
         ports: ComponentPorts {
             inputs: std::mem::take(&mut builder.ports_in),
             outputs: std::mem::take(&mut builder.ports_out),
@@ -444,6 +522,152 @@ pub fn decoder_workflow(
         batch_capacity: None,
     };
 
+    let mut producer_step = None;
+    let mut producer_component = None;
+    if let Some(mut producer) = producer {
+        let reject = |detail: String| BuildError::InvalidEmbeddingProducer(detail);
+        if producer.name.is_empty()
+            || matches!(producer.name.as_str(), DECODER_COMPONENT | POLICY_COMPONENT)
+        {
+            return Err(reject(
+                "producer needs a unique nonempty component key".into(),
+            ));
+        }
+        let token = producer
+            .component
+            .ports
+            .inputs
+            .get(&producer.token_input)
+            .ok_or_else(|| {
+                reject(format!(
+                    "component {:?} has no token input {:?}",
+                    producer.name, producer.token_input
+                ))
+            })?;
+        if !token.representation_compatible_with(&token_contract()) {
+            return Err(reject(format!(
+                "component {:?} token port {:?} must carry actual request token IDs",
+                producer.name, producer.token_input
+            )));
+        }
+        let embedding = producer
+            .component
+            .ports
+            .outputs
+            .get(&producer.embeddings_output)
+            .ok_or_else(|| {
+                reject(format!(
+                    "component {:?} has no embedding output {:?}",
+                    producer.name, producer.embeddings_output
+                ))
+            })?;
+        let expected = decoder
+            .ports
+            .inputs
+            .get(&sequence_port)
+            .ok_or_else(|| reject("actual decoder sequence input is absent".into()))?;
+        if !embedding.representation_compatible_with(expected) {
+            return Err(reject(
+                "producer embedding output and actual decoder input contracts disagree".into(),
+            ));
+        }
+        if producer.inputs.contains_key(&producer.token_input) {
+            return Err(reject("token input is bound by the canonical sequence controller, not by a second caller source".into()));
+        }
+        let mut input_ports = producer.inputs.keys().cloned().collect::<BTreeSet<_>>();
+        input_ports.insert(producer.token_input.clone());
+        if let Some(iteration) = &producer.iteration_input {
+            if producer.inputs.contains_key(iteration) || iteration == &producer.token_input {
+                return Err(reject(
+                    "iteration input has conflicting caller/token binding".into(),
+                ));
+            }
+            let contract = producer
+                .component
+                .ports
+                .inputs
+                .get(iteration)
+                .ok_or_else(|| reject(format!("producer has no iteration input {iteration:?}")))?;
+            if !contract.representation_compatible_with(&scalar_contract()) {
+                return Err(reject(
+                    "producer iteration input must be a shared int64 scalar".into(),
+                ));
+            }
+            input_ports.insert(iteration.clone());
+        }
+        if input_ports != producer.component.ports.inputs.keys().cloned().collect()
+            || producer.inputs.values().any(|name| name.is_empty())
+        {
+            return Err(reject(
+                "producer input bindings must cover exactly its actual component input ports"
+                    .into(),
+            ));
+        }
+        if producer.outputs.keys().cloned().collect::<BTreeSet<_>>()
+            != producer.component.ports.outputs.keys().cloned().collect()
+            || producer.outputs.values().any(|name| name.is_empty())
+            || producer.outputs.values().collect::<BTreeSet<_>>().len() != producer.outputs.len()
+        {
+            return Err(reject(
+                "producer output bindings must uniquely cover exactly its actual output ports"
+                    .into(),
+            ));
+        }
+        let sequence = builder
+            .invoke_inputs
+            .get(&sequence_port)
+            .cloned()
+            .ok_or_else(|| reject("canonical decoder sequence binding is absent".into()))?;
+        producer
+            .inputs
+            .insert(producer.token_input.clone(), sequence);
+        if let Some(iteration) = &producer.iteration_input {
+            producer
+                .inputs
+                .insert(iteration.clone(), LOOP_ITERATION.into());
+        }
+        builder.invoke_inputs.insert(
+            sequence_port.clone(),
+            producer.outputs[&producer.embeddings_output].clone(),
+        );
+        for (decoder_input, producer_output) in &producer.decoder_inputs {
+            if decoder_input == &sequence_port {
+                return Err(reject(
+                    "embedding sequence binding cannot be overridden a second time".into(),
+                ));
+            }
+            let input =
+                decoder.ports.inputs.get(decoder_input).ok_or_else(|| {
+                    reject(format!("actual decoder has no input {decoder_input:?}"))
+                })?;
+            let output = producer
+                .component
+                .ports
+                .outputs
+                .get(producer_output)
+                .ok_or_else(|| reject(format!("producer has no output {producer_output:?}")))?;
+            if !input.representation_compatible_with(output) {
+                return Err(reject(format!(
+                    "producer output {producer_output:?} cannot bind decoder input {decoder_input:?}"
+                )));
+            }
+            builder.invoke_inputs.insert(
+                decoder_input.clone(),
+                producer.outputs[producer_output].clone(),
+            );
+        }
+        producer
+            .component
+            .ports
+            .roles
+            .insert(producer.token_input.clone(), PortRole::TokenIds);
+        producer_step = Some(WorkflowStep::Invoke {
+            component: producer.name.clone(),
+            inputs: producer.inputs,
+            outputs: producer.outputs,
+        });
+        producer_component = Some((producer.name, producer.component));
+    }
     let mut body = vec![
         WorkflowStep::Invoke {
             component: DECODER_COMPONENT.to_string(),
@@ -467,6 +691,9 @@ pub fn decoder_workflow(
             },
         },
     ];
+    if let Some(step) = producer_step {
+        body.insert(0, step);
+    }
     body.push(WorkflowStep::Emit {
         value: TOKEN_VALUE.to_string(),
         output: TOKENS_OUTPUT.to_string(),
@@ -527,6 +754,13 @@ pub fn decoder_workflow(
     let compressed_state = groups
         .values()
         .any(|group| group.kind == StateKind::CompressedAttention);
+    let mut components = BTreeMap::from([
+        (DECODER_COMPONENT.to_string(), decoder),
+        (POLICY_COMPONENT.to_string(), policy),
+    ]);
+    if let Some((name, component)) = producer_component {
+        components.insert(name, component);
+    }
     let spec = WorkflowSpec {
         manifest: WorkflowManifest {
             adapter_abis: BTreeMap::new(),
@@ -547,10 +781,7 @@ pub fn decoder_workflow(
                 media: None,
             },
         )]),
-        components: BTreeMap::from([
-            (DECODER_COMPONENT.to_string(), decoder),
-            (POLICY_COMPONENT.to_string(), policy),
-        ]),
+        components: components.into(),
         state: builder.state,
         effects: BTreeMap::new(),
         serving: Some(ServingServiceContract {
@@ -976,9 +1207,20 @@ impl Builder {
         name: &str,
         contract: TensorContract,
         default: crate::schema::LiteralValue,
-    ) {
+    ) -> String {
+        self.literal_input(format!("package.{name}"), contract, default)
+    }
+
+    /// Define a resolved literal at its existing canonical source key. Shared
+    /// bound references retain their authored identity when rebuilding an ABI.
+    fn literal_input(
+        &mut self,
+        input: String,
+        contract: TensorContract,
+        default: crate::schema::LiteralValue,
+    ) -> String {
         self.inputs.insert(
-            format!("package.{name}"),
+            input.clone(),
             WorkflowInput {
                 contract,
                 role: SemanticInputRole::Opaque,
@@ -989,6 +1231,7 @@ impl Builder {
                 externally_suppliable: false,
             },
         );
+        input
     }
 
     /// A state cell seeded from a package literal.
@@ -1063,8 +1306,44 @@ impl Builder {
                     (None, Some(index))
                 };
             let cell = format!("{group}.{index:04}");
-            let cell_contract = self.state_port(&pairs[index].0);
-            let initializer = self.seed_state_input(cell_contract.clone());
+            let declared_port = declared.and_then(|group| group.ports.get(index));
+            let cell_contract = declared_port
+                .map(|port| port.contract.clone())
+                .unwrap_or_else(|| self.state_port(&pairs[index].0));
+            let recurrence = match declared_port.map(|port| &port.recurrence) {
+                Some(ShapeRecurrence::Bounded { axis, max }) => {
+                    if let Some(maximum) = declared_port.and_then(|port| port.maximum_extent) {
+                        let bound = if max.is_empty() {
+                            format!("package.{cell}.maximum")
+                        } else {
+                            max.clone()
+                        };
+                        let bound = self.literal_input(
+                            bound,
+                            scalar_contract(),
+                            int_literal(maximum as i64),
+                        );
+                        ShapeRecurrence::Bounded {
+                            axis: *axis,
+                            max: bound,
+                        }
+                    } else {
+                        ShapeRecurrence::Bounded {
+                            axis: *axis,
+                            max: max.clone(),
+                        }
+                    }
+                }
+                Some(recurrence) => recurrence.clone(),
+                None => ShapeRecurrence::Invariant,
+            };
+            let initializer =
+                if let Some(initial) = declared_port.and_then(|port| port.initializer.as_ref()) {
+                    let name = format!("{cell}.initializer");
+                    self.package_literal(&name, initial.contract.clone(), initial.value.clone())
+                } else {
+                    self.seed_state_input(cell_contract.clone())
+                };
             self.state.insert(
                 cell.clone(),
                 WorkflowStateCell {
@@ -1072,7 +1351,7 @@ impl Builder {
                     class: crate::schema::WorkflowStateClass::Semantic,
                     scope: WorkflowStateScope::Invocation,
                     initializer,
-                    recurrence: ShapeRecurrence::Invariant,
+                    recurrence,
                     // The runtime owns these buffers. That is what keeps paged,
                     // shared-buffer and CUDA-graph KV device-resident instead of
                     // round-tripping through the interpreter as SSA values.
@@ -1094,8 +1373,18 @@ impl Builder {
             );
             // The cell holds what the graph's port holds, so it takes the same
             // contract rather than a plausible one.
-            let input_contract = self.state_port(input);
-            let output_contract = self.state_port(output);
+            let input_contract = self
+                .port_contracts
+                .get(input)
+                .cloned()
+                .or_else(|| declared_port.map(|port| port.contract.clone()))
+                .unwrap_or_else(state_contract);
+            let output_contract = self
+                .port_contracts
+                .get(output)
+                .cloned()
+                .or_else(|| declared_port.map(|port| port.contract.clone()))
+                .unwrap_or_else(state_contract);
             self.decoder_port_in(input, input_contract, None);
             self.decoder_port_out(output, output_contract, None);
             self.bind_invoke_input(input, &cell);
@@ -1107,11 +1396,14 @@ impl Builder {
                 next,
             });
         }
-        let update = declared.and_then(|group| group.update.clone()).or_else(|| {
-            (kind == StateKind::FullAttention)
-                .then(|| static_update(abi))
-                .flatten()
-        });
+        let update = declared
+            .and_then(|group| group.update.clone())
+            .or_else(|| (kind == StateKind::Recurrent).then_some(StateUpdate::Replace))
+            .or_else(|| {
+                (kind == StateKind::FullAttention)
+                    .then(|| static_update(abi))
+                    .flatten()
+            });
         let logical_lengths = matches!(update, Some(StateUpdate::IndexedScatter { .. }))
             .then(|| LENGTHS_CELL.to_string());
         self.groups.insert(
@@ -1497,8 +1789,14 @@ mod tests {
     /// conversion could silently change what the runtime binds, which is exactly
     /// the failure a hand-check would miss on 16 fixtures.
     fn roundtrips(abi: &DecoderAbi) -> DecoderAbi {
-        let workflow = decoder_workflow(abi, "model.onnx", &DecoderFacts::default())
-            .expect("a complete decoder ABI must be expressible as a workflow");
+        let workflow = decoder_workflow(
+            abi,
+            ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .expect("a complete decoder ABI must be expressible as a workflow");
         let component = crate::graph_cardinality::sole_decoder_component(&workflow)
             .expect("the converted workflow must present exactly one decoder");
         assert_eq!(component, DECODER_COMPONENT);
@@ -1575,8 +1873,167 @@ mod tests {
             ..DecoderAbi::default()
         };
         assert_eq!(
-            decoder_workflow(&abi, "model.onnx", &DecoderFacts::default()),
+            decoder_workflow(
+                &abi,
+                ComponentImplementation::Onnx {
+                    artifact: "model.onnx".into()
+                },
+                &DecoderFacts::default()
+            ),
             Err(BuildError::InputsEmbedsNeedsEmbeddingProducer)
+        );
+    }
+
+    fn embedding_case() -> (DecoderAbi, DecoderFacts, EmbeddingProducer) {
+        let abi = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::InputsEmbeds),
+            inputs_embeds_input: Some("embeddings".into()),
+            logits_output: Some("logits".into()),
+            ..DecoderAbi::default()
+        };
+        let mut embedding = hidden_contract();
+        embedding.shape[2] = crate::schema::TensorDimension::Fixed(4);
+        let facts = DecoderFacts {
+            max_sequence_length: Some(32),
+            port_contracts: BTreeMap::from([
+                ("embeddings".into(), embedding.clone()),
+                ("logits".into(), logits_contract()),
+            ]),
+        };
+        let component = WorkflowComponent {
+            implementation: ComponentImplementation::Graph,
+            ports: ComponentPorts {
+                inputs: BTreeMap::from([("tokens".into(), token_contract())]),
+                outputs: BTreeMap::from([("hidden".into(), embedding)]),
+                roles: BTreeMap::new(),
+            },
+            contract: None,
+            application_overridable: false,
+            effects: vec![],
+            row_scope: None,
+            cache_affects_state: BTreeSet::new(),
+            batch_capacity: None,
+        };
+        let producer = EmbeddingProducer {
+            name: "lookup".into(),
+            component,
+            token_input: "tokens".into(),
+            iteration_input: None,
+            embeddings_output: "hidden".into(),
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::from([("hidden".into(), "actual.embeddings".into())]),
+            decoder_inputs: BTreeMap::new(),
+        };
+        (abi, facts, producer)
+    }
+    #[test]
+    fn actual_embedding_producer_closes_sequence_with_graph_components_not_fake_onnx() {
+        let (abi, facts, producer) = embedding_case();
+        assert_eq!(
+            decoder_workflow(
+                &abi,
+                ComponentImplementation::Onnx {
+                    artifact: "not-an-artifact".into()
+                },
+                &facts
+            ),
+            Err(BuildError::InputsEmbedsNeedsEmbeddingProducer)
+        );
+        let file_workflow = decoder_workflow_with_embedding_producer(
+            &abi,
+            ComponentImplementation::Onnx {
+                artifact: "actual/model.onnx".into(),
+            },
+            &facts,
+            producer.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            file_workflow.components[DECODER_COMPONENT].implementation,
+            ComponentImplementation::Onnx {
+                artifact: "actual/model.onnx".into()
+            }
+        );
+        let workflow = decoder_workflow_with_embedding_producer(
+            &abi,
+            ComponentImplementation::Graph,
+            &facts,
+            producer,
+        )
+        .unwrap();
+        assert!(matches!(
+            workflow.components[DECODER_COMPONENT].implementation,
+            ComponentImplementation::Graph
+        ));
+        assert!(
+            workflow
+                .components
+                .values()
+                .all(|c| !matches!(c.implementation, ComponentImplementation::Onnx { .. }))
+        );
+        let WorkflowStep::Loop { steps, .. } = &workflow.steps[0] else {
+            panic!("canonical generation loop missing")
+        };
+        let WorkflowStep::Invoke {
+            component,
+            inputs,
+            outputs,
+        } = &steps[0]
+        else {
+            panic!("actual producer must execute before decoder")
+        };
+        assert_eq!(component, "lookup");
+        assert_eq!(inputs["tokens"], SEQUENCE_CELL);
+        assert_eq!(outputs["hidden"], "actual.embeddings");
+        let WorkflowStep::Invoke {
+            component, inputs, ..
+        } = &steps[1]
+        else {
+            panic!("actual decoder invocation missing")
+        };
+        assert_eq!(component, DECODER_COMPONENT);
+        assert_eq!(inputs["embeddings"], "actual.embeddings");
+        assert!(!inputs.contains_key("input_ids"));
+    }
+    #[test]
+    fn incomplete_or_wrong_shape_embedding_producer_refuses_then_complete_retry() {
+        let (abi, facts, producer) = embedding_case();
+        let mut missing = producer.clone();
+        missing.outputs.clear();
+        assert!(matches!(
+            decoder_workflow_with_embedding_producer(
+                &abi,
+                ComponentImplementation::Graph,
+                &facts,
+                missing
+            ),
+            Err(BuildError::InvalidEmbeddingProducer(_))
+        ));
+        let mut wrong = producer.clone();
+        wrong
+            .component
+            .ports
+            .outputs
+            .get_mut("hidden")
+            .unwrap()
+            .shape[2] = crate::schema::TensorDimension::Fixed(5);
+        assert!(matches!(
+            decoder_workflow_with_embedding_producer(
+                &abi,
+                ComponentImplementation::Graph,
+                &facts,
+                wrong
+            ),
+            Err(BuildError::InvalidEmbeddingProducer(_))
+        ));
+        assert!(
+            decoder_workflow_with_embedding_producer(
+                &abi,
+                ComponentImplementation::Graph,
+                &facts,
+                producer
+            )
+            .is_ok()
         );
     }
 
@@ -1597,8 +2054,6 @@ mod tests {
             state_pairs: Some(vec![LoopStatePair {
                 input: "conv_state.in".to_string(),
                 output: "conv_state.out".to_string(),
-                init: None,
-                update: None,
             }]),
             ..DecoderAbi::default()
         };
@@ -1631,7 +2086,13 @@ mod tests {
             ..DecoderAbi::default()
         };
         assert_eq!(
-            decoder_workflow(&abi, "model.onnx", &DecoderFacts::default()),
+            decoder_workflow(
+                &abi,
+                ComponentImplementation::Onnx {
+                    artifact: "model.onnx".into()
+                },
+                &DecoderFacts::default()
+            ),
             Err(BuildError::NoLogitsOutput)
         );
     }
@@ -1643,7 +2104,13 @@ mod tests {
             ..DecoderAbi::default()
         };
         assert_eq!(
-            decoder_workflow(&abi, "model.onnx", &DecoderFacts::default()),
+            decoder_workflow(
+                &abi,
+                ComponentImplementation::Onnx {
+                    artifact: "model.onnx".into()
+                },
+                &DecoderFacts::default()
+            ),
             Err(BuildError::NoSequenceInput)
         );
     }
@@ -1653,7 +2120,13 @@ mod tests {
         let mut abi = dense();
         abi.kv_outputs = Some(vec!["present.0.key".to_string()]);
         assert!(matches!(
-            decoder_workflow(&abi, "model.onnx", &DecoderFacts::default()),
+            decoder_workflow(
+                &abi,
+                ComponentImplementation::Onnx {
+                    artifact: "model.onnx".into()
+                },
+                &DecoderFacts::default()
+            ),
             Err(BuildError::UnpairedState { .. })
         ));
     }
@@ -1662,8 +2135,14 @@ mod tests {
     /// these structs can hold.
     #[test]
     fn the_emitted_workflow_parses_back_through_the_schema() {
-        let workflow = decoder_workflow(&dense(), "model.onnx", &DecoderFacts::default())
-            .expect("dense decoder converts");
+        let workflow = decoder_workflow(
+            &dense(),
+            ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .expect("dense decoder converts");
         let text = serde_yaml::to_string(&workflow).expect("the workflow serializes");
         let parsed: WorkflowSpec =
             serde_yaml::from_str(&text).expect("the emitted workflow must satisfy its own schema");
@@ -1685,10 +2164,19 @@ mod validation_tests {
     /// makes, and they must fail here rather than at load on a user's machine.
     #[test]
     fn a_converted_package_validates() {
-        let workflow = decoder_workflow(&dense_abi(), "model.onnx", &DecoderFacts::default())
-            .expect("dense decoder converts");
+        let workflow = decoder_workflow(
+            &dense_abi(),
+            ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .expect("dense decoder converts");
         let mut metadata = crate::schema::InferenceMetadata::default();
-        metadata.pipeline = Some(crate::schema::PipelineSpec { workflow });
+        metadata.pipeline = Some(crate::schema::PipelineSpec {
+            additional_workflows: Default::default(),
+            workflow,
+        });
         if let Err(errors) = crate::validation::validate_metadata(&metadata) {
             panic!("a converted single-decoder package must validate, got: {errors:#?}");
         }
@@ -1726,8 +2214,14 @@ mod roundtrip_coverage {
     use crate::schema::{KvCacheLayout, LoopStatePair, StaticCacheIoSpec};
 
     fn read_back(abi: &DecoderAbi) -> DecoderAbi {
-        let workflow = decoder_workflow(abi, "model.onnx", &DecoderFacts::default())
-            .expect("a complete decoder ABI must be expressible as a workflow");
+        let workflow = decoder_workflow(
+            abi,
+            ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .expect("a complete decoder ABI must be expressible as a workflow");
         let component =
             crate::graph_cardinality::sole_decoder_component(&workflow).expect("one decoder");
         crate::decoder_abi::decoder_abi(&workflow, component).expect("readable")
@@ -1782,8 +2276,6 @@ mod roundtrip_coverage {
             .map(|layer| LoopStatePair {
                 input: format!("conv_state.{layer}.in"),
                 output: format!("conv_state.{layer}.out"),
-                init: None,
-                update: None,
             })
             .collect();
         let abi = DecoderAbi {
@@ -1834,8 +2326,14 @@ mod iteration_policy_tests {
     use super::*;
 
     fn single_token() -> WorkflowSpec {
-        decoder_workflow(&dense_abi(), "model.onnx", &DecoderFacts::default())
-            .expect("a dense decoder is expressible as a workflow")
+        decoder_workflow(
+            &dense_abi(),
+            ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .expect("a dense decoder is expressible as a workflow")
     }
 
     fn loop_body(spec: &WorkflowSpec) -> &[WorkflowStep] {
@@ -2053,7 +2551,10 @@ mod iteration_policy_tests {
         ] {
             let workflow = iteration_variant(&single_token(), policy).expect("re-authored");
             let mut metadata = crate::schema::InferenceMetadata::default();
-            metadata.pipeline = Some(crate::schema::PipelineSpec { workflow });
+            metadata.pipeline = Some(crate::schema::PipelineSpec {
+                additional_workflows: Default::default(),
+                workflow,
+            });
             if let Err(errors) = crate::validation::validate_metadata(&metadata) {
                 panic!("{policy:?} must author a valid package, got: {errors:#?}");
             }
@@ -2068,6 +2569,379 @@ mod iteration_policy_tests {
         assert_eq!(
             iteration_variant(&spec, IterationPolicy::ContinuousBatch),
             Err(BuildError::NoGenerationLoop)
+        );
+    }
+}
+
+#[cfg(test)]
+mod decoder_implementation_tests {
+    use super::*;
+    fn abi() -> DecoderAbi {
+        DecoderAbi {
+            token_input: Some("input_ids".into()),
+            logits_output: Some("logits".into()),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn token_ids_graph_has_no_fake_onnx_and_file_path_is_unchanged() {
+        let abi = abi();
+        let facts = DecoderFacts::default();
+        let graph = decoder_workflow(&abi, ComponentImplementation::Graph, &facts).unwrap();
+        assert_eq!(
+            graph.components[DECODER_COMPONENT].implementation,
+            ComponentImplementation::Graph
+        );
+        assert!(
+            graph
+                .components
+                .values()
+                .all(|c| !matches!(c.implementation, ComponentImplementation::Onnx { .. }))
+        );
+        assert_eq!(
+            crate::decoder_abi::decoder_abi(&graph, DECODER_COMPONENT)
+                .unwrap()
+                .token_input,
+            abi.token_input
+        );
+        let file = decoder_workflow(
+            &abi,
+            ComponentImplementation::Onnx {
+                artifact: "actual relative/decoder.onnx".into(),
+            },
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(
+            file.components[DECODER_COMPONENT].implementation,
+            ComponentImplementation::Onnx {
+                artifact: "actual relative/decoder.onnx".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&graph).unwrap()["components"][DECODER_COMPONENT]["implementation"],
+            serde_json::json!({"kind":"graph"})
+        );
+        assert!(
+            crate::version::gate_feature_use(
+                crate::version::SchemaVersion::new(1, 25),
+                crate::version::SchemaFeature::PreparedGraphs,
+                "decoder.implementation"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::version::gate_feature_use(
+                crate::version::SchemaVersion::new(1, 26),
+                crate::version::SchemaFeature::PreparedGraphs,
+                "decoder.implementation"
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn non_graph_implementations_refuse_and_actual_graph_retry_is_healthy() {
+        for implementation in [
+            ComponentImplementation::Binding,
+            ComponentImplementation::Adapter {
+                abi: "actual.adapter".into(),
+                version: "1".into(),
+                artifact: None,
+            },
+            ComponentImplementation::Onnx {
+                artifact: String::new(),
+            },
+        ] {
+            let error =
+                decoder_workflow(&abi(), implementation, &DecoderFacts::default()).unwrap_err();
+            assert!(matches!(error, BuildError::InvalidDecoderImplementation(_)));
+            assert!(error.to_string().contains("actual package artifact path"));
+        }
+        assert!(
+            decoder_workflow(
+                &abi(),
+                ComponentImplementation::Graph,
+                &DecoderFacts::default()
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn bare_inputs_embeds_requires_actual_producer_for_graph_and_file() {
+        let abi = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::InputsEmbeds),
+            inputs_embeds_input: Some("inputs_embeds".into()),
+            logits_output: Some("logits".into()),
+            ..Default::default()
+        };
+        for implementation in [
+            ComponentImplementation::Graph,
+            ComponentImplementation::Onnx {
+                artifact: "actual.onnx".into(),
+            },
+        ] {
+            assert_eq!(
+                decoder_workflow(&abi, implementation, &DecoderFacts::default()),
+                Err(BuildError::InputsEmbedsNeedsEmbeddingProducer)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod canonical_sequence_carry_tests {
+    use super::*;
+    #[test]
+    fn canonical_decoder_body_consumes_carried_sequence_and_request_only_seeds_it() {
+        let abi = DecoderAbi {
+            token_input: Some("input_ids".into()),
+            logits_output: Some("logits".into()),
+            ..Default::default()
+        };
+        let workflow =
+            decoder_workflow(&abi, ComponentImplementation::Graph, &Default::default()).unwrap();
+        assert_eq!(workflow.state[SEQUENCE_CELL].initializer, REQUEST_TOKENS);
+        let WorkflowStep::Loop { steps, carried, .. } = &workflow.steps[0] else {
+            panic!("canonical loop")
+        };
+        let WorkflowStep::Invoke {
+            component, inputs, ..
+        } = &steps[0]
+        else {
+            panic!("decoder step")
+        };
+        assert_eq!(component, DECODER_COMPONENT);
+        assert_eq!(inputs["input_ids"], SEQUENCE_CELL);
+        assert!(inputs.values().all(|value| value != REQUEST_TOKENS));
+        let sequence = carried
+            .iter()
+            .find(|carry| carry.cell == SEQUENCE_CELL)
+            .unwrap();
+        assert_eq!(sequence.next, TOKEN_VALUE);
+        assert_eq!(sequence.initial, None);
+    }
+}
+
+#[cfg(test)]
+mod resolved_initializer_tests {
+    use super::*;
+    use crate::{LiteralValue, ScalarValue, TensorDimension, WorkflowInputSource};
+    fn workflow() -> WorkflowSpec {
+        let contract = TensorContract {
+            dtype: "int64".into(),
+            shape: vec![TensorDimension::Fixed(1), TensorDimension::Fixed(2)],
+            optional: false,
+            batch_layout: BatchLayout::RequestAligned { axis: 0 },
+            padding: vec![],
+        };
+        let abi = DecoderAbi {
+            token_input: Some("ids".into()),
+            logits_output: Some("logits".into()),
+            state_pairs: Some(vec![crate::LoopStatePair {
+                input: "history".into(),
+                output: "next_history".into(),
+            }]),
+            ..Default::default()
+        };
+        decoder_workflow(
+            &abi,
+            ComponentImplementation::Onnx {
+                artifact: "decoder.onnx".into(),
+            },
+            &DecoderFacts {
+                max_sequence_length: Some(16),
+                port_contracts: BTreeMap::from([
+                    ("history".into(), contract.clone()),
+                    ("next_history".into(), contract),
+                ]),
+            },
+        )
+        .unwrap()
+    }
+    fn cell(workflow: &WorkflowSpec) -> String {
+        workflow
+            .serving
+            .as_ref()
+            .unwrap()
+            .state_service
+            .groups
+            .values()
+            .flat_map(|group| group.ports.values())
+            .flat_map(|ports| ports.iter())
+            .find(|(_, alias)| alias.input == "history")
+            .unwrap()
+            .0
+            .clone()
+    }
+    #[test]
+    fn resolved_initializer_preserves_real_i64_nonzero_literal_and_actual_seed_shape() {
+        let mut workflow = workflow();
+        let cell = cell(&workflow);
+        let initial = workflow.state[&cell].initializer.clone();
+        workflow.inputs.get_mut(&initial).unwrap().default =
+            Some(LiteralValue::Scalar(ScalarValue::Integer(90)));
+        let abi = crate::decoder_abi::decoder_abi(&workflow, "decoder").unwrap();
+        let port = abi
+            .state_groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .find(|p| p.input == "history")
+            .unwrap();
+        let seed = port.initializer.as_ref().unwrap();
+        assert_eq!(seed.contract.dtype, "int64");
+        assert_eq!(
+            seed.contract.shape,
+            vec![TensorDimension::Fixed(1), TensorDimension::Fixed(2)]
+        );
+        assert_eq!(seed.value, LiteralValue::Scalar(ScalarValue::Integer(90)));
+        let rebuilt = decoder_workflow(
+            &abi,
+            ComponentImplementation::Onnx {
+                artifact: "decoder.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .unwrap();
+        for state in rebuilt.state.values() {
+            assert!(
+                rebuilt.inputs.contains_key(&state.initializer),
+                "actual initializer '{}' must be defined",
+                state.initializer
+            );
+        }
+        let again = crate::decoder_abi::decoder_abi(&rebuilt, "decoder").unwrap();
+        let again = again
+            .state_groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .find(|p| p.input == "history")
+            .unwrap();
+        assert_eq!(again.initializer, port.initializer);
+    }
+    #[test]
+    fn bounded_whole_replacement_uses_one_schema_floor_for_raw_and_typed_documents() {
+        let mut workflow = workflow();
+        let name = cell(&workflow);
+        let seed = workflow.state[&name].initializer.clone();
+        let group = workflow.state[&name].service_group.clone().unwrap();
+        workflow.state.get_mut(&name).unwrap().contract.shape[1] = TensorDimension::Any;
+        workflow.state.get_mut(&name).unwrap().recurrence = ShapeRecurrence::Bounded {
+            axis: 1,
+            max: "maximum.rows".into(),
+        };
+        workflow.inputs.get_mut(&seed).unwrap().contract.shape[1] = TensorDimension::Fixed(0);
+        workflow.inputs.insert(
+            "maximum.rows".into(),
+            crate::WorkflowInput {
+                contract: scalar_contract(),
+                role: SemanticInputRole::Opaque,
+                source: WorkflowInputSource::Literal,
+                required: false,
+                default: Some(int_literal(16)),
+                present_as: None,
+                externally_suppliable: false,
+            },
+        );
+        workflow
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .get_mut(&group)
+            .unwrap()
+            .update = Some(StateUpdate::Replace);
+        for port in ["history", "next_history"] {
+            let ports = &mut workflow.components.get_mut("decoder").unwrap().ports;
+            if let Some(contract) = ports.inputs.get_mut(port) {
+                contract.shape[1] = TensorDimension::Any;
+            }
+            if let Some(contract) = ports.outputs.get_mut(port) {
+                contract.shape[1] = TensorDimension::Any;
+            }
+        }
+        // This fixture authors a current-schema document, unlike an offline
+        // migration that retains the legacy un-authored publication defaults.
+        workflow.publication_mode_authored = true;
+        for output in workflow.outputs.values_mut() {
+            output.family_authored = true;
+        }
+        let spec = crate::PipelineSpec {
+            workflow: workflow.clone(),
+            additional_workflows: Default::default(),
+        };
+        let old = crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 25))
+            .unwrap_err()
+            .to_string();
+        assert!(old.contains("1.26"), "{old}");
+        crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 26)).unwrap();
+        let mut invalid = spec.clone();
+        invalid
+            .workflow
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .get_mut(&group)
+            .unwrap()
+            .update = Some(StateUpdate::Append);
+        let error =
+            crate::validate_pipeline_spec(&invalid, crate::SchemaVersion::new(1, 26)).unwrap_err();
+        assert!(error.to_string().contains("sequence_axis"), "{error}");
+        crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 26)).unwrap();
+        let doc = serde_json::json!({"schema_version":"1.25","pipeline":{"workflow":serde_json::to_value(&workflow).unwrap()}});
+        assert!(
+            crate::parse_metadata_json(&doc)
+                .unwrap_err()
+                .to_string()
+                .contains("1.26")
+        );
+        let mut new = doc;
+        new["schema_version"] = serde_json::json!("1.26");
+        crate::parse_metadata_json(&new).unwrap();
+        let abi = crate::decoder_abi::decoder_abi(&workflow, "decoder").unwrap();
+        let port = abi
+            .state_groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .find(|p| p.input == "history")
+            .unwrap();
+        assert_eq!(port.maximum_extent, Some(16));
+        let rebuilt = decoder_workflow(
+            &abi,
+            ComponentImplementation::Onnx {
+                artifact: "decoder.onnx".into(),
+            },
+            &DecoderFacts::default(),
+        )
+        .unwrap();
+        let lowered = crate::decoder_abi::decoder_abi(&rebuilt, "decoder").unwrap();
+        let rebuilt_port = lowered
+            .state_groups
+            .iter()
+            .flat_map(|group| &group.ports)
+            .find(|port| port.input == "history")
+            .unwrap();
+        assert_eq!(rebuilt_port.maximum_extent, Some(16));
+        assert_eq!(rebuilt_port.recurrence, port.recurrence);
+        assert_eq!(rebuilt_port.initializer, port.initializer);
+        for state in rebuilt.state.values() {
+            assert!(
+                rebuilt.inputs.contains_key(&state.initializer),
+                "initializer '{}' must be an actual workflow input",
+                state.initializer
+            );
+            if let ShapeRecurrence::Bounded { max, .. } = &state.recurrence {
+                assert!(
+                    rebuilt.inputs.contains_key(max),
+                    "bounded maximum '{max}' must be an actual workflow input"
+                );
+            }
+        }
+        assert_eq!(
+            port.initializer.as_ref().unwrap().contract.shape[1],
+            TensorDimension::Fixed(0)
         );
     }
 }

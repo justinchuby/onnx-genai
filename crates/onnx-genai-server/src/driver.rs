@@ -655,6 +655,15 @@ impl DriverFailure {
         }
         if error
             .chain()
+            .any(|source| source.is::<onnx_genai_preprocess::image::InvalidEncodedImage>())
+        {
+            return Self {
+                message: format!("{error:#}"),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
+        if error
+            .chain()
             .any(|source| source.is::<onnx_genai_engine::ProcessorConfigurationError>())
         {
             return Self {
@@ -4519,6 +4528,32 @@ mod admission_tests {
             admission_rx,
             events_rx,
         )
+    }
+
+    #[test]
+    fn malformed_image_is_client_error_but_backend_preprocessing_is_internal() {
+        let processor =
+            onnx_genai_preprocess::image::ImagePreprocessor::from_input(&[1, 3, 2, 2]).unwrap();
+        let error = processor
+            .preprocess_encoded([b"not an image".as_slice()])
+            .unwrap_err();
+        let grouped = anyhow::Error::new(
+            onnx_genai_preprocess::batching::EncoderBatchingError::InvalidMedia { source: error },
+        )
+        .context("execute image adapter");
+        assert_eq!(
+            DriverFailure::from_engine_error(&grouped).kind,
+            DriverFailureKind::InvalidRequest
+        );
+        let internal = anyhow::Error::new(
+            onnx_genai_preprocess::batching::EncoderBatchingError::Preprocessing {
+                detail: "backend output contract mismatch".into(),
+            },
+        );
+        assert_eq!(
+            DriverFailure::from_engine_error(&internal).kind,
+            DriverFailureKind::Internal
+        );
     }
 
     #[tokio::test]

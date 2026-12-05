@@ -713,7 +713,7 @@ fn candidate_tree_unavailable_reason(
         };
         if !matches!(
             declaration.implementation,
-            ComponentImplementation::Onnx { .. }
+            ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
         ) {
             return Some(format!(
                 "component '{component}' is not an ONNX artifact; binding/adapter candidate-tree \

@@ -236,6 +236,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+      # Run 47464445670 exhausted even the runner diagnostic log filesystem.
+      # Reclaim unused image SDKs before restoring/building the unchanged cohort.
+      - name: Check hosted Linux disk cleanup boundaries
+        run: python3 -m unittest discover -s .github/scripts -p test_prepare_fast_linux_disk.py
+      - name: Reclaim unused hosted Linux SDK space
+        run: python3 .github/scripts/prepare_fast_linux_disk.py --apply
       - name: Install the pinned Rust toolchain
         id: rust-toolchain
         shell: bash
@@ -263,9 +269,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-rust-${{ steps.rust-toolchain.outputs.version }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-bounded-v1-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

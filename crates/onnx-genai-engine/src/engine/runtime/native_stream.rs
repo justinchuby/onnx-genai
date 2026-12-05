@@ -126,6 +126,11 @@ impl Engine {
         );
         NativeGenerationCursor::validate(&self.workflow)?;
         let mut options = request.options;
+        if self.workflow.native_component_run_count().is_some() {
+            // The authored auxiliary producers must execute before a decoder
+            // forward. A token-only prefix replay cannot supply their outputs.
+            options.cold_start = true;
+        }
         self.resolve_native_speculation_options(&mut options);
         options.validate()?;
         reject_native_request_speculation(&options)?;

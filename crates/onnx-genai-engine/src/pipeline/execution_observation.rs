@@ -260,6 +260,15 @@ impl WorkflowExecutionObservation {
         }
     }
 
+    /// Actual positions certified by the completed logical decoder owning
+    /// these logits. Read before the existing single-consumer selection step.
+    pub(crate) fn selection_context(&self, source: &str) -> Option<usize> {
+        self.receipts
+            .get(source)
+            .filter(|receipt| receipt.target_row == TargetRowProof::DecoderLogits)
+            .map(|receipt| receipt.context)
+    }
+
     /// Remove every alias before returning the last selection owner. A second
     /// selection of the same logits must not counterfeit another physical step.
     pub(crate) fn take_selection(&mut self, source: &str) -> Option<RateStepObservation> {
@@ -736,7 +745,10 @@ mod tests {
             &fixture_workflow(),
             "target",
         );
+        assert_eq!(execution.selection_context("first.logits"), Some(3));
+        assert_eq!(execution.selection_context("unknown.logits"), None);
         let rate = execution.take_selection("first.logits").unwrap();
+        assert_eq!(execution.selection_context("first.logits"), None);
         let binding = rate.enter();
         execution_metrics::predicted(true);
         drop(binding);
@@ -764,7 +776,9 @@ mod tests {
             (mid.window_generation_ns, mid.window_generation_steps),
             (0, 0)
         );
+        assert_eq!(execution.selection_context("branch.selected"), Some(4));
         let rate = execution.take_selection("branch.selected").unwrap();
+        assert_eq!(execution.selection_context("actual.logits"), None);
         assert!(execution.take_selection("actual.logits").is_none());
         assert!(execution.take_selection("loop.carry").is_none());
         let binding = rate.enter();

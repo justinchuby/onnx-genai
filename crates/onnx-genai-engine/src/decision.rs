@@ -408,12 +408,14 @@ impl Engine {
             for (name, bytes) in &inputs {
                 execution = execution.with_input(name, self.encoded_media_value(name, bytes)?);
             }
-            let outputs = self.run_pipeline_outputs(execution).with_context(|| {
-                format!(
-                    "execute decision profile '{}' variant {index}",
-                    contract.profile()
-                )
-            })?;
+            let outputs = self
+                .run_decision_program_outputs(&contract, execution)
+                .with_context(|| {
+                    format!(
+                        "execute decision profile '{}' variant {index}",
+                        contract.profile()
+                    )
+                })?;
             let used = if let Some(name) = contract.prompt_tokens_output() {
                 let usage = outputs.aggregate(name).with_context(|| {
                     format!("decision workflow did not emit token-usage output '{name}'")

@@ -34,6 +34,7 @@ A reader that accepts a schema version must implement that version's typed SSA/d
 | `v1.23` | Tokenizer artifact formats explicitly select standalone Hugging Face JSON, GGUF embedded Hugging Face JSON, or GGUF vocabulary without filename inference; omitted format retains standalone JSON semantics, and container formats require v1.23 with unknown formats and selector fields rejected. |
 | `v1.24` | Accepted-prefix MTP recurrence owning target_hidden_input declares exactly one conditioning.state owner and target_hidden_on_cold_or_reset initialization; cold/reset uses the matching-position target seed and aligned steps use actual carried output, while KV-only state cannot imply conditioning ownership. Typed validation and model/pipeline loaders enforce the v1.24 feature floor. |
 | `v1.25` | Decision v4 decision.set declares joint or packed question sets, independently tokenized recipe pieces, typed spans/roles, attention scopes, actual output-label groups and atomic results; generic workflow storage_policy private_host requires supported synchronous governed Host execution. Existing decision v1-v3 contracts retain their semantics. |
+| `v1.26` | Named workflows share one canonical component and adapter registry, select their actual interfaces explicitly, and retain independent mutable execution state. Prepared Graph components require admitted graph and original weight capabilities rather than fabricated ONNX files; ordinary file packages retain actual artifacts. |
 
 ## Optional semantic extensions
 

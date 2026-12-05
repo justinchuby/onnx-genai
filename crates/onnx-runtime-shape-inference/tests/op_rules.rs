@@ -4801,10 +4801,51 @@ fn constant_of_shape_uses_shape_data() {
 }
 
 #[test]
-fn constant_of_shape_dynamic_input_is_unresolved_but_empty_shape_is_scalar() {
+fn constant_of_shape_runtime_vector_preserves_known_rank_and_fill_type() {
     let n = node("ConstantOfShape", 1, 1);
     let dynamic = run(&n, vec![tin(DataType::Int64, vec![c(3)])], 25);
-    assert!(dynamic[0].type_info.is_none());
+    let dimensions = out_shape(&dynamic);
+    assert_eq!(dimensions.len(), 3);
+    assert!(
+        dimensions
+            .iter()
+            .all(|dimension| dimension.as_const().is_none())
+    );
+    assert_eq!(
+        dimensions
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert_eq!(out_dtype(&dynamic), DataType::Float32);
+
+    let integer = with_attr(
+        node("ConstantOfShape", 1, 1),
+        "value",
+        Attribute::Tensor(onnx_runtime_ir::TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            (-1i64).to_le_bytes().to_vec(),
+        )),
+    );
+    let dynamic = run(&integer, vec![tin(DataType::Int64, vec![c(2)])], 29);
+    assert_eq!(out_shape(&dynamic).len(), 2);
+    assert_eq!(out_dtype(&dynamic), DataType::Int64);
+
+    let empty = run(&n, vec![tin(DataType::Int64, vec![c(0)])], 25);
+    assert!(out_shape(&empty).is_empty());
+
+    let unknown = run(&n, vec![tin(DataType::Int64, vec![sym(0)])], 25);
+    assert!(
+        unknown[0].type_info.is_none(),
+        "unknown vector length does not fabricate a scalar or rank"
+    );
+    let huge = run(&n, vec![tin(DataType::Int64, vec![c(i64::MAX)])], 25);
+    assert!(
+        huge[0].type_info.is_none(),
+        "static inference does not expand an unbounded declared rank"
+    );
 
     let scalar = run(&n, vec![sd_vec(vec![])], 25);
     assert_eq!(out_shape(&scalar), Vec::<DimExpr>::new());

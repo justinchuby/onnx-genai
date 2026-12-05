@@ -274,7 +274,7 @@ fn both_packages_lower_to_an_executable_plan() {
     ] {
         let metadata = parse(doc);
         let workflow = &metadata.pipeline.as_ref().expect("pipeline").workflow;
-        let compiled = compile_workflow(workflow)
+        let compiled = compile_workflow((workflow).view())
             .unwrap_or_else(|error| panic!("{label} did not lower: {error}"));
         assert!(
             compiled.initial_effects.contains_key(state_domain),

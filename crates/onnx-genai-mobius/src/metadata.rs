@@ -58,8 +58,8 @@ pub fn decoder_metadata(
     decoder: DecoderAbi,
     batch_axis: usize,
     graph: &ModelGraphInfo,
-    artifact: &str,
-    mut metadata: serde_json::Map<String, serde_json::Value>,
+    implementation: onnx_genai_metadata::ComponentImplementation,
+    metadata: serde_json::Map<String, serde_json::Value>,
     special_tokens: &TokenFacts,
 ) -> Result<MetadataProduct> {
     if special_tokens.eos_token_id.is_empty() {
@@ -123,15 +123,65 @@ pub fn decoder_metadata(
             )));
         }
     }
-    let mut workflow = decoder_workflow(
+    let workflow = decoder_workflow(
         &decoder,
-        artifact,
+        implementation,
         &DecoderFacts {
             max_sequence_length: Some(max_sequence_length),
             port_contracts: contracts,
         },
     )
     .map_err(invalid)?;
+    workflow_metadata(
+        workflow,
+        graph,
+        onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT,
+        metadata,
+        special_tokens,
+    )
+}
+/// Publish a complete authored multi-component workflow against the actual
+/// decoder graph ports. No ONNX path, template graph or fabricated input port.
+pub fn workflow_metadata(
+    mut workflow: onnx_genai_metadata::WorkflowSpec,
+    graph: &ModelGraphInfo,
+    decoder_component: &str,
+    mut metadata: serde_json::Map<String, serde_json::Value>,
+    special_tokens: &TokenFacts,
+) -> Result<MetadataProduct> {
+    if special_tokens.eos_token_id.is_empty() || metadata.contains_key("pipeline") {
+        return Err(invalid(
+            "complete workflow metadata needs actual EOS facts and no competing pipeline document",
+        ));
+    }
+    // The resolved tokenizer facts are the authority for termination. Publish
+    // them even when the caller only supplied graph/model facts, and reject a
+    // competing inventory rather than silently replacing package declarations.
+    let package = metadata
+        .entry("package")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("package must be an object containing tokenizer facts"))?;
+    let tokenizer = package
+        .entry("tokenizer")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("package.tokenizer must be an object"))?;
+    if let Some(existing) = tokenizer.get("special_tokens") {
+        let declared: TokenFacts = serde_json::from_value(existing.clone()).map_err(|error| {
+            invalid(format!("decode package.tokenizer.special_tokens: {error}"))
+        })?;
+        if declared != *special_tokens {
+            return Err(invalid(format!(
+                "package.tokenizer.special_tokens {declared:?} conflicts with resolved tokenizer facts {special_tokens:?}; retain one actual tokenizer inventory"
+            )));
+        }
+    } else {
+        tokenizer.insert(
+            "special_tokens".into(),
+            serde_json::to_value(special_tokens).map_err(invalid)?,
+        );
+    }
     // This renderer authors a new current-schema product, rather than an
     // offline migration that may retain pre-publication-protocol defaults.
     workflow.publication_mode_authored = true;
@@ -141,12 +191,9 @@ pub fn decoder_metadata(
     // The canonical builder accepts a partial fact set for offline migration.
     // An executable import has the actual graph and must not invent a missing
     // input or silently omit a graph port from its companion product.
-    let component = workflow
-        .components
-        .get(onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT)
-        .ok_or_else(|| {
-            invalid("canonical workflow builder did not produce its declared decoder component")
-        })?;
+    let component = workflow.components.get(decoder_component).ok_or_else(|| {
+        invalid("canonical workflow builder did not produce its declared decoder component")
+    })?;
     for (direction, actual, declared) in [
         (
             "input",
@@ -190,4 +237,84 @@ pub fn decoder_metadata(
     onnx_genai_metadata::validate_metadata(&metadata)
         .map_err(|errors| invalid(errors.join("; ")))?;
     Ok(MetadataProduct { document, metadata })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory() {
+        let abi = DecoderAbi {
+            token_input: Some("input_ids".into()),
+            logits_output: Some("logits".into()),
+            state_pairs: Some(vec![onnx_genai_metadata::LoopStatePair {
+                input: "state".into(),
+                output: "next_state".into(),
+            }]),
+            ..Default::default()
+        };
+        let graph = ModelGraphInfo {
+            inputs: vec![crate::GraphTensorInfo {
+                name: "input_ids".into(),
+                dtype: "int64".into(),
+                dimensions: vec![Some(1), None],
+            }],
+            outputs: vec![crate::GraphTensorInfo {
+                name: "logits".into(),
+                dtype: "float32".into(),
+                dimensions: vec![Some(1), None, Some(7)],
+            }],
+        };
+        let mut graph = graph;
+        graph.inputs.push(crate::GraphTensorInfo {
+            name: "state".into(),
+            dtype: "float32".into(),
+            dimensions: vec![Some(1), Some(2)],
+        });
+        graph.outputs.push(crate::GraphTensorInfo {
+            name: "next_state".into(),
+            dtype: "float32".into(),
+            dimensions: vec![Some(1), Some(2)],
+        });
+        let tokens = TokenFacts {
+            eos_token_id: vec![2],
+            ..Default::default()
+        };
+        let model = serde_json::json!({
+            "schema_version": onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),
+            "model": {"max_sequence_length":16}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let build = |facts| {
+            decoder_metadata(
+                abi.clone(),
+                0,
+                &graph,
+                onnx_genai_metadata::ComponentImplementation::Graph,
+                facts,
+                &tokens,
+            )
+        };
+        let product = build(model.clone()).unwrap();
+        assert_eq!(
+            product.document()["package"]["tokenizer"]["special_tokens"]["eos_token_id"],
+            serde_json::json!([2])
+        );
+        let mut competing = model;
+        competing.insert(
+            "package".into(),
+            serde_json::json!({"tokenizer":{"special_tokens":{"eos_token_id":[3]}}}),
+        );
+        let Err(error) = build(competing) else {
+            panic!("competing tokenizer inventory was accepted")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("package.tokenizer.special_tokens")
+        );
+        assert!(error.to_string().contains("conflicts"));
+    }
 }

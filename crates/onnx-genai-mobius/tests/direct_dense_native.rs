@@ -234,6 +234,7 @@ fn assert_fixture(fixture: Fixture, factors: bool, dtype: DataType) {
     let model = gguf::build(
         &index,
         BuildOptions {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,

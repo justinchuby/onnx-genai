@@ -225,8 +225,9 @@ pub fn load_metadata(path: &Path) -> Result<InferenceMetadata, crate::MetadataEr
 /// runtime is not malformed, and reporting the first field this build happens
 /// not to know would send a reader hunting for a typo that is not there.
 ///
-/// `extension` is a hint, not a requirement — `None` tries YAML and then JSON,
-/// which is what a document with no filename gets.
+/// With no recognized extension, actual syntax determines the typed reader:
+/// valid JSON keeps JSON field errors; otherwise valid YAML keeps YAML errors.
+/// Neither format is guessed from a leading character.
 pub fn parse_metadata(
     content: &str,
     extension: Option<&str>,
@@ -235,15 +236,23 @@ pub fn parse_metadata(
     match extension {
         Some("yaml" | "yml") => deserialize_yaml(content),
         Some("json") => deserialize_json(content),
-        _ => {
-            // YAML is a superset of JSON, but its error for a JSON document that
-            // is wrong in a JSON way is worse, so fall back rather than insist.
-            if let Ok(metadata) = deserialize_yaml(content) {
-                Ok(metadata)
-            } else {
-                deserialize_json(content)
-            }
-        }
+        _ => match serde_json::from_str::<serde::de::IgnoredAny>(content) {
+            Ok(_) => deserialize_json(content),
+            Err(json_syntax) => match deserialize_yaml(content) {
+                Ok(metadata) => Ok(metadata),
+                Err(yaml_error) => {
+                    // Only the error path needs a syntax-only YAML check. A
+                    // legitimate YAML document's typed/feature error must not
+                    // be replaced by the unrelated JSON syntax rejection.
+                    match serde_yaml::from_str::<serde::de::IgnoredAny>(content) {
+                        Ok(_) => Err(yaml_error),
+                        Err(yaml_syntax) => Err(crate::MetadataError::Parse(format!(
+                            "document is not valid YAML or JSON; YAML: {yaml_syntax}; JSON: {json_syntax}; repair the syntax at the reported location"
+                        ))),
+                    }
+                }
+            },
+        },
     }
 }
 
@@ -282,6 +291,75 @@ fn preparse(content: &str) -> Result<(), crate::MetadataError> {
     gate_document(&document)
 }
 
+fn gate_workflow_features(
+    workflow: &serde_yaml::Value,
+    version: crate::version::SchemaVersion,
+    path: &str,
+) -> Result<(), crate::MetadataError> {
+    if let Some(states) = workflow
+        .get("state")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (name, state) in states {
+            let bounded = state
+                .get("recurrence")
+                .and_then(|v| v.get("kind"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("bounded");
+            let group = state
+                .get("service_group")
+                .and_then(serde_yaml::Value::as_str)
+                .and_then(|name| {
+                    workflow
+                        .get("serving")?
+                        .get("state_service")?
+                        .get("groups")?
+                        .get(name)
+                });
+            let replace = group
+                .and_then(|g| g.get("update"))
+                .and_then(|u| u.get("kind"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("replace");
+            if bounded && replace {
+                crate::version::gate_feature_use(
+                    version,
+                    crate::version::SchemaFeature::BoundedReplacementState,
+                    &format!(
+                        "{path}.state.{}.recurrence",
+                        name.as_str().unwrap_or("<invalid-name>")
+                    ),
+                )
+                .map_err(crate::MetadataError::Parse)?;
+            }
+        }
+    }
+    if let Some(components) = workflow
+        .get("components")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (name, component) in components {
+            if component
+                .get("implementation")
+                .and_then(|implementation| implementation.get("kind"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("graph")
+            {
+                crate::version::gate_feature_use(
+                    version,
+                    crate::version::SchemaFeature::PreparedGraphs,
+                    &format!(
+                        "{path}.components.{}.implementation",
+                        name.as_str().unwrap_or("<invalid-name>")
+                    ),
+                )
+                .map_err(crate::MetadataError::Parse)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataError> {
     reject_retired_model_io(document)?;
     reject_retired_top_level_tokens(document)?;
@@ -293,6 +371,33 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
             crate::MetadataError::UnsupportedSchema(error)
         }
     })?;
+    if let Some(pipeline) = document.get("pipeline") {
+        if let Some(workflow) = pipeline.get("workflow") {
+            gate_workflow_features(workflow, version, "pipeline.workflow")?;
+        }
+        if let Some(programs) = pipeline
+            .get("additional_workflows")
+            .and_then(serde_yaml::Value::as_mapping)
+            && !programs.is_empty()
+        {
+            crate::version::gate_feature_use(
+                version,
+                crate::version::SchemaFeature::NamedWorkflows,
+                "pipeline.additional_workflows",
+            )
+            .map_err(crate::MetadataError::Parse)?;
+            for (name, program) in programs {
+                gate_workflow_features(
+                    program,
+                    version,
+                    &format!(
+                        "pipeline.additional_workflows.{}",
+                        name.as_str().unwrap_or("<invalid-name>")
+                    ),
+                )?;
+            }
+        }
+    }
     if document
         .get("pipeline")
         .and_then(|p| p.get("workflow"))
@@ -490,6 +595,21 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         .and_then(serde_yaml::Value::as_mapping)
     {
         for (name, profile) in profiles {
+            if profile
+                .get("decision")
+                .and_then(|decision| decision.get("workflow"))
+                .is_some_and(|selector| !selector.is_null())
+            {
+                crate::version::gate_feature_use(
+                    version,
+                    crate::version::SchemaFeature::NamedWorkflows,
+                    &format!(
+                        "profiles.{}.decision.workflow",
+                        name.as_str().unwrap_or("<invalid-name>")
+                    ),
+                )
+                .map_err(crate::MetadataError::Parse)?;
+            }
             if profile.get("realtime").is_some()
                 || profile.get("kind").and_then(serde_yaml::Value::as_str) == Some("realtime")
             {
@@ -1263,7 +1383,8 @@ fn validate_package_artifacts(
                 ));
             }
             crate::schema::ComponentImplementation::Adapter { artifact: None, .. }
-            | crate::schema::ComponentImplementation::Binding => {}
+            | crate::schema::ComponentImplementation::Binding
+            | crate::schema::ComponentImplementation::Graph => {}
         }
     }
     for (name, input) in &workflow.inputs {

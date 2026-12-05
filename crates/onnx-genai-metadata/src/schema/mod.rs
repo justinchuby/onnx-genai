@@ -483,22 +483,6 @@ mod schema_vocabulary {
     );
 
     extensible_string!(
-        /// Loop-carried state initialization vocabulary.
-        StateInitKind,
-        state_init_kind,
-        STATE_INIT_KIND,
-        ["zeros"]
-    );
-
-    extensible_string!(
-        /// Loop-carried state update-semantics vocabulary.
-        StateUpdateKind,
-        state_update_kind,
-        STATE_UPDATE_KIND,
-        ["replace"]
-    );
-
-    extensible_string!(
         /// Sparse expert graph representation vocabulary.
         MoERepresentation,
         moe_representation,
@@ -641,14 +625,6 @@ mod schema_helpers {
 
     pub(super) fn decoding_vocabulary_source(schema: &mut Schema) {
         extensible_string_enum(schema, super::schema_vocabulary::DECODING_VOCABULARY_SOURCE);
-    }
-
-    pub(super) fn state_init_kind(schema: &mut Schema) {
-        extensible_string_enum(schema, super::schema_vocabulary::STATE_INIT_KIND);
-    }
-
-    pub(super) fn state_update_kind(schema: &mut Schema) {
-        extensible_string_enum(schema, super::schema_vocabulary::STATE_UPDATE_KIND);
     }
 
     pub(super) fn moe_representation(schema: &mut Schema) {

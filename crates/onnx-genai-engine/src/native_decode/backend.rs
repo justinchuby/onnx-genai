@@ -260,18 +260,13 @@ impl NativeDecodeSession {
             return Ok(());
         }
         if target_len == 0 {
-            self.past = NativePastMap::empty();
+            let initial = self.initial_replacement_map()?;
+            self.past = initial;
             self.current_len = 0;
             self.last_conditioning = None;
             return Ok(());
         }
-        let mut skip_names: HashSet<String> = self
-            .session
-            .inputs()
-            .iter()
-            .filter(|meta| is_recurrent_state_shape(&meta.shape))
-            .map(|meta| meta.name.clone())
-            .collect();
+        let mut skip_names = self.recurrent_past_names();
         // Every typed CSA/HCA state tensor is restored atomically. Record
         // buffers advance on a compression cursor rather than token count, and
         // fixed carries have no sequence axis at all; neither may enter generic
@@ -290,11 +285,14 @@ impl NativeDecodeSession {
             if skip_names.contains(name) {
                 rewound.insert_shared(name, Arc::clone(value));
             } else {
-                let axis = value
-                    .shape
-                    .len()
-                    .checked_sub(2)
-                    .with_context(|| format!("native KV tensor '{name}' rank is below 2"))?;
+                let axis = self
+                    .state_bindings
+                    .get(name)
+                    .and_then(|binding| binding.sequence_axis)
+                    .or_else(|| value.shape.len().checked_sub(2))
+                    .with_context(|| {
+                        format!("native append state '{name}' has no declared sequence axis")
+                    })?;
                 let sliced = prefix_slice(&allocator, value, axis, target_len)
                     .with_context(|| format!("rewind native KV tensor '{name}'"))?;
                 rewound.insert_owned(name, sliced, value.shape.len())?;
@@ -335,6 +333,115 @@ pub(crate) struct NativeLoopAdapter<'a> {
 }
 
 impl DecodeLoopBackend for NativeLoopAdapter<'_> {
+    fn needs_workflow_inputs(
+        &self,
+        bindings: &std::collections::BTreeMap<String, String>,
+        values: &crate::pipeline::PipelineTensors,
+    ) -> bool {
+        self.session.step_inputs.iter().any(|binding| {
+            binding.source == NativeStepInputSource::InputsEmbeds
+                || (binding.source == NativeStepInputSource::Routed
+                    && (!binding.has_default
+                        || bindings
+                            .get(&binding.name)
+                            .is_some_and(|name| values.contains_key(name)))
+                    && !self
+                        .session
+                        .request_bindings
+                        .as_ref()
+                        .is_some_and(|frame| frame.contains_input(&binding.name)))
+        })
+    }
+
+    fn workflow_context_len(
+        &self,
+        bindings: &std::collections::BTreeMap<String, String>,
+        values: &crate::pipeline::PipelineTensors,
+    ) -> anyhow::Result<usize> {
+        let rows = if let Some(name) = self
+            .session
+            .step_input_name(NativeStepInputSource::InputsEmbeds)
+        {
+            let tensor = bindings.get(name).and_then(|key| values.get(key)).with_context(|| format!("Native embedding port '{name}' needs the actual current producer value before forward"))?;
+            match tensor.shape() {
+                [1, rows, _] if *rows > 0 => usize::try_from(*rows)
+                    .context("Native embedding sequence length exceeds this platform")?,
+                shape => anyhow::bail!(
+                    "Native embedding port '{name}' requires nonempty [1,S,H], got {shape:?}; bind a single actual sequence"
+                ),
+            }
+        } else {
+            self.state.pending_tokens.len()
+        };
+        self.session
+            .current_len()
+            .checked_add(rows)
+            .context("Native workflow physical context length overflows")
+    }
+
+    fn next_logits_with_workflow_inputs(
+        &mut self,
+        component: &str,
+        bindings: &std::collections::BTreeMap<String, String>,
+        values: &crate::pipeline::PipelineTensors,
+    ) -> anyhow::Result<LogitsRow> {
+        anyhow::ensure!(
+            self.state.lookahead.is_empty(),
+            "Native workflow decoder '{component}' cannot use buffered device tokens with newly evaluated step inputs; disable token-loop lookahead for this invocation"
+        );
+        let allocator = tensor::host_tensors_for_session(&self.session.session)?;
+        struct InvocationInputs(Vec<(String, Tensor)>);
+        impl Drop for InvocationInputs {
+            fn drop(&mut self) {
+                for (_, tensor) in self.0.drain(..) {
+                    drop(onnx_runtime_session::PendingHostTensor::new(tensor));
+                }
+            }
+        }
+        let mut tensors = InvocationInputs(Vec::new());
+        for binding in &self.session.step_inputs {
+            if !matches!(
+                binding.source,
+                NativeStepInputSource::InputsEmbeds | NativeStepInputSource::Routed
+            ) || self
+                .session
+                .request_bindings
+                .as_ref()
+                .is_some_and(|frame| frame.contains_input(&binding.name))
+            {
+                continue;
+            }
+            let source = bindings
+                .get(&binding.name)
+                .and_then(|name| values.get(name));
+            let Some(source) = source else {
+                anyhow::ensure!(
+                    binding.has_default,
+                    "Native workflow decoder '{component}' step input '{}' has no materialized producer value; bind its required invocation port",
+                    binding.name
+                );
+                continue;
+            };
+            tensors.0.push((
+                binding.name.clone(),
+                crate::pipeline::value_to_native_tensor(
+                    component,
+                    &binding.name,
+                    source,
+                    &allocator,
+                )?,
+            ));
+        }
+        // These new conversion owners remain private across every shape/forward error.
+        self.session
+            .decode_with_step_inputs(
+                &self.state.pending_tokens,
+                self.session.current_len(),
+                &tensors.0,
+            )?
+            .pop()
+            .context("Native workflow decoder produced no logits")
+    }
     fn context_len(&self) -> usize {
         self.session.current_len() + self.state.pending_tokens.len()
     }

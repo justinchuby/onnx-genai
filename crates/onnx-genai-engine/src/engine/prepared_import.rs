@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc};
 // Rust normalizes CRLF source lines. Hash that same text representation so
 // identical compiler sources remain portable across Git checkout policies.
 #[cfg(feature = "native-backend")]
-fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
+pub(super) fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
     use sha2::Digest;
     crate::state_identity::part(hash, label.as_bytes());
     let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
@@ -22,6 +22,15 @@ fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
     hash.update(&bytes[start..]);
 }
 
+/// Concrete public media edges declared by a prepared paired graph product.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageInputContract {
+    pub encoded_input: &'static str,
+    pub insertion_input: &'static str,
+    pub feature_positions: usize,
+    pub context_limit: usize,
+}
+
 /// A resolved model source. Its private imported product keeps the original
 /// admitted mapping, executable graph and typed contracts together.
 pub struct PreparedModel {
@@ -34,12 +43,12 @@ pub struct PreparedModel {
 }
 impl PreparedModel {
     #[cfg(feature = "native-backend")]
-    pub(super) fn native_source(&self) -> crate::native_decode::NativeDecodeModelSource {
+    pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
-            Some(imported) => crate::native_decode::NativeDecodeModelSource::KeyedGraph(Box::new(
+            Some(imported) => crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
                 imported.graph.clone(),
             )),
-            None => crate::native_decode::NativeDecodeModelSource::File(
+            None => crate::native_model_source::NativeModelSource::File(
                 self.directory.model_path.clone(),
             ),
         }
@@ -82,6 +91,34 @@ impl PreparedModel {
             )?),
         }
     }
+    /// Borrow actual prepared workflow contracts without reading source siblings.
+    pub fn pipeline_directory(&self) -> Option<&onnx_genai_ort::PipelineModelDirectory> {
+        #[cfg(feature = "native-backend")]
+        if let Some(workflow) = self
+            .imported
+            .as_ref()
+            .and_then(|imported| imported.paired_workflow.as_ref())
+        {
+            return Some(&workflow.directory);
+        }
+        None
+    }
+    pub fn image_input_contract(&self) -> Option<ImageInputContract> {
+        #[cfg(feature = "native-backend")]
+        if let Some((feature_positions, context_limit)) = self
+            .imported
+            .as_ref()
+            .and_then(|imported| imported.image_geometry)
+        {
+            return Some(ImageInputContract {
+                encoded_input: "image.encoded",
+                insertion_input: "image.insert_at",
+                feature_positions,
+                context_limit,
+            });
+        }
+        None
+    }
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -95,7 +132,12 @@ impl PreparedModel {
         self.control.check(phase)?;
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
-            imported.source.verify_unchanged()?;
+            for source in &imported.sources {
+                source.verify_unchanged()?;
+            }
+            for source in &imported.companion_sources {
+                source.verify_unchanged()?;
+            }
         }
         Ok(())
     }
@@ -124,6 +166,32 @@ impl PreparedModel {
         if self.is_imported() {
             #[cfg(feature = "native-backend")]
             {
+                let imported = self.imported.as_ref().unwrap();
+                let requested = config
+                    .mmproj
+                    .as_ref()
+                    .map(crate::GgufSourceSelection::absolute)
+                    .transpose()?;
+                let known = &imported.companion_selection;
+                let canonical = if imported.companion_sources.is_empty() {
+                    None
+                } else {
+                    Some(crate::GgufSourceSelection::exact(
+                        imported
+                            .companion_sources
+                            .iter()
+                            .map(|s| s.source().path().to_path_buf())
+                            .collect(),
+                    )?)
+                };
+                let canonical_entry = imported
+                    .companion_sources
+                    .first()
+                    .map(|s| crate::GgufSourceSelection::Discover(s.source().path().to_path_buf()));
+                ensure!(
+                    requested == *known || requested == canonical || requested == canonical_entry,
+                    "prepared model companion source selection changed; prepare a fresh capability instead of adding/removing/replacing its admitted member role"
+                );
                 ensure!(
                     config.decode_backend != EngineDecodeBackend::Ort
                         && config.native_device.as_ref().is_none_or(
@@ -180,23 +248,20 @@ impl PreparedModel {
         #[cfg(not(feature = "native-backend"))]
         let _ = (config, session_options);
         control.check(ModelLoadPhase::OpenSource)?;
+        ensure!(
+            config.mmproj.is_none() || path.is_file(),
+            "mmproj companion configuration requires an explicit GGUF decoder file; authored packages already declare their own component sources"
+        );
         if path.is_file() {
             #[cfg(feature = "native-backend")]
             {
-                let imported = Arc::new(PreparedImport::prepare(
-                    path,
+                return Self::resolve_gguf(
+                    &crate::GgufSourceSelection::Discover(path.to_path_buf()),
                     config,
                     session_options,
                     provider,
-                    &control,
-                )?);
-                return Ok(Arc::new(Self {
-                    directory: imported.directory.clone(),
-                    original_source: path.to_path_buf(),
                     control,
-                    provider: provider.cloned(),
-                    imported: Some(imported),
-                }));
+                );
             }
             #[cfg(not(feature = "native-backend"))]
             anyhow::bail!(
@@ -216,6 +281,40 @@ impl PreparedModel {
             imported: None,
         }))
     }
+    pub(super) fn resolve_gguf(
+        selection: &crate::GgufSourceSelection,
+        config: &EngineConfig,
+        session_options: &SessionOptions,
+        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        control: ModelLoadControl,
+    ) -> anyhow::Result<Arc<Self>> {
+        control.check(ModelLoadPhase::OpenSource)?;
+        #[cfg(feature = "native-backend")]
+        {
+            let imported = Arc::new(PreparedImport::prepare(
+                selection,
+                config,
+                session_options,
+                provider,
+                &control,
+            )?);
+            Ok(Arc::new(Self {
+                directory: imported.directory.clone(),
+                original_source: imported.directory.model_path.clone(),
+                control,
+                provider: provider.cloned(),
+                imported: Some(imported),
+            }))
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            let _ = (config, session_options, provider);
+            anyhow::bail!(
+                "GGUF source '{}' requires a native-backend build; select Native CPU instead of the ORT reference",
+                selection.anchor().display()
+            )
+        }
+    }
     #[cfg(feature = "native-backend")]
     pub(super) fn import(&self) -> Option<&Arc<PreparedImport>> {
         self.imported.as_ref()
@@ -228,10 +327,16 @@ pub(crate) struct PreparedImport {
     pub(super) metadata: InferenceMetadata,
     pub(super) tokenizer: Tokenizer,
     chat_template: Option<onnx_genai_ort::ChatTemplate>,
-    pub(crate) source: onnx_runtime_loader::AdmittedWeightSource,
+    pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     pub(super) planning: super::governor::HostPlanningDomain,
     pub(super) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
+    pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
+    pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    // Preserve the admitted request spelling alongside the canonical source.
+    // Later workers compare known paths without reopening a replaced/unlinked file.
+    pub(super) companion_selection: Option<crate::GgufSourceSelection>,
+    pub(super) image_geometry: Option<(usize, usize)>,
     kv_storage: super::ImportedKvStorage,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
@@ -246,12 +351,13 @@ impl PreparedImport {
         &self.metadata
     }
     fn prepare(
-        path: &Path,
+        selection: &crate::GgufSourceSelection,
         config: &EngineConfig,
         session_options: &SessionOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: &ModelLoadControl,
     ) -> anyhow::Result<Self> {
+        let path = selection.anchor();
         use onnx_genai_metadata::TokenizerArtifactFormat;
         use onnx_genai_mobius::gguf;
         use sha2::{Digest, Sha256};
@@ -277,33 +383,34 @@ impl PreparedImport {
         let planning =
             super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
         let mapping = planning.mapping_admission();
-        let absolute = std::path::absolute(path).context("resolve explicit GGUF source path")?;
-        let root = absolute
+        let policy = &config.gguf_import;
+        let sources =
+            super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
+        let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+            &sources,
+            policy.max_shards.get(),
+            policy.header_bytes.get(),
+            || {
+                control
+                    .check(ModelLoadPhase::ResolveModel)
+                    .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+            },
+        )?;
+        super::gguf_sources::validate_source_order(selection, &group)?;
+        let index = &group.index().index;
+        let source = &sources[group.index().source_order[0]];
+        let root = source
+            .source()
+            .path()
             .parent()
-            .context("GGUF source has no containing directory")?;
-        let member = Path::new(
-            absolute
-                .file_name()
-                .context("GGUF source needs a physical filename")?,
-        );
-        let source =
-            onnx_runtime_loader::OpenedWeightSource::open_confined(root, member, "source.gguf")?
-                .admit_and_map(Arc::clone(&mapping), || {
-                    control
-                        .check(ModelLoadPhase::HashSource)
-                        .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
-                })?;
+            .context("GGUF metadata source has no containing directory")?;
         let checkpoint = |phase| -> anyhow::Result<()> {
             control.check(phase)?;
-            source.verify_unchanged()?;
+            for source in &sources {
+                source.verify_unchanged()?
+            }
             Ok(())
         };
-        let policy = &config.gguf_import;
-        let index = source.gguf_index_with_limits(policy.header_bytes.get(), || {
-            control
-                .check(ModelLoadPhase::ResolveModel)
-                .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
-        })?;
         checkpoint(ModelLoadPhase::ResolveModel)?;
         let format = if index.metadata.contains_key("tokenizer.huggingface.json") {
             TokenizerArtifactFormat::GgufHuggingFaceJson
@@ -314,7 +421,7 @@ impl PreparedImport {
             path: source.source().path().to_path_buf(),
             format,
         };
-        let tokenizer_product = asset.load_from_gguf_header(&index)?;
+        let tokenizer_product = asset.load_from_gguf_source(source)?;
         let tokenizer = tokenizer_product.tokenizer;
         let chat_template = match index.metadata.get("tokenizer.chat_template") {
             None => None,
@@ -356,17 +463,31 @@ impl PreparedImport {
             super::ImportedKvStorage::Bfloat16 => onnx_runtime_ir::DataType::BFloat16,
         };
         checkpoint(ModelLoadPhase::BuildGraph)?;
-        let product = gguf::build(
-            &index,
-            gguf::BuildOptions {
-                cache_dtype: dtype,
-                max_layers: config.onnx_load_limits.expanded_nodes.get(),
-                max_tensors: policy.max_fact_values.get(),
-                max_nodes: config.onnx_load_limits.expanded_nodes.get(),
-                max_inline_bytes: policy.graph_bytes.get(),
-            },
-        )
-        .context("construct a Native executable graph from the admitted GGUF source")?;
+        let sequence_source = if config.mmproj.is_some() {
+            onnx_genai_metadata::SequenceInputKind::InputsEmbeds
+        } else {
+            onnx_genai_metadata::SequenceInputKind::TokenIds
+        };
+        let options = gguf::BuildOptions {
+            sequence_source,
+            cache_dtype: dtype,
+            max_layers: config.onnx_load_limits.expanded_nodes.get(),
+            max_tensors: policy.max_fact_values.get(),
+            max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+            max_inline_bytes: policy.graph_bytes.get(),
+        };
+        let module =
+            gguf::resolve(index, options).context("resolve original GGUF semantic roles once")?;
+        let product = module
+            .build(
+                sequence_source,
+                onnx_genai_mobius::builder::Limits {
+                    max_nodes: options.max_nodes,
+                    max_inline_bytes: options.max_inline_bytes,
+                },
+            )
+            .context("construct the actual Native task graph from the admitted GGUF source")?;
+        drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
         let embedding_rows = product.input_vocab;
@@ -382,34 +503,46 @@ impl PreparedImport {
         );
 
         let mut facts = product.metadata_facts();
+        // This sealed product already owns the actual header-derived tokenizer.
+        // There is no package-relative tokenizer artifact to materialize or
+        // reopen: omit artifacts rather than inventing a source.gguf filename.
         facts.insert(
             "package".into(),
             serde_json::json!({"tokenizer":{
                 "vocab_size":tokenizer_vocab,
                 "byte_level":byte_level,
-                "artifacts":[{"location":"source.gguf","format":match format {
-                    TokenizerArtifactFormat::GgufHuggingFaceJson => "gguf_hugging_face_json",
-                    _ => "gguf_vocabulary",
-                }}],
                 "special_tokens":tokenizer_product.facts,
             }}),
         );
+        // This is a newly generated admitted IR product, not a file workflow.
+        // Its actual keyed source travels in the prepared capability; declaring
+        // a relative graph_weights path here would invent a second file source.
         facts.insert(
-            "graph_weights".into(),
-            serde_json::json!({
-                "decoder": [{"path":"source.gguf","format":"gguf"}]
-            }),
+            "schema_version".into(),
+            serde_json::json!(onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
         );
         checkpoint(ModelLoadPhase::ParseMetadata)?;
-        let metadata = onnx_genai_mobius::metadata::decoder_metadata(
-            product.decoder_abi(),
-            0,
-            &product.graph_info()?,
-            "decoder",
-            facts,
-            &tokenizer_product.facts,
-        )?;
-        metadata.check_json_size(policy.metadata_bytes.get())?;
+        // A paired InputsEmbeds graph cannot be published as a bare decoder
+        // ABI. Its actual producer/ports/workflow are completed by attach below.
+        // No discarded TokenIds graph or fabricated graph-info is constructed.
+        let (metadata, metadata_document) = if config.mmproj.is_some() {
+            let document = serde_json::Value::Object(facts);
+            let metadata = serde_json::from_value::<InferenceMetadata>(document.clone())
+                .context("stage typed paired source facts before complete workflow assembly")?;
+            (metadata, document)
+        } else {
+            let metadata = onnx_genai_mobius::metadata::decoder_metadata(
+                product.decoder_abi(),
+                0,
+                &product.graph_info()?,
+                onnx_genai_metadata::ComponentImplementation::Graph,
+                facts,
+                &tokenizer_product.facts,
+            )?;
+            metadata.check_json_size(policy.metadata_bytes.get())?;
+            let document = metadata.document().clone();
+            (metadata.into_metadata(), document)
+        };
         let mut hash = Sha256::new();
         for (label, bytes) in gguf::compiler_source_inputs()
             .into_iter()
@@ -417,10 +550,11 @@ impl PreparedImport {
         {
             hash_compiler_source(&mut hash, label, bytes);
         }
-        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v1");
-        crate::state_identity::part(&mut hash, &source.digest());
-        crate::state_identity::canonical(&mut hash, metadata.document())?;
-        let metadata = metadata.into_metadata();
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v2");
+        for &ordinal in &group.index().source_order {
+            crate::state_identity::part(&mut hash, &sources[ordinal].digest());
+        }
+        crate::state_identity::canonical(&mut hash, &metadata_document)?;
         let identity: [u8; 32] = hash.finalize().into();
         checkpoint(ModelLoadPhase::ParseMetadata)?;
         let directory = ModelDirectory {
@@ -433,19 +567,46 @@ impl PreparedImport {
             genai_config_path: None,
         };
 
-        Ok(Self {
+        let (graph, paired_product) = if config.mmproj.is_some() {
+            (product.graph.clone(), Some(product))
+        } else {
+            (product.graph, None)
+        };
+        let ordered_sources = group
+            .index()
+            .source_order
+            .iter()
+            .map(|&ordinal| sources[ordinal].clone())
+            .collect();
+        drop(group);
+        let mut imported = Self {
+            paired_workflow: None,
+            companion_sources: Vec::new(),
+            companion_selection: None,
+            image_geometry: None,
             directory,
             metadata,
             tokenizer,
             chat_template,
-            source,
+            sources: ordered_sources,
             planning,
             mapping,
             identity,
             kv_storage: policy.kv_storage,
             device,
-            graph: product.graph,
-        })
+            graph,
+        };
+        if let Some(selection) = config.mmproj.as_ref() {
+            super::prepared_image::attach(
+                &mut imported,
+                paired_product.context("paired task graph was not retained")?,
+                metadata_document,
+                selection,
+                config,
+                control,
+            )?;
+        }
+        Ok(imported)
     }
 }
 

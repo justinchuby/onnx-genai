@@ -1481,14 +1481,18 @@ impl WorkflowNodeHost for HostedTokenPolicy<'_> {
                         .context("token-policy logit row end overflow")?,
             )
             .context("token-policy logits backing does not match its declared extents")?;
+        let actual_context = request.execution.selection_context(source);
         let prepared = &mut self.prepared;
         let mut backend = SuppliedLogits {
             prompt: &prepared.prompt,
-            context_len: prepared
-                .prompt
-                .len()
-                .checked_add(prepared.state.step)
-                .context("token-policy context length overflow")?,
+            context_len: match actual_context {
+                Some(context) => context,
+                None => prepared
+                    .prompt
+                    .len()
+                    .checked_add(prepared.state.step)
+                    .context("token-policy context length overflow")?,
+            },
         };
         let mut owned = Vec::new();
         owned.try_reserve_exact(row.len()).context(

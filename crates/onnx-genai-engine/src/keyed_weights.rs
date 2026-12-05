@@ -91,40 +91,56 @@ impl GraphWeightFiles {
     pub(crate) fn from_prepared(
         imported: &crate::engine::prepared_import::PreparedImport,
     ) -> Result<Self> {
-        let declarations = &imported.metadata().graph_weights;
+        let metadata = imported.metadata();
         ensure!(
-            declarations.len() == 1,
-            "prepared GGUF product must declare its exact single decoder graph; repair the authored recipe"
+            metadata.graph_weights.is_empty(),
+            "prepared Graph product cannot redeclare external graph_weights files; retain the original admitted source capability instead of a relative artifact path"
         );
-        let files = declarations
-            .get("decoder")
-            .context("prepared GGUF graph_weights must bind the in-memory decoder")?;
+        let decoder = metadata
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| {
+                pipeline
+                    .workflow
+                    .components
+                    .get(onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT)
+            })
+            .context("prepared GGUF product has no canonical decoder component")?;
         ensure!(
-            files.len() == 1
-                && files[0].path == "source.gguf"
-                && files[0].format == KeyedWeightFormat::Gguf,
-            "prepared GGUF product must bind only its sealed source.gguf GGUF capability; arbitrary external paths are not authorized"
+            matches!(
+                decoder.implementation,
+                onnx_genai_metadata::ComponentImplementation::Graph
+            ),
+            "prepared GGUF decoder must declare its actual in-memory Graph implementation; do not invent an ONNX artifact path"
         );
-        let graph = imported.source.source().path().to_path_buf();
-        let mut file = KeyedWeightFile::gguf_source(imported.source.clone());
-        for (key, initializer) in &files[0].renames {
-            file = file.rename(key, initializer);
+        let graph = imported.sources[0].source().path().to_path_buf();
+        let containers = imported
+            .sources
+            .iter()
+            .cloned()
+            .map(KeyedWeightFile::gguf_source)
+            .collect();
+        use sha2::{Digest, Sha256};
+        let mut source_hash = Sha256::new();
+        let mut length = 0u64;
+        for source in &imported.sources {
+            crate::state_identity::part(&mut source_hash, &source.digest());
+            length = length
+                .checked_add(source.source().length())
+                .context("GGUF source group length overflows")?;
         }
+        let source_digest = source_hash.finalize().into();
         let mut graphs = BTreeMap::new();
         graphs.insert(
             graph,
             GraphFiles {
-                containers: vec![file],
+                containers,
                 sources: BTreeSet::new(),
             },
         );
         Ok(Self {
             graphs,
-            prepared_identity: Some((
-                imported.identity,
-                imported.source.digest(),
-                imported.source.source().length(),
-            )),
+            prepared_identity: Some((imported.identity, source_digest, length)),
         })
     }
 

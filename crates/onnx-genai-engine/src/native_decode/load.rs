@@ -76,12 +76,7 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
     NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.load(AtomicOrdering::Relaxed)
 }
 
-/// An executable source, distinct from a diagnostic/model identity path.
-/// Keyed graphs bind their original admitted containers through the loader.
-pub(crate) enum NativeDecodeModelSource {
-    File(PathBuf),
-    KeyedGraph(Box<onnx_runtime_ir::Graph>),
-}
+use crate::native_model_source::NativeModelSource;
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
@@ -265,7 +260,7 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn load_with_resources(
-        source: NativeDecodeModelSource,
+        source: NativeModelSource,
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
@@ -289,35 +284,32 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
             NativeDecodeDevice::Plugin { .. } => DevicePreference::Cpu,
         };
+        let program_context = crate::native_model_source::NativeExecutorContext {
+            device: device.clone(),
+            cpu_resources: options.cpu_resources.clone(),
+            limits: *options.onnx_load_limits,
+        };
         let builder = InferenceSession::builder();
-        let mut builder = match source {
-            NativeDecodeModelSource::File(path) => {
-                let mut builder = builder.model(path);
-                for file in options.keyed_weight_files {
-                    builder = builder.keyed_weight_file(file.clone());
-                }
-                builder
-            }
-            NativeDecodeModelSource::KeyedGraph(graph) => {
-                builder.model_graph_with_keyed_weights(*graph, options.keyed_weight_files.to_vec())
-            }
-        }
-        .load_limits(*options.onnx_load_limits)
-        .device(preference)
-        .decode_precision(options.decode_precision)
-        // Constant-fold before weight-placement analysis runs: quantized
-        // MoE exporters (e.g. mobius's QMoE gate/up-row interleave) emit
-        // Reshape/Transpose chains over literal weight initializers,
-        // relying on the runtime to fold them into a single initializer
-        // at load time — exactly what stock ORT's own graph optimizer
-        // does. `Basic` is structure-preserving (ConstantFolding +
-        // DeadNodeElimination only), so this never changes model outputs.
-        //
-        // This is unconditional on this (production) load path with no
-        // load-time cost budget attached — see the tracked follow-up on
-        // `MAX_WEIGHT_FOLD_ELEMS` in
-        // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
-        .option("optimization", "basic");
+        let optimization = source.optimization_for("basic");
+        let mut builder = source
+            .configure(builder, options.keyed_weight_files)
+            .load_limits(*options.onnx_load_limits)
+            .device(preference)
+            .decode_precision(options.decode_precision)
+            // Constant-fold before weight-placement analysis runs: quantized
+            // MoE exporters (e.g. mobius's QMoE gate/up-row interleave) emit
+            // Reshape/Transpose chains over literal weight initializers,
+            // relying on the runtime to fold them into a single initializer
+            // at load time — exactly what stock ORT's own graph optimizer
+            // does. `Basic` is structure-preserving (ConstantFolding +
+            // DeadNodeElimination only), so this never changes model outputs.
+            //
+            // Fresh file/keyed sources take this production load policy. An
+            // already loaded BoundGraph keeps its graph/store identity and
+            // selects no optimization instead. See the tracked follow-up on
+            // `MAX_WEIGHT_FOLD_ELEMS` in
+            // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
+            .option("optimization", optimization);
         let header_funding = options
             .state_scope
             .host_resource_funding()
@@ -437,6 +429,7 @@ impl NativeDecodeSession {
             options.io,
             Some(options.state_scope),
         )?;
+        native.program_context = Some(program_context);
         native.parameter_inputs = parameter_inputs;
         native.cpu_owner_isolation = cpu_owner_isolation;
         Ok(native)
@@ -1023,7 +1016,7 @@ impl NativeDecodeSession {
         // "fixed" state; the growable CSA record buffers are explicitly excluded
         // so the CUDA/accounting/growth paths treat them as growable, matching
         // the CPU present->past handoff.
-        let fixed_state_inputs = state_pairs
+        let mut fixed_state_inputs = state_pairs
             .iter()
             .map(|(_, input)| input.clone())
             .collect::<HashSet<_>>();
@@ -1051,6 +1044,14 @@ impl NativeDecodeSession {
             );
         }
         compressed_state.verify_pairing(&present_to_past)?;
+        let state_bindings =
+            state_bindings::NativeStateBindings::resolve(&session, io, &present_to_past)?;
+        fixed_state_inputs.extend(state_bindings.replacements().cloned());
+        if !session.device_id().is_host_accessible() && state_bindings.requires_host_seed() {
+            bail!(
+                "this Native device state loader cannot install nonzero, low-rank or bounded replacement initializers; select Native CPU or implement the declared initializer binding on this device before loading"
+            );
+        }
 
         let mut declared_sources = HashMap::new();
         for (name, source) in [
@@ -1284,25 +1285,27 @@ impl NativeDecodeSession {
         // cannot be appended in place) running on the CPU device. Gated behind
         // `ONNX_GENAI_CPU_INPLACE_KV` (default on; set to 0 to force the legacy
         // host round-trip). Any ineligible KV geometry disables it transparently.
-        let cpu_kv =
-            if session.device_id().device_type != DeviceType::Cuda && state_pairs.is_empty() {
-                match cpu_inplace_kv_max_len_from_env()? {
-                    Some(max_len) => {
-                        let mut span = onnx_genai_ort::prof_span!("native.cpu_kv_alloc");
-                        span.set_arg("max_len", max_len as u64);
-                        span.set_arg("kv_pairs", present_to_past.len() as u64);
-                        DecodeCpuKvState::new(
-                            &mut session,
-                            &present_to_past,
-                            max_len,
-                            state_scope.as_ref(),
-                        )?
-                    }
-                    None => None,
+        let cpu_kv = if session.device_id().device_type != DeviceType::Cuda
+            && state_bindings.replacements().next().is_none()
+            && state_pairs.is_empty()
+        {
+            match cpu_inplace_kv_max_len_from_env()? {
+                Some(max_len) => {
+                    let mut span = onnx_genai_ort::prof_span!("native.cpu_kv_alloc");
+                    span.set_arg("max_len", max_len as u64);
+                    span.set_arg("kv_pairs", present_to_past.len() as u64);
+                    DecodeCpuKvState::new(
+                        &mut session,
+                        &present_to_past,
+                        max_len,
+                        state_scope.as_ref(),
+                    )?
                 }
-            } else {
-                None
-            };
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let has_plugin_fused = graph_has_plugin_fused(session.graph());
         let uses_decode_pool = graph_uses_decode_pool(session.graph());
@@ -1319,7 +1322,8 @@ impl NativeDecodeSession {
             compressed_state_stats.device_zero_fill_bytes = device_zero_fill_bytes;
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
-        Ok(Self {
+        let mut decoder = Self {
+            program_context: None,
             target_verification: onnx_genai_metadata::TargetVerification::Sequential,
             state_identity: None,
             physical_output_origin: Arc::new(()),
@@ -1336,6 +1340,7 @@ impl NativeDecodeSession {
             hidden_output,
             kv_inputs,
             present_to_past,
+            state_bindings,
             compressed_state,
             compressed_state_stats,
             past: NativePastMap::empty(),
@@ -1360,6 +1365,10 @@ impl NativeDecodeSession {
             panic_past_restores: false,
             #[cfg(test)]
             fail_rewind_after: None,
-        })
+        };
+        if decoder.session.device_id().is_host_accessible() && decoder.cpu_kv.is_none() {
+            decoder.past = decoder.initial_replacement_map()?;
+        }
+        Ok(decoder)
     }
 }

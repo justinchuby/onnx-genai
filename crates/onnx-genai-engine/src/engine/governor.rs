@@ -1354,6 +1354,8 @@ pub(crate) fn decoder_abi_declares_only_fixed_state(
 /// rather than a single number keeps both uses on **one** ledger — building a
 /// second governor per question would let each holder believe it had the whole
 /// tier to itself, which is how two pools end up each sure they own the device.
+// Cold constructor forwards independent placement, capacity and source ownership inputs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn component_governor(
     config: &EngineConfig,
     kv_model: Option<&KvModelInfo>,
@@ -1362,6 +1364,7 @@ pub(crate) fn component_governor(
     cuda_device_index: Option<u32>,
     provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     domain: &crate::memory_authority::DeviceCompatibilityDomain,
+    host_planning: Option<HostPlanningDomain>,
 ) -> anyhow::Result<EngineResourceGovernor> {
     let kv_config = match kv_model {
         Some(kv_model) => governor_kv_config(Some(kv_model), config)?,
@@ -1376,7 +1379,7 @@ pub(crate) fn component_governor(
         cuda_device_index,
         provider,
         Some(domain),
-        None,
+        host_planning,
     )
     .context("failed to resolve the engine memory budget for decoder fixed state")
 }

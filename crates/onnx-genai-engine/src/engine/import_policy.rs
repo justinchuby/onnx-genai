@@ -15,6 +15,7 @@ pub struct GgufImportPolicy {
     pub kv_storage: ImportedKvStorage,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
+    pub max_shards: NonZeroUsize,
     pub metadata_bytes: NonZeroUsize,
     pub max_fact_values: NonZeroUsize,
 }
@@ -24,6 +25,7 @@ impl Default for GgufImportPolicy {
             kv_storage: ImportedKvStorage::Float32,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            max_shards: NonZeroUsize::new(256).unwrap(),
             metadata_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             max_fact_values: NonZeroUsize::new(1024 * 1024).unwrap(),
         }

@@ -538,11 +538,13 @@ graph {
     }
     fn load(path: &Path, scope: ProcessorAllocationScope) -> anyhow::Result<NativeComponentSet> {
         let mut set = NativeComponentSet::load(
-            &BTreeMap::from([
-                ("first".into(), path.to_owned()),
-                ("second".into(), path.to_owned()),
-            ]),
-            &crate::keyed_weights::GraphWeightFiles::default(),
+            crate::pipeline::native_component::NativeComponentSources::Files {
+                models: &BTreeMap::from([
+                    ("first".into(), path.to_owned()),
+                    ("second".into(), path.to_owned()),
+                ]),
+                weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            },
             &crate::native_decode::NativeDecodeDevice::Cpu,
             onnx_runtime_ep_cpu::CpuMemoryResources::default(),
             None,
@@ -591,8 +593,10 @@ graph {
         )?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let mut set = NativeComponentSet::load(
-            &BTreeMap::from([("first".into(), path)]),
-            &crate::keyed_weights::GraphWeightFiles::default(),
+            crate::pipeline::native_component::NativeComponentSources::Files {
+                models: &BTreeMap::from([("first".into(), path)]),
+                weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            },
             &crate::native_decode::NativeDecodeDevice::Cpu,
             resources.clone(),
             None,

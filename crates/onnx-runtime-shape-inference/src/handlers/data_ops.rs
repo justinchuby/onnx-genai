@@ -213,6 +213,19 @@ pub fn constant_of_shape(ctx: &mut InferenceContext) -> Result<(), ShapeInferErr
         }
         return Ok(());
     }
+    // The values of a runtime shape vector need not be known to preserve its
+    // output rank and fill dtype. Keep every extent independently unknown.
+    // Bound cold symbolic expansion, just as constant fill propagation above
+    // is bounded; larger declarations remain unresolved rather than rejected.
+    if let Some(rank) = ctx
+        .input_shape(0)
+        .and_then(|shape| shape.first())
+        .and_then(DimExpr::as_const)
+        .filter(|rank| (0..=1024).contains(rank))
+    {
+        let shape = (0..rank).map(|_| ctx.fresh_dim()).collect();
+        ctx.set_output(0, dtype, shape);
+    }
     Ok(())
 }
 
