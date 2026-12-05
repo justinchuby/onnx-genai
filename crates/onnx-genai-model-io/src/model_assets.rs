@@ -1327,6 +1327,7 @@ mod model_package_tests {
     fn flat_directory_with_unrelated_manifest_remains_backward_compatible() {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-scatter");
+        let root = std::fs::canonicalize(root).expect("real scatter fixture directory");
         let directory = ModelDirectory::load(&root).unwrap();
         assert_eq!(directory.model_path, root.join("model.onnx.textproto"));
         assert_eq!(directory.tokenizer_asset.path, root.join("tokenizer.json"));
