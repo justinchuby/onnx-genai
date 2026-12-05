@@ -2302,8 +2302,8 @@ async fn ort_chat_completions_reuses_persistent_session() {
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 }
 
-fn fixture_tokenizer() -> onnx_genai_ort::Tokenizer {
-    onnx_genai_ort::Tokenizer::from_file(
+fn fixture_tokenizer() -> onnx_genai_model_io::Tokenizer {
+    onnx_genai_model_io::Tokenizer::from_file(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
     )
@@ -2483,7 +2483,8 @@ mod infill_extra_context {
         let package = package(Some(TEMPLATE));
         let router = router(package.path(), config());
         let tokenizer =
-            onnx_genai_ort::Tokenizer::from_file(package.path().join("tokenizer.json")).unwrap();
+            onnx_genai_model_io::Tokenizer::from_file(package.path().join("tokenizer.json"))
+                .unwrap();
         for (extra, rendered, expected) in [
             (
                 json!([{"filename":"alpha","text":"hello"},{"filename":"beta","text":"world"}]),
@@ -2659,9 +2660,10 @@ mod infill_extra_context {
             let response =
                 body(post_json(header_router.clone(), "/infill", request(json!([]), n)).await)
                     .await;
-            let tokenizer =
-                onnx_genai_ort::Tokenizer::from_file(fixed_header.path().join("tokenizer.json"))
-                    .unwrap();
+            let tokenizer = onnx_genai_model_io::Tokenizer::from_file(
+                fixed_header.path().join("tokenizer.json"),
+            )
+            .unwrap();
             let expected = tokenizer
                 .encode("alpha hello <CTX_PRE>hello<CTX_SUF>world<CTX_MID>")
                 .unwrap();
@@ -2814,7 +2816,8 @@ async fn native_core_fork_http_preserves_actual_seeded_state_after_committed_tok
         .chunks_exact(2)
         .map(|p| u32::from(p[1].as_f64().unwrap() > p[0].as_f64().unwrap()))
         .collect();
-    let tokenizer = onnx_genai_ort::Tokenizer::from_file(directory.join("tokenizer.json")).unwrap();
+    let tokenizer =
+        onnx_genai_model_io::Tokenizer::from_file(directory.join("tokenizer.json")).unwrap();
     let first = generate(app.clone(), &source, &[0], 3).await;
     assert_eq!(
         first["choices"][0]["text"],

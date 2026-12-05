@@ -18,7 +18,7 @@ use onnx_genai_engine::{
     TokenLogprob, XtcConfig, parse_resource_limit,
 };
 use onnx_genai_metadata::GenerationDefaults;
-use onnx_genai_ort::{ChatMessage as TemplateChatMessage, ChatTemplate, Tokenizer};
+use onnx_genai_model_io::{ChatMessage as TemplateChatMessage, ChatTemplate, Tokenizer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;

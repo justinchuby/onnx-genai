@@ -711,7 +711,7 @@ mod tests {
         };
         let resources = ExecutionResources::new(domain, vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         let shape = [3usize];
         let strides = [1i64];

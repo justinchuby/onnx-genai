@@ -4,11 +4,11 @@ use crate::{
     EpError, Result, TensorBacking, TensorView,
     resources::{ResourceClass, ResourceDomain, ResourceFunding, ResourceGrant},
 };
-use onnx_runtime_loader::{
-    ExternalMappingAdmission, ExternalMappingLease, RetainedExternalMapping, WeightStore,
-};
+use onnx_runtime_memory_api::source_mapping::ImmutableSourceMapping;
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_memory_api::{DeviceKey, Tier};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Admission before the loader opens/maps a source. Its private receipt is the
 /// certificate: arbitrary user provenance flags or numeric limits cannot mint it.
@@ -57,7 +57,7 @@ impl ExternalMappingAdmission for ResourceMappingAdmission {
 }
 #[derive(Clone)]
 struct SourceEntry {
-    mapping: RetainedExternalMapping,
+    mapping: Arc<dyn ImmutableSourceMapping>,
     funded_bytes: u64,
     funding_device: DeviceKey,
 }
@@ -68,13 +68,13 @@ pub(crate) struct SourceCatalog {
     entries: Vec<SourceEntry>,
 }
 impl SourceCatalog {
-    pub(crate) fn merged_from_store(
+    pub(crate) fn merged_mappings<M: ImmutableSourceMapping + 'static>(
         &self,
         domain: &ResourceDomain,
-        store: &WeightStore,
+        mappings: impl IntoIterator<Item = M>,
     ) -> Result<Self> {
         let mut entries = Vec::new();
-        for mapping in store.retained_external_mappings() {
+        for mapping in mappings {
             let Some(receipt) = mapping
                 .admission_lease()
                 .and_then(|lease| lease.as_any().downcast_ref::<MappingGrant>())
@@ -101,15 +101,40 @@ impl SourceCatalog {
             let funded_bytes = receipt.grant.bytes();
             let funding_device = receipt.grant.source_device();
             entries.push(SourceEntry {
-                mapping,
+                mapping: Arc::new(mapping),
                 funded_bytes,
                 funding_device,
             });
         }
-        // Mapping IDs are minted only by the loader's private owner constructor.
-        // Equal IDs share the same actual map/receipt; cloning never re-admits it.
+        // The source contract requires process-unique, non-recycled identities.
+        // Defend this cold merge against an invalid implementation before dedup:
+        // equal identities must name identical actual bytes and original receipt.
         entries.extend(self.entries.iter().cloned());
         entries.sort_unstable_by_key(|entry| entry.mapping.identity());
+        for pair in entries.windows(2) {
+            let [left, right] = pair else {
+                unreachable!("two-entry window")
+            };
+            if left.mapping.identity() != right.mapping.identity() {
+                continue;
+            }
+            let original_receipt = |entry: &SourceEntry| {
+                entry
+                    .mapping
+                    .admission_lease()
+                    .and_then(|lease| lease.as_any().downcast_ref::<MappingGrant>())
+                    .map(std::ptr::from_ref)
+            };
+            if left.mapping.bytes().as_ptr() != right.mapping.bytes().as_ptr()
+                || left.mapping.bytes().len() != right.mapping.bytes().len()
+                || original_receipt(left) != original_receipt(right)
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "immutable source identity {} collides with a different backing or original admission receipt; assign a process-unique non-recycled identity to each actual mapping before merging sources",
+                    left.mapping.identity()
+                )));
+            }
+        }
         entries.dedup_by_key(|entry| entry.mapping.identity());
         Ok(Self { entries })
     }
@@ -214,7 +239,7 @@ impl SourceView<'_> {
 /// payload grant is issued: native imported storage borrows this same backing.
 #[derive(Clone)]
 pub struct SourceLease {
-    mapping: RetainedExternalMapping,
+    mapping: Arc<dyn ImmutableSourceMapping>,
     offset: usize,
     len: usize,
     funded_bytes: u64,
@@ -249,6 +274,7 @@ mod tests {
         resources::{ExecutionResources, KernelExecutionContext},
     };
     use onnx_runtime_ir::{DataType, DeviceId};
+    use onnx_runtime_loader::WeightStore;
     use onnx_runtime_memory_governor::{
         LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
     };
@@ -305,7 +331,7 @@ mod tests {
         drop(map);
         let resources = ExecutionResources::new(domain.clone(), vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         let shape = [2usize];
         let strides = [1i64];
@@ -373,6 +399,115 @@ mod tests {
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
     }
     #[test]
+    fn source_catalog_merge_rejects_identity_collisions_without_replacing_original() {
+        let (manager, books, domain, funding) = fixture();
+        let first_path = path("identity-first");
+        let other_path = path("identity-other");
+        std::fs::write(&first_path, [1u8; 8]).unwrap();
+        std::fs::write(&other_path, [2u8; 8]).unwrap();
+        let mut store = WeightStore::with_mapping_admission(Arc::new(
+            ResourceMappingAdmission::new(funding).unwrap(),
+        ));
+        store.map_external(&first_path).unwrap();
+        store.map_external(&other_path).unwrap();
+        let mappings = store.retained_external_mappings().collect::<Vec<_>>();
+        let first = mappings[0].clone();
+        let other = mappings[1].clone();
+        let resources = ExecutionResources::new(domain, vec![])
+            .unwrap()
+            .with_initializer_sources([first.clone()])
+            .unwrap();
+        let used = books.used(Tier::Host);
+        let process_used = manager.process_used(Tier::Host);
+        let shape = [8usize];
+        let strides = [1i64];
+        let view = TensorView::new(
+            DevicePtr(first.bytes().as_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )
+        .with_backing(TensorBacking::ExternalMmap(ExternalMmapRegion {
+            mapping_id: first.identity(),
+            offset: 0,
+            len: 8,
+        }));
+
+        #[derive(Debug)]
+        struct Collision {
+            identity: usize,
+            bytes: onnx_runtime_loader::RetainedExternalMapping,
+            receipt: onnx_runtime_loader::RetainedExternalMapping,
+        }
+        // SAFETY: this adversarial fixture intentionally corrupts identity/receipt metadata
+        // to test the cold validator. Both actual immutable backing owners remain
+        // alive; no forged address or invalid reference enters the test. It is used
+        // only at the cold rejection boundary, never published to an import consumer.
+        unsafe impl ImmutableSourceMapping for Collision {
+            fn identity(&self) -> usize {
+                self.identity
+            }
+            fn bytes(&self) -> &[u8] {
+                self.bytes.bytes()
+            }
+            fn admission_lease(&self) -> Option<&dyn ExternalMappingLease> {
+                self.receipt.admission_lease()
+            }
+        }
+        for (bytes, receipt) in [
+            (other.clone(), other.clone()),
+            (first.clone(), other.clone()),
+        ] {
+            let error = match resources.with_initializer_sources([Collision {
+                identity: first.identity(),
+                bytes,
+                receipt,
+            }]) {
+                Ok(_) => panic!("colliding mapping replaced the original source"),
+                Err(error) => error,
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("collides with a different backing or original admission receipt"),
+                "{error}"
+            );
+            assert_eq!(
+                resources
+                    .input_source(&view)
+                    .unwrap()
+                    .unwrap()
+                    .retain()
+                    .bytes(),
+                first.bytes()
+            );
+            assert_eq!(books.used(Tier::Host), used);
+            assert_eq!(manager.process_used(Tier::Host), process_used);
+        }
+        let healthy = resources.with_initializer_sources([first.clone()]).unwrap();
+        assert_eq!(
+            healthy
+                .input_source(&view)
+                .unwrap()
+                .unwrap()
+                .retain()
+                .bytes(),
+            first.bytes()
+        );
+        assert_eq!(books.used(Tier::Host), used);
+        drop(healthy);
+        drop(resources);
+        drop(first);
+        drop(other);
+        drop(mappings);
+        drop(store);
+        std::fs::remove_file(first_path).unwrap();
+        std::fs::remove_file(other_path).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+    }
+
+    #[test]
     fn source_catalog_rejects_foreign_books_wrong_addresses_and_invalid_ranges() {
         let (manager, books, domain, funding) = fixture();
         let path = path("guards");
@@ -384,7 +519,7 @@ mod tests {
         let other = ResourceDomain::new(&manager);
         let error = match ExecutionResources::new(other, vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
         {
             Ok(_) => panic!("foreign funding accepted"),
             Err(error) => error,
@@ -399,7 +534,7 @@ mod tests {
         drop(map);
         let resources = ExecutionResources::new(domain, vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         let shape = [3usize];
         let strides = [1i64];
@@ -479,7 +614,7 @@ mod tests {
         }));
         let unproven = ExecutionResources::new(ResourceDomain::new(&manager), vec![])
             .unwrap()
-            .with_initializer_sources(&unfunded)
+            .with_initializer_sources(unfunded.retained_external_mappings())
             .unwrap();
         assert!(
             unproven.input_source(&fake).unwrap().is_none(),

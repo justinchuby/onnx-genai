@@ -143,3 +143,12 @@ the corresponding source; original Unicode permission notices remain intact.
 No crate/wheel publication is authorized by adding these packages. Scoped
 verification and outstanding compiler/runtime boundaries are recorded in
 [the foundation evidence](../validation/2026-11-29-contextual-regex-foundation/README.md).
+
+## Canonical Python surface
+
+`onnx-runtime-python` owns the single `nxrt` distribution: inference sessions,
+eager operations and generation under `nxrt.genai`. The high-level binding uses
+the same Rust engine and retains its dedicated owner-thread boundary. There is
+no second Python Engine distribution or legacy import alias.
+`onnx-genai-cli` separately owns the `onnx-genai-server` wheel and command-line
+entry point; it is not a second binding for the Python generation API.

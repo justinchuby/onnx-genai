@@ -31,6 +31,10 @@ jobs:
           - name: Windows AMD64
             os: windows-latest
             archs: AMD64
+          # Preserve the generation API's existing Windows ARM64 wheel target.
+          - name: Windows ARM64
+            os: windows-11-arm
+            archs: ARM64
           # macOS is Apple Silicon (arm64) ONLY, deliberately — not an oversight.
           # The macOS x86_64 (Intel) matrix entry was removed 2026-07-29: we no
           # longer ship an Intel-Mac wheel. ONNX Runtime is pinned to 1.32.0 (for
@@ -59,7 +63,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       # Keep wheel publishing on Rust stable deliberately: this follows Rust's
       # stability promise without freezing security fixes.
       - name: Install Rust stable toolchain
@@ -85,6 +89,18 @@ jobs:
         with:
           package-dir: crates/onnx-runtime-python
           output-dir: wheelhouse
+
+      - name: Check wheel notices and corresponding reader source
+        run: |
+          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload CPU wheel
         uses: actions/upload-artifact@v7
@@ -116,7 +132,7 @@ jobs:
     env:
       CIBW_ARCHS: ${{ matrix.archs }}
       # Pass the optional Cargo feature through cibuildwheel's PEP 517 frontend.
-      CIBW_CONFIG_SETTINGS: "build-args='--features ort-cuda'"
+      CIBW_CONFIG_SETTINGS: "build-args=--features build-args=cuda,pyo3/abi3-py310,pyo3/extension-module"
 
     steps:
       - uses: actions/checkout@v7
@@ -124,7 +140,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       # Keep wheel publishing on Rust stable deliberately: this follows Rust's
       # stability promise without freezing security fixes.
       - name: Install Rust stable toolchain
@@ -145,6 +161,18 @@ jobs:
       # CUDA and CPU currently share the nxrt distribution name and wheel tag.
       # Keep CUDA artifacts separate until release engineering chooses a distinct
       # distribution name, version suffix/index, and GPU validation environment.
+      - name: Check wheel notices and corresponding reader source
+        run: |
+          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+
       - name: Upload CUDA wheel candidate
         uses: actions/upload-artifact@v7
         with:

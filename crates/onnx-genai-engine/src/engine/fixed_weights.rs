@@ -4,8 +4,8 @@
 use std::{path::Path, sync::Arc};
 
 use onnx_runtime_ep_api::{resources::ResourceDomain, sources::ResourceMappingAdmission};
-use onnx_runtime_loader::ExternalMappingAdmission;
 use onnx_runtime_memory_api::DeviceKey;
+use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
 use onnx_runtime_memory_governor::{MemoryGovernor, ProcessMemoryManager};
 
 /// A best-effort planning result keeps the canonical store while predictions

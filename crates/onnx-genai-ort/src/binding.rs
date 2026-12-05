@@ -1,5 +1,6 @@
 //! ORT IoBinding — pre-bind inputs/outputs to avoid per-run copies.
 
+use crate::value::OrtValueExt as _;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::ptr::NonNull;

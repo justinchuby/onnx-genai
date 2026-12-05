@@ -676,25 +676,39 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
     def graph(self, root):
         version="0.1.0-dev.6"
         def entry(name): return {"name":name,"version":version,"source":None,"manifest_path":str(root/"crates"/name/"Cargo.toml"),"dependencies":[]}
-        core=entry("onnx-genai-minijinja");contrib=entry("onnx-genai-minijinja-contrib");ort=entry("onnx-genai-ort")
+        core=entry("onnx-genai-minijinja");contrib=entry("onnx-genai-minijinja-contrib");ort=entry("onnx-genai-ort");owner=entry("onnx-genai-model-io")
         def edge(target,alias,kind=None): return {"name":target["name"],"rename":alias,"kind":kind,"path":str(Path(target["manifest_path"]).parent),"source":None,"req":"="+version}
         contrib["dependencies"]=[edge(core,"minijinja"),edge(core,"minijinja","dev")]
-        ort["dependencies"]=[edge(core,"minijinja"),edge(contrib,"minijinja-contrib")]
-        return {"packages":[core,contrib,ort]}
+        owner["dependencies"]=[edge(core,"minijinja"),edge(contrib,"minijinja-contrib")]
+        ort["dependencies"]=[edge(owner,"onnx-genai-model-io")]
+        return {"packages":[core,contrib,ort,owner]}
     def test_exact_current_and_original_pair_share_each_own_canonical_type(self):
         for root in (Path('/current'),Path('/original')):
             validate_minijinja_pair(self.graph(root),root)
         self.assertEqual(PACKAGES[-2:],("onnx-genai-minijinja","onnx-genai-minijinja-contrib"))
+    def test_model_io_owns_templates_without_requiring_the_optional_ort_adapter(self):
+        root = Path('/current')
+        graph = self.graph(root)
+        graph['packages'] = [p for p in graph['packages'] if p['name'] != 'onnx-genai-ort']
+        validate_minijinja_pair(graph, root)
+
     def test_foreign_dev_source_registry_alias_or_second_implementation_refuses(self):
         root=Path('/current')
-        for change in ('dev-source','dev-path','dev-version','dev-name','ort-path','second','hidden-alias','missing-pair'):
+        for change in ('dev-source','dev-path','dev-version','dev-name','ort-path','owner-path','owner-version','owner-name','owner-source','owner-manifest','missing-owner','direct-ort','second','hidden-alias','missing-pair'):
             with self.subTest(change=change):
-                graph=self.graph(root);core,contrib,ort=graph['packages']
+                graph=self.graph(root);core,contrib,ort,owner=graph['packages']
                 if change=='dev-source':contrib['dependencies'][1]['source']='registry+https://example.invalid'
                 elif change=='dev-path':contrib['dependencies'][1]['path']='/other/core'
                 elif change=='dev-version':contrib['dependencies'][1]['req']='^3.1'
                 elif change=='dev-name':contrib['dependencies'][1]['name']='minijinja'
                 elif change=='ort-path':ort['dependencies'][0]['path']='/other/core'
+                elif change=='owner-path':owner['dependencies'][0]['path']='/other/core'
+                elif change=='owner-version':owner['dependencies'][1]['req']='^3.1'
+                elif change=='owner-name':owner['dependencies'][0]['name']='other-core'
+                elif change=='owner-source':ort['dependencies'][0]['source']='registry+https://example.invalid'
+                elif change=='owner-manifest':owner['manifest_path']='/other/owner/Cargo.toml'
+                elif change=='missing-owner':graph['packages'].remove(owner)
+                elif change=='direct-ort':ort['dependencies'].append(copy.deepcopy(owner['dependencies'][0]))
                 elif change=='second':graph['packages'].append(copy.deepcopy(core))
                 elif change=='hidden-alias':ort['dependencies'].append({'name':'minijinja','rename':'sneaky','kind':None,'source':'registry+https://example.invalid'})
                 else:graph['packages'].remove(core)

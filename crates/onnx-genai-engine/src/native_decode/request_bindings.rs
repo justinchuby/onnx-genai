@@ -23,7 +23,7 @@ struct NativeRequestInputValue {
 }
 enum NativeRequestPayload {
     Tensor(Tensor),
-    Pipeline(onnx_genai_ort::Value),
+    Pipeline(onnx_genai_model_io::Value),
 }
 impl NativeRequestInputValue {
     fn bytes(&self) -> anyhow::Result<&[u8]> {
@@ -55,11 +55,11 @@ impl NativeRequestInputValues {
     /// The selected Native owner will freeze these bytes into its governed Host
     /// domain once; an Arc<Value> alone is not an immutability proof.
     pub fn from_pipeline_values(
-        inputs: HashMap<String, onnx_genai_ort::Value>,
+        inputs: HashMap<String, onnx_genai_model_io::Value>,
     ) -> anyhow::Result<Self> {
         let inputs = inputs.into_iter().map(|(name, value)| -> anyhow::Result<_> {
             let shape = value.shape().iter().map(|&extent| usize::try_from(extent).with_context(|| format!("request-static Native input '{name}' has negative/overflowing concrete extent {extent}; supply a materialized Host value"))).collect::<anyhow::Result<Vec<_>>>()?;
-            let dtype = ir_dtype_from_ort(value.dtype());
+            let dtype = value.dtype();
             anyhow::ensure!(value.is_host_resident().with_context(|| format!("inspect request-static Native input '{name}' storage location"))?, "request-static Native input '{name}' resides off Host; request an explicit Host transfer or use a supported device workflow");
             Ok(NativeRequestInputValue { name, dtype, shape, payload: NativeRequestPayload::Pipeline(value) })
         }).collect::<anyhow::Result<Vec<_>>>()?;

@@ -547,7 +547,7 @@ pub(super) trait FixtureValue {
     fn copy_for_fixture(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self::Owned>;
 }
 #[cfg(test)]
-impl FixtureValue for onnx_genai_ort::Value {
+impl FixtureValue for onnx_genai_model_io::Value {
     type Owned = super::WorkflowStateValue;
     fn copy_for_fixture(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self::Owned> {
         super::WorkflowStateValue::capture(self, scope)

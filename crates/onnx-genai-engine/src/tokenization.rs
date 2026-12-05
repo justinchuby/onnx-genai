@@ -5,7 +5,7 @@ mod byte_bpe_token_events_tests;
 
 use anyhow::{Context, bail, ensure};
 use onnx_genai_llguidance::toktrie::TokTrie;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{collections::BTreeSet, sync::Arc};
 use tokenizers::Decoder as _;
 use tokenizers::decoders::DecoderWrapper;
@@ -630,10 +630,10 @@ fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
 /// Preserve declared model event semantics; extra HF added IDs have their own
 /// explicit literal bytes/visibility rather than pretending they are model rows.
 pub(crate) fn declared_token_event_piece(
-    tokenizer: &onnx_genai_ort::TokenizerProgram,
+    tokenizer: &onnx_genai_model_io::TokenizerProgram,
     id: u32,
-    visibility: onnx_genai_ort::SpecialTokenVisibility<'_>,
-) -> anyhow::Result<onnx_genai_ort::TokenEventPiece> {
+    visibility: onnx_genai_model_io::SpecialTokenVisibility<'_>,
+) -> anyhow::Result<onnx_genai_model_io::TokenEventPiece> {
     let codec = tokenizer
         .token_event_decode_contract()
         .context("token-event piece needs the declared model codec")?;
@@ -651,22 +651,22 @@ pub(crate) fn declared_token_event_piece(
         )
     })?;
     let visible = match visibility {
-        onnx_genai_ort::SpecialTokenVisibility::Preserve => true,
-        onnx_genai_ort::SpecialTokenVisibility::Skip => !added.special,
-        onnx_genai_ort::SpecialTokenVisibility::Selected(ids) => {
+        onnx_genai_model_io::SpecialTokenVisibility::Preserve => true,
+        onnx_genai_model_io::SpecialTokenVisibility::Skip => !added.special,
+        onnx_genai_model_io::SpecialTokenVisibility::Selected(ids) => {
             !added.special || ids.contains(&id)
         }
     };
     Ok(if visible {
-        onnx_genai_ort::TokenEventPiece::Visible(added.content.as_bytes().to_vec())
+        onnx_genai_model_io::TokenEventPiece::Visible(added.content.as_bytes().to_vec())
     } else {
-        onnx_genai_ort::TokenEventPiece::SkippedSpecial
+        onnx_genai_model_io::TokenEventPiece::SkippedSpecial
     })
 }
 
 pub(crate) fn grammar_byte_tokenizer(
-    admitted: &onnx_genai_ort::Tokenizer,
-) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer<onnx_genai_ort::RuntimeModel>> {
+    admitted: &onnx_genai_model_io::Tokenizer,
+) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer<onnx_genai_model_io::RuntimeModel>> {
     let tokenizer = admitted.inner();
     if let Some(codec) = tokenizer.token_event_decode_contract() {
         let count = admitted.token_id_inventory().len();
@@ -675,11 +675,12 @@ pub(crate) fn grammar_byte_tokenizer(
             "allocate declared grammar token rows; release Host memory or reduce the vocabulary",
         )?;
         for &id in admitted.token_id_inventory().ids() {
-            let onnx_genai_ort::TokenEventPiece::Visible(mut bytes) = declared_token_event_piece(
-                tokenizer,
-                id,
-                onnx_genai_ort::SpecialTokenVisibility::Preserve,
-            )?
+            let onnx_genai_model_io::TokenEventPiece::Visible(mut bytes) =
+                declared_token_event_piece(
+                    tokenizer,
+                    id,
+                    onnx_genai_model_io::SpecialTokenVisibility::Preserve,
+                )?
             else {
                 bail!(
                     "preserve-mode token-event contract suppressed grammar token {id}; reload the complete token-kind inventory"
@@ -721,7 +722,7 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
         return Ok(Vec::new());
     }
     if tokenizer.inner().token_event_decode_contract().is_some() {
-        return ids.iter().map(|id|match declared_token_event_piece(tokenizer.inner(),*id,onnx_genai_ort::SpecialTokenVisibility::Preserve)?{onnx_genai_ort::TokenEventPiece::Visible(bytes)=>Ok(bytes),onnx_genai_ort::TokenEventPiece::SkippedSpecial=>bail!("preserve-mode decoder suppressed token {id}; reload its declared token attributes")}).collect();
+        return ids.iter().map(|id|match declared_token_event_piece(tokenizer.inner(),*id,onnx_genai_model_io::SpecialTokenVisibility::Preserve)?{onnx_genai_model_io::TokenEventPiece::Visible(bytes)=>Ok(bytes),onnx_genai_model_io::TokenEventPiece::SkippedSpecial=>bail!("preserve-mode decoder suppressed token {id}; reload its declared token attributes")}).collect();
     }
     let spellings =
         ids.iter()
@@ -778,7 +779,7 @@ mod tests {
     fn sentencepiece_publication_and_candidate_forks_match_144_boundary_references() {
         let reference: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-boundary-reference.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-boundary-reference.json"
         )))
         .unwrap();
         let cases = reference["cases"].as_array().unwrap();
@@ -787,14 +788,14 @@ mod tests {
             let name = case["fixture"].as_str().unwrap();
             let bytes = std::fs::read(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join("../onnx-genai-model-io/tests/fixtures")
                     .join(name),
             )
             .unwrap();
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("boundary.data");
             std::fs::write(&path, bytes).unwrap();
-            let tokenizer = onnx_genai_ort::TokenizerAsset {
+            let tokenizer = onnx_genai_model_io::TokenizerAsset {
                 path,
                 format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
             }
@@ -868,11 +869,11 @@ mod tests {
             &path,
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../onnx-genai-ort/tests/fixtures/spm-edge-true-first-false.gguf"
+                "/../onnx-genai-model-io/tests/fixtures/spm-edge-true-first-false.gguf"
             )),
         )
         .unwrap();
-        let base = onnx_genai_ort::TokenizerAsset {
+        let base = onnx_genai_model_io::TokenizerAsset {
             path,
             format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
         }
@@ -1461,13 +1462,13 @@ mod tests {
 /// Compact occupied byte/role rows; empty payload is distinct from missing ID.
 #[derive(Clone)]
 pub(crate) struct TokenRows<T> {
-    ids: onnx_genai_ort::TokenIdInventory,
+    ids: onnx_genai_model_io::TokenIdInventory,
     values: Vec<T>,
     extent: usize,
 }
 impl<T> TokenRows<T> {
     pub(crate) fn new(
-        ids: onnx_genai_ort::TokenIdInventory,
+        ids: onnx_genai_model_io::TokenIdInventory,
         values: Vec<T>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -1484,7 +1485,7 @@ impl<T> TokenRows<T> {
             extent,
         })
     }
-    pub(crate) fn inventory(&self) -> &onnx_genai_ort::TokenIdInventory {
+    pub(crate) fn inventory(&self) -> &onnx_genai_model_io::TokenIdInventory {
         &self.ids
     }
     pub(crate) fn len(&self) -> usize {
@@ -1506,8 +1507,9 @@ impl<T> TokenRows<T> {
     pub(crate) fn truncate(&mut self, width: usize) {
         let count = self.ids.ids().partition_point(|id| (*id as usize) < width);
         self.values.truncate(count);
-        self.ids =
-            onnx_genai_ort::TokenIdInventory::from_ids(self.ids.ids()[..count].iter().copied());
+        self.ids = onnx_genai_model_io::TokenIdInventory::from_ids(
+            self.ids.ids()[..count].iter().copied(),
+        );
         self.extent = width;
     }
 }
@@ -1527,7 +1529,7 @@ impl<T> IntoTokenRows<T> for Vec<T> {
             "dense token row count{extent} exceeds addressable generated token IDs; supply a bounded output inventory"
         );
         Ok(TokenRows {
-            ids: onnx_genai_ort::TokenIdInventory::from_ids((0..extent).map(|id| id as u32)),
+            ids: onnx_genai_model_io::TokenIdInventory::from_ids((0..extent).map(|id| id as u32)),
             values: self,
             extent,
         })

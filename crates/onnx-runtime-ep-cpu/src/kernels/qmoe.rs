@@ -24,7 +24,8 @@ use onnx_runtime_ep_api::{
     TensorMut, TensorView, WorkspaceLayout, WorkspaceRequirement, WorkspaceView,
 };
 use onnx_runtime_ir::{DataType, Node};
-use onnx_runtime_loader::{
+
+use onnx_runtime_ir::weight_layout::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
 };
 
@@ -2697,12 +2698,12 @@ impl QuantizedExpertProjection<'_, '_> {
 }
 
 fn checked_product(factors: &[usize], context: &str) -> Result<usize> {
-    onnx_runtime_loader::weights::checked_product(factors, context)
+    onnx_runtime_ir::weight_layout::checked_product(factors, context)
         .map_err(|failure| error(failure.to_string()))
 }
 
 fn checked_byte_count(elements: usize, element_size: usize, context: &str) -> Result<usize> {
-    onnx_runtime_loader::weights::checked_byte_count(elements, element_size, context)
+    onnx_runtime_ir::weight_layout::checked_byte_count(elements, element_size, context)
         .map_err(|failure| error(failure.to_string()))
 }
 
@@ -2713,7 +2714,7 @@ fn checked_tensor_layout(name: &str, shape: &[usize], dtype: DataType) -> Result
 }
 
 fn checked_range(index: usize, width: usize, context: &str) -> Result<std::ops::Range<usize>> {
-    onnx_runtime_loader::weights::checked_range(index, width, context)
+    onnx_runtime_ir::weight_layout::checked_range(index, width, context)
         .map_err(|failure| error(failure.to_string()))
 }
 
@@ -2802,8 +2803,9 @@ mod tests {
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
     use crate::weight_offload::{WeightOffloadMode, WeightOffloadStats, metrics};
     use onnx_runtime_ep_api::{DevicePtr, ExecutionProvider};
+    use onnx_runtime_ir::weight_layout::Pageability;
     use onnx_runtime_ir::{Attribute, DeviceId, Graph, NodeId, WeightRef, static_shape};
-    use onnx_runtime_loader::{Model, Pageability, WeightStore, load_model_with_weights};
+    use onnx_runtime_loader::{Model, WeightStore, load_model_with_weights};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};

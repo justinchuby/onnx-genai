@@ -36,7 +36,6 @@ EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
         "onnx-runtime-cost-model",
         "onnx-runtime-ep-cpu-plugin",
         "onnx-runtime-ep-cuda-plugin",
-        "onnx-runtime-ep-nxrt-abi",
         "onnx-runtime-ep-plugin",
         "onnx-runtime-memory-abi",
         "onnx-runtime-memory-host",

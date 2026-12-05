@@ -6,7 +6,8 @@ use onnx_genai_metadata::{
     DecisionVariants,
     decision::{DecisionContract, DecisionFeature, decision_contract},
 };
-use onnx_genai_ort::{ChatTemplate, TemplateLimits, Tokenizer, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_model_io::{ChatTemplate, TemplateLimits, Tokenizer};
 use serde::Serialize;
 mod input;
 mod set;
@@ -542,10 +543,10 @@ fn finish_result(
     })
 }
 
-fn probability_tolerance(dtype: onnx_genai_ort::DataType) -> f64 {
+fn probability_tolerance(dtype: onnx_genai_model_io::DataType) -> f64 {
     match dtype {
-        onnx_genai_ort::DataType::Float16 => f64::from(half::f16::EPSILON.to_f32()),
-        onnx_genai_ort::DataType::BFloat16 => f64::from(half::bf16::EPSILON.to_f32()),
+        onnx_genai_model_io::DataType::Float16 => f64::from(half::f16::EPSILON.to_f32()),
+        onnx_genai_model_io::DataType::BFloat16 => f64::from(half::bf16::EPSILON.to_f32()),
         _ => f64::from(f32::EPSILON),
     }
     .max(1e-5)

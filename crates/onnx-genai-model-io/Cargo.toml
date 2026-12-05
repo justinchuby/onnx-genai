@@ -1,0 +1,34 @@
+[package]
+name = "onnx-genai-model-io"
+description = "Backend-neutral model text and workflow I/O contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+[features]
+default = []
+cuda = ["dep:libloading"]
+[dependencies]
+tracing = { workspace = true }
+onnx-model-package = { workspace = true }
+onnx-genai-genai-config = { workspace = true }
+onnx-std = { workspace = true }
+onnx-runtime-ir = { workspace = true }
+libloading = { workspace = true, optional = true }
+onnx-genai-cuda-version-guard = { path = "../onnx-genai-cuda-version-guard", version = "=0.1.0-dev.6" }
+half = { workspace = true, features = ["use-intrinsics"] }
+minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
+minijinja-contrib = { workspace = true, features = ["pycompat"] }
+onnx-genai-metadata = { workspace = true }
+onnx-runtime-loader = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
+[dev-dependencies]
+onnx-runtime-memory-api = { workspace = true }
+prost = { workspace = true }
+serde_yaml = { workspace = true }
+tempfile = "3"
+[lints]
+workspace = true

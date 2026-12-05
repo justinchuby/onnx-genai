@@ -106,8 +106,8 @@ use onnx_runtime_ep_api::{
     EpError, ExpertWeightGroup, LazyWeightBoundary, ResidencyPlan, Result,
     StaticProfileResidencyPolicy, plan_residency,
 };
+use onnx_runtime_ir::weight_layout::WeightRegionCatalog;
 use onnx_runtime_ir::{NodeId, ValueId};
-use onnx_runtime_loader::WeightRegionCatalog;
 
 use crate::coarse_residency::{BoundaryApplicationOutcome, coarse_residency_profile_enabled};
 use crate::kernels::expert_route_telemetry::{

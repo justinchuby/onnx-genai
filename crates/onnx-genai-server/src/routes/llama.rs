@@ -213,7 +213,7 @@ pub(crate) async fn tokenize(
     let handle = resolve_model(&state.registry, &request.model).await?;
     let encoding = request.content.encode(
         &handle.tokenizer,
-        onnx_genai_ort::TokenizationOptions {
+        onnx_genai_model_io::TokenizationOptions {
             add_special: request.add_special,
             parse_special: request.parse_special.unwrap_or(true),
         },

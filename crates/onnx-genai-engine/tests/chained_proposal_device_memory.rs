@@ -50,8 +50,8 @@ fn repeated_proposals_do_not_retain_device_memory_native_cuda() -> anyhow::Resul
     for _ in 0..8 {
         native.propose(chained::PROMPT_TOKENS, 4)?;
     }
-    let settled_allocations = onnx_genai_ort::cuda_rt::live_allocations();
-    let settled_free = onnx_genai_ort::cuda_rt::device_memory_info(0)?.free_bytes;
+    let settled_allocations = onnx_genai_model_io::cuda_rt::live_allocations();
+    let settled_free = onnx_genai_model_io::cuda_rt::device_memory_info(0)?.free_bytes;
 
     for _ in 0..100 {
         native.propose(chained::PROMPT_TOKENS, 4)?;
@@ -61,12 +61,12 @@ fn repeated_proposals_do_not_retain_device_memory_native_cuda() -> anyhow::Resul
     // embedding rows and 400 narrowed carries. A single one of them outliving
     // its step moves this number by hundreds.
     assert_eq!(
-        onnx_genai_ort::cuda_rt::live_allocations(),
+        onnx_genai_model_io::cuda_rt::live_allocations(),
         settled_allocations,
         "100 proposals left device allocations behind that the first eight did not; an owning \
          value is outliving the step that made it"
     );
-    let free = onnx_genai_ort::cuda_rt::device_memory_info(0)?.free_bytes;
+    let free = onnx_genai_model_io::cuda_rt::device_memory_info(0)?.free_bytes;
     assert!(
         free + SHARED_GPU_NOISE_BYTES >= settled_free,
         "100 proposals consumed {} bytes of device memory, beyond the {SHARED_GPU_NOISE_BYTES} \

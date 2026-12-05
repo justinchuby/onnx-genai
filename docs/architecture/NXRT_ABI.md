@@ -342,9 +342,13 @@ The two negative-test override macros (`export_nxrt_ep_negotiate_custom!` and
 
 ### 6.7 Plugin authoring path — `export_nxrt_ep_factories!`
 
+`onnx-runtime-ep-nxrt-abi` owns only wire contracts. The Rust exporter lives
+in `onnx-runtime-ep-nxrt-export`; its constructor must be `Send + Sync` because
+ABI factory callbacks may run on different threads.
+
 ```rust
 // In your cdylib crate's lib.rs:
-use onnx_runtime_ep_nxrt_abi::export_nxrt_ep_factories;
+use onnx_runtime_ep_nxrt_export::export_nxrt_ep_factories;
 
 export_nxrt_ep_factories!(|| {
     Box::new(MyExecutionProvider::new())

@@ -4355,7 +4355,7 @@ fn env_lock() -> &'static std::sync::Mutex<()> {
 /// axis count.
 #[test]
 fn declared_position_rank_maps_graph_shape() {
-    use onnx_genai_ort::{DataType, TensorInfo};
+    use onnx_genai_model_io::{DataType, TensorInfo};
 
     let inputs = vec![
         TensorInfo {
@@ -5671,7 +5671,7 @@ fn request_static_pipeline_value_owner_is_frozen_once_and_survives_source_drop()
     let mut native = request_static_decoder();
     let values = NativeRequestInputValues::from_pipeline_values(HashMap::from([(
         "explicit.conditioning".into(),
-        onnx_genai_ort::Value::from_slice_f32(&[10.0], &[]).unwrap(),
+        onnx_genai_model_io::Value::from_slice_f32(&[10.0], &[]).unwrap(),
     )]))
     .unwrap();
     let binding = native.bind_request_inputs(&values).unwrap();

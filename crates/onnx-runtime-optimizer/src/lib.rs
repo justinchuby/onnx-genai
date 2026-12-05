@@ -39,7 +39,6 @@ pub mod affine_gather;
 mod constant_folding;
 mod dead_node;
 pub mod dequantize_packed_gather;
-mod error;
 mod fusion;
 mod pass;
 pub mod quantized_grouped;
@@ -49,9 +48,9 @@ pub mod routed_moe;
 
 pub use constant_folding::ConstantFolding;
 pub use dead_node::DeadNodeElimination;
-pub use error::{OptimizerError, Result};
 pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
-pub use pass::{InitializerResolver, OptimizationPass, PassContext, run_passes};
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};
+pub use pass::run_passes;
 pub use recognition::RecognitionRule;
 
 /// The device-independent Phase-1 pass pipeline, in run order.

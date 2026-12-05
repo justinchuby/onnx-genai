@@ -139,3 +139,10 @@ wheel `<python-package>/_third_party/<package>-<version>/` source staging.
 This reproducibility policy does not change the independent MPL reader terms.
 The embedded regex-syntax simple-fold table additionally retains the unchanged
 Unicode data license explicitly in the maintained Fancy Regex source bundle.
+
+## Native CPU algorithms derived from MLAS
+
+Some native Rust CPU kernels incorporate algorithms from Microsoft's MLAS
+library in ONNX Runtime. Their source attribution and the original MIT license
+remain in [MLAS_LICENSE](crates/onnx-runtime-ep-cpu/MLAS_LICENSE). The vendored
+library and its build bindings are no longer workspace dependencies.

@@ -3456,7 +3456,10 @@ impl CudaExecutionProvider {
             NodeId,
             Arc<dyn crate::route_residency::RouteTelemetrySource>,
         >,
-        catalogs: std::collections::HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+        catalogs: std::collections::HashMap<
+            ValueId,
+            onnx_runtime_ir::weight_layout::WeightRegionCatalog,
+        >,
         allocators: std::collections::HashMap<
             ValueId,
             Arc<onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator>,
@@ -4193,7 +4196,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         &self,
         _key: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>> {
         let Some(residency) = self.residency.as_ref() else {
             return Ok(None);
@@ -4210,7 +4213,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         executor: ExecutorInstanceId,
         key: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>> {
         let Some(residency) = self.residency.as_ref() else {
             return Ok(None);
@@ -4810,7 +4813,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
         let mut passes = cuda_optimization_passes(Some(caps));
         if self.registry.supports(

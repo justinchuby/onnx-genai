@@ -29,7 +29,7 @@
 //! bound input tensor**. Change the picture and the digest changes, the prefix
 //! stops matching, and the turn is recomputed.
 
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use std::collections::HashMap;
 
 use crate::TokenId;
@@ -454,7 +454,7 @@ impl RetainedContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_genai_ort::Value;
+    use onnx_genai_model_io::Value;
 
     fn value(data: &[f32]) -> Value {
         Value::from_slice_f32(data, &[data.len() as i64]).expect("build test tensor")

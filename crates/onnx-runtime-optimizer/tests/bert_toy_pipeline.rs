@@ -12,7 +12,8 @@
 use std::path::Path;
 
 use onnx_runtime_ir::Graph;
-use onnx_runtime_optimizer::{PassContext, default_passes, run_passes};
+use onnx_runtime_ir::graph_rewrite::PassContext;
+use onnx_runtime_optimizer::{default_passes, run_passes};
 
 fn model_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

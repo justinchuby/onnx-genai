@@ -64,7 +64,7 @@ struct Package {
 fn package(format: &str) -> Result<Package> {
     let root = tempfile::tempdir()?;
     copy_package(&fixture(), root.path())?;
-    let original = onnx_genai_ort::ModelDirectory::load(root.path())?;
+    let original = onnx_genai_model_io::ModelDirectory::load(root.path())?;
     let original_name = original
         .model_path
         .file_name()
@@ -157,7 +157,7 @@ fn package(format: &str) -> Result<Package> {
     let source = root.path().join(&file);
     std::fs::write(&source, bytes)?;
     assert_eq!(
-        onnx_genai_ort::model_weight_bytes(
+        onnx_genai_model_io::model_weight_bytes(
             &root.path().join("model.onnx"),
             &onnx_runtime_loader::OnnxLoadLimits::default()
         )

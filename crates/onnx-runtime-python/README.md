@@ -49,19 +49,18 @@ outputs as numpy arrays: `pip install nxrt[bfloat16]`.
 
 ### Supported wheel platforms
 
-Prebuilt CPU wheels are published for:
+The CPU wheel build matrix targets:
 
 | Platform | Architecture |
 |---|---|
 | Linux | x86_64 |
-| Windows | AMD64 |
+| Windows | AMD64, ARM64 |
 | macOS | arm64 (Apple Silicon) |
 
-There is **no macOS x86_64 (Intel) wheel**. `nxrt` links ONNX Runtime 1.27.0
-(required for `ORT_API_VERSION` 27), and upstream ONNX Runtime stopped
-publishing an `osx-x86_64` prebuilt binary after the 1.22.x series — v1.27.0
-ships only `osx-arm64`. Intel-Mac users can still build from source against a
-locally supplied ONNX Runtime by setting `ORT_ROOT` before `maturin build`.
+There is **no published macOS x86_64 (Intel) wheel** in the current matrix.
+Native CPU generation requires no installed ORT or MLX Python package. Explicit
+ORT reference execution needs a matching library selected by the shared backend
+configuration; it does not change the Native default.
 
 ## API
 
@@ -254,26 +253,21 @@ Two distinct wheels ship for two distinct CPython ABIs (see
   maturin build --release --interpreter python3.12   # still tagged cp310-abi3
   ```
 
-- **Free-threaded `abi3t`** — the no-GIL (`Py_GIL_DISABLED`) interpreter is
-  **not** ABI-compatible with the standard `abi3` wheel, so a separate wheel is
-  published (tagged e.g. `cp315t`). It must be built **with a free-threaded
-  interpreter**; PyO3 does not yet emit a limited-API/`abi3`-style wheel that is
-  simultaneously free-threaded, so this build drops the `abi3-py310` feature and
-  targets the free-threaded interpreter directly:
+- **Free-threaded `abi3t`** — use a separate CPython3.15t interpreter and
+  explicit PyO3 stable free-threaded ABI feature. The CLI feature list replaces
+  the standard wheel's feature selection; do not combine `abi3-py310` and
+  `abi3t-py315` in one build:
 
   ```bash
-  # requires a free-threaded CPython (e.g. python3.15t / a 3.13t build)
-  maturin build --release --interpreter python3.15t
+  maturin build --release --interpreter python3.15t \
+    --features pyo3/abi3t-py315,pyo3/extension-module
   ```
 
-  The Rust source is already free-threaded-safe: `InferenceSession` guards its
-  mutable runtime state with a `Mutex`, so concurrent `run` calls from multiple
-  threads are sound without the GIL. **Status: configured, not executed here** —
-  the offline build environment only ships CPython 3.12, so the `abi3t` wheel is
-  documented and buildable but has not been produced/tested in this iteration.
-  PyO3 caveat: free-threaded support is stabilizing; pin a PyO3 ≥ 0.23 that
-  advertises free-threaded support and expect the wheel tag to track the
-  free-threaded interpreter you build against.
+  ABI choice is a wheel-build setting, not an unconditional Cargo dependency
+  feature. Standard and free-threaded artifacts need separate acceptance in
+  their actual interpreters. No free-threaded wheel execution is claimed here.
+  Thread-affine genai engines remain on dedicated owner threads; they are not
+  made `Send` to accommodate Python callers.
 
 ## Running the onnx-tests conformance suite against nxrt
 
@@ -311,3 +305,36 @@ The full upstream matrix has also been run. See
 [`conformance/README.md`](conformance/README.md) and
 [`docs/execution/EP_CONFORMANCE.md`](../../docs/execution/EP_CONFORMANCE.md) for reproducible
 commands and the current CPU pass/fail/skip results.
+
+## Local generation
+
+```python
+from nxrt.genai import Engine
+
+engine = Engine.from_dir("path/to/model_dir")
+result = engine.generate("Hello", max_tokens=64)  # omitted controls: greedy
+print(result.text)
+engine.generate_stream("Hello", lambda text, token_id, finish: print(text, end=""),
+                       max_tokens=64, temperature=0.7, top_p=0.9, seed=42)
+```
+
+`Engine.from_dir` accepts `str` and filesystem `PathLike` values. Empty prompts,
+invalid sampling parameters and non-callable callbacks fail before generation.
+Python callback exceptions are preserved. Calls release the caller's GIL; each
+engine's Rust state is built/used/dropped on its own thread, and overlapping or
+recursive calls fail fast rather than queuing or deadlocking. Result text and
+token IDs retain their Rust owners until explicitly converted for Python.
+
+`nxrt.genai` is the canonical generation API; the independent
+`onnx-genai-server` wheel continues to provide the `onnx-genai` CLI and server.
+The `ort`, `ort-cuda`, and `mlx` extras install optional reference/plugin packages.
+Reference CUDA additionally requires a build with the `ort-cuda` Cargo feature;
+Native CUDA wheels select `cuda`. Library paths/backend selection are explicit
+shared runtime configuration, not imports of optional Python packages.
+
+Run installed-wheel Native acceptance with no ORT/MLX installed:
+
+```bash
+python tests/python_wheel_smoke.py ../../tests/fixtures/tiny-llm
+python -m pytest tests/test_genai.py
+```

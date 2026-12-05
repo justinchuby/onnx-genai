@@ -4,7 +4,7 @@
 use crate::byte_stream::ByteStreamContract;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
 use anyhow::Context as _;
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
 
 /// Fixed already-selected input, not a guessed request or future-token clock.

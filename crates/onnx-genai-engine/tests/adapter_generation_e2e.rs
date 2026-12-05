@@ -4,7 +4,7 @@ use onnx_genai_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, GenerateOptions, GeneratePrompt,
     GenerateRequest, PipelineGenerateRequest,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use std::path::{Path, PathBuf};
 #[path = "../../../tests/fixtures/build_lora_decoder.rs"]
 mod fixture;

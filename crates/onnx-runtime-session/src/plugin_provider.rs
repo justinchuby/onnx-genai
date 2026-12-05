@@ -10,7 +10,8 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout,
 };
-use onnx_runtime_optimizer::{OptimizationPass, OptimizerError, PassContext};
+
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use onnx_runtime_tracer::{Args, annotate_current_span_with};
 
 /// Synthetic op type used after a plugin EP compiles and replaces a claimed subgraph.
@@ -618,7 +619,11 @@ impl OptimizationPass for PluginFusionPass {
         "plugin_ep_fusion"
     }
 
-    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> onnx_runtime_optimizer::Result<()> {
+    fn run(
+        &self,
+        graph: &mut Graph,
+        ctx: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
         // Validate existing lowered nodes without withholding any graph nodes
         // from GetCapability. The ABI bridge excludes reclaims of artifacts
         // before Compile, while independent new source claims still compile.
@@ -840,7 +845,7 @@ fn decision_details(decisions: &[ClaimDecisionAudit]) -> String {
 fn shape_graph_for_claim(
     graph: &Graph,
     claim: &onnx_runtime_ep_api::SubgraphClaim,
-) -> onnx_runtime_optimizer::Result<Graph> {
+) -> onnx_runtime_ir::graph_rewrite::Result<Graph> {
     let selected: HashSet<_> = claim.node_ids.iter().copied().collect();
     let mut shape_graph = graph.clone();
     shape_graph.set_inputs(claim.input_values.clone());

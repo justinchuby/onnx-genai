@@ -9,7 +9,7 @@ use onnx_genai_metadata::{
     RealtimeMode,
     realtime::{RealtimeContract, RealtimeOperation, realtime_contract},
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 /// One admitted native quantum. Audio is mono normalized PCM at the contract's
 /// input rate; token inputs have already been assembled with package prompting.
@@ -670,7 +670,7 @@ impl RealtimeSession<'_> {
             let value = if let Some(mask) = &mask {
                 mask.wire_value()?
             } else {
-                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_ort::DataType::Bool)?
+                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_model_io::DataType::Bool)?
             };
             request = request.with_input(endpoint, value);
         }
@@ -1267,7 +1267,7 @@ mod tests {
             "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
         });
         std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(&tokenizer_path)?;
         // The canonical upstream tokenizer, not a host-side concatenation,
         // proves this fixture's explicit lossless saved-decoder semantics.
         assert_eq!(
@@ -1527,7 +1527,7 @@ mod tests {
             "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
         });
         std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_file(&tokenizer_path)?;
         // The canonical upstream tokenizer, not a host-side concatenation,
         // proves this fixture's explicit lossless saved-decoder semantics.
         assert_eq!(

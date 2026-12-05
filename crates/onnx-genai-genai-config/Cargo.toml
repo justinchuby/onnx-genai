@@ -9,6 +9,7 @@ keywords = ["onnx", "genai", "metadata", "compat"]
 categories = ["science", "parser-implementations"]
 
 [dependencies]
+onnx-runtime-ir = { workspace = true }
 onnx-genai-metadata = { workspace = true }
 onnx-genai-preprocess = { workspace = true }
 serde = { workspace = true }

@@ -7,7 +7,7 @@ use crate::{
     tokenization::SpecialTokenHandling,
 };
 use anyhow::{Context, ensure};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fmt,

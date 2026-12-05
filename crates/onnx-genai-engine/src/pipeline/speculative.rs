@@ -35,7 +35,8 @@ use onnx_genai_metadata::{
     SpeculativeProposalExecution, SpeculativeRecurrenceBinding, StatePortAccess, WorkflowSpec,
     WorkflowStep,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
 
@@ -585,7 +586,7 @@ struct CandidateTreeWorkflowHost<'a> {
     plan: CandidateTreeExecutionPlan,
     contract: &'a SpeculativeContract,
     options: &'a GenerateOptions,
-    tokenizer: Option<&'a onnx_genai_ort::Tokenizer>,
+    tokenizer: Option<&'a onnx_genai_model_io::Tokenizer>,
     control: super::GenerationControl,
     rng: StdRng,
     token_policy: Option<super::token_policy::PreparedTokenPolicy>,
@@ -1720,7 +1721,7 @@ impl WorkflowRuntime {
     pub(crate) fn run_candidate_tree_generation(
         &self,
         request: super::PipelineGenerateRequest,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
@@ -2258,7 +2259,7 @@ impl WorkflowRuntime {
         tree: &SpecTree,
         values: &PipelineTensors,
         policy: &mut super::token_policy::PreparedTokenPolicy,
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        tokenizer: &onnx_genai_model_io::Tokenizer,
         rng: &mut StdRng,
         greedy: bool,
     ) -> anyhow::Result<crate::speculative::AcceptOutcome> {
@@ -2580,7 +2581,7 @@ impl WorkflowRuntime {
     pub(crate) fn run_dflash_generation(
         &self,
         request: super::PipelineGenerateRequest,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
@@ -3385,7 +3386,7 @@ impl WorkflowRuntime {
         rng: &mut StdRng,
         policy: Option<(
             &mut super::token_policy::PreparedTokenPolicy,
-            &onnx_genai_ort::Tokenizer,
+            &onnx_genai_model_io::Tokenizer,
         )>,
     ) -> anyhow::Result<i64> {
         let value_name = plan
@@ -3937,7 +3938,7 @@ impl WorkflowRuntime {
         mode: DFlashVerificationMode,
         policy: Option<(
             &mut super::token_policy::PreparedTokenPolicy,
-            &onnx_genai_ort::Tokenizer,
+            &onnx_genai_model_io::Tokenizer,
         )>,
     ) -> anyhow::Result<DFlashAcceptance> {
         self.require_execution_admitted()?;
@@ -4804,7 +4805,7 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<Value> {
         let source = super::device_ops::residency_of(value)?;
         if source != ops.residency() && ops.residency() == super::device_ops::Residency::Host {
-            let bytes = (value.numel() * value.dtype().size_of()) as u64;
+            let bytes = (value.numel() * value.dtype().byte_size()) as u64;
             self.worker.counters.device_readback_bytes.set(
                 self.worker
                     .counters
@@ -4946,7 +4947,7 @@ impl WorkflowRuntime {
             "DFlash output projection '{}' must be a rank-2 matrix, found shape {shape:?}",
             source.initializer
         );
-        let dtype = super::device_ops::value_dtype_from_ir(info.dtype).with_context(|| {
+        let dtype = super::device_ops::workflow_value_dtype(info.dtype).with_context(|| {
             format!(
                 "DFlash output projection '{}' has unsupported element type {:?}",
                 source.initializer, info.dtype
@@ -4967,12 +4968,12 @@ impl WorkflowRuntime {
             )
         })?;
         anyhow::ensure!(
-            bytes.len() == shape[0] * shape[1] * dtype.size_of(),
+            bytes.len() == shape[0] * shape[1] * dtype.byte_size(),
             "DFlash output projection '{}' holds {} bytes for shape {shape:?} {dtype:?}, which \
              needs {}",
             source.initializer,
             bytes.len(),
-            shape[0] * shape[1] * dtype.size_of()
+            shape[0] * shape[1] * dtype.byte_size()
         );
         let value =
             Value::from_raw_bytes(bytes.to_vec(), &[shape[0] as i64, shape[1] as i64], dtype)
@@ -5087,7 +5088,7 @@ impl WorkflowRuntime {
             shape.len()
         );
         let (vocab, hidden) = (shape[0], shape[1]);
-        let dtype = super::device_ops::value_dtype_from_ir(info.dtype).with_context(|| {
+        let dtype = super::device_ops::workflow_value_dtype(info.dtype).with_context(|| {
             format!(
                 "token_embedding.table '{table}' of component '{component}' has element type {:?} \
                  ({}), which the workflow value currency does not carry",
@@ -5099,11 +5100,11 @@ impl WorkflowRuntime {
             .bytes(weight)
             .with_context(|| format!("token_embedding.table '{table}' has no weight bytes"))?;
         anyhow::ensure!(
-            bytes.len() == vocab * hidden * dtype.size_of(),
+            bytes.len() == vocab * hidden * dtype.byte_size(),
             "token_embedding.table '{table}' holds {} bytes for a [{vocab}, {hidden}] {dtype:?} \
              matrix, which needs {}",
             bytes.len(),
-            vocab * hidden * dtype.size_of()
+            vocab * hidden * dtype.byte_size()
         );
         // The declared normalizer is applied once, to the table, rather than
         // per gathered row: the proposer consumes the target's *scaled*
@@ -5188,7 +5189,7 @@ fn clone_pipeline_tensors(values: &PipelineTensors) -> anyhow::Result<PipelineTe
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
-fn alias_with_shape(value: Value, shape: &[i64]) -> onnx_genai_ort::Result<Value> {
+fn alias_with_shape(value: Value, shape: &[i64]) -> onnx_genai_model_io::Result<Value> {
     Value::alias_with_shape(std::sync::Arc::new(value), shape)
 }
 
@@ -5240,7 +5241,7 @@ fn verify_dflash_processed_rows(
     proposal: &DFlashProposal,
     mode: DFlashVerificationMode,
     policy: &mut super::token_policy::PreparedTokenPolicy,
-    tokenizer: &onnx_genai_ort::Tokenizer,
+    tokenizer: &onnx_genai_model_io::Tokenizer,
 ) -> anyhow::Result<DFlashAcceptance> {
     let sampling = matches!(mode, DFlashVerificationMode::Sampling { .. });
     let mut rng = StdRng::seed_from_u64(proposal.verification_seed);
@@ -5499,7 +5500,7 @@ impl EmbeddingTable {
                 )
             })?;
         let dtype = self.value.dtype();
-        let element = dtype.size_of();
+        let element = dtype.byte_size();
         let bytes = self.value.as_raw_bytes().map_err(|error| {
             anyhow::anyhow!("this embedding table's rows cannot be read from the host: {error}")
         })?;
@@ -6389,7 +6390,7 @@ mod named_version_driver_tests {
 
 /// Preserve the single actual request authority even without a hosted sampler.
 fn prepare_speculative_publication(
-    tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+    tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
     options: &GenerateOptions,
     scope: &crate::ProcessorAllocationScope,
     execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,

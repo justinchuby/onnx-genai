@@ -7,7 +7,8 @@ use onnx_runtime_memory_api::{DeviceKey, Tier};
 use onnx_runtime_memory_governor::{
     LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
 };
-use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 #[test]
 #[ignore = "requires resource-enabled MLX EP, actual Metal device and a fresh trace file"]
@@ -195,7 +196,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         drop(mapping);
         let envelope = ExecutionResources::new(domain.clone(), scopes.clone())
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         (store, envelope, pointer, identity, weak)
     };

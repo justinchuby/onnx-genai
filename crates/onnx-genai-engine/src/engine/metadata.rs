@@ -460,7 +460,7 @@ pub(crate) fn genai_config_compat_metadata_from_model_path(
 pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
-) -> anyhow::Result<Option<onnx_genai_genai_config::ModelGraphInfo>> {
+) -> anyhow::Result<Option<onnx_runtime_ir::graph_io::ModelGraphInfo>> {
     let graph = match onnx_runtime_loader::read_declared_graph_ports(model_path, limits) {
         Ok(graph) => graph,
         Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
@@ -470,7 +470,7 @@ pub(crate) fn decoder_graph_info_from_model_path(
     let convert = |ports: Vec<DensePortContract>| {
         ports
             .into_iter()
-            .map(|port| onnx_genai_genai_config::GraphTensorInfo {
+            .map(|port| onnx_runtime_ir::graph_io::GraphTensorInfo {
                 name: port.name,
                 dtype: ir_dtype_name(port.dtype).to_owned(),
                 dimensions: port
@@ -486,7 +486,7 @@ pub(crate) fn decoder_graph_info_from_model_path(
             })
             .collect()
     };
-    Ok(Some(onnx_genai_genai_config::ModelGraphInfo {
+    Ok(Some(onnx_runtime_ir::graph_io::ModelGraphInfo {
         inputs: convert(inputs),
         outputs: convert(outputs),
     }))

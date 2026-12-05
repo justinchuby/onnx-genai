@@ -52,7 +52,7 @@
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, NativeDecodeDevice, ProcessorChain,
 };
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 /// Raw teacher-forced prefix: the 14 prompt tokens plus the four generated
 /// tokens native and ORT agree on, ending just before the divergence step.

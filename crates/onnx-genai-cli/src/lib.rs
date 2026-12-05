@@ -63,7 +63,7 @@ use transcribe::transcribe;
 const CLI_FALLBACK_MAX_NEW_TOKENS: usize = 512;
 
 #[cfg(test)]
-use onnx_genai::ort::ChatMessage;
+use onnx_genai_model_io::ChatMessage;
 #[cfg(test)]
 use output::{build_turn_prompt, load_chat_template};
 

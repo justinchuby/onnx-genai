@@ -16,7 +16,7 @@
 
 use anyhow::Context;
 use onnx_genai_metadata::BatchLayout;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 /// Per-row state that survives continuous-batching compaction.
 pub trait RowScopedState {
@@ -211,11 +211,11 @@ pub(crate) fn gather_value_rows(
     })?;
     let group_bytes = factor
         .checked_mul(inner)
-        .and_then(|elements| elements.checked_mul(value.dtype().size_of()))
+        .and_then(|elements| elements.checked_mul(value.dtype().byte_size()))
         .with_context(|| format!("tensor shape {shape:?} is too large"))?;
     let source_outer_bytes = extent
         .checked_mul(inner)
-        .and_then(|elements| elements.checked_mul(value.dtype().size_of()))
+        .and_then(|elements| elements.checked_mul(value.dtype().byte_size()))
         .with_context(|| format!("tensor shape {shape:?} is too large"))?;
     let raw = value
         .to_raw_bytes()

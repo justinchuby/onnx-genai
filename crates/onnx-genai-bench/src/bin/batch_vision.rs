@@ -14,7 +14,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use onnx_genai_ort::{Environment, Session, SessionOptions, Value as OrtValue, ep_selection};
+use onnx_genai_model_io::Value as OrtValue;
+use onnx_genai_ort::{Environment, Session, SessionOptions, ep_selection};
 use onnx_runtime_session::{InferenceSession, Tensor};
 use serde_json::{Value, json};
 

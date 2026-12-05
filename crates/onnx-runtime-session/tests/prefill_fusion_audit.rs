@@ -9,10 +9,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Graph, NodeId, ValueId};
-use onnx_runtime_optimizer::{
-    ConstantFolding, DeadNodeElimination, FusionPattern, OpFusion, OptimizationPass, PassContext,
-};
+use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination, FusionPattern, OpFusion};
 
 fn model_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -79,7 +78,7 @@ fn prefill_fusion_audit() {
     let ctx = PassContext::new();
     // For EP passes that need weight access, create a resolver-equipped context.
     struct TestResolver(std::sync::Arc<onnx_runtime_loader::WeightStore>);
-    impl onnx_runtime_optimizer::InitializerResolver for TestResolver {
+    impl onnx_runtime_ir::graph_rewrite::InitializerResolver for TestResolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
             self.0.bytes(weight)
         }

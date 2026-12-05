@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use onnx_runtime_ir::pattern::{MatchSession, Pattern};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 
-use crate::error::Result;
-use crate::pass::{OptimizationPass, PassContext};
 use crate::recognition::RecognitionRule;
+use onnx_runtime_ir::graph_rewrite::Result;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 mod matching;
 
@@ -279,7 +279,7 @@ impl FusionPattern {
             RewriteKind::Gelu => self.gelu_spec(graph, matched, ctx),
         };
         let (inputs, attributes) = spec.ok_or_else(|| {
-            crate::error::OptimizerError::Fusion(format!(
+            onnx_runtime_ir::graph_rewrite::OptimizerError::Fusion(format!(
                 "{} no longer satisfies its kernel contract; recognize again after graph mutation",
                 self.name
             ))
@@ -288,10 +288,12 @@ impl FusionPattern {
             graph.remove_node(node);
         }
         if graph.try_value(output).is_none() {
-            return Err(crate::error::OptimizerError::Fusion(format!(
-                "{} final output {output:?} did not survive; keep a graph output or external user",
-                self.name,
-            )));
+            return Err(onnx_runtime_ir::graph_rewrite::OptimizerError::Fusion(
+                format!(
+                    "{} final output {output:?} did not survive; keep a graph output or external user",
+                    self.name,
+                ),
+            ));
         }
         let mut fused = Node::new(NodeId(0), self.replacement.clone(), inputs, vec![output]);
         fused.attributes = attributes;

@@ -9,7 +9,8 @@ use onnx_genai_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, GenerateOptions, GeneratePrompt,
     GenerateRequest, PipelineGenerateRequest, pipeline::WorkflowOutputRole,
 };
-use onnx_genai_ort::{DataType, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use std::path::PathBuf;
 
 #[path = "common/hermetic_workflows.rs"]

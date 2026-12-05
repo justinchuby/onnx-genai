@@ -11,7 +11,7 @@ use crate::config::{
 use crate::logits::{ProcessorChain, ProcessorContext, TokenId};
 use crate::processors::finish_reason_after_token;
 use crate::sampling::{Sampler, SamplingRng};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 /// A physical prefix can come from an older request or be evaluated during
 /// this request to capture a semantic boundary. Only the former is cache reuse.
@@ -810,7 +810,7 @@ pub(crate) fn finish_result(
 /// mutates its own logits; the selected token is scored against this snapshot.
 pub(crate) struct ProbabilitySnapshot {
     model: Option<LogitsRow>,
-    defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
+    defined_token_ids: Option<onnx_genai_model_io::TokenIdInventory>,
     workspace: ProbabilityWorkspace,
 }
 
@@ -871,7 +871,7 @@ impl ProbabilityWorkspace {
         mut self,
         logits: &[f32],
         token: TokenId,
-        defined_token_ids: Option<&onnx_genai_ort::TokenIdInventory>,
+        defined_token_ids: Option<&onnx_genai_model_io::TokenIdInventory>,
     ) -> anyhow::Result<TokenLogprob> {
         anyhow::ensure!(
             (token as usize) < logits.len()
@@ -940,7 +940,7 @@ impl ProbabilitySnapshot {
         options: &GenerateOptions,
         logits: &LogitsRow,
         scope: &crate::ProcessorAllocationScope,
-        defined_token_ids: Option<&onnx_genai_ort::TokenIdInventory>,
+        defined_token_ids: Option<&onnx_genai_model_io::TokenIdInventory>,
     ) -> anyhow::Result<Option<Self>> {
         let Some(top) = options.top_logprobs else {
             return Ok(None);
@@ -1233,7 +1233,7 @@ mod tests {
     fn sparse_high_id_probability_reports_filter_holes_preserve_model_mass_and_funded_seeded_retry()
     -> anyhow::Result<()> {
         use onnx_runtime_memory_api::Tier;
-        let tokenizer = onnx_genai_ort::Tokenizer::from_json_bytes(
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_json_bytes(
             &serde_json::to_vec(&serde_json::json!({
                 "version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
                 "model":{"type":"WordLevel","vocab":{"<unk>":0,"one":1,"two":2,"":4,"input":12,"forty":40},"unk_token":"<unk>"}

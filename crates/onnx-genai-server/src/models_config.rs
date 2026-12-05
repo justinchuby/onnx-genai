@@ -189,7 +189,7 @@ pub fn from_models_dir(dir: &Path) -> anyhow::Result<Vec<ModelSpec>> {
             continue;
         }
         // Ask the loader. Not a cheap lookalike of it.
-        if let Err(why) = onnx_genai_ort::ModelDirectory::load(&path) {
+        if let Err(why) = onnx_genai_model_io::ModelDirectory::load(&path) {
             // A skipped directory used to vanish without a word, so a model
             // that was ALMOST right -- one missing file, one misnamed weight --
             // was indistinguishable from a directory nobody intended to serve.

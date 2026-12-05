@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use onnx_genai_ort::{
-    DataType as OrtDataType, Environment, Session, SessionOptions, Value, ep_selection,
-};
+use onnx_genai_model_io::DataType as OrtDataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Environment, Session, SessionOptions, ep_selection};
 use onnx_runtime_ep_cpu::decode_spmd::DecodeWidth;
 use onnx_runtime_ir::{DataType as NativeDataType, Dim};
 use onnx_runtime_session::{InferenceSession, Tensor};

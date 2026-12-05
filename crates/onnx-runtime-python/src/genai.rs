@@ -1,8 +1,6 @@
-use std::path::Path;
-
 use onnx_genai_engine::{
     Engine as RustEngine, EngineConfig, FinishReason, GenerateOptions, GenerateRequest,
-    GenerateResult as RustGenerateResult, GenerateToken, StopSequence,
+    GenerateResult as RustGenerateResult, GenerateToken, SamplingOverrides, StopSequence,
 };
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -70,11 +68,42 @@ impl GenerateResult {
     }
 }
 
+/// The caller's *explicit* sampling selections, for
+/// [`GenerateOptions::resolve_sampling_defaults`].
+///
+/// Each argument is `None` when the Python caller omitted the keyword, leaving
+/// that control to the runtime greedy fallback. An explicit `temperature=0`
+/// forces greedy; any other explicit sampling control requests sampling.
+fn sampling_overrides(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    seed: Option<u64>,
+) -> SamplingOverrides {
+    let forces_greedy = temperature == Some(0.0);
+    let requests_sampling = seed.is_some()
+        || temperature.is_some_and(|value| value > 0.0)
+        || top_p.is_some()
+        || top_k.is_some_and(|value| value > 0);
+    let greedy = if forces_greedy {
+        Some(true)
+    } else if requests_sampling {
+        Some(false)
+    } else {
+        None
+    };
+    SamplingOverrides {
+        greedy,
+        temperature,
+        top_p,
+        top_k,
+    }
+}
+
 fn build_options(
     max_tokens: usize,
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
     seed: Option<u64>,
     stop: Option<Vec<String>>,
 ) -> PyResult<GenerateOptions> {
@@ -83,23 +112,26 @@ fn build_options(
             "max_tokens must be greater than zero; choose the maximum number of new tokens",
         ));
     }
-    if !temperature.is_finite() || temperature < 0.0 {
+    if let Some(temperature) = temperature
+        && (!temperature.is_finite() || temperature < 0.0)
+    {
         return Err(PyValueError::new_err(
             "temperature must be finite and non-negative; use 0 for greedy decoding",
         ));
     }
-    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
+    if let Some(top_p) = top_p
+        && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+    {
         return Err(PyValueError::new_err(
             "top_p must be finite and between 0 and 1 inclusive",
         ));
     }
+    // Sampling controls (temperature/top_p/top_k/greedy) are intentionally left
+    // at their defaults here and resolved later from the caller's explicit
+    // keyword arguments in `resolve_sampling_defaults`.
     Ok(GenerateOptions {
         max_new_tokens: max_tokens,
-        temperature,
-        top_p,
-        top_k,
         seed,
-        greedy: temperature == 0.0,
         stop_sequences: stop
             .unwrap_or_default()
             .into_iter()
@@ -112,21 +144,25 @@ fn build_options(
 fn request(
     prompt: &str,
     max_tokens: usize,
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
     seed: Option<u64>,
     stop: Option<Vec<String>>,
-) -> PyResult<GenerateRequest> {
+) -> PyResult<(GenerateRequest, SamplingOverrides)> {
     if prompt.is_empty() {
         return Err(PyValueError::new_err(
             "prompt must not be empty; pass text containing at least one model token",
         ));
     }
-    Ok(GenerateRequest {
-        prompt: prompt.into(),
-        options: build_options(max_tokens, temperature, top_p, top_k, seed, stop)?,
-    })
+    let overrides = sampling_overrides(temperature, top_p, top_k, seed);
+    Ok((
+        GenerateRequest {
+            prompt: prompt.into(),
+            options: build_options(max_tokens, temperature, top_p, seed, stop)?,
+        },
+        overrides,
+    ))
 }
 
 fn generation_error(err: impl std::fmt::Display) -> PyErr {
@@ -172,17 +208,17 @@ struct Engine {
 impl Engine {
     #[staticmethod]
     #[pyo3(signature = (model_dir, *, page_size=None))]
-    fn from_dir(model_dir: &Bound<'_, PyAny>, page_size: Option<usize>) -> PyResult<Self> {
-        let path = model_dir
-            .str()
-            .map_err(|_| {
-                PyTypeError::new_err(
-                    "Engine.from_dir(model_dir): expected a filesystem path (str/os.PathLike)",
-                )
-            })?
-            .to_string_lossy()
-            .into_owned();
-        let path_ref = Path::new(&path);
+    fn from_dir(
+        py: Python<'_>,
+        model_dir: &Bound<'_, PyAny>,
+        page_size: Option<usize>,
+    ) -> PyResult<Self> {
+        let path = model_dir.extract::<std::path::PathBuf>().map_err(|_| {
+            PyTypeError::new_err(
+                "Engine.from_dir(model_dir): expected a filesystem path (str/os.PathLike)",
+            )
+        })?;
+        let path_ref = path.as_path();
         if !path_ref.exists() {
             return Err(PyFileNotFoundError::new_err(format!(
                 "genai model directory not found: {path:?}. Pass a directory containing \
@@ -207,30 +243,33 @@ impl Engine {
         // Built on the worker, because the sessions, allocators and bindings it
         // creates belong to whichever thread creates them.
         let owned_path = path.clone();
-        let inner = ThreadOwned::new("nxrt-genai", move || {
-            RustEngine::from_dir(Path::new(&owned_path), config).map_err(|err| err.to_string())
-        })
-        .map_err(|err| match err {
-            SpawnError::Build(err) => PyValueError::new_err(format!(
-                "failed to load genai model from {path:?}: {err}. Verify the directory \
+        let inner = py
+            .detach(move || {
+                ThreadOwned::new("nxrt-genai", move || {
+                    RustEngine::from_dir(&owned_path, config).map_err(|err| err.to_string())
+                })
+            })
+            .map_err(|err| match err {
+                SpawnError::Build(err) => PyValueError::new_err(format!(
+                    "failed to load genai model from {path:?}: {err}. Verify the directory \
                  contains compatible ONNX graph(s), tokenizer.json, and \
                  inference_metadata.yaml or genai_config.json."
-            )),
-            SpawnError::BuildPanicked(panic) => PyValueError::new_err(format!(
-                "loading the genai model from {path:?} panicked: {}. This is a bug in \
+                )),
+                SpawnError::BuildPanicked(panic) => PyValueError::new_err(format!(
+                    "loading the genai model from {path:?} panicked: {}. This is a bug in \
                  the engine rather than a problem with the model directory; please \
                  report it with the model's metadata/config.",
-                panic.as_deref().unwrap_or("no message")
-            )),
-            SpawnError::Thread(err) => PyRuntimeError::new_err(format!(
-                "failed to start the thread that owns the genai engine: {err}. Each \
-                 Engine holds its ONNX Runtime handles on a dedicated thread."
-            )),
-        })?;
+                    panic.as_deref().unwrap_or("no message")
+                )),
+                SpawnError::Thread(err) => PyRuntimeError::new_err(format!(
+                    "failed to start the thread that owns the genai engine: {err}. Each \
+                 Engine holds its thread-affine execution state on a dedicated thread."
+                )),
+            })?;
         Ok(Self { inner })
     }
 
-    #[pyo3(signature = (prompt, *, max_tokens=128, temperature=1.0, top_p=1.0, top_k=0, seed=None, stop=None))]
+    #[pyo3(signature = (prompt, *, max_tokens=128, temperature=None, top_p=None, top_k=None, seed=None, stop=None))]
     // The Python API intentionally exposes each generation option as a keyword argument.
     #[allow(clippy::too_many_arguments)]
     fn generate(
@@ -238,16 +277,18 @@ impl Engine {
         py: Python<'_>,
         prompt: &str,
         max_tokens: usize,
-        temperature: f32,
-        top_p: f32,
-        top_k: usize,
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        top_k: Option<usize>,
         seed: Option<u64>,
         stop: Option<Vec<String>>,
     ) -> PyResult<GenerateResult> {
-        let request = request(prompt, max_tokens, temperature, top_p, top_k, seed, stop)?;
+        let (mut request, overrides) =
+            request(prompt, max_tokens, temperature, top_p, top_k, seed, stop)?;
         py.detach(|| {
             self.inner
                 .with(move |engine| {
+                    request.options.resolve_sampling_defaults(None, &overrides);
                     engine
                         .generate(request)
                         .map(GenerateResult::from)
@@ -257,7 +298,7 @@ impl Engine {
         })
     }
 
-    #[pyo3(signature = (prompt, callback, *, max_tokens=128, temperature=1.0, top_p=1.0, top_k=0, seed=None, stop=None))]
+    #[pyo3(signature = (prompt, callback, *, max_tokens=128, temperature=None, top_p=None, top_k=None, seed=None, stop=None))]
     // The Python API intentionally exposes each generation option as a keyword argument.
     #[allow(clippy::too_many_arguments)]
     fn generate_stream(
@@ -266,9 +307,9 @@ impl Engine {
         prompt: &str,
         callback: Py<PyAny>,
         max_tokens: usize,
-        temperature: f32,
-        top_p: f32,
-        top_k: usize,
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        top_k: Option<usize>,
         seed: Option<u64>,
         stop: Option<Vec<String>>,
     ) -> PyResult<GenerateResult> {
@@ -277,7 +318,8 @@ impl Engine {
                 "callback must be callable and accept (text, token_id, finish_reason)",
             ));
         }
-        let request = request(prompt, max_tokens, temperature, top_p, top_k, seed, stop)?;
+        let (mut request, overrides) =
+            request(prompt, max_tokens, temperature, top_p, top_k, seed, stop)?;
         py.detach(|| {
             self.inner
                 .with(move |engine| {
@@ -309,6 +351,7 @@ impl Engine {
                     };
                     let callback_fn: &mut onnx_genai_engine::GenerateTokenCallback<'_> =
                         &mut callback_fn;
+                    request.options.resolve_sampling_defaults(None, &overrides);
                     let result = engine.generate_with_callback(request, Some(callback_fn));
                     if let Some(err) = callback_error {
                         return Err(err);
@@ -361,7 +404,7 @@ mod tests {
 
     use super::{
         ENGINE_IN_USE, ENGINE_LOST, Engine, FinishReason, GenerateResult, RustGenerateResult,
-        build_options, call_error,
+        build_options, call_error, request, sampling_overrides,
     };
     use crate::thread_owned::CallError;
 
@@ -386,15 +429,80 @@ mod tests {
     }
 
     #[test]
-    fn generation_options_match_python_arguments() {
-        let options = build_options(17, 0.7, 0.9, 12, Some(42), Some(vec!["stop".into()])).unwrap();
-        assert_eq!(options.max_new_tokens, 17);
-        assert_eq!(options.temperature, 0.7);
-        assert_eq!(options.top_p, 0.9);
-        assert_eq!(options.top_k, 12);
-        assert_eq!(options.seed, Some(42));
-        assert!(!options.greedy);
-        assert_eq!(options.stop_sequences.len(), 1);
+    fn generation_options_resolve_only_explicit_sampling_arguments() {
+        let (mut request, overrides) = request(
+            "hello",
+            17,
+            Some(0.7),
+            Some(0.9),
+            Some(12),
+            Some(42),
+            Some(vec!["stop".into()]),
+        )
+        .unwrap();
+        assert!(
+            request.options.greedy,
+            "sampling is not selected by implicit Python defaults"
+        );
+        request.options.resolve_sampling_defaults(None, &overrides);
+        assert_eq!(request.options.max_new_tokens, 17);
+        assert_eq!(request.options.temperature, 0.7);
+        assert_eq!(request.options.top_p, 0.9);
+        assert_eq!(request.options.top_k, 12);
+        assert_eq!(request.options.seed, Some(42));
+        assert!(!request.options.greedy);
+        assert_eq!(request.options.stop_sequences.len(), 1);
+    }
+
+    #[test]
+    fn omitted_sampling_is_greedy_and_explicit_temperature_zero_wins() {
+        let mut options = build_options(8, None, None, None, None).unwrap();
+        options.resolve_sampling_defaults(None, &sampling_overrides(None, None, None, None));
+        assert!(options.greedy);
+        let mut seeded = options.clone();
+        seeded.resolve_sampling_defaults(None, &sampling_overrides(None, None, None, Some(42)));
+        assert!(!seeded.greedy, "an explicit seed requests sampling");
+        seeded.resolve_sampling_defaults(
+            None,
+            &sampling_overrides(Some(0.0), Some(0.8), Some(5), Some(42)),
+        );
+        assert!(
+            seeded.greedy,
+            "explicit temperature=0 forces greedy despite other controls"
+        );
+    }
+
+    #[test]
+    fn invalid_generation_options_fail_before_an_owner_call() {
+        pyo3::Python::initialize();
+        for value in [-1.0, f32::INFINITY, f32::NAN] {
+            assert!(
+                build_options(2, Some(value), None, None, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("temperature")
+            );
+        }
+        for value in [-0.1, 1.1, f32::NAN] {
+            assert!(
+                build_options(2, None, Some(value), None, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("top_p")
+            );
+        }
+        assert!(
+            build_options(0, None, None, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("max_tokens")
+        );
+        assert!(
+            request("", 2, None, None, None, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("prompt")
+        );
     }
 
     /// The `#[pyclass]` requirement that the engine crate's `!Send` worker state

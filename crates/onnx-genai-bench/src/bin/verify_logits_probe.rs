@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use onnx_genai_engine::{NativeDecodeDevice, NativeDecodeSession};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 #[derive(Debug, Parser)]
 #[command(about = "Compare M=1 greedy logits vs M=K eager-verify logits per position")]

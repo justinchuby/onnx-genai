@@ -16,7 +16,7 @@ members = [
     "crates/onnx-genai-comfyui-config",
     "crates/onnx-genai-runtime-config",
     "crates/onnx-genai-kv",
-    "crates/onnx-genai-paged-attention",
+    "crates/onnx-runtime-paged-attention-conformance",
     "crates/onnx-genai-scheduler",
     "crates/onnx-genai-engine",
     "crates/onnx-genai-regex-automata",
@@ -24,6 +24,7 @@ members = [
     "crates/onnx-genai-tokenizers",
     "crates/onnx-genai-toktrie-hf-tokenizers",
     "crates/onnx-genai-ort",
+    "crates/onnx-genai-model-io",
     "crates/onnx-genai-server",
     "crates/onnx-genai-cache-fs",
     "crates/onnx-genai-router",
@@ -59,7 +60,6 @@ members = [
     "crates/onnx-runtime-dlpack",
 
     # ── Python packaging + unified CLI (onnx-genai / onnx-genai-server wheels) ──
-    "crates/onnx-genai-python",
     "crates/onnx-genai-cli",
     "crates/onnx-genai-cuda-version-guard",
 
@@ -85,6 +85,7 @@ members = [
 
     # ── Native nxrt dynamic EP ABI (§524 native half) ──
     "crates/onnx-runtime-ep-nxrt-abi",
+    "crates/onnx-runtime-ep-nxrt-export",
     "crates/onnx-runtime-ep-nxrt-host",
     "crates/onnx-runtime-ep-nxrt-testplugin",
 
@@ -108,6 +109,7 @@ default-members = [
     "crates/onnx-genai-scheduler",
     "crates/onnx-genai-engine",
     "crates/onnx-genai-ort",
+    "crates/onnx-genai-model-io",
     "crates/onnx-genai-server",
     "crates/onnx-genai-cache-fs",
     "crates/onnx-genai-router",
@@ -139,7 +141,6 @@ default-members = [
     "crates/onnx-runtime-tracer",
     "crates/onnx-runtime-python",
     "crates/onnx-runtime-dlpack",
-    "crates/onnx-genai-python",
     "crates/onnx-genai-cli",
     "crates/onnx-runtime-protocol-trace",
     "crates/onnx-runtime-comm",
@@ -203,6 +204,7 @@ uninlined_format_args = "warn"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
+onnx-genai-model-io = { path = "crates/onnx-genai-model-io", version = "=0.1.0-dev.6" }
 minijinja = { package = "onnx-genai-minijinja", path = "crates/onnx-genai-minijinja", version = "=0.1.0-dev.6" }
 minijinja-contrib = { package = "onnx-genai-minijinja-contrib", path = "crates/onnx-genai-minijinja-contrib", version = "=0.1.0-dev.6" }
 onnx-genai-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
@@ -258,6 +260,7 @@ onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-plugin = { path = "crates/onnx-runtime-ep-plugin", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cpu-plugin = { path = "crates/onnx-runtime-ep-cpu-plugin", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cuda-plugin = { path = "crates/onnx-runtime-ep-cuda-plugin", version = "=0.1.0-dev.6" }
+onnx-runtime-ep-nxrt-export = { path = "crates/onnx-runtime-ep-nxrt-export", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-abi = { path = "crates/onnx-runtime-ep-nxrt-abi", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-host = { path = "crates/onnx-runtime-ep-nxrt-host", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-testplugin = { path = "crates/onnx-runtime-ep-nxrt-testplugin", version = "=0.1.0-dev.6" }

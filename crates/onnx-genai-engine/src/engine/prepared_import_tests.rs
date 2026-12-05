@@ -1620,7 +1620,7 @@ fn paired_host_admits_full_preprocessing_but_bare_core_still_refuses_its_extensi
     );
     fn candidate(
         original: &crate::pipeline::PreparedWorkflow,
-        directory: onnx_genai_ort::PipelineModelDirectory,
+        directory: onnx_genai_model_io::PipelineModelDirectory,
     ) -> crate::pipeline::PreparedWorkflow {
         crate::pipeline::PreparedWorkflow {
             directory,

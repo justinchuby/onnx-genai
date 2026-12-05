@@ -1,8 +1,7 @@
 //! Actual converted GGUF versus independently executed HF CLIP + affine MLP.
 use onnx_genai_mobius::gguf::clip::{self, BuildOptions};
-use onnx_runtime_loader::{
-    ExternalMappingAdmission, ExternalMappingLease, KeyedWeightFile, OpenedWeightSource,
-};
+use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[derive(Debug)]

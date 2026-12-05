@@ -26,9 +26,9 @@ class DistributionTests(unittest.TestCase):
         source = distribution.expected_source(source_root)
         version = distribution.source_context(source_root)[1]["package"]["version"]
         prefix = (
-            f"onnx_genai/_third_party/{distribution.PACKAGE}-{version}/"
+            f"nxrt/_third_party/{distribution.PACKAGE}-{version}/"
             if wheel
-            else f"onnx_genai-0.1.0/crates/{distribution.PACKAGE}/"
+            else f"nxrt-0.1.0/crates/{distribution.PACKAGE}/"
         )
         source.update(changes or {})
         if omit:
@@ -38,8 +38,8 @@ class DistributionTests(unittest.TestCase):
             files[prefix + "SOURCE_VERSION"] = (
                 f"{distribution.PACKAGE} {version}\n".encode()
             )
-            files["onnx_genai-0.1.0.dist-info/METADATA"] = (
-                b"Name: onnx-genai\nVersion: 0.1.0\n"
+            files["nxrt-0.1.0.dist-info/METADATA"] = (
+                b"Name: nxrt\nVersion: 0.1.0\n"
             )
             path = Path(directory) / "test.whl"
             with zipfile.ZipFile(path, "w") as archive:
@@ -126,7 +126,7 @@ class DistributionTests(unittest.TestCase):
         # the resulting root-crate fallback already failed an actual wheel build.
         # https://github.com/PyO3/maturin/blob/v1.14.1/src/pyproject_toml.rs#L52-L81
         for package, module in [
-            ("onnx-genai-python", "onnx_genai"),
+            ("onnx-runtime-python", "nxrt"),
             ("onnx-genai-cli", "onnx_genai_server"),
         ]:
             project = tomllib.loads(

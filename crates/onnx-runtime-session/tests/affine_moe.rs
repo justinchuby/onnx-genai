@@ -514,11 +514,10 @@ fn packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it() {
 
 mod softmax_first {
     use super::*;
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     use onnx_runtime_ir::routed_moe::softmax_first::OP;
+    use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
     use onnx_runtime_optimizer::routed_moe::softmax_first::Fusion;
-    use onnx_runtime_optimizer::{
-        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
-    };
 
     const OUTPUT: &str = "output";
 
@@ -2220,10 +2219,10 @@ fn dynamic_routed_moe_reuses_serialized_sessions_across_token_counts_and_unit_ax
 
 #[test]
 fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     use onnx_runtime_ir::{Dim, SymbolId};
     use onnx_runtime_optimizer::{
-        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
-        routed_moe::RoutedMoeFusion,
+        quantized_grouped::QuantizedGroupedFusion, routed_moe::RoutedMoeFusion,
     };
     for case in 0..5 {
         let Fixture {
@@ -2294,9 +2293,9 @@ fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     use onnx_runtime_optimizer::{
-        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
-        routed_moe::RoutedMoeFusion,
+        quantized_grouped::QuantizedGroupedFusion, routed_moe::RoutedMoeFusion,
     };
     let mut graph = fixture(1).graph;
     for id in [graph.inputs[0], graph.outputs[0]] {
@@ -2311,10 +2310,10 @@ fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
 
 #[test]
 fn routed_moe_does_not_guess_symbolic_products_from_leading_axes() {
+    use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
     use onnx_runtime_ir::{Dim, SymbolId};
     use onnx_runtime_optimizer::{
-        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
-        routed_moe::RoutedMoeFusion,
+        quantized_grouped::QuantizedGroupedFusion, routed_moe::RoutedMoeFusion,
     };
     let t = Dim::Symbolic(SymbolId(0));
     let u = Dim::Symbolic(SymbolId(2));

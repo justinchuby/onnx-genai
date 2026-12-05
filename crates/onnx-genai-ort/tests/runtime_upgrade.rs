@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use onnx_genai_ort::{Environment, Session, SessionOptions, Value, ep_selection};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Environment, Session, SessionOptions, ep_selection};
 
 #[test]
 fn pinned_runtime_executes_cpu_identity_model() {

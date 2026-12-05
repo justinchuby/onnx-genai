@@ -10,7 +10,8 @@ use onnx_runtime_memory_governor::{
     CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor,
     ManagedAllocationState, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
 };
-use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use onnx_runtime_tracer::{TraceContext, TraceVerbosity};

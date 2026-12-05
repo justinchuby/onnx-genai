@@ -34,7 +34,7 @@ impl std::fmt::Debug for PreparedTextExecution {
 impl PreparedTextExecution {
     pub(crate) fn prepare(
         template: Option<Arc<ResponseTemplate>>,
-        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        tokenizer: Option<&onnx_genai_model_io::Tokenizer>,
         resources: TextResources,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Arc<Self>> {

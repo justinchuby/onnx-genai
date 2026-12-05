@@ -1,5 +1,6 @@
 use super::*;
 use crate::session_owner::OrtSessionOwner;
+use crate::value::OrtValueExt as _;
 
 pub(super) struct StaticCachePair {
     pub(super) key_input: TensorInfo,

@@ -1256,7 +1256,7 @@ pub enum GraphKernelScope {
 /// Positional inputs retain ONNX slots; lexical captures follow them in stable
 /// value-ID order. The graph includes every sibling and recursively nested body.
 pub struct GraphKernelRequest<'a> {
-    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub scope: GraphKernelScope,
     pub graph: &'a Graph,
@@ -1278,7 +1278,7 @@ pub enum TensorBodyOutputStorage {
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
 pub struct TensorBodyRequest<'a> {
-    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub output_storage: TensorBodyOutputStorage,
     pub scope: GraphKernelScope,
@@ -1732,7 +1732,7 @@ pub trait ExecutionProvider: Send + Sync {
     /// Scoped routed programs supply their consumed snapshot's exact active set;
     /// kernels that route inside device launches retain FusedRoutingUnknown.
     /// Borrowed expert IDs cannot be retained by the returned guard; `catalog`
-    /// is the same per-boundary [`onnx_runtime_loader::WeightRegionCatalog`]
+    /// is the same per-boundary [`onnx_runtime_ir::weight_layout::WeightRegionCatalog`]
     /// `page_lazy_weight` callers already have from `expert_region_candidates`.
     /// The default returns `None`: stock EPs (and the CUDA EP when offload is
     /// disabled) never mint a guard and the executor does not gate resize on
@@ -1741,7 +1741,7 @@ pub trait ExecutionProvider: Send + Sync {
         &self,
         key: u64,
         requirement: crate::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn crate::RoutedResidencyGuardHandle>>> {
         let _ = (key, requirement, catalog);
         Ok(None)
@@ -1753,7 +1753,7 @@ pub trait ExecutionProvider: Send + Sync {
         _executor: ExecutorInstanceId,
         key: u64,
         requirement: crate::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn crate::RoutedResidencyGuardHandle>>> {
         self.acquire_routed_residency(key, requirement, catalog)
     }
@@ -2881,7 +2881,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// EP-specific optimization passes, run after the generic optimizer.
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         Vec::new()
     }
 

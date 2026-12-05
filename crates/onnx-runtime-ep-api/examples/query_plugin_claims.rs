@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )?;
     struct Resolver(std::sync::Arc<onnx_runtime_loader::WeightStore>);
-    impl onnx_runtime_optimizer::InitializerResolver for Resolver {
+    impl onnx_runtime_ir::graph_rewrite::InitializerResolver for Resolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
             self.0.bytes(weight)
         }

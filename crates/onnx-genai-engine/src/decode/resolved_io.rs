@@ -4,7 +4,7 @@
 
 use super::values::ensure_i64;
 use super::*;
-use onnx_genai_ort::io_roles::{
+use onnx_genai_model_io::io_roles::{
     is_rank_one_or_two_sequence, is_rank_one_to_three_output, is_rank_three_sequence, resolve_port,
 };
 
@@ -623,13 +623,13 @@ mod reference_typed_state_admission_tests {
         ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorContract,
         TensorDimension,
     };
-    fn fixture() -> (onnx_genai_ort::GraphIoMetadata, DecoderAbi) {
+    fn fixture() -> (onnx_genai_model_io::GraphIoMetadata, DecoderAbi) {
         let tensor = |name: &str, dtype, shape| TensorInfo {
             name: name.into(),
             dtype,
             shape,
         };
-        let graph = onnx_genai_ort::GraphIoMetadata::new(
+        let graph = onnx_genai_model_io::GraphIoMetadata::new(
             vec![
                 tensor("ids", DataType::Int64, vec![1, -1]),
                 tensor("state", DataType::Int64, vec![1, 2]),
@@ -759,7 +759,7 @@ mod reference_typed_state_admission_tests {
             dtype: DataType::Float32,
             shape: vec![1, 1, -1, 2],
         });
-        let graph = onnx_genai_ort::GraphIoMetadata::new(inputs, outputs);
+        let graph = onnx_genai_model_io::GraphIoMetadata::new(inputs, outputs);
         assert_eq!(
             admit(&graph, &io).unwrap().kv_pairs,
             vec![("past".into(), "present".into())],

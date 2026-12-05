@@ -1,6 +1,6 @@
 //! Native and OpenAI prompts share classification and token insertion rules.
 use super::{ApiError, Tokenizer};
-use onnx_genai_ort::TokenizationOptions;
+use onnx_genai_model_io::TokenizationOptions;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 

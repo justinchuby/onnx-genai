@@ -30,40 +30,43 @@ enum ScalarType {
     Bool,
 }
 impl ScalarType {
-    fn from_loaded(dtype: onnx_genai_ort::DataType) -> Self {
-        match dtype {
-            onnx_genai_ort::DataType::Float32 => Self::Float32,
-            onnx_genai_ort::DataType::Float16 => Self::Float16,
-            onnx_genai_ort::DataType::BFloat16 => Self::BFloat16,
-            onnx_genai_ort::DataType::Float8E4M3 => Self::Float8E4M3,
-            onnx_genai_ort::DataType::Float8E5M2 => Self::Float8E5M2,
-            onnx_genai_ort::DataType::Int8 => Self::Int8,
-            onnx_genai_ort::DataType::Int16 => Self::Int16,
-            onnx_genai_ort::DataType::Int32 => Self::Int32,
-            onnx_genai_ort::DataType::Int64 => Self::Int64,
-            onnx_genai_ort::DataType::Uint8 => Self::Uint8,
-            onnx_genai_ort::DataType::Uint16 => Self::Uint16,
-            onnx_genai_ort::DataType::Uint32 => Self::Uint32,
-            onnx_genai_ort::DataType::Uint64 => Self::Uint64,
-            onnx_genai_ort::DataType::Bool => Self::Bool,
-        }
+    fn from_loaded(dtype: onnx_genai_model_io::DataType) -> anyhow::Result<Self> {
+        Ok(match dtype {
+            onnx_genai_model_io::DataType::Float32 => Self::Float32,
+            onnx_genai_model_io::DataType::Float16 => Self::Float16,
+            onnx_genai_model_io::DataType::BFloat16 => Self::BFloat16,
+            onnx_genai_model_io::DataType::Float8E4M3FN => Self::Float8E4M3,
+            onnx_genai_model_io::DataType::Float8E5M2 => Self::Float8E5M2,
+            onnx_genai_model_io::DataType::Int8 => Self::Int8,
+            onnx_genai_model_io::DataType::Int16 => Self::Int16,
+            onnx_genai_model_io::DataType::Int32 => Self::Int32,
+            onnx_genai_model_io::DataType::Int64 => Self::Int64,
+            onnx_genai_model_io::DataType::Uint8 => Self::Uint8,
+            onnx_genai_model_io::DataType::Uint16 => Self::Uint16,
+            onnx_genai_model_io::DataType::Uint32 => Self::Uint32,
+            onnx_genai_model_io::DataType::Uint64 => Self::Uint64,
+            onnx_genai_model_io::DataType::Bool => Self::Bool,
+            other => anyhow::bail!(
+                "Native MTP portable scalar type does not support {other:?}; retain a supported fixed-width workflow tensor or convert it explicitly before capture"
+            ),
+        })
     }
-    fn loaded(self) -> onnx_genai_ort::DataType {
+    fn loaded(self) -> onnx_genai_model_io::DataType {
         match self {
-            Self::Float32 => onnx_genai_ort::DataType::Float32,
-            Self::Float16 => onnx_genai_ort::DataType::Float16,
-            Self::BFloat16 => onnx_genai_ort::DataType::BFloat16,
-            Self::Float8E4M3 => onnx_genai_ort::DataType::Float8E4M3,
-            Self::Float8E5M2 => onnx_genai_ort::DataType::Float8E5M2,
-            Self::Int8 => onnx_genai_ort::DataType::Int8,
-            Self::Int16 => onnx_genai_ort::DataType::Int16,
-            Self::Int32 => onnx_genai_ort::DataType::Int32,
-            Self::Int64 => onnx_genai_ort::DataType::Int64,
-            Self::Uint8 => onnx_genai_ort::DataType::Uint8,
-            Self::Uint16 => onnx_genai_ort::DataType::Uint16,
-            Self::Uint32 => onnx_genai_ort::DataType::Uint32,
-            Self::Uint64 => onnx_genai_ort::DataType::Uint64,
-            Self::Bool => onnx_genai_ort::DataType::Bool,
+            Self::Float32 => onnx_genai_model_io::DataType::Float32,
+            Self::Float16 => onnx_genai_model_io::DataType::Float16,
+            Self::BFloat16 => onnx_genai_model_io::DataType::BFloat16,
+            Self::Float8E4M3 => onnx_genai_model_io::DataType::Float8E4M3FN,
+            Self::Float8E5M2 => onnx_genai_model_io::DataType::Float8E5M2,
+            Self::Int8 => onnx_genai_model_io::DataType::Int8,
+            Self::Int16 => onnx_genai_model_io::DataType::Int16,
+            Self::Int32 => onnx_genai_model_io::DataType::Int32,
+            Self::Int64 => onnx_genai_model_io::DataType::Int64,
+            Self::Uint8 => onnx_genai_model_io::DataType::Uint8,
+            Self::Uint16 => onnx_genai_model_io::DataType::Uint16,
+            Self::Uint32 => onnx_genai_model_io::DataType::Uint32,
+            Self::Uint64 => onnx_genai_model_io::DataType::Uint64,
+            Self::Bool => onnx_genai_model_io::DataType::Bool,
         }
     }
 }
@@ -76,7 +79,7 @@ struct TensorLayout {
     bytes: u64,
 }
 impl TensorLayout {
-    fn dtype(&self) -> onnx_genai_ort::DataType {
+    fn dtype(&self) -> onnx_genai_model_io::DataType {
         self.dtype.loaded()
     }
     fn validate(&self) -> anyhow::Result<()> {
@@ -91,7 +94,7 @@ impl TensorLayout {
         anyhow::ensure!(
             u64::try_from(
                 count
-                    .checked_mul(self.dtype().size_of())
+                    .checked_mul(self.dtype().byte_size())
                     .context("Native MTP portable tensor bytes overflow")?
             )? == self.bytes,
             "Native MTP tensor '{}' shape/dtype/byte count disagree; reject the complete frame",
@@ -276,7 +279,7 @@ impl state::NativeMtpState {
             for (name, value) in state.cache.snapshot().tensors() {
                 cache.push(TensorLayout {
                     name: name.into(),
-                    dtype: ScalarType::from_loaded(value.dtype()),
+                    dtype: ScalarType::from_loaded(value.dtype())?,
                     shape: value.shape().to_vec(),
                     bytes: u64::try_from(value.as_raw_bytes()?.len())?,
                 });
@@ -291,7 +294,7 @@ impl state::NativeMtpState {
                     for (spec, value) in cells.0.schema.specs.iter().zip(&cells.0.values) {
                         values.push(TensorLayout {
                             name: spec.name.clone(),
-                            dtype: ScalarType::from_loaded(spec.dtype),
+                            dtype: ScalarType::from_loaded(spec.dtype)?,
                             shape: spec.shape.clone(),
                             bytes: u64::try_from(value.as_raw_bytes()?.len())?,
                         });
@@ -371,7 +374,7 @@ impl state::NativeMtpState {
                         .find(|(name, _)| *name == tensor.name)
                         .context("Native MTP portable cache layout names an absent tensor")?;
                     anyhow::ensure!(
-                        ScalarType::from_loaded(value.dtype()) == tensor.dtype
+                        ScalarType::from_loaded(value.dtype())? == tensor.dtype
                             && value.shape() == tensor.shape
                             && u64::try_from(value.as_raw_bytes()?.len())? == tensor.bytes,
                         "Native MTP portable cache layout differs from its exact captured tensor"
@@ -399,7 +402,7 @@ impl state::NativeMtpState {
                             anyhow::ensure!(
                                 spec.name == tensor.name
                                     && spec.shape == tensor.shape
-                                    && ScalarType::from_loaded(spec.dtype) == tensor.dtype,
+                                    && ScalarType::from_loaded(spec.dtype)? == tensor.dtype,
                                 "Native MTP fixed-cell layout differs from its actual canonical schema"
                             );
                             writer
@@ -524,7 +527,7 @@ fn validate_runtime(
                 tensor.validate()?;
                 anyhow::ensure!(
                     tensor.name == spec.name
-                        && tensor.dtype == ScalarType::from_loaded(spec.dtype)
+                        && tensor.dtype == ScalarType::from_loaded(spec.dtype)?
                         && tensor.shape == spec.shape,
                     "Native MTP portable fixed-cell '{}' schema differs from loaded canonical state",
                     tensor.name
@@ -903,4 +906,28 @@ pub(crate) fn read(
     Ok(state::NativeMtpState::Complete(Rc::new(state::Boundary {
         state,
     })))
+}
+
+#[cfg(test)]
+mod dtype_admission_tests {
+    use super::ScalarType;
+    #[test]
+    fn unsupported_canonical_dtype_cannot_enter_portable_scalar_layout() {
+        for dtype in [
+            onnx_runtime_ir::DataType::String,
+            onnx_runtime_ir::DataType::Float64,
+            onnx_runtime_ir::DataType::Uint4,
+        ] {
+            let error = ScalarType::from_loaded(dtype)
+                .err()
+                .expect("unsupported portable scalar");
+            let text = error.to_string();
+            assert!(
+                text.contains("Native MTP portable scalar type")
+                    && text.contains(&format!("{dtype:?}"))
+                    && text.contains("convert"),
+                "{text}"
+            );
+        }
+    }
 }

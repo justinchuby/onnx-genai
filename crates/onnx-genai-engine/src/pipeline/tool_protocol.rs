@@ -5,7 +5,7 @@
 //! transport event or executes a tool.
 
 use onnx_genai_metadata::{ToolCall, ToolCallStream, ToolParseOutcome, ToolProtocol};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 use crate::{FinishReason, TokenId, ToolCallPolicy};
 

@@ -190,7 +190,7 @@ fn empty_factor_defaults_preserve_base_and_true_overrides_do_not_leak_to_next_ru
             onnx_runtime_optimizer::run_passes(
                 &mut graph,
                 &onnx_runtime_optimizer::default_passes(),
-                &onnx_runtime_optimizer::PassContext::new(),
+                &onnx_runtime_ir::graph_rewrite::PassContext::new(),
             )
             .unwrap();
             assert!(

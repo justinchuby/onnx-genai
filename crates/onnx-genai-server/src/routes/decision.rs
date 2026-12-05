@@ -259,7 +259,7 @@ pub(crate) async fn decide(
                 questions,
                 limits: DecisionLimits {
                     max_input_tokens: limit,
-                    template: onnx_genai_ort::TemplateLimits {
+                    template: onnx_genai_model_io::TemplateLimits {
                         max_output_bytes: state.config.max_decision_prompt_bytes,
                         max_operations: state.config.max_decision_template_operations,
                     },
@@ -303,7 +303,7 @@ pub(crate) async fn decide(
                 q,
                 DecisionLimits {
                     max_input_tokens: limit,
-                    template: onnx_genai_ort::TemplateLimits {
+                    template: onnx_genai_model_io::TemplateLimits {
                         max_output_bytes: state.config.max_decision_prompt_bytes,
                         max_operations: state.config.max_decision_template_operations,
                     },

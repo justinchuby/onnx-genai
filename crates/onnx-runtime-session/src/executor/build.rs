@@ -79,7 +79,8 @@ pub(super) fn run_ep_scoped_passes(
     }
 
     let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
-    let context = onnx_runtime_optimizer::PassContext::new().with_initializer_resolver(resolver);
+    let context =
+        onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
     onnx_runtime_optimizer::run_passes(graph, &passes, &context)?;
 
     // Best-effort shape refresh: the passes may have rewritten nodes whose
@@ -775,12 +776,14 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     contracts: &HashMap<NodeId, SelectedNodeContract>,
 ) -> Result<(
     HashMap<ValueId, WeightHandle>,
-    HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
 )> {
     // Selected factories supply semantics; the executor only proves immutable
     // source backing and merges declarations before any materialization/compile.
-    let mut declarations: HashMap<ValueId, Vec<onnx_runtime_loader::ExpertTensorLayout>> =
-        HashMap::new();
+    let mut declarations: HashMap<
+        ValueId,
+        Vec<onnx_runtime_ir::weight_layout::ExpertTensorLayout>,
+    > = HashMap::new();
     for (_, node) in graph.nodes.iter() {
         for fact in ep.expert_bank_metadata(graph, node)? {
             if graph.values.get(fact.value).is_none() || !node.inputs.contains(&Some(fact.value)) {
@@ -801,11 +804,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     }
     let mut candidates = HashMap::new();
     for (value, layouts) in declarations {
-        if let Some(catalog) = onnx_runtime_loader::WeightRegionCatalog::for_backed_layouts(
-            &graph.initializers[&value],
-            layouts,
-            weights,
-        ) {
+        if let Some(catalog) = weights.expert_region_catalog(&graph.initializers[&value], layouts) {
             candidates.insert(value, catalog);
         }
     }
@@ -879,7 +878,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
 /// `WholeBankResident`. A future slice may take the policy as a parameter;
 /// this slice intentionally does not expose that knob outside tests.
 pub(super) fn plan_default_residency(
-    candidates: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    candidates: &HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     handles: &HashMap<ValueId, WeightHandle>,
 ) -> onnx_runtime_ep_api::ResidencyPlan {
     plan_residency_with(
@@ -893,7 +892,7 @@ pub(super) fn finalized_expert_banks(
     graph: &Graph,
     contracts: &HashMap<NodeId, SelectedNodeContract>,
     handles: &HashMap<ValueId, WeightHandle>,
-    catalogs: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    catalogs: &HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
 ) -> std::result::Result<Vec<FinalizedExpertBank>, onnx_runtime_ep_api::WeightHandleError> {
     expert_weight_groups(graph, |node| contracts[&node.id].weight_delivery.clone())
         .into_iter()
@@ -931,7 +930,7 @@ pub(super) fn finalized_expert_banks(
 /// [`onnx_runtime_ep_api::ResidencyPolicy`], to prove the boundary is
 /// substitutable without wiring a second production call site.
 pub(super) fn plan_residency_with(
-    candidates: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    candidates: &HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     handles: &HashMap<ValueId, WeightHandle>,
     policy: &dyn onnx_runtime_ep_api::ResidencyPolicy,
 ) -> onnx_runtime_ep_api::ResidencyPlan {
@@ -1135,7 +1134,7 @@ impl Executor {
     #[cfg(test)]
     pub(super) fn expert_region_candidates(
         &self,
-    ) -> &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog> {
+    ) -> &HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog> {
         &self.expert_region_candidates
     }
 
@@ -1709,7 +1708,11 @@ impl Executor {
         // boundary, including direct and nested executors. Child runs borrow it.
         let execution_resources = execution_resources
             .as_ref()
-            .map(|resources| resources.with_initializer_sources(&weights).map(Arc::new))
+            .map(|resources| {
+                resources
+                    .with_initializer_sources(weights.retained_external_mappings())
+                    .map(Arc::new)
+            })
             .transpose()?;
 
         let execution_provider_fallback_report = Self::place_graph(

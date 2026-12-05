@@ -5,7 +5,7 @@ use anyhow::{Context, ensure};
 use onnx_genai_metadata::transcription::{
     TranscriptionContract, TranscriptionLengthLayout, transcription_contract,
 };
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
 #[derive(Debug, Clone, Copy)]
 pub struct TranscriptionLimits {

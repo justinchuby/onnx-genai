@@ -359,3 +359,45 @@ mod tests {
         }
     }
 }
+
+impl onnx_genai_model_io::TensorPlacement for MemoryInfo {
+    fn descriptor(&self) -> onnx_genai_model_io::MemoryPlacement {
+        match self.descriptor() {
+            MemoryDescriptor::Cpu { allocator } => {
+                onnx_genai_model_io::MemoryPlacement::Cpu { allocator }
+            }
+            MemoryDescriptor::Device {
+                name,
+                id,
+                memory_type,
+            } => onnx_genai_model_io::MemoryPlacement::Device {
+                name,
+                id,
+                memory_type,
+            },
+            MemoryDescriptor::WebGpu => onnx_genai_model_io::MemoryPlacement::WebGpu,
+        }
+    }
+    fn is_host_accessible(&self) -> bool {
+        self.is_host_accessible()
+    }
+}
+impl MemoryInfo {
+    pub(crate) fn from_placement(placement: &onnx_genai_model_io::MemoryPlacement) -> Self {
+        Self::new(match placement.clone() {
+            onnx_genai_model_io::MemoryPlacement::Cpu { allocator } => {
+                MemoryDescriptor::Cpu { allocator }
+            }
+            onnx_genai_model_io::MemoryPlacement::Device {
+                name,
+                id,
+                memory_type,
+            } => MemoryDescriptor::Device {
+                name,
+                id,
+                memory_type,
+            },
+            onnx_genai_model_io::MemoryPlacement::WebGpu => MemoryDescriptor::WebGpu,
+        })
+    }
+}

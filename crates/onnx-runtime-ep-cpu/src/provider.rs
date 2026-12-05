@@ -1143,7 +1143,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         factory.create(&versioned, shapes)
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes = cpu_optimization_passes();
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::softmax_first::OP,
@@ -1652,7 +1652,10 @@ mod tests {
     #[test]
     fn expert_metadata_forwarding_selects_effective_registry_revision_without_compilation() {
         use onnx_runtime_ep_api::{ExpertBankMetadata, KernelFactory, OpKey, WorkspacePlanning};
-        use onnx_runtime_loader::{ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout};
+
+        use onnx_runtime_ir::weight_layout::{
+            ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout,
+        };
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},

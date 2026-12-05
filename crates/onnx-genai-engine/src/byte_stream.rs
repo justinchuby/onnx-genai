@@ -1,7 +1,7 @@
 //! Resolved streaming contracts for token-local transforms and byte decoders.
 use crate::tokenization::{SpecialTokenHandling, has_byte_decoder};
 use anyhow::{Context, ensure};
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -156,7 +156,7 @@ pub(crate) enum BytePieceKind {
     Skipped,
     TokenEvent {
         skipped: bool,
-        boundary: onnx_genai_ort::TokenEventBoundaryRole,
+        boundary: onnx_genai_model_io::TokenEventBoundaryRole,
     },
 }
 impl BytePieceKind {
@@ -170,7 +170,7 @@ impl BytePieceKind {
 }
 #[derive(Clone)]
 struct BoundaryStream {
-    state: onnx_genai_ort::TokenEventBoundaryState,
+    state: onnx_genai_model_io::TokenEventBoundaryState,
     // Shared immutable bytes are admitted once with the catalogue. A step only
     // retains a pending bit; it never copies a token into mutable backing.
     eos: Arc<[u8]>,
@@ -224,7 +224,7 @@ pub(crate) struct ByteStreamContract {
 
 #[derive(Clone)]
 enum StreamTransformSpec {
-    TokenPrefix(onnx_genai_ort::TokenEventPrefixState),
+    TokenPrefix(onnx_genai_model_io::TokenEventPrefixState),
     StripDomain(Arc<crate::strip_domain::StripDomainSpec>),
     Fallback,
     Utf8,
@@ -935,7 +935,7 @@ enum StripState {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum StreamTransformState {
-    TokenPrefix(onnx_genai_ort::TokenEventPrefixState),
+    TokenPrefix(onnx_genai_model_io::TokenEventPrefixState),
     StripDomain(crate::strip_domain::StripDomainState),
     Fallback {
         held: FallbackRun,
@@ -1261,12 +1261,12 @@ impl ByteStreamContract {
     ) -> anyhow::Result<Option<Self>> {
         if let Some(codec) = tokenizer.inner().token_event_decode_contract() {
             let visibility = if let Some(ids) = selected {
-                onnx_genai_ort::SpecialTokenVisibility::Selected(ids)
+                onnx_genai_model_io::SpecialTokenVisibility::Selected(ids)
             } else {
                 match policy {
-                    SpecialTokenHandling::Skip => onnx_genai_ort::SpecialTokenVisibility::Skip,
+                    SpecialTokenHandling::Skip => onnx_genai_model_io::SpecialTokenVisibility::Skip,
                     SpecialTokenHandling::Preserve => {
-                        onnx_genai_ort::SpecialTokenVisibility::Preserve
+                        onnx_genai_model_io::SpecialTokenVisibility::Preserve
                     }
                 }
             };
@@ -1313,10 +1313,12 @@ impl ByteStreamContract {
                     visibility,
                 )?;
                 let (piece, kind) = match event {
-                    onnx_genai_ort::TokenEventPiece::SkippedSpecial => {
+                    onnx_genai_model_io::TokenEventPiece::SkippedSpecial => {
                         (Vec::new(), BytePieceKind::Skipped)
                     }
-                    onnx_genai_ort::TokenEventPiece::Visible(bytes) => (bytes, BytePieceKind::Text),
+                    onnx_genai_model_io::TokenEventPiece::Visible(bytes) => {
+                        (bytes, BytePieceKind::Text)
+                    }
                 };
                 catalog_bytes = catalog_bytes
                     .checked_add(piece.capacity())
@@ -2116,17 +2118,17 @@ impl ByteStreamState {
         let eos = action
             .flush_eos
             .then(|| (boundary.eos.clone(), boundary.eos_skipped));
-        if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::RemovedBos {
+        if action.current == onnx_genai_model_io::TokenEventBoundaryCurrent::RemovedBos {
             for stage in &mut self.transforms {
                 if let StreamTransformState::TokenPrefix(prefix) = stage {
-                    let _ = prefix.observe(&onnx_genai_ort::TokenEventPiece::SkippedSpecial);
+                    let _ = prefix.observe(&onnx_genai_model_io::TokenEventPiece::SkippedSpecial);
                 }
             }
         }
         // Ordinary events reuse the existing Cow/output buffer. Only a released
         // delayed EOS needs two deltas joined; no pending token is heap-copied.
         let Some((eos, skipped)) = eos else {
-            if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::Observe {
+            if action.current == onnx_genai_model_io::TokenEventBoundaryCurrent::Observe {
                 return self.step_inner(bytes, kind.lexical(), limit, work);
             }
             self.check_buffer(limit)?;
@@ -2155,7 +2157,7 @@ impl ByteStreamState {
                 owned
             }
         };
-        if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::Observe {
+        if action.current == onnx_genai_model_io::TokenEventBoundaryCurrent::Observe {
             let current = self.step_inner(
                 bytes,
                 kind.lexical(),
@@ -2202,7 +2204,7 @@ impl ByteStreamState {
         if kind == BytePieceKind::Skipped {
             for stage in &mut self.transforms {
                 if let StreamTransformState::TokenPrefix(state) = stage {
-                    let _ = state.observe(&onnx_genai_ort::TokenEventPiece::SkippedSpecial);
+                    let _ = state.observe(&onnx_genai_model_io::TokenEventPiece::SkippedSpecial);
                 }
             }
             return Ok(Cow::Borrowed(&[]));
@@ -2255,7 +2257,7 @@ impl ByteStreamState {
                 self.intermediate_limit.unwrap_or(limit)
             };
             output = if let StreamTransformState::TokenPrefix(state) = strip {
-                let event = onnx_genai_ort::TokenEventPiece::Visible(output);
+                let event = onnx_genai_model_io::TokenEventPiece::Visible(output);
                 let next = state.observe(&event);
                 work.copies(next.len(), 1, "token-event prefix projection")?;
                 next.to_vec()
@@ -2862,10 +2864,12 @@ mod tests {
         assert!(small_work.0 > 0);
         assert!(small == small.clone());
         let mut pending = small.clone();
-        let _ = pending.state.step(onnx_genai_ort::TokenEventBoundaryRole {
-            remove_first_bos: false,
-            remove_last_eos: true,
-        });
+        let _ = pending
+            .state
+            .step(onnx_genai_model_io::TokenEventBoundaryRole {
+                remove_first_bos: false,
+                remove_last_eos: true,
+            });
         assert!(small != pending);
         let other_catalog = super::BoundaryStream {
             state: Default::default(),
@@ -3090,7 +3094,7 @@ mod tests {
     fn gguf_sentencepiece_stream_matches_all_official_decode_histories() {
         let mut cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-decode-reference.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-decode-reference.json"
         )))
         .unwrap();
         assert_eq!(cases.len(), 72);
@@ -3104,7 +3108,7 @@ mod tests {
         }
         let edges: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-genai-ort/tests/fixtures/sentencepiece-edge-cases.json"
+            "/../onnx-genai-model-io/tests/fixtures/sentencepiece-edge-cases.json"
         )))
         .unwrap();
         let edge_cases = edges["decode"].as_array().unwrap();
@@ -3118,14 +3122,14 @@ mod tests {
             let name = case["fixture"].as_str().unwrap();
             let bytes = std::fs::read(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join("../onnx-genai-model-io/tests/fixtures")
                     .join(name),
             )
             .unwrap();
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("tokenizer.data");
             std::fs::write(&path, bytes).unwrap();
-            let tokenizer = onnx_genai_ort::TokenizerAsset {
+            let tokenizer = onnx_genai_model_io::TokenizerAsset {
                 path,
                 format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
             }

@@ -11,7 +11,8 @@ use super::values::{slice_value_axis, zero_state_value};
 use onnx_genai_metadata::{
     AttentionConfig, InferenceMetadata, ModelCapabilities, RuntimeConfigurable,
 };
-use onnx_genai_ort::{DataType, TensorInfo, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_model_io::{DataType, TensorInfo};
 
 #[test]
 fn metadata_free_multiaxis_positions_are_rejected() {

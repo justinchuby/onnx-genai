@@ -70,7 +70,7 @@ use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GenerateRequest,
     NativeDecodeDevice, ProcessorChain,
 };
-use onnx_genai_ort::Tokenizer;
+use onnx_genai_model_io::Tokenizer;
 
 /// The teacher-forced shared history for the fresh scoreboard divergence: the
 /// "Hello" prompt token `15043` followed by the 103 generated tokens native and

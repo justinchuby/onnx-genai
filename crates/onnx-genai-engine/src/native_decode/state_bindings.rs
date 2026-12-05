@@ -101,8 +101,7 @@ impl NativeStateBindings {
             if let Some((_, port)) = declared {
                 let kind = crate::pipeline::workflow_value_dtype(input, &port.contract.dtype)?;
                 anyhow::ensure!(
-                    tensor::ir_dtype_from_ort(kind) == meta.dtype
-                        && port.contract.shape.len() == meta.shape.len(),
+                    kind == meta.dtype && port.contract.shape.len() == meta.shape.len(),
                     "state '{input}' canonical contract dtype/rank differs from its actual graph input"
                 );
                 for (axis, (contract, actual)) in
@@ -134,7 +133,7 @@ impl NativeStateBindings {
                 let declared_dtype =
                     crate::pipeline::workflow_value_dtype(input, &initial.contract.dtype)?;
                 anyhow::ensure!(
-                    tensor::ir_dtype_from_ort(declared_dtype) == meta.dtype,
+                    declared_dtype == meta.dtype,
                     "state '{input}' initializer dtype differs from the actual graph port"
                 );
                 anyhow::ensure!(
@@ -173,7 +172,7 @@ impl NativeStateBindings {
                         format!("resolve literal initializer for Native state '{input}'")
                     })?;
                     anyhow::ensure!(
-                        tensor::ir_dtype_from_ort(dtype) == meta.dtype,
+                        dtype == meta.dtype,
                         "state '{input}' initializer dtype differs from the actual graph port"
                     );
                     SeedBytes::Scalar(bytes)

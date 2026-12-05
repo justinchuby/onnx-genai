@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use onnx_genai_ort::{ChatMessage, ChatTemplate};
+use onnx_genai_model_io::{ChatMessage, ChatTemplate};
 
 struct Args {
     model: PathBuf,

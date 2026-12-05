@@ -68,6 +68,7 @@ fn main() {
             "UPSTREAM-VCS.json",
             "verify_distribution.py",
             "src",
+            "tests",
             "upstream",
         ] {
             copy(&source.join(member), &target.join(member))?;

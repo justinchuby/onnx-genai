@@ -436,7 +436,7 @@ impl Engine {
             .as_ref()
             .map(|pipeline| pipeline.workflow.clone())
             .expect("a loaded decode core has a declared workflow");
-        let hosted_directory = onnx_genai_ort::PipelineModelDirectory {
+        let hosted_directory = onnx_genai_model_io::PipelineModelDirectory {
             root: model_directory.root.clone(),
             metadata_path: model_directory.metadata_path.clone(),
             spec: onnx_genai_metadata::PipelineSpec {
@@ -456,7 +456,7 @@ impl Engine {
                 onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
                 model_directory.model_path.clone(),
             )]),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: Some(model_directory.tokenizer_asset),
                 per_component: std::collections::BTreeMap::new(),
             },
@@ -514,7 +514,7 @@ impl Engine {
         {
             let mut capability_error = None;
             let directory =
-                match onnx_genai_ort::PipelineModelDirectory::load_with_metadata_preflight_and_selection(
+                match onnx_genai_model_io::PipelineModelDirectory::load_with_metadata_preflight_and_selection(
                     model_dir, selection,
                     |metadata| {
                         crate::pipeline::WorkflowExecutionAdmission::from_metadata(
@@ -523,7 +523,7 @@ impl Engine {
                         .require_supported()
                         .map_err(|error| {
                             capability_error = Some(error.clone());
-                            onnx_genai_ort::OrtError::InvalidArgument(error.to_string())
+                            onnx_genai_model_io::ModelIoError::InvalidArgument(error.to_string())
                         })
                     },
                 limits) {
@@ -550,7 +550,7 @@ impl Engine {
                     .context("read selected package inference contract")?,
             )
         } else {
-            onnx_genai_ort::ModelDirectory::load(model_dir)
+            onnx_genai_model_io::ModelDirectory::load(model_dir)
                 .ok()
                 .map(|directory| load_inference_metadata(&directory, limits))
                 .transpose()?
@@ -613,7 +613,7 @@ impl Engine {
                 .clone(),
             workflow: workflow.clone(),
         };
-        let directory = onnx_genai_ort::PipelineModelDirectory {
+        let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: model_directory.root.clone(),
             metadata_path: model_directory.metadata_path.clone(),
             spec,
@@ -624,7 +624,7 @@ impl Engine {
                 onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
                 model_directory.model_path.clone(),
             )]),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: Some(model_directory.tokenizer_asset.clone()),
                 per_component: std::collections::BTreeMap::new(),
             },
@@ -1076,7 +1076,7 @@ impl Engine {
         let kv_outputs = decoder_abi
             .and_then(|abi| abi.kv_outputs.clone())
             .unwrap_or_default();
-        let graph_io = onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(
+        let graph_io = onnx_genai_model_io::graph_io_from_model_path_for_kv_pairs(
             &model_directory.model_path,
             &kv_inputs,
             &kv_outputs,
@@ -3066,7 +3066,7 @@ fn device_weight_package_bytes(
     model_path: &std::path::Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<u64> {
-    Ok(onnx_genai_ort::model_weight_bytes(model_path, limits)?)
+    Ok(onnx_genai_model_io::model_weight_bytes(model_path, limits)?)
 }
 
 #[cfg(feature = "native-backend")]
@@ -3799,7 +3799,8 @@ fn build_mtp_model_from_resolved(
 struct NativeMtpPackage<'a> {
     onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     target_initializers: Arc<onnx_runtime_loader::WeightStore>,
-    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    mapping_admission:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     portable_files: bool,
@@ -3939,8 +3940,8 @@ fn validate_native_mtp_hidden_output(
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     let hidden_name = mtp_config.public_config.target_hidden_output.clone();
-    use onnx_genai_ort::GraphIo as _;
-    let graph_io = onnx_genai_ort::graph_io_from_model_path_for_names(
+    use onnx_genai_model_io::GraphIo as _;
+    let graph_io = onnx_genai_model_io::graph_io_from_model_path_for_names(
         model_path,
         &[],
         std::slice::from_ref(&hidden_name),
@@ -4596,7 +4597,7 @@ mod pool_sizing_tests {
             infer_kv_model_info(&session, Some(&io), config.page_size, config.kv_cache_dtype)?
                 .context("ORT fixture session should expose KV geometry")?;
 
-        let native_graph_io = onnx_genai_ort::graph_io_from_model_path(
+        let native_graph_io = onnx_genai_model_io::graph_io_from_model_path(
             &model_path,
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )

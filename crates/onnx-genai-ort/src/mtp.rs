@@ -146,7 +146,7 @@ impl MtpTensorView<'_> {
         self.value.dtype()
     }
     pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes()
+        self.value.as_raw_bytes().map_err(Into::into)
     }
 }
 impl MtpPastSnapshot {
@@ -431,7 +431,7 @@ impl<'a> MtpDecodeSession<'a> {
         let hidden = embeds.checked_mul(self.hc_mult).ok_or_else(fail)?;
         let activation = embeds
             .checked_add(hidden)
-            .and_then(|n| n.checked_mul(self.signature.activation_dtype.size_of()))
+            .and_then(|n| n.checked_mul(self.signature.activation_dtype.byte_size()))
             .ok_or_else(fail)?;
         let outputs = embeds
             .checked_add(hidden)
@@ -1153,7 +1153,7 @@ fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Resu
         };
         shape.push(value);
     }
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 fn matches_name(name: &str, target: &str) -> bool {
@@ -1209,7 +1209,7 @@ mod executor_contract_tests {
         }
     }
     impl ProposerGraphExecution for Head {
-        fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
+        fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_model_io::Result<Vec<Value>> {
             self.runs += 1;
             let past = inputs
                 .iter()

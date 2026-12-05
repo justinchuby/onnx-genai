@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
-use onnx_genai::ort::ChatMessage;
+use onnx_genai_model_io::ChatMessage;
 
 use super::execution::{
     Backend, EXIT_INTERRUPTED, InputMode, PromptTemplateSource, TurnInput,

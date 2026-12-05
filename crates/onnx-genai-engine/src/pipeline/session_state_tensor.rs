@@ -3,7 +3,9 @@ use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
 };
 use anyhow::Context;
-use onnx_genai_ort::{DataType, MemoryInfo, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::MemoryInfo;
 use std::io::Read;
 
 /// Owns initialized numeric bytes and their exact allocation authority. The
@@ -73,7 +75,7 @@ impl SessionStateTensor {
                 .context("workflow state element count overflows; reduce the state footprint")
             })?;
         elements
-            .checked_mul(dtype.size_of())
+            .checked_mul(dtype.byte_size())
             .context("workflow state byte count overflows; reduce the state footprint")
     }
     /// Read a declared numeric payload directly into admitted aligned backing.
@@ -450,7 +452,7 @@ mod tests {
             DataType::Float32,
             DataType::Float16,
             DataType::BFloat16,
-            DataType::Float8E4M3,
+            DataType::Float8E4M3FN,
             DataType::Float8E5M2,
             DataType::Int8,
             DataType::Int16,
@@ -463,7 +465,7 @@ mod tests {
             DataType::Bool,
         ] {
             for shape in [vec![2, 3], vec![2, 0, 3], vec![]] {
-                let n = shape.iter().product::<i64>() as usize * dtype.size_of();
+                let n = shape.iter().product::<i64>() as usize * dtype.byte_size();
                 let bytes: Vec<u8> = (0..n)
                     .map(|i| {
                         if dtype == DataType::Bool {
@@ -489,7 +491,7 @@ mod tests {
                 assert_eq!(output.shape(), shape);
                 assert_eq!(output.as_raw_bytes().unwrap(), bytes);
                 if n != 0 {
-                    assert_eq!(output.data_ptr_addr().unwrap() % dtype.align_of(), 0);
+                    assert_eq!(output.data_ptr_addr().unwrap() % dtype.byte_size(), 0);
                 }
                 drop(output);
                 assert_eq!(

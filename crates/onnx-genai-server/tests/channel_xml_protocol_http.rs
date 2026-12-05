@@ -78,12 +78,12 @@ fn fixture_contract(
         serde_yaml::to_value(vec![3_u32]).unwrap();
     if context_limited {
         let tokenizer =
-            onnx_genai_ort::Tokenizer::from_file(root.path().join("tokenizer.json")).unwrap();
+            onnx_genai_model_io::Tokenizer::from_file(root.path().join("tokenizer.json")).unwrap();
         let prompt = format!("{}{}", wire::ASSISTANT_OPEN, wire::ANALYSIS_OPEN);
         let ids = tokenizer
             .encode_with_options(
                 &prompt,
-                onnx_genai_ort::TokenizationOptions {
+                onnx_genai_model_io::TokenizationOptions {
                     add_special: true,
                     parse_special: true,
                 },

@@ -14,21 +14,21 @@ enum CacheDtype {
     Bfloat16,
 }
 impl CacheDtype {
-    fn from_loaded(dtype: onnx_genai_ort::DataType) -> anyhow::Result<Self> {
+    fn from_loaded(dtype: onnx_genai_model_io::DataType) -> anyhow::Result<Self> {
         Ok(match dtype {
-            onnx_genai_ort::DataType::Float32 => Self::Float32,
-            onnx_genai_ort::DataType::Float16 => Self::Float16,
-            onnx_genai_ort::DataType::BFloat16 => Self::Bfloat16,
+            onnx_genai_model_io::DataType::Float32 => Self::Float32,
+            onnx_genai_model_io::DataType::Float16 => Self::Float16,
+            onnx_genai_model_io::DataType::BFloat16 => Self::Bfloat16,
             other => anyhow::bail!(
                 "Native EAGLE cache dtype {other:?} has no admitted portable CPU codec; export a supported floating cache"
             ),
         })
     }
-    fn loaded(&self) -> onnx_genai_ort::DataType {
+    fn loaded(&self) -> onnx_genai_model_io::DataType {
         match self {
-            Self::Float32 => onnx_genai_ort::DataType::Float32,
-            Self::Float16 => onnx_genai_ort::DataType::Float16,
-            Self::Bfloat16 => onnx_genai_ort::DataType::BFloat16,
+            Self::Float32 => onnx_genai_model_io::DataType::Float32,
+            Self::Float16 => onnx_genai_model_io::DataType::Float16,
+            Self::Bfloat16 => onnx_genai_model_io::DataType::BFloat16,
         }
     }
 }
@@ -303,7 +303,7 @@ fn validate_header(
                 .context("Native EAGLE cache element count overflows")
         })?;
         anyhow::ensure!(
-            elements.checked_mul(dtype.size_of() as u64) == Some(entry.bytes),
+            elements.checked_mul(dtype.byte_size() as u64) == Some(entry.bytes),
             "Native EAGLE cache '{}' byte count differs from its declared shape/dtype; restore an intact frame",
             entry.name
         );
@@ -433,7 +433,7 @@ impl NativeEagleExecutor {
         let staging_bytes = inventory
             .cache
             .len()
-            .checked_mul(std::mem::size_of::<(String, onnx_genai_ort::Value)>())
+            .checked_mul(std::mem::size_of::<(String, onnx_genai_model_io::Value)>())
             .context(
                 "Native EAGLE import staging slots overflow; restore a smaller cache inventory",
             )?;

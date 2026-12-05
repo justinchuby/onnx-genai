@@ -2,7 +2,7 @@
 //! multi-head latent attention) subset used by GLM-5.2 dense MLA.
 //!
 //! This kernel is written from the op's equations (mirroring the CPU oracle in
-//! `onnx-genai-paged-attention::oracle`), NOT copied from ORT source. It claims
+//! `onnx-runtime-paged-attention-conformance::oracle`), NOT copied from ORT source. It claims
 //! only the subset it can prove correct; every other mode
 //! (`kv_cache_layout="SEPARATE"`, quantized cache, `head_sink`, q/k-norm, packed
 //! QKV, non-f16/bf16) is rejected with a typed reason via

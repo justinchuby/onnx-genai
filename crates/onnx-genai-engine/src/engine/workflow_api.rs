@@ -66,7 +66,7 @@ impl Engine {
             let owner = std::sync::Arc::new(value);
             let shape = owner.shape().to_vec();
             for port in destinations {
-                let alias = onnx_genai_ort::Value::alias_from_shared_owner(
+                let alias = onnx_genai_model_io::Value::alias_from_shared_owner(
                     std::sync::Arc::clone(&owner),
                     &shape,
                 )
@@ -598,7 +598,7 @@ impl Engine {
         &self,
         outputs: &'a PipelineTensors,
         role: onnx_genai_metadata::WorkflowOutputRole,
-    ) -> Option<&'a onnx_genai_ort::Value> {
+    ) -> Option<&'a onnx_genai_model_io::Value> {
         self.workflow.output_for_role(outputs, role)
     }
 
@@ -606,7 +606,7 @@ impl Engine {
         &self,
         outputs: &'a PipelineOutputs,
         role: onnx_genai_metadata::WorkflowOutputRole,
-    ) -> Option<&'a onnx_genai_ort::Value> {
+    ) -> Option<&'a onnx_genai_model_io::Value> {
         self.workflow.structured_output_for_role(outputs, role)
     }
 
@@ -614,7 +614,7 @@ impl Engine {
         &self,
         outputs: &'a PipelineOutputs,
         role: onnx_genai_metadata::WorkflowOutputRole,
-    ) -> Vec<(usize, &'a onnx_genai_ort::Value)> {
+    ) -> Vec<(usize, &'a onnx_genai_model_io::Value)> {
         self.workflow.output_rows_for_role(outputs, role)
     }
 
@@ -1059,7 +1059,7 @@ mod native_request_mapping_tests {
     fn workflow() -> WorkflowSpec {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-        onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+        onnx_genai_model_io::PipelineModelDirectory::load_if_declared(
             path,
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )

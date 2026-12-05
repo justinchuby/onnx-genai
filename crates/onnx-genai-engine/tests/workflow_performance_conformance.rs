@@ -9,6 +9,7 @@
 //!   --test workflow_performance_conformance -- --ignored --nocapture
 //! ```
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,9 @@ use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     PipelineGenerateRequest, pipeline::WorkflowOutputRole,
 };
-use onnx_genai_ort::{Allocator, DataType, Environment, IoBinding, Session, SessionOptions, Value};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Allocator, Environment, IoBinding, Session, SessionOptions};
 
 const BATCH: usize = 32;
 const VOCAB: usize = 32_768;

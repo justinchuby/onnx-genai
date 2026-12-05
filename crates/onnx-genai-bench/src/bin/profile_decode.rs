@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
 };
-use onnx_genai_ort::{ChatMessage, ChatTemplate, SessionOptions, Tokenizer, profile};
+use onnx_genai_model_io::{ChatMessage, ChatTemplate, Tokenizer};
+use onnx_genai_ort::{SessionOptions, profile};
 
 #[derive(Debug, Clone, Copy)]
 struct RunTiming {

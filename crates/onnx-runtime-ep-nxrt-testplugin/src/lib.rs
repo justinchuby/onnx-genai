@@ -137,7 +137,7 @@ fn construct_ep() -> Box<dyn ExecutionProvider> {
     Box::new(TestNxrtEp::new())
 }
 
-onnx_runtime_ep_nxrt_abi::export_nxrt_ep_factories!(construct_ep);
+onnx_runtime_ep_nxrt_export::export_nxrt_ep_factories!(construct_ep);
 
 /// Query the live EP count (for lifetime tests). Exported for test access.
 #[unsafe(no_mangle)]

@@ -166,7 +166,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let mut bad = engine.image_request("a ", "b", a, options())?;
     bad.inputs.insert(
         "image.insert_at".into(),
-        onnx_genai_ort::Value::from_slice_i64(&[999], &[1])?,
+        onnx_genai_model_io::Value::from_slice_i64(&[999], &[1])?,
     );
     assert!(engine.generate_with_pipeline_request(bad).is_err());
     let mut short = options();

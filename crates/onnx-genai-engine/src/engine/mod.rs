@@ -29,9 +29,10 @@ pub(crate) use onnx_genai_kv::{
     Device, KvCacheOps, KvDType, LocalTieredConnector, PagedKvCache, PrefixCache,
 };
 pub(crate) use onnx_genai_metadata::InferenceMetadata;
-pub(crate) use onnx_genai_ort::{
-    DataType, Eagle3DecodeSession, Environment, ModelDirectory, Session, SessionOptions, Tokenizer,
-};
+use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::ModelDirectory;
+use onnx_genai_model_io::Tokenizer;
+pub(crate) use onnx_genai_ort::{Eagle3DecodeSession, Environment, Session, SessionOptions};
 pub(crate) use onnx_genai_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
@@ -1350,7 +1351,7 @@ mod tests {
     fn ort_worker_factory_shares_only_immutable_runtime_resources() {
         let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = EngineConfig {
             decode_backend: EngineDecodeBackend::Ort,
             ..EngineConfig::default()
@@ -2733,14 +2734,14 @@ mod tests {
     #[test]
     #[ignore = "requires ONNX_GENAI_FIM_MODEL_DIR to point at a FIM-capable coder model"]
     fn fim_generation_runs_with_fim_capable_model() -> anyhow::Result<()> {
-        let Some(model_dir) = onnx_genai_runtime_config::runtime_config()
-            .fim_model_dir
-            .as_deref()
+        let Some(model_dir) = std::env::var("ONNX_GENAI_FIM_MODEL_DIR")
+            .ok()
+            .map(std::path::PathBuf::from)
         else {
             eprintln!("set ONNX_GENAI_FIM_MODEL_DIR to a Qwen2.5-Coder/StarCoder-style model");
             return Ok(());
         };
-        let mut engine = Engine::from_dir(model_dir, EngineConfig::default())?;
+        let mut engine = Engine::from_dir(&model_dir, EngineConfig::default())?;
         assert!(
             engine.fim_config().is_some(),
             "model tokenizer_config.json must expose recognized FIM tokens"
