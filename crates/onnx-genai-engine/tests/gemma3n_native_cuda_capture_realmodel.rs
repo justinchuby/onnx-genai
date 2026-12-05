@@ -28,6 +28,7 @@
 //! ```
 #![cfg(feature = "native-cuda")]
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -37,7 +38,7 @@ use onnx_genai_engine::{
     NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 const DEFAULT_DIR: &str = "/home/justinchu/mobius/.scratch/gemma4-e2b-native";
 const NATIVE_DECODER_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER";

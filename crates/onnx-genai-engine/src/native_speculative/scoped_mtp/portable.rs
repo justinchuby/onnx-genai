@@ -35,7 +35,7 @@ impl ScalarType {
             onnx_genai_model_io::DataType::Float32 => Self::Float32,
             onnx_genai_model_io::DataType::Float16 => Self::Float16,
             onnx_genai_model_io::DataType::BFloat16 => Self::BFloat16,
-            onnx_genai_model_io::DataType::Float8E4M3 => Self::Float8E4M3,
+            onnx_genai_model_io::DataType::Float8E4M3FN => Self::Float8E4M3,
             onnx_genai_model_io::DataType::Float8E5M2 => Self::Float8E5M2,
             onnx_genai_model_io::DataType::Int8 => Self::Int8,
             onnx_genai_model_io::DataType::Int16 => Self::Int16,
@@ -53,7 +53,7 @@ impl ScalarType {
             Self::Float32 => onnx_genai_model_io::DataType::Float32,
             Self::Float16 => onnx_genai_model_io::DataType::Float16,
             Self::BFloat16 => onnx_genai_model_io::DataType::BFloat16,
-            Self::Float8E4M3 => onnx_genai_model_io::DataType::Float8E4M3,
+            Self::Float8E4M3 => onnx_genai_model_io::DataType::Float8E4M3FN,
             Self::Float8E5M2 => onnx_genai_model_io::DataType::Float8E5M2,
             Self::Int8 => onnx_genai_model_io::DataType::Int8,
             Self::Int16 => onnx_genai_model_io::DataType::Int16,
@@ -91,7 +91,7 @@ impl TensorLayout {
         anyhow::ensure!(
             u64::try_from(
                 count
-                    .checked_mul(self.dtype().size_of())
+                    .checked_mul(self.dtype().byte_size())
                     .context("Native MTP portable tensor bytes overflow")?
             )? == self.bytes,
             "Native MTP tensor '{}' shape/dtype/byte count disagree; reject the complete frame",

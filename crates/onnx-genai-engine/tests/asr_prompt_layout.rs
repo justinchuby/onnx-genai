@@ -7,7 +7,8 @@ use onnx_genai_engine::{
 };
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
 use std::{num::NonZeroUsize, path::PathBuf};
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

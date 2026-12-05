@@ -399,7 +399,7 @@ fn declared_graph_source_never_falls_back_to_an_unrelated_onnx_file() -> anyhow:
         if !with_decoy {
             std::fs::remove_file(&decoy)?;
         }
-        let error = onnx_genai_ort::ModelDirectory::load(dir.path()).unwrap_err();
+        let error = onnx_genai_model_io::ModelDirectory::load(dir.path()).unwrap_err();
         assert!(
             error.to_string().contains("prepared graph source"),
             "{error:#}"
@@ -410,7 +410,7 @@ fn declared_graph_source_never_falls_back_to_an_unrelated_onnx_file() -> anyhow:
             artifact: "hosted.onnx.textproto".into(),
         })?;
     std::fs::write(&path, serde_yaml::to_string(&document)?)?;
-    let loaded = onnx_genai_ort::ModelDirectory::load(dir.path())?;
+    let loaded = onnx_genai_model_io::ModelDirectory::load(dir.path())?;
     assert_eq!(
         std::fs::canonicalize(loaded.model_path)?,
         std::fs::canonicalize(dir.path().join("hosted.onnx.textproto"))?

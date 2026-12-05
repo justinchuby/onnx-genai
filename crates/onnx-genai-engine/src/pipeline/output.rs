@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use onnx_genai_metadata::{WorkflowEmitMode, WorkflowOutputFamily, WorkflowSpec};
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 use crate::decode::clone_value;
 

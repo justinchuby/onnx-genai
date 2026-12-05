@@ -555,13 +555,13 @@ fn explicit_full_draft_restore_can_recover_recorded_poison_without_replay() -> a
     Ok(())
 }
 
-fn draft_directory(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> {
+fn draft_directory(fixture: &Fixture) -> anyhow::Result<onnx_genai_model_io::ModelDirectory> {
     draft_directory_with_limit(fixture, 64)
 }
 fn draft_directory_with_limit(
     fixture: &Fixture,
     limit: usize,
-) -> anyhow::Result<onnx_genai_ort::ModelDirectory> {
+) -> anyhow::Result<onnx_genai_model_io::ModelDirectory> {
     let model_path = fixture.root.path().join("package-draft.onnx.textproto");
     write_graph(&model_path, 0)?;
     let io = DecoderAbi {
@@ -623,7 +623,7 @@ fn draft_directory_with_limit(
         &tokenizer_path,
         r#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2},"unk_token":"a"}}"#,
     )?;
-    Ok(onnx_genai_ort::ModelDirectory {
+    Ok(onnx_genai_model_io::ModelDirectory {
         root: fixture.root.path().into(),
         model_path,
         tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer_path),
@@ -884,8 +884,8 @@ fn draft_actual_control_cancels_after_proposal_and_feedback_forward_and_preserve
 }
 
 fn package_engine(
-    target: &onnx_genai_ort::ModelDirectory,
-    draft: Option<&onnx_genai_ort::ModelDirectory>,
+    target: &onnx_genai_model_io::ModelDirectory,
+    draft: Option<&onnx_genai_model_io::ModelDirectory>,
 ) -> anyhow::Result<crate::Engine> {
     crate::Engine::from_dir(
         &target.root,
@@ -1543,8 +1543,8 @@ fn native_engine_actual_draft_committed_batches_and_cancel_keep_exact_target_pri
 }
 
 fn portable_package_engine(
-    target: &onnx_genai_ort::ModelDirectory,
-    draft: &onnx_genai_ort::ModelDirectory,
+    target: &onnx_genai_model_io::ModelDirectory,
+    draft: &onnx_genai_model_io::ModelDirectory,
 ) -> anyhow::Result<crate::Engine> {
     crate::Engine::from_dir(
         &target.root,

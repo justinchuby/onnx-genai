@@ -11,7 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Environment, Session, SessionOptions};
 
 fn tiny_whisper_encoder_textproto() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

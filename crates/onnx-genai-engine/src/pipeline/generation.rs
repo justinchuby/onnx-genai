@@ -32,6 +32,7 @@
 //! other than a runtime-implemented one reads that value, so the omission is a
 //! checked property of the package rather than an assumption about it.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Context as _;
@@ -42,7 +43,7 @@ use onnx_genai_metadata::decoder_workflow::{
 use onnx_genai_metadata::{WorkflowSpec, WorkflowStep};
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{
@@ -2079,7 +2080,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         .map_err(|error| anyhow::anyhow!("the fixture package must validate: {error:?}"))?;
     }
     validate_generation_workflow(&workflow)?;
-    let directory = onnx_genai_ort::PipelineModelDirectory {
+    let directory = onnx_genai_model_io::PipelineModelDirectory {
         root: std::path::PathBuf::from("."),
         metadata_path: None,
         spec: onnx_genai_metadata::PipelineSpec {
@@ -2090,7 +2091,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         metadata: None,
         preprocessing: None,
         model_paths: BTreeMap::new(),
-        tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+        tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
             shared: None,
             per_component: BTreeMap::new(),
         },
@@ -2575,7 +2576,7 @@ mod canonical_sequence_execution_tests {
         let vocabulary = tokenizer.inner().get_vocab_size(true);
         assert!(vocabulary > 4);
         validate_generation_workflow(&workflow)?;
-        let directory = onnx_genai_ort::PipelineModelDirectory {
+        let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: ".".into(),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
@@ -2586,7 +2587,7 @@ mod canonical_sequence_execution_tests {
             metadata: None,
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },

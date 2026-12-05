@@ -1,3 +1,4 @@
+use onnx_genai_ort::OrtValueExt as _;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -11,7 +12,8 @@ use onnx_genai_metadata::{
     ComponentImplementation, StateAliasing, StatePortAccess, WorkflowComponent, WorkflowNode,
     WorkflowSpec,
 };
-use onnx_genai_ort::{Allocator, IoBinding, Session, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Allocator, IoBinding, Session};
 
 use super::runtime_state::{GraphCaptureId, GraphCaptureIdAllocator, PassId};
 use onnx_runtime_loader::proto::onnx::{
@@ -673,7 +675,7 @@ impl ExecutionIsland {
             let Some(device_id) = self.session.cuda_device_id() else {
                 return;
             };
-            let Ok(memory) = onnx_genai_ort::cuda_rt::device_memory_info(device_id) else {
+            let Ok(memory) = onnx_genai_model_io::cuda_rt::device_memory_info(device_id) else {
                 return;
             };
             let free = memory.free_bytes as u64;
@@ -698,12 +700,13 @@ impl ExecutionIsland {
     fn record_host_copy(&self, value: &Value) {
         self.host_to_host_copies
             .set(self.host_to_host_copies.get() + 1);
-        self.host_to_host_bytes
-            .set(self.host_to_host_bytes.get() + (value.numel() * value.dtype().size_of()) as u64);
+        self.host_to_host_bytes.set(
+            self.host_to_host_bytes.get() + (value.numel() * value.dtype().byte_size()) as u64,
+        );
     }
 
     fn record_copy(&self, source: &Value, destination: &Value) -> anyhow::Result<()> {
-        let bytes = (source.numel() * source.dtype().size_of()) as u64;
+        let bytes = (source.numel() * source.dtype().byte_size()) as u64;
         match (source.is_host_resident()?, destination.is_host_resident()?) {
             (true, true) => {
                 self.host_to_host_copies
@@ -739,7 +742,7 @@ impl ExecutionIsland {
         let bytes = inputs
             .iter()
             .chain(outputs)
-            .map(|(_, value)| value.numel() * value.dtype().size_of())
+            .map(|(_, value)| value.numel() * value.dtype().byte_size())
             .sum::<usize>() as u64;
         self.stable_binding_bytes
             .set(self.stable_binding_bytes.get() + bytes);
@@ -1151,7 +1154,7 @@ fn session_tensor_contract(
         DataType::Float32 => "float32",
         DataType::Float16 => "float16",
         DataType::BFloat16 => "bfloat16",
-        DataType::Float8E4M3 => "float8_e4m3fn",
+        DataType::Float8E4M3FN => "float8_e4m3fn",
         DataType::Float8E5M2 => "float8_e5m2",
         DataType::Int8 => "int8",
         DataType::Int16 => "int16",

@@ -3,7 +3,7 @@ use crate::{Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGe
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::task_profiles::{PairFeature, RerankingContract, reranking_contract};
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// Text and ordered encoded images for one side of a relevance pair.

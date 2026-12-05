@@ -1,3 +1,4 @@
+use crate::value::OrtValueExt as _;
 use std::ffi::CString;
 
 use crate::{OrtError, Result};

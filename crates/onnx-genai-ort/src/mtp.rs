@@ -431,7 +431,7 @@ impl<'a> MtpDecodeSession<'a> {
         let hidden = embeds.checked_mul(self.hc_mult).ok_or_else(fail)?;
         let activation = embeds
             .checked_add(hidden)
-            .and_then(|n| n.checked_mul(self.signature.activation_dtype.size_of()))
+            .and_then(|n| n.checked_mul(self.signature.activation_dtype.byte_size()))
             .ok_or_else(fail)?;
         let outputs = embeds
             .checked_add(hidden)
@@ -1209,7 +1209,7 @@ mod executor_contract_tests {
         }
     }
     impl ProposerGraphExecution for Head {
-        fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
+        fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_model_io::Result<Vec<Value>> {
             self.runs += 1;
             let past = inputs
                 .iter()

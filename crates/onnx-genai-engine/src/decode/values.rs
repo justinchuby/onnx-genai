@@ -4,6 +4,7 @@
 //! Pure code motion from `decode.rs`.
 
 use super::*;
+use onnx_genai_ort::OrtValueExt as _;
 
 pub(super) fn zero_state_value(info: &TensorInfo) -> anyhow::Result<Value> {
     let shape = concrete_fixed_state_shape(info)?;
@@ -82,7 +83,7 @@ fn fixed_state_bytes(info: &TensorInfo) -> anyhow::Result<u64> {
     let elements = u64::try_from(fixed_state_element_count(info)?)
         .context("state tensor element count exceeds u64")?;
     elements
-        .checked_mul(info.dtype.size_of() as u64)
+        .checked_mul(info.dtype.byte_size() as u64)
         .context("state tensor byte size overflow")
 }
 
@@ -459,7 +460,7 @@ mod clone_value_tests {
 mod empty_value_clone_tests {
     use super::clone_value;
     use onnx_genai_model_io::DataType;
-    use onnx_genai_ort::Value;
+    use onnx_genai_model_io::Value;
 
     #[test]
     fn cloning_an_empty_raw_bytes_tensor_succeeds_for_every_dispatched_dtype() {

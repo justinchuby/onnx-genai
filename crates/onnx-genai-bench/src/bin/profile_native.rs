@@ -1,5 +1,6 @@
 //! Native/ORT token-generation profiler using the engine's shared decode loop.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use onnx_genai_engine::{
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{Value, available_execution_providers, profile};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{available_execution_providers, profile};
 use onnx_runtime_session::InferenceSession;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.

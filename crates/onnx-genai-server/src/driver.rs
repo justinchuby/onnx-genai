@@ -3979,7 +3979,7 @@ mod admission_tests {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
         let model_directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..onnx_genai_engine::EngineConfig::default()
@@ -4063,7 +4063,7 @@ mod admission_tests {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
         let model_directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..onnx_genai_engine::EngineConfig::default()
@@ -4146,7 +4146,7 @@ mod admission_tests {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
         let model_directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..onnx_genai_engine::EngineConfig::default()
@@ -4456,7 +4456,7 @@ mod admission_tests {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
         let model_directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..onnx_genai_engine::EngineConfig::default()
@@ -4809,7 +4809,7 @@ mod admission_tests {
             },
         )
         .expect("load declared audio decoder fixture");
-        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+        let directory = onnx_genai_model_io::PipelineModelDirectory::load_if_declared(
             &model_dir,
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )

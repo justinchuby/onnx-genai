@@ -5,7 +5,7 @@ use onnx_genai_metadata::{PipelineSpec, TensorDimension};
 use onnx_runtime_loader::proto::onnx::{ValueInfoProto, tensor_shape_proto, type_proto};
 use onnx_std::ir::DataType;
 
-use crate::{OrtError, Result};
+use crate::{ModelIoError, Result};
 
 #[derive(Debug, Clone)]
 struct PortSignature {
@@ -70,13 +70,13 @@ fn validate_dflash_required_input_reachability(
         return Ok(());
     };
     let proposer = signatures.get(&speculative.proposer).ok_or_else(|| {
-        OrtError::InvalidArgument(format!(
+        ModelIoError::InvalidArgument(format!(
             "DFlash proposer '{}' has no inspected ONNX graph",
             speculative.proposer
         ))
     })?;
     let target = signatures.get(&speculative.target).ok_or_else(|| {
-        OrtError::InvalidArgument(format!(
+        ModelIoError::InvalidArgument(format!(
             "DFlash target '{}' has no inspected ONNX graph",
             speculative.target
         ))
@@ -117,7 +117,7 @@ fn validate_dflash_required_input_reachability(
             .cloned()
             .unwrap_or_default();
         if reached.is_disjoint(&semantic_outputs) {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "package admission rejected DFlash {field} port '{port}' on proposer '{}': the \
                  ONNX graph does not connect this required semantic input to candidate output \
                  '{}'{}; decorative or unused DFlash inputs would make the declared block \
@@ -150,7 +150,7 @@ fn validate_dflash_required_input_reachability(
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "package admission rejected DFlash input_embedding.table initializer '{}' on target \
              '{}': it does not reach declared conditioning output(s) [{missing}]. A shared token \
              embedding must participate in the target features the proposer consumes, not exist \
@@ -164,7 +164,7 @@ fn validate_dflash_required_input_reachability(
         .cloned()
         .unwrap_or_default();
     if !projection_reached.contains(&speculative.verification.target_output.output) {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "package admission rejected DFlash output_projection.initializer '{}' on target '{}': \
              it does not reach verifier output '{}'. The declared shared LM head must be consumed \
              by both target verification and proposer projection dataflow.",
@@ -220,14 +220,14 @@ fn validate_speculative_shared_initializers(
     };
     for (field, component, initializer) in required {
         let signature = signatures.get(component).ok_or_else(|| {
-            OrtError::InvalidArgument(format!(
+            ModelIoError::InvalidArgument(format!(
                 "package admission rejected speculative {field}: component '{component}' has no \
                  inspected ONNX model, so initializer '{initializer}' cannot be resolved. How \
                  to fix: name the speculative target ONNX component that owns the initializer"
             ))
         })?;
         if !signature.initializers.contains(initializer) {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "package admission rejected speculative {field}: '{initializer}' is not an \
                  initializer of target component '{component}'. Shared speculative weights are \
                  immutable target relationships, not names the runtime may guess or duplicate. \
@@ -272,7 +272,7 @@ fn validate_workflow_signatures(
             continue;
         };
         let signature = signatures.get(component).ok_or_else(|| {
-            OrtError::InvalidArgument(format!(
+            ModelIoError::InvalidArgument(format!(
                 "workflow ONNX component '{component}' has no inspected model"
             ))
         })?;
@@ -282,20 +282,20 @@ fn validate_workflow_signatures(
         ] {
             for (port, contract) in declared {
                 let signature = actual.get(port).ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "workflow component '{component}' declares {direction} port '{port}', \
                          but the ONNX graph does not expose it"
                     ))
                 })?;
                 let dtype = parse_dtype(&contract.dtype).ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "workflow component '{component}' {direction} '{port}' has unsupported \
                          dtype '{}'",
                         contract.dtype
                     ))
                 })?;
                 if dtype != signature.dtype {
-                    return Err(OrtError::InvalidArgument(format!(
+                    return Err(ModelIoError::InvalidArgument(format!(
                         "workflow component '{component}' {direction} '{port}' declares dtype {}, \
                          but the ONNX graph exposes {}",
                         contract.dtype,
@@ -303,7 +303,7 @@ fn validate_workflow_signatures(
                     )));
                 }
                 if contract.rank() != signature.rank() {
-                    return Err(OrtError::InvalidArgument(format!(
+                    return Err(ModelIoError::InvalidArgument(format!(
                         "workflow component '{component}' {direction} port '{port}' declares \
                          required shape {:?} (rank {}), but the ONNX graph exposes rank {}",
                         contract.shape,
@@ -318,7 +318,7 @@ fn validate_workflow_signatures(
                         (declared, actual)
                         && usize::try_from(*declared).ok() != Some(*actual)
                     {
-                        return Err(OrtError::InvalidArgument(format!(
+                        return Err(ModelIoError::InvalidArgument(format!(
                             "workflow component '{component}' {direction} port '{port}' required \
                              shape {:?}, but axis {axis} declares {declared} and the ONNX graph \
                              exposes {actual}",
@@ -343,12 +343,12 @@ fn validate_component_replacement_signatures(
             continue;
         }
         let target_contract = target.contract.as_ref().ok_or_else(|| {
-            OrtError::InvalidArgument(format!(
+            ModelIoError::InvalidArgument(format!(
                 "overridable component '{target_name}' has no versioned contract"
             ))
         })?;
         let target_signature = signatures.get(target_name).ok_or_else(|| {
-            OrtError::InvalidArgument(format!(
+            ModelIoError::InvalidArgument(format!(
                 "overridable component '{target_name}' has no inspected ONNX model"
             ))
         })?;
@@ -369,7 +369,7 @@ fn validate_component_replacement_signatures(
             };
             for (role, target_port) in &target_contract.bindings {
                 let replacement_port = replacement_contract.bindings.get(role).ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "replacement component '{replacement_name}' lacks semantic port '{role}' \
                          required by '{target_name}'"
                     ))
@@ -388,7 +388,7 @@ fn validate_component_replacement_signatures(
                         replacement_port_signature,
                     )
                 {
-                    return Err(OrtError::InvalidArgument(format!(
+                    return Err(ModelIoError::InvalidArgument(format!(
                         "replacement component '{replacement_name}' semantic port '{role}' is \
                          incompatible with '{target_name}'"
                     )));
@@ -421,7 +421,7 @@ fn semantic_port_signature<'a>(
     match (signature.inputs.get(port), signature.outputs.get(port)) {
         (Some(signature), None) => Ok(("input", signature)),
         (None, Some(signature)) => Ok(("output", signature)),
-        _ => Err(OrtError::InvalidArgument(format!(
+        _ => Err(ModelIoError::InvalidArgument(format!(
             "component '{component}' semantic port '{role}' binds '{port}', which is not exactly \
              one ONNX input or output"
         ))),
@@ -444,19 +444,19 @@ fn validate_workflow_invocations(
                 outputs,
             } => {
                 let declaration = workflow.components.get(component).ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "workflow invokes unknown component '{component}'"
                     ))
                 })?;
                 if declaration.application_overridable {
                     let contract = declaration.contract.as_ref().ok_or_else(|| {
-                        OrtError::InvalidArgument(format!(
+                        ModelIoError::InvalidArgument(format!(
                             "overridable component '{component}' has no versioned contract"
                         ))
                     })?;
                     for port in inputs.keys().chain(outputs.keys()) {
                         if !contract.bindings.values().any(|binding| binding == port) {
-                            return Err(OrtError::InvalidArgument(format!(
+                            return Err(ModelIoError::InvalidArgument(format!(
                                 "overridable component '{component}' invocation port '{port}' is \
                                  not covered by its semantic contract ABI"
                             )));
@@ -515,7 +515,7 @@ fn validate_workflow_invocations(
                         | onnx_genai_metadata::ComponentImplementation::Graph
                 ) {
                     let signature = signatures.get(component).ok_or_else(|| {
-                        OrtError::InvalidArgument(format!(
+                        ModelIoError::InvalidArgument(format!(
                             "workflow ONNX component '{component}' has no inspected model"
                         ))
                     })?;
@@ -578,13 +578,13 @@ fn remap_invocation_ports(
                 .iter()
                 .find_map(|(role, bound)| (bound == port).then_some(role))
                 .ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
+                    ModelIoError::InvalidArgument(format!(
                         "overridable component '{target_name}' invocation port '{port}' is not \
                          covered by its semantic contract ABI"
                     ))
                 })?;
             let replacement_port = replacement_contract.bindings.get(role).ok_or_else(|| {
-                OrtError::InvalidArgument(format!(
+                ModelIoError::InvalidArgument(format!(
                     "replacement component '{replacement_name}' lacks semantic port '{role}' \
                      required by '{target_name}'"
                 ))
@@ -604,7 +604,7 @@ fn validate_invocation_ports(
 ) -> Result<()> {
     for port in bindings.keys() {
         if !actual.contains_key(port) {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "workflow invocation of '{component}' binds unknown {direction} port '{port}'"
             )));
         }
@@ -612,7 +612,7 @@ fn validate_invocation_ports(
     if require_all {
         for port in actual.keys() {
             if !bindings.contains_key(port) && !optional.is_some_and(|ports| ports.contains(port)) {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "workflow invocation of '{component}' is missing {direction} port '{port}'"
                 )));
             }
@@ -662,7 +662,7 @@ fn inspect_component_signature(
         )
     })?;
     if source_graph.input.iter().any(|input| input.name.is_empty()) {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "package admission rejected component '{component}': an ONNX graph input is \
              unnamed at model path '{}', so the pipeline cannot bind it. How to fix: \
              regenerate the graph with explicit input names and a matching native sidecar",
@@ -674,7 +674,7 @@ fn inspect_component_signature(
         .iter()
         .any(|output| output.name.is_empty())
     {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "package admission rejected component '{component}': an ONNX graph output is \
              unnamed at model path '{}', so dataflow cannot reference it. How to fix: \
              regenerate the graph with explicit output names and a matching native sidecar",
@@ -825,8 +825,8 @@ fn raw_port_signature(
     Ok(PortSignature { dtype, shape })
 }
 
-fn component_inspection_error(component: &str, path: &Path, cause: String) -> OrtError {
-    OrtError::InvalidArgument(format!(
+fn component_inspection_error(component: &str, path: &Path, cause: String) -> ModelIoError {
+    ModelIoError::InvalidArgument(format!(
         "package admission rejected component '{component}': {cause} at model path '{}'. \
          How to fix: regenerate the package with a valid ONNX graph and native sidecar for \
          component '{component}'",
@@ -908,13 +908,13 @@ pub fn validate_prepared_graph_admission<'a>(
 ) -> Result<()> {
     let mut signatures = BTreeMap::new();
     for (name, graph) in graphs {
-        let declaration=spec.workflow.components.get(name).ok_or_else(||OrtError::InvalidArgument(format!("prepared graph '{name}' has no declared workflow component; bind the typed component registry exactly")))?;
+        let declaration=spec.workflow.components.get(name).ok_or_else(||ModelIoError::InvalidArgument(format!("prepared graph '{name}' has no declared workflow component; bind the typed component registry exactly")))?;
         if !matches!(
             declaration.implementation,
             onnx_genai_metadata::ComponentImplementation::Graph
                 | onnx_genai_metadata::ComponentImplementation::Onnx { .. }
         ) {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "prepared graph '{name}' is declared as a non-graph adapter/binding; fix its typed implementation contract"
             )));
         }
@@ -924,13 +924,13 @@ pub fn validate_prepared_graph_admission<'a>(
                 .iter()
                 .map(|port| {
                     let element_type = i32::try_from(port.dtype.to_onnx()).map_err(|_| {
-                        OrtError::InvalidArgument(format!(
+                        ModelIoError::InvalidArgument(format!(
                             "prepared graph {name:?} port {:?} has an unrepresentable ONNX element type; use a supported tensor dtype",
                             port.name
                         ))
                     })?;
                     let dtype = DataType::from_onnx(element_type).ok_or_else(|| {
-                        OrtError::InvalidArgument(format!(
+                        ModelIoError::InvalidArgument(format!(
                             "prepared graph {name:?} port {:?} has unknown ONNX element type {element_type}; use a declared tensor dtype",
                             port.name
                         ))
@@ -947,7 +947,7 @@ pub fn validate_prepared_graph_admission<'a>(
                                         Ok(PortDimension::Dynamic)
                                     } else {
                                         usize::try_from(dim).map(PortDimension::Static).map_err(|_| {
-                                            OrtError::InvalidArgument(format!(
+                                            ModelIoError::InvalidArgument(format!(
                                                 "prepared graph {name:?} port {:?} dimension {dim} exceeds this host's address range; reduce its declared extent",
                                                 port.name
                                             ))
@@ -972,7 +972,7 @@ pub fn validate_prepared_graph_admission<'a>(
             reachable_outputs: BTreeMap::new(),
         };
         if signatures.insert(name.to_owned(), signature).is_some() {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "prepared graph component '{name}' is duplicated; bind each component key once"
             )));
         }

@@ -4,7 +4,7 @@
 
 use super::values::ensure_i64;
 use super::*;
-use onnx_genai_ort::io_roles::{
+use onnx_genai_model_io::io_roles::{
     is_rank_one_or_two_sequence, is_rank_one_to_three_output, is_rank_three_sequence, resolve_port,
 };
 

@@ -28,6 +28,7 @@ use crate::speculative::{
 };
 use anyhow::Context;
 use onnx_genai_model_io::Tokenizer;
+use onnx_genai_ort::OrtValueExt as _;
 
 /// The driver still owns provisional proposer mutations until Engine admits
 /// the complete replacement history. This phase cannot publish output.
@@ -1837,14 +1838,14 @@ fn publish_block(
                     .map(|id| i64::from(*id))
                     .collect::<Vec<_>>();
                 tokens.resize(width as usize, 0);
-                onnx_genai_ort::Value::from_slice_i64(&tokens, &[1, width])?
+                onnx_genai_model_io::Value::from_slice_i64(&tokens, &[1, width])?
             }
             "active" => block_flag(active)?,
             "done" => block_flag(!active)?,
             "accepted_len" => {
-                onnx_genai_ort::Value::from_slice_i64(&[committed.len() as i64], &[1])?
+                onnx_genai_model_io::Value::from_slice_i64(&[committed.len() as i64], &[1])?
             }
-            "cache_lengths" | "lengths" => onnx_genai_ort::Value::from_slice_i64(
+            "cache_lengths" | "lengths" => onnx_genai_model_io::Value::from_slice_i64(
                 &[i64::try_from(context_len).context("cache length exceeds int64")?],
                 &[1],
             )?,
@@ -1856,8 +1857,8 @@ fn publish_block(
     Ok(true)
 }
 
-fn block_flag(value: bool) -> anyhow::Result<onnx_genai_ort::Value> {
-    onnx_genai_ort::Value::from_raw_bytes(
+fn block_flag(value: bool) -> anyhow::Result<onnx_genai_model_io::Value> {
+    onnx_genai_model_io::Value::from_raw_bytes(
         vec![u8::from(value)],
         &[1],
         onnx_genai_model_io::DataType::Bool,

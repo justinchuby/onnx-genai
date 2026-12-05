@@ -850,7 +850,7 @@ pub(crate) mod tests {
                     );
                     assert_eq!(observed.last().unwrap().2, planned_bytes);
                 }
-                let selected = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                let selected = onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                     transfer.path(),
                     &transfer.plan().model().package_selection(),
                 )
@@ -921,7 +921,7 @@ pub(crate) mod tests {
                         };
                         for path in [spec.path.as_ref(), control.path()] {
                             let directory =
-                                onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                                onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                                     path, &selection,
                                 )
                                 .unwrap();
@@ -1279,7 +1279,7 @@ pub(crate) mod tests {
         let published = completed.publish().unwrap();
         assert_eq!(published.id(), "owner/package");
         assert!(
-            onnx_genai_ort::ModelDirectory::load_with_package_selection(
+            onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                 &published
                     .executable_spec()
                     .expect("executable package fixture")
@@ -1334,7 +1334,7 @@ pub(crate) mod tests {
             DownloadStatus::Complete
         );
         assert!(
-            onnx_genai_ort::ModelDirectory::load_with_package_selection(
+            onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                 transfer.path(),
                 &transfer.plan().model().package_selection()
             )
@@ -1397,7 +1397,7 @@ pub(crate) mod tests {
             assert!(!onnx_model_package::is_model_package_directory(
                 transfer.path()
             ));
-            let loaded = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+            let loaded = onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                 transfer.path(),
                 &transfer.plan().model().package_selection(),
             )
@@ -1691,7 +1691,7 @@ pub(crate) mod tests {
             let spec = published
                 .executable_spec()
                 .expect("authored executable variant");
-            let selected = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+            let selected = onnx_genai_model_io::ModelDirectory::load_with_package_selection(
                 &spec.path,
                 &onnx_genai_ort::ModelPackageSelection {
                     variant: Some(variant.into()),

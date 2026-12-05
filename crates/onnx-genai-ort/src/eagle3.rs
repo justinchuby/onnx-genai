@@ -913,7 +913,7 @@ mod backend_execution_tests {
         }
     }
     impl ProposerGraphExecution for Head {
-        fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
+        fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_model_io::Result<Vec<Value>> {
             self.runs += 1;
             let named = |name| inputs.iter().find(|(n, _)| *n == name).unwrap().1;
             assert_eq!(named("inputs_embeds").to_vec_f32_lossy()?, &[1.0, 2.0]);

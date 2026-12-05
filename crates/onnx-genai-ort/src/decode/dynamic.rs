@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::OrtValueExt as _;
 use std::collections::HashSet;
 
 use crate::session_owner::OrtSessionOwner;
@@ -255,8 +256,8 @@ impl CaptureState {
         // Order the host->device input copies above before ORT's non-blocking
         // captured-graph replay reads these buffers (see the doc comment).
         let _sync_span = crate::prof_span!("ort.write_step_inputs.device_sync");
-        let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
-        crate::cuda_rt::device_synchronize()?;
+        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(device_id)?;
+        onnx_genai_model_io::cuda_rt::device_synchronize()?;
         Ok(())
     }
 
@@ -352,9 +353,12 @@ impl<'a> DecodeSession<'a> {
             )
             .collect::<HashSet<_>>();
         let resolve_input = |declared, role, structural: fn(&TensorInfo) -> bool| {
-            crate::io_roles::resolve_port(session.inputs(), declared, role, |tensor| {
-                !excluded.contains(tensor.name.as_str()) && structural(tensor)
-            })
+            onnx_genai_model_io::io_roles::resolve_port(
+                session.inputs(),
+                declared,
+                role,
+                |tensor| !excluded.contains(tensor.name.as_str()) && structural(tensor),
+            )
             .map_err(OrtError::InvalidArgument)
             .map(|port| port.map(|port| port.name))
         };
@@ -362,7 +366,7 @@ impl<'a> DecodeSession<'a> {
         let token_input = resolve_input(
             io.and_then(|io| io.token_input.as_deref()),
             "token_input",
-            crate::io_roles::is_rank_one_or_two_sequence,
+            onnx_genai_model_io::io_roles::is_rank_one_or_two_sequence,
         )?
         .ok_or_else(|| {
             OrtError::InvalidArgument(
@@ -381,13 +385,13 @@ impl<'a> DecodeSession<'a> {
             "position_ids_input",
             never,
         )?;
-        let logits_output = crate::io_roles::resolve_port(
+        let logits_output = onnx_genai_model_io::io_roles::resolve_port(
             session.outputs(),
             io.and_then(|io| io.logits_output.as_deref()),
             "logits_output",
             |tensor| {
                 !excluded.contains(tensor.name.as_str())
-                    && crate::io_roles::is_rank_one_to_three_output(tensor)
+                    && onnx_genai_model_io::io_roles::is_rank_one_to_three_output(tensor)
             },
         )
         .map_err(OrtError::InvalidArgument)?
@@ -1238,7 +1242,7 @@ impl<'a> DecodeSession<'a> {
                 return Err(OrtError::InvalidArgument(format!("KV prefix '{}' requests {len} tokens on sequence axis {}, but its physical shape is {:?}; re-export matching present KV rank and sequence extents", pair.past, pair.seq_axis, value.shape())));
             }
             let bytes = value.shape().iter().enumerate().try_fold(
-                value.dtype().size_of() as u64,
+                value.dtype().byte_size() as u64,
                 |bytes, (axis, &extent)| {
                     let extent = if axis == pair.seq_axis {
                         len as u64
@@ -1589,7 +1593,7 @@ impl DecodeSession<'_> {
                 let dim = usize::try_from(dim).ok()?;
                 elements = elements.checked_mul(dim)?;
             }
-            bytes = bytes.checked_add(elements.checked_mul(value.dtype().size_of())?)?;
+            bytes = bytes.checked_add(elements.checked_mul(value.dtype().byte_size())?)?;
         }
         Some(bytes)
     }
@@ -1620,7 +1624,7 @@ impl DecodeSession<'_> {
             .and_then(|device_id| {
                 #[cfg(feature = "cuda")]
                 {
-                    crate::cuda_rt::device_memory_info(device_id)
+                    onnx_genai_model_io::cuda_rt::device_memory_info(device_id)
                         .ok()
                         .map(|memory| {
                             format!(
@@ -1745,7 +1749,7 @@ fn prefix_value(value: &Arc<Value>, shape: &[i64], seq_axis: usize) -> Result<Va
             OrtError::InvalidArgument("KV prefix requires a non-scalar tensor".into())
         })?;
         *last = last
-            .checked_mul(value.dtype().size_of() as i64)
+            .checked_mul(value.dtype().byte_size() as i64)
             .ok_or_else(|| {
                 OrtError::InvalidArgument("KV prefix byte-axis extent overflows".into())
             })?;
@@ -1821,7 +1825,7 @@ mod prefix_snapshot_tests {
             DataType::Int64,
         ] {
             for heads in [1, 2] {
-                let size = dtype.size_of();
+                let size = dtype.byte_size();
                 let bytes: Vec<u8> = (0..heads * 6 * size).map(|offset| offset as u8).collect();
                 let owner = Arc::new(Value::from_raw_bytes(
                     bytes.clone(),

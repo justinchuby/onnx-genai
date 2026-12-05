@@ -3,7 +3,8 @@ use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

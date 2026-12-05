@@ -1,5 +1,6 @@
 //! ORT Session — represents a loaded model.
 
+use crate::value::OrtValueExt as _;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr::NonNull;
@@ -1201,7 +1202,7 @@ impl Session {
         }
         #[cfg(feature = "cuda")]
         {
-            crate::cuda_rt::device_synchronize()
+            onnx_genai_model_io::cuda_rt::device_synchronize()
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -1543,7 +1544,7 @@ fn tensor_info_from_type_info(
     let mut dtype = onnx_genai_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     // SAFETY: `tensor_info` is borrowed from `type_info` and valid here.
     crate::error::check_status(unsafe { get_type(tensor_info, &mut dtype) })?;
-    let dtype = DataType::from_onnx(dtype)?;
+    let dtype = DataType::from_onnx(dtype as i32).filter(|&d| onnx_genai_model_io::dtype::require_workflow_dtype(d).is_ok()).ok_or_else(||OrtError::InvalidArgument(format!("unsupported workflow port dtype {dtype}; use an explicitly supported fixed-width tensor port")))?;
 
     let mut dim_count = 0usize;
     // SAFETY: `tensor_info` is valid and `dim_count` is an out-parameter.

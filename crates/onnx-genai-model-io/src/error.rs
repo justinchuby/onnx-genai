@@ -1,5 +1,8 @@
 #[derive(Debug, thiserror::Error)]
 pub enum ModelIoError {
+    #[cfg(feature = "cuda")]
+    #[error("CUDA error: {0}")]
+    Cuda(String),
     #[error("{backend} {operation}: {source}")]
     BackendExecution {
         backend: &'static str,

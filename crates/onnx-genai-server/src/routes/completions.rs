@@ -4031,7 +4031,7 @@ mod prompt_rendering_tests {
     fn audio_reasoning_fixture_declares_single_decoder_and_causal_wav_features() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+        let directory = onnx_genai_model_io::PipelineModelDirectory::load_if_declared(
             &root,
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )

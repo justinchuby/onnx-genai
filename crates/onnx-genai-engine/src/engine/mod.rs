@@ -30,10 +30,9 @@ pub(crate) use onnx_genai_kv::{
 };
 pub(crate) use onnx_genai_metadata::InferenceMetadata;
 use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::ModelDirectory;
 use onnx_genai_model_io::Tokenizer;
-pub(crate) use onnx_genai_ort::{
-    Eagle3DecodeSession, Environment, ModelDirectory, Session, SessionOptions,
-};
+pub(crate) use onnx_genai_ort::{Eagle3DecodeSession, Environment, Session, SessionOptions};
 pub(crate) use onnx_genai_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
@@ -1352,7 +1351,7 @@ mod tests {
     fn ort_worker_factory_shares_only_immutable_runtime_resources() {
         let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let directory =
-            onnx_genai_ort::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
+            onnx_genai_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = EngineConfig {
             decode_backend: EngineDecodeBackend::Ort,
             ..EngineConfig::default()

@@ -22,7 +22,8 @@ use onnx_genai_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
 };
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

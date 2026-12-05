@@ -7,7 +7,9 @@
 
 use anyhow::{Context, Result, bail};
 use onnx_genai_model_io::DataType as OrtDataType;
-use onnx_genai_ort::{Session, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
+use onnx_genai_ort::Session;
 use onnx_runtime_ir::{DataType as NativeDataType, Dim};
 use onnx_runtime_session::{InferenceSession, Tensor};
 

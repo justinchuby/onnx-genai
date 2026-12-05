@@ -27,6 +27,7 @@
 //! no state cell, so it is recomputed from committed tokens on rejection rather
 //! than restored — which is why it never appears in `rollback_state`.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
@@ -36,7 +37,7 @@ use onnx_genai_metadata::{
     WorkflowStep,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
 
@@ -4805,7 +4806,7 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<Value> {
         let source = super::device_ops::residency_of(value)?;
         if source != ops.residency() && ops.residency() == super::device_ops::Residency::Host {
-            let bytes = (value.numel() * value.dtype().size_of()) as u64;
+            let bytes = (value.numel() * value.dtype().byte_size()) as u64;
             self.worker.counters.device_readback_bytes.set(
                 self.worker
                     .counters
@@ -4968,12 +4969,12 @@ impl WorkflowRuntime {
             )
         })?;
         anyhow::ensure!(
-            bytes.len() == shape[0] * shape[1] * dtype.size_of(),
+            bytes.len() == shape[0] * shape[1] * dtype.byte_size(),
             "DFlash output projection '{}' holds {} bytes for shape {shape:?} {dtype:?}, which \
              needs {}",
             source.initializer,
             bytes.len(),
-            shape[0] * shape[1] * dtype.size_of()
+            shape[0] * shape[1] * dtype.byte_size()
         );
         let value =
             Value::from_raw_bytes(bytes.to_vec(), &[shape[0] as i64, shape[1] as i64], dtype)
@@ -5100,11 +5101,11 @@ impl WorkflowRuntime {
             .bytes(weight)
             .with_context(|| format!("token_embedding.table '{table}' has no weight bytes"))?;
         anyhow::ensure!(
-            bytes.len() == vocab * hidden * dtype.size_of(),
+            bytes.len() == vocab * hidden * dtype.byte_size(),
             "token_embedding.table '{table}' holds {} bytes for a [{vocab}, {hidden}] {dtype:?} \
              matrix, which needs {}",
             bytes.len(),
-            vocab * hidden * dtype.size_of()
+            vocab * hidden * dtype.byte_size()
         );
         // The declared normalizer is applied once, to the table, rather than
         // per gathered row: the proposer consumes the target's *scaled*
@@ -5500,7 +5501,7 @@ impl EmbeddingTable {
                 )
             })?;
         let dtype = self.value.dtype();
-        let element = dtype.size_of();
+        let element = dtype.byte_size();
         let bytes = self.value.as_raw_bytes().map_err(|error| {
             anyhow::anyhow!("this embedding table's rows cannot be read from the host: {error}")
         })?;

@@ -2776,13 +2776,22 @@ dependencies = [
 name = "onnx-genai-model-io"
 version = "0.1.0-dev.6"
 dependencies = [
+ "half",
+ "libloading 0.8.9",
+ "onnx-genai-cuda-version-guard",
+ "onnx-genai-genai-config",
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",
  "onnx-genai-tokenizers",
+ "onnx-model-package",
+ "onnx-runtime-ir",
  "onnx-runtime-loader",
+ "onnx-std",
+ "prost",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
 ]

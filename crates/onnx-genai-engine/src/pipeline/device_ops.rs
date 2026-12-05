@@ -47,7 +47,8 @@
 
 use anyhow::Context as _;
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
 
 /// The workflow value currency's element type for a graph element type.
 ///
@@ -62,7 +63,7 @@ pub(crate) fn value_dtype_from_ir(dtype: onnx_runtime_ir::DataType) -> Option<Da
         Ir::Float16 => DataType::Float16,
         Ir::BFloat16 => DataType::BFloat16,
         // ORT's single-precision f8 spellings are the ONNX FN/(non-UZ) variants.
-        Ir::Float8E4M3FN => DataType::Float8E4M3,
+        Ir::Float8E4M3FN => DataType::Float8E4M3FN,
         Ir::Float8E5M2 => DataType::Float8E5M2,
         Ir::Int8 => DataType::Int8,
         Ir::Int16 => DataType::Int16,
@@ -414,7 +415,7 @@ impl ResidentTensorOps for HostTensorOps {
                     .and_then(|dimension| total.checked_mul(dimension))
             })
             .with_context(|| format!("unusable tensor shape {shape:?}"))?;
-        Value::from_raw_bytes(vec![0u8; numel * dtype.size_of()], shape, dtype)
+        Value::from_raw_bytes(vec![0u8; numel * dtype.byte_size()], shape, dtype)
             .map_err(|error| anyhow::anyhow!("failed to allocate a host tensor: {error}"))
     }
 
@@ -432,7 +433,7 @@ impl ResidentTensorOps for HostTensorOps {
         {
             return Ok(view);
         }
-        let element = value.dtype().size_of();
+        let element = value.dtype().byte_size();
         let bytes = value.as_raw_bytes()?;
         let block = extent * inner * element;
         let keep = len * inner * element;
@@ -449,7 +450,7 @@ impl ResidentTensorOps for HostTensorOps {
     fn gather_rows(&self, table: &Value, ids: &[i64]) -> anyhow::Result<Value> {
         self.ensure_host(table, "gather table")?;
         let (_, row_width, shape) = gather_plan(table, ids)?;
-        let element = table.dtype().size_of();
+        let element = table.dtype().byte_size();
         let bytes = table.as_raw_bytes()?;
         let mut gathered = Vec::with_capacity(ids.len() * row_width * element);
         for id in ids {
@@ -469,7 +470,7 @@ impl ResidentTensorOps for HostTensorOps {
         self.ensure_host(dst, "scatter destination")?;
         self.ensure_host(src, "scatter source")?;
         let (rows, dst_width, src_width) = scatter_plan(dst, feature_offset, src)?;
-        let element = dst.dtype().size_of();
+        let element = dst.dtype().byte_size();
         let source = src.as_raw_bytes()?;
         for row in 0..rows {
             let begin = row * src_width * element;
@@ -535,8 +536,8 @@ impl CudaTensorOps {
         if count == 0 {
             return Ok(());
         }
-        let _guard = onnx_genai_ort::cuda_rt::DeviceGuard::set(self.device)?;
-        onnx_genai_ort::cuda_rt::memcpy_device_to_device(destination, source, count)
+        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(self.device)?;
+        onnx_genai_model_io::cuda_rt::memcpy_device_to_device(destination, source, count)
             .map_err(Into::into)
     }
 
@@ -554,7 +555,7 @@ impl CudaTensorOps {
     /// 128-byte fixture, megabytes on a real cache.
     ///
     /// The same barrier, for the same reason, brackets the shared-KV grow copy;
-    /// see `onnx_genai_ort::cuda_rt::device_synchronize`.
+    /// see `onnx_genai_model_io::cuda_rt::device_synchronize`.
     ///
     /// The other direction needs nothing here: every device value that *enters*
     /// this seam was published by the component boundary, which drains the
@@ -575,8 +576,8 @@ impl CudaTensorOps {
     /// without any barrier; that needs the provider's stream handle at this
     /// seam, which it does not have today.
     fn fence(&self) -> anyhow::Result<()> {
-        let _guard = onnx_genai_ort::cuda_rt::DeviceGuard::set(self.device)?;
-        onnx_genai_ort::cuda_rt::device_synchronize().map_err(Into::into)
+        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(self.device)?;
+        onnx_genai_model_io::cuda_rt::device_synchronize().map_err(Into::into)
     }
 
     /// A zeroed device tensor, without the fence.
@@ -667,7 +668,7 @@ impl ResidentTensorOps for CudaTensorOps {
         }
         // Strided: one device-to-device copy per leading block. Still no host
         // round trip, which is the property that matters.
-        let element = value.dtype().size_of();
+        let element = value.dtype().byte_size();
         let destination = self.zeroed_unfenced(&narrowed, value.dtype())?;
         let source_base = value.data_ptr_addr()?;
         let destination_base = destination.data_ptr_addr()?;
@@ -688,7 +689,7 @@ impl ResidentTensorOps for CudaTensorOps {
     fn gather_rows(&self, table: &Value, ids: &[i64]) -> anyhow::Result<Value> {
         self.ensure_device(table, "gather table")?;
         let (_, row_width, shape) = gather_plan(table, ids)?;
-        let element = table.dtype().size_of();
+        let element = table.dtype().byte_size();
         if ids.is_empty() {
             return HostTensorOps.zeros(&shape, table.dtype());
         }
@@ -716,7 +717,7 @@ impl ResidentTensorOps for CudaTensorOps {
         self.ensure_device(dst, "scatter destination")?;
         self.ensure_device(src, "scatter source")?;
         let (rows, dst_width, src_width) = scatter_plan(dst, feature_offset, src)?;
-        let element = dst.dtype().size_of();
+        let element = dst.dtype().byte_size();
         let destination_base = dst.data_ptr_addr()?;
         let source_base = src.data_ptr_addr()?;
         for row in 0..rows {
@@ -962,7 +963,7 @@ mod cuda_tests {
     /// gating `empty_cuda`'s own tests on `empty_cuda` succeeding would turn a
     /// regression in it into seven silently green tests.
     fn device() -> Option<i32> {
-        onnx_genai_ort::cuda_rt::device_memory_info(0)
+        onnx_genai_model_io::cuda_rt::device_memory_info(0)
             .ok()
             .map(|_| 0)
     }

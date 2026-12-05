@@ -19,11 +19,12 @@ use crate::session::{DraftModel, DraftSession, EngineSession};
 use anyhow::Context;
 use onnx_genai_kv::{KvCacheOps, PagedKvCache};
 use onnx_genai_metadata::{InferenceMetadata, LoopStatePair, PositionProgram};
+use onnx_genai_model_io::Value;
+use onnx_genai_model_io::decode_contract::name_contains_past_key_value;
 use onnx_genai_model_io::{DataType, GraphIo, TensorInfo};
-use onnx_genai_ort::decode_contract::name_contains_past_key_value;
 use onnx_genai_ort::{
     DecodeKvMode, DecodeSession, DecodeSessionOptions, DeviceSampleParams, Session,
-    StaticCacheDecodeOptions, StaticCacheDecodeSession, Value,
+    StaticCacheDecodeOptions, StaticCacheDecodeSession,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

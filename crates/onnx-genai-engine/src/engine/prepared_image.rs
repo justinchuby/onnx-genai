@@ -5,6 +5,7 @@ use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use onnx_genai_metadata::*;
 use onnx_genai_mobius::models::embedding;
 use onnx_runtime_ir::graph_io::GraphTensorInfo;
+use onnx_genai_ort::OrtValueExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -549,7 +550,7 @@ pub(super) fn attach(
     metadata.check_json_size(config.gguf_import.metadata_bytes.get())?;
     let final_metadata_document = metadata.document().clone();
     imported.metadata = metadata.into_metadata();
-    let directory = onnx_genai_ort::PipelineModelDirectory {
+    let directory = onnx_genai_model_io::PipelineModelDirectory {
         root: imported.directory.root.clone(),
         metadata_path: None,
         spec: imported
@@ -561,7 +562,7 @@ pub(super) fn attach(
         metadata: Some(imported.metadata.clone()),
         preprocessing: imported.metadata.preprocessing.clone(),
         model_paths: BTreeMap::new(),
-        tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+        tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
             shared: None,
             per_component: BTreeMap::new(),
         },
@@ -660,11 +661,11 @@ impl PreparedModel {
         })
         .with_input(
             "image.insert_at",
-            onnx_genai_ort::Value::from_slice_i64(&[i64::try_from(insert)?], &[1])?,
+            onnx_genai_model_io::Value::from_slice_i64(&[i64::try_from(insert)?], &[1])?,
         )
         .with_input(
             "image.encoded",
-            onnx_genai_ort::Value::from_raw_bytes(
+            onnx_genai_model_io::Value::from_raw_bytes(
                 encoded.to_vec(),
                 &[i64::try_from(encoded.len())?],
                 onnx_genai_model_io::DataType::Uint8,

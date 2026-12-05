@@ -2,7 +2,7 @@ use onnx_genai_model_io::Tokenizer;
 
 #[test]
 fn tiny_tokenizer_round_trip() {
-    let tokenizer = Tokenizer::from_file("tests/fixtures/tiny-tokenizer.json").unwrap();
+    let tokenizer = Tokenizer::from_file("../onnx-genai-model-io/tests/fixtures/tiny-tokenizer.json").unwrap();
 
     let ids = tokenizer.encode("hello world").unwrap();
     assert_eq!(ids, vec![2, 3]);
@@ -14,7 +14,7 @@ fn tiny_tokenizer_round_trip() {
 
 #[test]
 fn chat_template_bos_is_not_duplicated_by_the_post_processor() {
-    let tokenizer = Tokenizer::from_file("tests/fixtures/tiny-tokenizer-bos.json").unwrap();
+    let tokenizer = Tokenizer::from_file("../onnx-genai-model-io/tests/fixtures/tiny-tokenizer-bos.json").unwrap();
 
     // A chat template that already emits `bos_token` must not be given a second one.
     assert_eq!(

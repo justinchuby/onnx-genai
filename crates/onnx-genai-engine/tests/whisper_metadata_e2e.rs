@@ -19,12 +19,13 @@
 //!   cargo test -p onnx-genai-engine --test whisper_metadata_e2e -- --ignored --nocapture
 //! ```
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 
 use onnx_genai_engine::pipeline::{PipelineGenerateRequest, WorkflowOutputRole};
 use onnx_genai_engine::{Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use onnx_genai_preprocess::audio::{LogMelExtractor, WHISPER_SAMPLE_RATE, decode_audio};
 
 /// Whisper multilingual forced decoder prompt:

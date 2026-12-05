@@ -34,22 +34,20 @@ compile_error!(
 
 pub mod allocator;
 pub mod binding;
-#[cfg(feature = "cuda")]
-pub mod cuda_rt;
 pub mod decode;
-pub mod decode_contract;
+
 #[cfg(feature = "cuda")]
 pub mod device_sampler;
 pub mod eagle3;
 pub mod env;
 pub mod error;
 pub mod governed_allocator;
-pub mod io_roles;
+
 pub mod loader;
 #[cfg(feature = "cuda")]
 mod managed_cuda_allocator;
 pub mod mtp;
-mod pipeline_admission;
+
 pub mod profile;
 pub mod runtime_capability;
 pub mod session;
@@ -57,7 +55,7 @@ mod session_owner;
 pub mod thread_affinity;
 pub mod value;
 
-pub use allocator::{Allocator, AllocatorType, MemoryInfo, MemoryType};
+pub use allocator::{Allocator, MemoryInfo};
 pub use binding::IoBinding;
 pub use decode::{
     BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,
@@ -72,17 +70,15 @@ pub use eagle3::{
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
-pub use loader::{
-    ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineModels,
-    PipelineTokenizerAssets, graph_io_from_ir, graph_io_from_model_bytes, graph_io_from_model_path,
-    graph_io_from_model_path_for_kv_pairs, graph_io_from_model_path_for_names, model_weight_bytes,
-};
+pub use loader::PipelineModels;
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
 pub use mtp::{
     MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpHeadSignature, MtpPastSnapshot,
     MtpStepOutput, MtpTensorView,
 };
+use onnx_genai_model_io::Value;
+use onnx_genai_model_io::{AllocatorType, MemoryType};
 pub use onnx_genai_runtime_config::EpSelection;
 pub use onnx_model_package::{
     SelectionRequest as ModelPackageSelection, is_model_package_directory,
@@ -94,7 +90,7 @@ pub use session::{
     resolve_execution_provider, selectable_execution_providers,
 };
 pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
-pub use value::Value;
+pub use value::OrtValueExt;
 
 /// Human-readable report of the ONNX Runtime shared library selected for this process.
 ///
@@ -123,11 +119,10 @@ pub fn onnxruntime_library_report() -> String {
 }
 
 mod proposer_graph;
-pub use proposer_graph::ProposerGraphExecution;
-
-pub use pipeline_admission::validate_prepared_graph_admission;
 
 // Private shared contracts used by the ORT adapters.
 use onnx_genai_model_io::{Tokenizer, TokenizerAsset};
 
 use onnx_genai_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
+
+use onnx_genai_model_io::ProposerGraphExecution;

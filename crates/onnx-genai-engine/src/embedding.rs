@@ -4,7 +4,8 @@ use crate::decode::{DecodeState, run_decode_step};
 use crate::{Engine, TokenId};
 use anyhow::Context;
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::{Session, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::Session;
 
 /// Pooling strategy applied to per-token hidden states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::OrtValueExt as _;
 
 pub(super) fn to_f32_logits(logits: &Value) -> Result<Value> {
     let shape = logits.shape().to_vec();
@@ -71,7 +72,7 @@ pub(super) fn device_logits_to_host_value(
 ) -> Result<Value> {
     let host = Value::empty(&[1, 1, vocab as i64], dtype)?;
     let nbytes = vocab
-        .checked_mul(dtype.size_of())
+        .checked_mul(dtype.byte_size())
         .ok_or_else(|| OrtError::InvalidArgument("logits byte size overflow".into()))?;
     let base = host.data_ptr_addr()? as *mut u8;
     // SAFETY: `host` is a freshly-allocated CPU tensor holding exactly `nbytes`
@@ -136,6 +137,6 @@ pub(super) fn zeroed_value(shape: &[i64], dtype: DataType) -> Result<Value> {
         // compute on those bytes is an execution-provider question, answered
         // when the session binds them; refusing to allocate here would report a
         // missing kernel as a missing allocator.
-        dtype => Value::from_raw_bytes(vec![0u8; numel * dtype.size_of()], shape, dtype),
+        dtype => Value::from_raw_bytes(vec![0u8; numel * dtype.byte_size()], shape, dtype),
     }
 }

@@ -14,7 +14,7 @@ use onnx_genai_engine::{
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
 };
 use onnx_genai_model_io::ChatTemplate;
-use onnx_genai_ort::{ModelDirectory, PipelineModelDirectory};
+use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory};
 
 #[cfg(test)]
 use onnx_genai_engine::FimConfig;

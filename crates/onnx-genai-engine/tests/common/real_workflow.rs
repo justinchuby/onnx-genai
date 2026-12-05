@@ -26,6 +26,7 @@
 
 #![allow(dead_code)]
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -37,7 +38,7 @@ use onnx_genai_engine::{
 };
 use onnx_genai_metadata::{ComponentImplementation, TensorDimension, WorkflowSpec, WorkflowStep};
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 /// How an application input this harness does not otherwise know is filled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,7 +644,7 @@ fn filled(shape: &[i64], dtype: DataType, fill: Fill) -> anyhow::Result<Value> {
         })
         .with_context(|| format!("unusable tensor shape {shape:?}"))?;
     let unit: Vec<u8> = match (fill, dtype) {
-        (Fill::Zeros, _) => vec![0u8; dtype.size_of()],
+        (Fill::Zeros, _) => vec![0u8; dtype.byte_size()],
         (Fill::Ones, DataType::Float32) => 1.0f32.to_le_bytes().to_vec(),
         (Fill::Ones, DataType::Float16) => half::f16::from_f32(1.0).to_le_bytes().to_vec(),
         (Fill::Ones, DataType::BFloat16) => half::bf16::from_f32(1.0).to_le_bytes().to_vec(),

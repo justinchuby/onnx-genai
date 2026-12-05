@@ -1,3 +1,4 @@
+use onnx_genai_ort::OrtValueExt as _;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use onnx_genai_engine::{
     PipelineGenerateRequest, SessionForkParticipantKind, SessionPosition,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 use serde::Deserialize;
 
 #[derive(Clone, Copy)]

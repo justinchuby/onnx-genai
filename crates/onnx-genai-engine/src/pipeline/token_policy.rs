@@ -17,7 +17,8 @@ use onnx_genai_metadata::decoder_workflow::TOKEN_POLICY_CONTRACT;
 use onnx_genai_metadata::{ComponentImplementation, WorkflowSpec};
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
 
 /// A policy is hostable because its package explicitly delegates selection,
 /// never because a graph resembles a sampler or carries a familiar name.

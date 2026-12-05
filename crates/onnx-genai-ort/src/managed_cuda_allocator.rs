@@ -1,3 +1,4 @@
+use crate::value::OrtValueExt as _;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;

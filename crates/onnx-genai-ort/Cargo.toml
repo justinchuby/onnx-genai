@@ -23,6 +23,7 @@ default = ["cuda-13000"]
 # features and enable exactly one `cuda-*` feature alongside `cuda`; cudarc's
 # generated bindings cannot compile with multiple CUDA-version features active.
 cuda = [
+    "onnx-genai-model-io/cuda",
     "dep:libloading",
     "dep:cudarc",
     "dep:onnx-runtime-cuda-memory",

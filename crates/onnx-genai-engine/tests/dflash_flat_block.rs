@@ -8,6 +8,7 @@
 #[path = "support/canonical_token_policy_oracle.rs"]
 mod canonical_token_policy_oracle;
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1577,7 +1578,8 @@ fn qwen_geometry_binds_five_real_taps_and_each_changes_proposer_output() -> anyh
 fn ort_reference_every_required_block_input_independently_changes_the_proposer_output()
 -> anyhow::Result<()> {
     use onnx_genai_model_io::DataType;
-    use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
+    use onnx_genai_model_io::Value;
+    use onnx_genai_ort::{Environment, Session, SessionOptions};
     fn run_proposer(
         session: &Session,
         target_features: &[f32],

@@ -1,3 +1,4 @@
+use crate::value::OrtValueExt as _;
 use std::ffi::{CStr, CString};
 
 use onnx_genai_runtime_config::{EpSelection, PluginSpec};

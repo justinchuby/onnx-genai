@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use onnx_genai_model_io::Value;
 use onnx_genai_model_io::{DataType, TensorInfo};
 use onnx_genai_ort::{
     BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
     Environment, Session, SessionOptions, StaticCacheBindingMode, StaticCacheDecodeOptions,
-    StaticCacheDecodeSession, Value,
+    StaticCacheDecodeSession,
 };
 
 fn tiny_llm() -> PathBuf {

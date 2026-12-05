@@ -2,6 +2,7 @@
 //! through the one universal interpreter? Full parity/routing assertions live
 //! in `native_workflow_parity.rs`.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::PathBuf;
 
 use onnx_genai_engine::{
@@ -9,7 +10,7 @@ use onnx_genai_engine::{
     NativeDecodeDevice, PipelineGenerateRequest,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 fn root(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -566,7 +566,7 @@ fn eagle_actual_accepted_input_replay_cancellation_restores_preproposal_kv_rng_a
     Ok(())
 }
 
-fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> {
+fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_model_io::ModelDirectory> {
     let model_path = fixture.root.path().join("model.onnx.textproto");
     write_target(&model_path, 1)?;
     let mut ports = std::collections::BTreeMap::new();
@@ -611,7 +611,7 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> 
         &tokenizer,
         r#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2},"unk_token":"a"}}"#,
     )?;
-    Ok(onnx_genai_ort::ModelDirectory {
+    Ok(onnx_genai_model_io::ModelDirectory {
         root: fixture.root.path().into(),
         model_path,
         tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer),
@@ -620,13 +620,13 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> 
     })
 }
 fn engine(
-    target: &onnx_genai_ort::ModelDirectory,
+    target: &onnx_genai_model_io::ModelDirectory,
     head: Option<&Fixture>,
 ) -> anyhow::Result<crate::Engine> {
     engine_files(target, head, crate::NativeStateFilePolicy::Disabled)
 }
 fn engine_files(
-    target: &onnx_genai_ort::ModelDirectory,
+    target: &onnx_genai_model_io::ModelDirectory,
     head: Option<&Fixture>,
     policy: crate::NativeStateFilePolicy,
 ) -> anyhow::Result<crate::Engine> {

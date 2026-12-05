@@ -11,10 +11,12 @@
 //! deliberately do not assert that FP8 compute works: on the CPU provider it
 //! does not, and a test that demanded otherwise would only be skipped.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::{Environment, Session, SessionOptions, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::{Environment, Session, SessionOptions};
 
 fn fixture(stem: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,14 +31,14 @@ fn fixture(stem: &str) -> PathBuf {
 /// refusing one.
 #[test]
 fn fp8_cache_buffers_allocate_and_keep_their_dtype() -> Result<(), Box<dyn std::error::Error>> {
-    for dtype in [DataType::Float8E4M3, DataType::Float8E5M2] {
+    for dtype in [DataType::Float8E4M3FN, DataType::Float8E5M2] {
         let shape = [2i64, 4, 8];
         let numel = shape.iter().product::<i64>() as usize;
-        let value = Value::from_raw_bytes(vec![0u8; numel * dtype.size_of()], &shape, dtype)?;
+        let value = Value::from_raw_bytes(vec![0u8; numel * dtype.byte_size()], &shape, dtype)?;
 
         assert_eq!(value.dtype(), dtype, "allocation widened the element type");
         assert_eq!(value.shape(), shape, "allocation reshaped the buffer");
-        assert_eq!(dtype.size_of(), 1, "FP8 elements are one byte");
+        assert_eq!(dtype.byte_size(), 1, "FP8 elements are one byte");
     }
     Ok(())
 }
@@ -55,21 +57,21 @@ fn fp8_kv_ports_load_and_round_trip_through_a_session() -> Result<(), Box<dyn st
     assert_eq!(input.name, "key_cache");
     assert_eq!(
         input.dtype,
-        DataType::Float8E4M3,
+        DataType::Float8E4M3FN,
         "the session narrowed or widened the declared cache dtype"
     );
     assert_eq!(
         session.outputs()[0].dtype,
-        DataType::Float8E4M3,
+        DataType::Float8E4M3FN,
         "the present-cache port lost its dtype"
     );
 
     let shape = [2i64, 4, 8];
     let numel = shape.iter().product::<i64>() as usize;
-    let cache = Value::from_raw_bytes(vec![0x38u8; numel], &shape, DataType::Float8E4M3)?;
+    let cache = Value::from_raw_bytes(vec![0x38u8; numel], &shape, DataType::Float8E4M3FN)?;
     let outputs = session.run(&[("key_cache", &cache)])?;
 
-    assert_eq!(outputs[0].dtype(), DataType::Float8E4M3, "run widened it");
+    assert_eq!(outputs[0].dtype(), DataType::Float8E4M3FN, "run widened it");
     assert_eq!(outputs[0].shape(), shape);
     Ok(())
 }

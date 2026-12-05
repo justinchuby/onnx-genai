@@ -6,8 +6,8 @@ use crate::engine::load::{
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions, NativeDecodeSession};
 use crate::{Engine, EngineConfig, NativeStateFilePolicy, ProcessorAllocationScope};
 use anyhow::Context;
+use onnx_genai_model_io::ModelDirectory;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::ModelDirectory;
 use std::sync::Arc;
 
 /// Actual auxiliary resources supplied by the owning Engine. This does not

@@ -1,3 +1,4 @@
+use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,8 @@ use onnx_genai_engine::{
     pipeline::{TypedRevisionOperation, WorkflowOutputPublication},
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::{SessionOptions, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::SessionOptions;
 
 fn package(name: &str, metadata: &str, models: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
     let root =

@@ -10,8 +10,9 @@ use onnx_genai_kv::{
     KvCacheOps, KvDType, KvLayerPayload, KvPayload, KvPayloadDtype, LayerKv, LayerTensorConfig,
     PageId, PageTensorConfig, PagedKvCache,
 };
+use onnx_genai_model_io::Value;
 use onnx_genai_model_io::{DataType, GraphIo, TensorInfo};
-use onnx_genai_ort::{Session, Value};
+use onnx_genai_ort::Session;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -1043,7 +1044,7 @@ pub(crate) struct ExportedLayerKv {
 /// order, ready for chunk slicing via [`chunk_payload_from_exported`].
 pub(crate) fn exported_layers_from_runner(
     kv_model: &KvModelInfo,
-    exported: &[(String, onnx_genai_ort::Value)],
+    exported: &[(String, onnx_genai_model_io::Value)],
 ) -> anyhow::Result<Vec<ExportedLayerKv>> {
     let by_name = exported
         .iter()

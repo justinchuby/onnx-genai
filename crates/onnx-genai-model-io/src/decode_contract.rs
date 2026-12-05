@@ -3,7 +3,7 @@
 //! Decoder-with-past graphs expose their KV cache through paired ports: a
 //! `past` input that seeds the cache and a `present` output that carries the
 //! grown cache back out. Every decode backend (the engine ORT adapter, the
-//! native custom-runtime adapter, and the low-level ORT [`crate::decode`]
+//! native custom-runtime adapter, and the low-level ORT reference decode
 //! session) must classify and pair these ports from their tensor names using
 //! the same conventions. This module is the single, dependency-neutral home for
 //! that pure-string contract so the backends cannot drift apart.

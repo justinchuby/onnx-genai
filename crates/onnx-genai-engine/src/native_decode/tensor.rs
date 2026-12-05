@@ -413,7 +413,7 @@ pub(crate) fn tensor_from_f32_as(
 
 /// Encode `values` as the little-endian storage bytes for `dtype`, using the
 /// `half` crate for the 16-bit narrowing so the result is bit-identical to the
-/// ORT KV-inject path (`onnx_genai_ort::Value::from_f32_slice_as`,
+/// ORT KV-inject path (`onnx_genai_model_io::Value::from_f32_slice_as`,
 /// `crates/onnx-genai-ort/src/value.rs`). Sharing this one encoder keeps the
 /// native embedding-input encoders and the device paged
 /// present-KV seed (`DecodeCudaState::seed_prefix`, GAP-3 Inc-D.1) byte-for-byte
@@ -440,7 +440,7 @@ pub(crate) fn f32_slice_to_dtype_bytes(dtype: DataType, values: &[f32]) -> anyho
 
 /// Widen a device-resident KV read-out to `f32` using the `half` crate's
 /// vectorized slice conversion (hardware F16C when available), matching ORT's
-/// present-KV mirror path (`onnx_genai_ort::Value::to_vec_f32_lossy`,
+/// present-KV mirror path (`onnx_genai_model_io::Value::to_vec_f32_lossy`,
 /// `crates/onnx-genai-ort/src/value.rs`) bit-for-bit. IEEE f16→f32 is an exact
 /// widening, so both paths land identical `f32` bits in the shared host paged
 /// store — the paged-KV byte-equality oracle (GAP-3 Inc-C/D/D.1) depends on this
@@ -946,7 +946,7 @@ pub(crate) fn ir_dtype_from_ort(dtype: onnx_genai_model_io::DataType) -> onnx_ru
         onnx_genai_model_io::DataType::Float16 => onnx_runtime_ir::DataType::Float16,
         onnx_genai_model_io::DataType::BFloat16 => onnx_runtime_ir::DataType::BFloat16,
         // ORT's single-precision f8 spellings are the ONNX FN/(non-UZ) variants.
-        onnx_genai_model_io::DataType::Float8E4M3 => onnx_runtime_ir::DataType::Float8E4M3FN,
+        onnx_genai_model_io::DataType::Float8E4M3FN => onnx_runtime_ir::DataType::Float8E4M3FN,
         onnx_genai_model_io::DataType::Float8E5M2 => onnx_runtime_ir::DataType::Float8E5M2,
         onnx_genai_model_io::DataType::Int8 => onnx_runtime_ir::DataType::Int8,
         onnx_genai_model_io::DataType::Int16 => onnx_runtime_ir::DataType::Int16,
@@ -974,7 +974,7 @@ mod kv_convert_tests {
 
     /// The device f16 present-KV read-out ([`kv_dtype_to_f32`]) must widen with
     /// the exact same `half` routine ORT's paged mirror uses
-    /// (`onnx_genai_ort::Value::to_vec_f32_lossy`,
+    /// (`onnx_genai_model_io::Value::to_vec_f32_lossy`,
     /// `crates/onnx-genai-ort/src/value.rs`, whose Float16 arm calls
     /// `half::slice::HalfFloatSliceExt::to_f32_vec`). Asserting equality against
     /// the reference `half::f16::to_f32` pins the native read-out to ORT's exact

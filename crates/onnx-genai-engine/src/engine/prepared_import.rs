@@ -82,8 +82,8 @@ impl PreparedModel {
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<onnx_genai_model_io::GraphIoMetadata> {
         match &self.imported {
-            Some(imported) => Ok(onnx_genai_ort::graph_io_from_ir(&imported.graph)?),
-            None => Ok(onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(
+            Some(imported) => Ok(onnx_genai_model_io::graph_io_from_ir(&imported.graph)?),
+            None => Ok(onnx_genai_model_io::graph_io_from_model_path_for_kv_pairs(
                 &self.directory.model_path,
                 kv_inputs,
                 kv_outputs,
@@ -92,7 +92,7 @@ impl PreparedModel {
         }
     }
     /// Borrow actual prepared workflow contracts without reading source siblings.
-    pub fn pipeline_directory(&self) -> Option<&onnx_genai_ort::PipelineModelDirectory> {
+    pub fn pipeline_directory(&self) -> Option<&onnx_genai_model_io::PipelineModelDirectory> {
         #[cfg(feature = "native-backend")]
         if let Some(workflow) = self
             .imported

@@ -797,7 +797,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
 }
 
 struct PanicAfterActualHead {
-    inner: Box<dyn onnx_genai_ort::ProposerGraphExecution>,
+    inner: Box<dyn onnx_genai_model_io::ProposerGraphExecution>,
     armed: Rc<std::cell::Cell<bool>>,
 }
 impl onnx_genai_model_io::GraphIo for PanicAfterActualHead {
@@ -814,11 +814,11 @@ impl onnx_genai_model_io::GraphIo for PanicAfterActualHead {
         self.inner.output_names()
     }
 }
-impl onnx_genai_ort::ProposerGraphExecution for PanicAfterActualHead {
+impl onnx_genai_model_io::ProposerGraphExecution for PanicAfterActualHead {
     fn run(
         &mut self,
-        inputs: &[(&str, &onnx_genai_ort::Value)],
-    ) -> onnx_genai_ort::Result<Vec<onnx_genai_ort::Value>> {
+        inputs: &[(&str, &onnx_genai_model_io::Value)],
+    ) -> onnx_genai_ort::Result<Vec<onnx_genai_model_io::Value>> {
         let actual = self.inner.run(inputs)?;
         assert!(
             !self.armed.replace(false),
@@ -828,7 +828,7 @@ impl onnx_genai_ort::ProposerGraphExecution for PanicAfterActualHead {
     }
     fn materialize_f32_on_host(
         &self,
-        value: &onnx_genai_ort::Value,
+        value: &onnx_genai_model_io::Value,
     ) -> onnx_genai_ort::Result<Vec<f32>> {
         self.inner.materialize_f32_on_host(value)
     }

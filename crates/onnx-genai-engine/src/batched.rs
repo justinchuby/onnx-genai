@@ -1,6 +1,7 @@
 //! Batched static-cache generation path.
 
 use crate::LogitsRow;
+use onnx_genai_ort::OrtValueExt as _;
 
 use crate::config::{
     EngineDecodeBackend, FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest,
@@ -19,10 +20,11 @@ use anyhow::Context;
 use onnx_genai_metadata::decoder_workflow::{CONTINUOUS_BATCH_CONTRACT, IterationPolicy};
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
+use onnx_genai_model_io::Value;
 use onnx_genai_ort::decode::{
     BatchedDecodeSession, BatchedSharedBufferDecodeSession, SharedBufferBatchOptions,
 };
-use onnx_genai_ort::{BatchedStaticCacheDecodeSession, StaticCacheDecodeOptions, Value};
+use onnx_genai_ort::{BatchedStaticCacheDecodeSession, StaticCacheDecodeOptions};
 use onnx_genai_scheduler::{PreemptionPolicy, Priority, PriorityPolicy, Scheduler};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;

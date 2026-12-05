@@ -10,6 +10,7 @@
 //! op fails closed on native with an actionable diagnostic rather than silently
 //! falling back to ORT.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +19,7 @@ use onnx_genai_engine::{
     NativeDecodeDevice, PipelineGenerateRequest, pipeline::WorkflowOutputRole,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 #[path = "common/chained.rs"]
 mod chained;

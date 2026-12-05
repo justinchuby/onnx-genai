@@ -1,29 +1,12 @@
 //! ORT Allocator and MemoryInfo.
 
+use crate::value::OrtValueExt as _;
 use std::sync::Arc;
 
 use crate::thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity};
 use crate::{OrtError, Result, Session};
 
-/// Memory type (CPU or device).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryType {
-    /// CPU memory accessible by the device.
-    CpuInput,
-    /// CPU memory for outputs.
-    CpuOutput,
-    /// Default device memory (GPU HBM, NPU memory, etc.).
-    Default,
-}
-
-/// Allocator type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AllocatorType {
-    /// Device allocator (e.g., CUDA allocator).
-    Device,
-    /// Arena allocator (pooled).
-    Arena,
-}
+use onnx_genai_model_io::{AllocatorType, MemoryType};
 
 mod memory_info;
 pub use memory_info::MemoryInfo;

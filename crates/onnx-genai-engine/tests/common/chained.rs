@@ -13,6 +13,7 @@
 
 #![allow(dead_code)]
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 
 use onnx_genai_engine::Engine;
@@ -21,7 +22,7 @@ use onnx_genai_engine::{
     GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, PipelineTensors,
 };
 use onnx_genai_model_io::DataType;
-use onnx_genai_ort::Value;
+use onnx_genai_model_io::Value;
 
 /// Backbone hidden width `H`; the fused proposer input is `2H`.
 pub const HIDDEN: usize = 16;

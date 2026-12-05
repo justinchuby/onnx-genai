@@ -20,15 +20,17 @@
 //! Only the last group needs a live ONNX Runtime; the rest are compile-time or
 //! pure-Rust and run everywhere.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use onnx_genai_ort::{
     Allocator, ConcurrentRunSupport, DecodeSession, DecodeSessionOptions, Eagle3DecodeOptions,
     Eagle3DecodeSession, Environment, IoBinding, Session, SessionOptions, ThreadAccess,
-    ThreadAffinity, Value,
+    ThreadAffinity,
 };
 
 // ---------------------------------------------------------------------------

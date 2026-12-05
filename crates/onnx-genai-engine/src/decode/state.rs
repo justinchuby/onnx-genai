@@ -927,7 +927,7 @@ mod tests {
     /// failing, so the mechanics are pinned directly here.
     mod truncate_past_tests {
         use super::super::DecodeState;
-        use onnx_genai_ort::Value;
+        use onnx_genai_model_io::Value;
         use std::collections::HashMap;
 
         /// A state holding one `[1, 2, seq, 2]` past tensor whose elements count up,

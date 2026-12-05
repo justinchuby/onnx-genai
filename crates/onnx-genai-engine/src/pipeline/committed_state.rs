@@ -217,7 +217,7 @@ mod tests {
     use super::super::session_tables::{PreparedSessionKey, StagedSessionWrites};
     use super::*;
     use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
-    use onnx_genai_ort::Value;
+    use onnx_genai_model_io::Value;
     fn scalar(scope: &ProcessorAllocationScope, value: i64) -> super::super::WorkflowStateValue {
         super::super::WorkflowStateValue::capture(
             &Value::from_vec_i64(vec![value], &[]).unwrap(),

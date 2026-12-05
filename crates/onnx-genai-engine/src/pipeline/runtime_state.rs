@@ -254,7 +254,8 @@ pub(crate) struct WorkerRuntimeState {
         RefCell<HashMap<String, Arc<onnx_genai_ort::Allocator<'static>>>>,
     /// Stable output values allocated from those allocators. Released before
     /// them: a `Value` has no back-reference to its allocator (§3.4).
-    pub(crate) component_outputs: RefCell<HashMap<ComponentOutputKey, Arc<onnx_genai_ort::Value>>>,
+    pub(crate) component_outputs:
+        RefCell<HashMap<ComponentOutputKey, Arc<onnx_genai_model_io::Value>>>,
     /// Embedding tables read out of a component's artifact, cached for the
     /// worker's life.
     ///
@@ -274,7 +275,8 @@ pub(crate) struct WorkerRuntimeState {
     /// Loading that matrix once per proposal would turn a metadata lookup into
     /// the dominant draft cost, while copying it into the proposer artifact
     /// would violate the declared shared-weight relationship.
-    pub(crate) shared_initializers: RefCell<HashMap<(String, String), Rc<onnx_genai_ort::Value>>>,
+    pub(crate) shared_initializers:
+        RefCell<HashMap<(String, String), Rc<onnx_genai_model_io::Value>>>,
     /// Session-scoped workflow cells, keyed by `(session id, cell)`.
     ///
     /// Per-session state living on the owning worker: §3.2 storage under §3.3

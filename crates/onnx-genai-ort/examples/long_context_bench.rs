@@ -5,9 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use onnx_genai_model_io::ModelDirectory;
+use onnx_genai_model_io::Value;
 use onnx_genai_ort::{
-    DecodeSession, DecodeSessionOptions, Environment, ModelDirectory, Session, SessionOptions,
-    StaticCacheDecodeOptions, StaticCacheDecodeSession, Value,
+    DecodeSession, DecodeSessionOptions, Environment, Session, SessionOptions,
+    StaticCacheDecodeOptions, StaticCacheDecodeSession,
 };
 
 #[derive(Debug)]
@@ -66,7 +68,7 @@ fn run_static(session: &Session, args: &Args) -> onnx_genai_ort::Result<()> {
     let initial_buffers = decode.buffer_infos()?;
     let kv_bytes = initial_buffers
         .iter()
-        .map(|info| info.numel * info.dtype.size_of())
+        .map(|info| info.numel * info.dtype.byte_size())
         .sum::<usize>();
     println!(
         "mode=static-cache layers={} max_len={} kv_dim={} dtype={:?} binding={:?} kv_buffers={} kv_bytes={} initial_rss_mb={:.1}",

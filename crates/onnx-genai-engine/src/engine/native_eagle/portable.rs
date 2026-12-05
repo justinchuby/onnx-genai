@@ -303,7 +303,7 @@ fn validate_header(
                 .context("Native EAGLE cache element count overflows")
         })?;
         anyhow::ensure!(
-            elements.checked_mul(dtype.size_of() as u64) == Some(entry.bytes),
+            elements.checked_mul(dtype.byte_size() as u64) == Some(entry.bytes),
             "Native EAGLE cache '{}' byte count differs from its declared shape/dtype; restore an intact frame",
             entry.name
         );
@@ -433,7 +433,7 @@ impl NativeEagleExecutor {
         let staging_bytes = inventory
             .cache
             .len()
-            .checked_mul(std::mem::size_of::<(String, onnx_genai_ort::Value)>())
+            .checked_mul(std::mem::size_of::<(String, onnx_genai_model_io::Value)>())
             .context(
                 "Native EAGLE import staging slots overflow; restore a smaller cache inventory",
             )?;

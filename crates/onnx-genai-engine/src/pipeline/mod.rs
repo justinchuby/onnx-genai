@@ -19,8 +19,11 @@ use onnx_genai_metadata::{
     WorkflowSpec,
 };
 use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::PipelineModelDirectory;
 use onnx_genai_model_io::Tokenizer;
-use onnx_genai_ort::{PipelineModelDirectory, PipelineModels, SessionOptions, Value};
+use onnx_genai_model_io::Value;
+use onnx_genai_ort::OrtValueExt as _;
+use onnx_genai_ort::{PipelineModels, SessionOptions};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -986,7 +989,7 @@ impl PreparedWorkflow {
         let workflow = &self.directory.spec.workflow;
         validate_workflow_adapter_support(workflow)?;
         validate_generation_workflow(workflow)?;
-        onnx_genai_ort::validate_prepared_graph_admission(
+        onnx_genai_model_io::validate_prepared_graph_admission(
             &self.directory.spec,
             self.graphs
                 .iter()
@@ -1083,7 +1086,7 @@ impl WorkflowRuntime {
         let decoder = prepared.hosted_decoder()?;
         let workflow = &prepared.directory.spec.workflow;
         validate_generation_workflow(workflow)?;
-        onnx_genai_ort::validate_prepared_graph_admission(
+        onnx_genai_model_io::validate_prepared_graph_admission(
             &prepared.directory.spec,
             prepared
                 .graphs
@@ -1105,7 +1108,7 @@ impl WorkflowRuntime {
             .map(|(name, model)| {
                 Ok((
                     name.clone(),
-                    onnx_genai_ort::graph_io_from_ir(&model.graph)?,
+                    onnx_genai_model_io::graph_io_from_ir(&model.graph)?,
                 ))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -1345,7 +1348,7 @@ impl WorkflowRuntime {
                 .values()
                 .try_fold(0_u64, |total, path| {
                     total
-                        .checked_add(onnx_genai_ort::model_weight_bytes(
+                        .checked_add(onnx_genai_model_io::model_weight_bytes(
                             path,
                             &config.onnx_load_limits,
                         )?)
@@ -2324,7 +2327,7 @@ impl WorkflowRuntime {
             metadata: None,
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },
@@ -2925,7 +2928,8 @@ mod tests {
             GenerateRequest, MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
         };
         use onnx_genai_model_io::DataType;
-        use onnx_genai_ort::{SessionOptions, Value, available_execution_providers, ep_selection};
+        use onnx_genai_model_io::Value;
+        use onnx_genai_ort::{SessionOptions, available_execution_providers, ep_selection};
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Mutex, OnceLock};
@@ -2997,7 +3001,7 @@ opset_import { domain: "" version: 13 }
 
         impl FixedAuthorityProvider {
             fn new(device_id: u32) -> Self {
-                let capacity = onnx_genai_ort::cuda_rt::device_memory_info(device_id as i32)
+                let capacity = onnx_genai_model_io::cuda_rt::device_memory_info(device_id as i32)
                     .map(|memory| memory.total_bytes)
                     .unwrap_or(1 << 33);
                 Self::with_capacity(device_id, capacity as u64)
@@ -3066,7 +3070,7 @@ opset_import { domain: "" version: 13 }
                         .iter()
                         .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
                 })
-                && onnx_genai_ort::cuda_rt::device_memory_info(0).is_ok()
+                && onnx_genai_model_io::cuda_rt::device_memory_info(0).is_ok()
         }
 
         fn package_root(name: &str) -> anyhow::Result<PathBuf> {
@@ -3573,7 +3577,7 @@ mod speculative_admission_tests {
             metadata: Some(metadata.clone()),
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+            tokenizer_assets: onnx_genai_model_io::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },

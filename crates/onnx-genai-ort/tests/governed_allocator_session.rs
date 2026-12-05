@@ -9,14 +9,16 @@
 //!
 //! So these tests run inference and watch the ledger.
 
+use onnx_genai_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use onnx_genai_model_io::DataType;
+use onnx_genai_model_io::Value;
 use onnx_genai_ort::governed_allocator::{
     AllocationRoles, GovernedAllocator, register_governed_allocator,
 };
-use onnx_genai_ort::{Environment, MemoryInfo, Session, SessionOptions, USE_ENV_ALLOCATORS, Value};
+use onnx_genai_ort::{Environment, MemoryInfo, Session, SessionOptions, USE_ENV_ALLOCATORS};
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 
@@ -71,7 +73,7 @@ fn model_inputs(session: &Session) -> (Vec<Vec<u8>>, Vec<Vec<i64>>) {
             })
             .collect();
         let elements: usize = shape.iter().map(|&d| d as usize).product();
-        let mut bytes = vec![0u8; elements * input.dtype.size_of()];
+        let mut bytes = vec![0u8; elements * input.dtype.byte_size()];
         if input.dtype == DataType::Int64 {
             for (index, chunk) in bytes.chunks_exact_mut(8).enumerate() {
                 let value = if input.name == "attention_mask" {
@@ -258,7 +260,7 @@ fn an_external_tensor_can_feed_a_real_session() {
             })
             .collect();
         let elements: usize = shape.iter().map(|&d| d as usize).product();
-        let mut bytes = vec![0u8; elements * input.dtype.size_of()];
+        let mut bytes = vec![0u8; elements * input.dtype.byte_size()];
         if input.dtype == DataType::Int64 {
             // Token and mask ports need in-range values; zero is safe for both
             // (token 0 exists, mask 0 attends to nothing but does not fault).

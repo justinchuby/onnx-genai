@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 
-use crate::{OrtError, Result};
+use crate::{ModelIoError, Result};
 
 /// `cudaMemcpyKind::cudaMemcpyHostToDevice`.
 const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
@@ -159,7 +159,7 @@ fn runtime() -> Result<&'static CudaRt> {
     CUDART
         .get_or_init(load)
         .as_ref()
-        .map_err(|err| OrtError::InvalidArgument(err.clone()))
+        .map_err(|err| ModelIoError::InvalidArgument(err.clone()))
 }
 
 /// Block the host until all outstanding device work (on every stream) has
@@ -176,7 +176,7 @@ pub fn device_synchronize() -> Result<()> {
     // `cudart` ABI.
     let code = unsafe { (rt.device_synchronize)() };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaDeviceSynchronize failed with CUDA error code {code}"
         )));
     }
@@ -199,7 +199,7 @@ pub fn device_memory_info(device_id: i32) -> Result<CudaDeviceMemoryInfo> {
     // the cudart ABI and reads the current device selected by `DeviceGuard`.
     let code = unsafe { (rt.mem_get_info)(&mut free_bytes, &mut total_bytes) };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemGetInfo failed with CUDA error code {code}"
         )));
     }
@@ -234,7 +234,7 @@ impl DeviceGuard {
         // `cudart` ABI.
         let code = unsafe { (rt.get_device)(&mut prev) };
         if code != 0 {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cudaGetDevice failed with CUDA error code {code}"
             )));
         }
@@ -249,7 +249,7 @@ impl DeviceGuard {
         // SAFETY: `cudaSetDevice` matches the `cudart` ABI.
         let code = unsafe { (rt.set_device)(device_id) };
         if code != 0 {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cudaSetDevice({device_id}) failed with CUDA error code {code}"
             )));
         }
@@ -316,7 +316,7 @@ impl CudaAllocation {
     /// has no address to publish.
     pub fn new(device_id: i32, bytes: usize) -> Result<Self> {
         if bytes == 0 {
-            return Err(OrtError::InvalidArgument(
+            return Err(ModelIoError::InvalidArgument(
                 "cannot allocate a zero-byte CUDA buffer; a tensor with no elements has no device \
                  address to publish"
                     .to_string(),
@@ -330,13 +330,13 @@ impl CudaAllocation {
         // current.
         let code = unsafe { (rt.malloc)(&mut device_ptr, bytes) };
         if code != 0 {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cudaMalloc({bytes} bytes) on CUDA device {device_id} failed with CUDA error code \
                  {code}; the device may be out of memory"
             )));
         }
         if device_ptr.is_null() {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cudaMalloc({bytes} bytes) on CUDA device {device_id} reported success but \
                  returned a null device pointer"
             )));
@@ -395,7 +395,7 @@ pub fn memset_zero(dst: usize, bytes: usize) -> Result<()> {
     // least `bytes` bytes of capacity; `memset` matches the `cudart` ABI.
     let code = unsafe { (rt.memset)(dst as *mut c_void, 0, bytes) };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemset failed with CUDA error code {code}"
         )));
     }
@@ -441,7 +441,7 @@ pub fn memcpy_host_to_device(dst: usize, src: &[u8]) -> Result<()> {
         )
     };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemcpy (host-to-device) failed with CUDA error code {code}"
         )));
     }
@@ -471,7 +471,7 @@ pub fn memcpy_device_to_host(dst: &mut [u8], src: usize) -> Result<()> {
         )
     };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemcpy (device-to-host) failed with CUDA error code {code}"
         )));
     }
@@ -497,7 +497,7 @@ pub fn memcpy_device_to_device(dst: usize, src: usize, bytes: usize) -> Result<(
         )
     };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemcpy (device-to-device) failed with CUDA error code {code}"
         )));
     }
@@ -525,7 +525,7 @@ pub fn memcpy_device_to_device_async(dst: usize, src: usize, bytes: usize) -> Re
         )
     };
     if code != 0 {
-        return Err(OrtError::InvalidArgument(format!(
+        return Err(ModelIoError::InvalidArgument(format!(
             "cudaMemcpyAsync (device-to-device) failed with CUDA error code {code}"
         )));
     }
