@@ -70,21 +70,11 @@ Resource controls remain coarse admission guardrails for input size, graph
 expansion and major allocations. Ordinary converter structures do not receive
 per-string, per-node or header accounting credits.
 
-## Integration findings
+## Integration contract
 
-The session builder already accepts an in-memory graph, but its graph branch
-currently bypasses keyed-weight resolution. Passing a graph and GGUF files to
-that branch is therefore not evidence of a bound executable product. Add a
-canonical loader bridge that resolves the graph's declared initializers through
-existing keyed-source validation and the original admitted source. Use the
-configured session builder, preserving execution resources and load limits,
-rather than the convenience graph constructor's defaults.
+The session graph path resolves declared original keyed weights through the configured loader and Native session. A complete admitted GGUF group retains its original maps, tensor-to-member offsets and validated shared encoding context. Preparation, worker construction and paired decoder/embedding paths clone those same proof-carrying descriptors; they do not reconstruct weaker standalone files.
 
-Prepared-model execution must also stop requiring path-based ONNX metadata hints,
-filesystem graph-size probes, graph-path canonicalization and import-cache
-verification. Keep source identity, display paths and package resolution separate
-from an executable graph capability. The original GGUF mapping remains alive
-through workers and all retained weight references.
+Prepared execution reads typed metadata and graph IO from the in-memory product. Source identity, display paths and package resolution remain distinct from executable graph capability. No authored ONNX file or writable import-cache directory is required. Metadata-only split zero may own shared version/alignment and tokenizer facts; other members retain their actual local payload offsets. Standalone missing-version packed containers still refuse.
 
 Python conversion provenance: Mobius revision
 `a311ab3f00462ad49c1f57228b145c5851fe369e`, MIT license, Copyright (c) 2026

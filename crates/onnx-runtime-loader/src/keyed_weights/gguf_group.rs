@@ -1,5 +1,5 @@
 //! One complete GGUF backbone, preserving per-container tensor offsets.
-use super::{GgufIndex, GgufMetadataValue as V};
+use super::{GgufIndex, GgufMetadataValue as V, gguf};
 use crate::LoaderError;
 use std::collections::BTreeMap;
 
@@ -34,17 +34,19 @@ pub struct GgufSplitInfo {
     pub tensors: u64,
 }
 pub fn gguf_split_info(index: &GgufIndex<'_>) -> Result<Option<GgufSplitInfo>, LoaderError> {
-    if !index.metadata.keys().any(|key| key.starts_with("split.")) {
+    split_metadata(&index.metadata)
+}
+pub(super) fn split_metadata(
+    metadata: &BTreeMap<&str, V<'_>>,
+) -> Result<Option<GgufSplitInfo>, LoaderError> {
+    if !metadata.keys().any(|key| key.starts_with("split.")) {
         return Ok(None);
     }
-    let number = usize::try_from(integer(index.metadata.get("split.no"), "split.no")?)
+    let number = usize::try_from(integer(metadata.get("split.no"), "split.no")?)
         .map_err(|_| invalid("split.no exceeds this host's index range"))?;
-    let count = usize::try_from(integer(index.metadata.get("split.count"), "split.count")?)
+    let count = usize::try_from(integer(metadata.get("split.count"), "split.count")?)
         .map_err(|_| invalid("split.count exceeds this host's index range"))?;
-    let tensors = integer(
-        index.metadata.get("split.tensors.count"),
-        "split.tensors.count",
-    )?;
+    let tensors = integer(metadata.get("split.tensors.count"), "split.tensors.count")?;
     if count == 0 || number >= count {
         return Err(invalid(format!(
             "split.no={number} must be below nonzero split.count={count}"
@@ -107,6 +109,13 @@ fn same(a: V<'_>, b: V<'_>) -> Result<bool, LoaderError> {
         _ => false,
     })
 }
+/// Complete header prefix and actual opened-file length for one original
+/// member. Header inspection alone never grants access to a tensor payload.
+#[derive(Clone, Copy)]
+pub struct GgufMemberHeader<'a> {
+    pub prefix: &'a [u8],
+    pub file_len: u64,
+}
 /// Header facts for a complete source group. Tensor offsets remain relative to
 /// `tensor_sources[name]` (the caller's original member ordinal), never a
 /// synthetic concatenated file. Metadata is exclusively split zero's facts.
@@ -115,11 +124,30 @@ pub struct GgufGroupIndex<'a> {
     pub tensor_sources: BTreeMap<String, usize>,
     /// Original member ordinals in canonical split-number order.
     pub source_order: Vec<usize>,
+    encoding: gguf::EncodingContext,
 }
-/// Combine already canonical-parsed complete headers. No payload is read or
-/// decoded. Caller bounds member/header counts before parsing these indices.
+impl GgufGroupIndex<'_> {
+    pub(crate) fn encoding_context(&self) -> gguf::EncodingContext {
+        self.encoding
+    }
+}
+/// Validate one complete source set. Relative member layouts are interpreted
+/// only after canonical split-zero metadata resolves encoding and alignment.
 pub fn gguf_group_index<'a>(
-    members: Vec<GgufIndex<'a>>,
+    members: Vec<GgufMemberHeader<'a>>,
+) -> Result<GgufGroupIndex<'a>, LoaderError> {
+    let layouts = members
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, member)| {
+            gguf::parse_member_layout(member.prefix, member.file_len)
+                .map_err(|e| invalid(format!("member {ordinal} header: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    merge_members(layouts)
+}
+fn merge_members<'a>(
+    members: Vec<gguf::ParsedMember<'a>>,
 ) -> Result<GgufGroupIndex<'a>, LoaderError> {
     if members.is_empty() {
         return Err(invalid("source set is empty"));
@@ -133,19 +161,23 @@ pub fn gguf_group_index<'a>(
                 "multiple unnumbered containers cannot define a backbone; declare split metadata instead of selecting the first file",
             ));
         }
-        let index = members.into_iter().next().expect("nonempty checked");
+        let member = members.into_iter().next().expect("nonempty checked");
+        let encoding = member.own_encoding();
+        let (entries, metadata) = gguf::finalize_member(member, encoding).map_err(invalid)?;
+        let index = super::index_from_parts(entries, metadata);
         let tensor_sources = index.tensors.keys().map(|n| (n.clone(), 0)).collect();
         return Ok(GgufGroupIndex {
             index,
             tensor_sources,
             source_order: vec![0],
+            encoding,
         });
     }
     let count = members.len();
     let mut sorted = BTreeMap::new();
     let mut total = None;
     for (ordinal, index) in members.into_iter().enumerate() {
-        let info = gguf_split_info(&index)?.ok_or_else(|| {
+        let info = split_metadata(&index.metadata)?.ok_or_else(|| {
             invalid(format!(
                 "member {ordinal} lacks the group's split declarations"
             ))
@@ -166,7 +198,10 @@ pub fn gguf_group_index<'a>(
             return Err(invalid(format!("duplicate split.no={no}")));
         }
     }
-    let (_, (zero_ordinal, mut index)) = sorted.pop_first().expect("nonempty checked");
+    let (_, (zero_ordinal, zero)) = sorted.pop_first().expect("nonempty checked");
+    let encoding = zero.own_encoding();
+    let (entries, metadata) = gguf::finalize_member(zero, encoding).map_err(invalid)?;
+    let mut index = super::index_from_parts(entries, metadata);
     // Unique in-range indices and count equality imply exactly 0..count-1.
     let mut source_order = vec![zero_ordinal];
     let mut tensor_sources = index
@@ -176,7 +211,7 @@ pub fn gguf_group_index<'a>(
         .collect::<BTreeMap<_, _>>();
     for (_, (ordinal, member)) in sorted {
         source_order.push(ordinal);
-        for (key, value) in member.metadata {
+        for (&key, &value) in &member.metadata {
             if key.starts_with("split.") {
                 continue;
             }
@@ -191,6 +226,9 @@ pub fn gguf_group_index<'a>(
                 )));
             }
         }
+        let (entries, metadata) = gguf::finalize_member(member, encoding)
+            .map_err(|e| invalid(format!("member {ordinal}: {e}")))?;
+        let member = super::index_from_parts(entries, metadata);
         for (name, tensor) in member.tensors {
             if index.tensors.insert(name.clone(), tensor).is_some() {
                 return Err(invalid(format!(
@@ -211,6 +249,7 @@ pub fn gguf_group_index<'a>(
         index,
         tensor_sources,
         source_order,
+        encoding,
     })
 }
 
@@ -264,8 +303,11 @@ mod tests {
         gguf_group_index(
             bytes
                 .iter()
-                .map(|b| crate::gguf_index(b, b.len() as u64))
-                .collect::<Result<Vec<_>, _>>()?,
+                .map(|b| GgufMemberHeader {
+                    prefix: b,
+                    file_len: b.len() as u64,
+                })
+                .collect(),
         )
     }
     #[test]
@@ -395,6 +437,145 @@ mod split_name_tests {
             "model-00001-of-00003.bin",
         ] {
             assert!(gguf_split_filename(name).is_none(), "{name}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+    #[allow(dead_code)]
+    mod wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/gguf_split_encoding.rs"
+        ));
+    }
+    fn parse(bytes: &[Vec<u8>]) -> Result<GgufGroupIndex<'_>, LoaderError> {
+        gguf_group_index(
+            bytes
+                .iter()
+                .map(|b| GgufMemberHeader {
+                    prefix: b,
+                    file_len: b.len() as u64,
+                })
+                .collect(),
+        )
+    }
+    #[test]
+    fn quantized_split_metadata_zero_resolves_version_and_real_alignment_before_absolute_offsets() {
+        for alignment in [32usize, 64, 128] {
+            let bytes = wire::group(alignment);
+            let order = [2usize, 0, 1];
+            let group = gguf_group_index(
+                order
+                    .iter()
+                    .map(|&i| GgufMemberHeader {
+                        prefix: &bytes[i],
+                        file_len: bytes[i].len() as u64,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            assert_eq!(group.source_order, [1, 2, 0]);
+            assert_eq!(group.index.tensors.len(), 2);
+            for (name, no) in [("a", 1usize), ("b", 2)] {
+                assert!(
+                    crate::gguf_index(&bytes[no], bytes[no].len() as u64).is_err(),
+                    "standalone missingversion remains refused"
+                );
+                assert!(crate::gguf_views(&bytes[no]).is_err());
+                let t = &group.index.tensors[name];
+                assert_eq!(t.packed_format, Some("gguf:q8_0"));
+                assert_eq!(t.decoded_shape.as_deref(), Some(&[1, 32][..]));
+                assert_eq!(t.storage.offset % alignment, 0);
+                assert_eq!(t.storage.bytes, 34);
+                assert_eq!(
+                    &bytes[no][t.storage.offset..t.storage.offset + t.storage.bytes],
+                    wire::payload(no as u16)
+                );
+                // This independently authored header is147bytes:32 and64
+                // would produce160/192 bases. Context must use the actual one.
+                if alignment == 64 {
+                    assert_eq!(t.storage.offset, 192);
+                    assert_ne!(t.storage.offset, 160);
+                }
+            }
+            assert_eq!(group.tensor_sources["a"], 2);
+            assert_eq!(group.tensor_sources["b"], 0);
+            assert!(matches!(
+                group.index.metadata.get("general.quantization_version"),
+                Some(V::Uint32(2))
+            ));
+            assert!(
+                !crate::gguf_index(&bytes[0], bytes[0].len() as u64)
+                    .unwrap()
+                    .tensors
+                    .contains_key("a")
+            );
+        }
+    }
+    #[test]
+    fn quantized_group_requires_actual_zero_authority_and_rejects_member_contradictions_then_retries()
+     {
+        let good = wire::group(64);
+        let mut invalid = Vec::new();
+        invalid.push(vec![good[1].clone(), good[2].clone()]);
+        invalid.push(vec![good[0].clone(), good[1].clone()]);
+        invalid.push(vec![good[0].clone(), good[1].clone(), good[1].clone()]);
+        for version in [None, Some(1)] {
+            invalid.push(vec![
+                wire::member(0, 3, 2, None, version, Some(64), 64),
+                good[1].clone(),
+                good[2].clone(),
+            ]);
+        }
+        invalid.push(vec![
+            good[0].clone(),
+            wire::member(1, 3, 2, Some("a"), Some(1), None, 64),
+            good[2].clone(),
+        ]);
+        invalid.push(vec![
+            good[0].clone(),
+            wire::member(1, 3, 2, Some("a"), None, Some(32), 64),
+            good[2].clone(),
+        ]);
+        invalid.push(vec![
+            good[0].clone(),
+            good[1].clone(),
+            wire::member(2, 3, 2, Some("a"), None, None, 64),
+        ]);
+        invalid.push(vec![
+            good[0].clone(),
+            good[1].clone(),
+            wire::member(2, 3, 3, Some("b"), None, None, 64),
+        ]);
+        for bytes in invalid {
+            assert!(parse(&bytes).is_err());
+            assert!(parse(&good).is_ok());
+        }
+        let mut short = good.clone();
+        short[1].pop();
+        assert!(parse(&short).is_err());
+        assert!(parse(&good).is_ok());
+        for version in [None, Some(1)] {
+            let bytes = wire::member(0, 1, 1, Some("w"), version, None, 32);
+            assert!(crate::gguf_index(&bytes, bytes.len() as u64).is_err());
+            assert!(crate::gguf_views(&bytes).is_err());
+            assert!(
+                parse(&[bytes]).is_err(),
+                "singleton cannot mint missingversion group authority"
+            );
+        }
+    }
+    #[test]
+    fn group_quantization_and_alignment_metadata_require_original_uint32_wire_types() {
+        for key in ["general.quantization_version", "general.alignment"] {
+            let mut facts = wire::split(0, 1, 0);
+            facts.push((key.into(), 10, 2u64.to_le_bytes().to_vec()));
+            let bytes = wire::container(&facts, &[], 32);
+            let error = parse(&[bytes]).err().unwrap();
+            assert!(error.to_string().contains("must be UINT32"), "{error}");
         }
     }
 }

@@ -4,6 +4,27 @@ use std::collections::BTreeMap;
 pub(super) mod header;
 pub(super) mod metadata;
 
+/// Resolved wire interpretation, not authority to map any external source.
+/// Only an admitted complete group can turn it into a keyed-source proof.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EncodingContext {
+    alignment: usize,
+    quantization_version: Option<u32>,
+}
+pub(super) struct ParsedMember<'a> {
+    pub(super) metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+    entries: Entries,
+    header_bytes: usize,
+    file_len: usize,
+    declared_alignment: Option<usize>,
+    own_encoding: EncodingContext,
+}
+impl ParsedMember<'_> {
+    pub(super) fn own_encoding(&self) -> EncodingContext {
+        self.own_encoding
+    }
+}
+
 struct Reader<'a> {
     rest: &'a [u8],
     length: usize,
@@ -56,6 +77,13 @@ pub(super) fn index_with_metadata(
     data: &[u8],
     file_len: u64,
 ) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>), String> {
+    let member = parse_member_layout(data, file_len)?;
+    let encoding = member.own_encoding();
+    finalize_member(member, encoding)
+}
+/// Private relative layout. No standalone encoding or absolute-offset
+/// capability is returned before complete group metadata authority is known.
+pub(super) fn parse_member_layout(data: &[u8], file_len: u64) -> Result<ParsedMember<'_>, String> {
     let file_len = usize::try_from(file_len)
         .map_err(|_| "GGUF source length exceeds the host address space")?;
     if data.len() > file_len {
@@ -67,7 +95,7 @@ pub(super) fn index_with_metadata(
         length: data.len(),
     };
     let (tensors, metadata) = header::prefix(&mut reader).map_err(|error| error.to_string())?;
-    let mut alignment = 32usize;
+    let mut alignment = None;
     let mut quantization_version = None;
     for _ in 0..metadata {
         let key = reader.string()?;
@@ -84,12 +112,13 @@ pub(super) fn index_with_metadata(
             .map_err(|error| format!("GGUF metadata {key:?} (wire type {kind}): {error}"))?;
         if let GgufMetadataValue::Uint32(value) = value {
             if key == "general.alignment" {
-                alignment = value as usize;
-                if !alignment.is_power_of_two() {
+                let value = value as usize;
+                if !value.is_power_of_two() {
                     return Err(format!(
-                        "GGUF general.alignment {alignment} is not a power of two"
+                        "GGUF general.alignment {value} is not a power of two"
                     ));
                 }
+                alignment = Some(value);
             } else if key == "general.quantization_version" {
                 quantization_version = Some(value);
             }
@@ -114,11 +143,6 @@ pub(super) fn index_with_metadata(
             block_bytes,
         )) = packed_layout(encoding)
         {
-            if quantization_version != Some(2) {
-                return Err(format!(
-                    "GGUF tensor {key:?} uses {format} but general.quantization_version is {quantization_version:?}; supply a version-2 quantized GGUF"
-                ));
-            }
             let (&row, outer) = dims.split_last().unwrap();
             if row % block_elements != 0 {
                 return Err(format!(
@@ -168,40 +192,7 @@ pub(super) fn index_with_metadata(
             },
         )?;
     }
-    if entries.is_empty() {
-        return Ok((entries, facts));
-    }
-    let header = data.len() - reader.rest.len();
-    let base = header
-        .checked_next_multiple_of(alignment)
-        .ok_or("GGUF data alignment overflows")?;
-    let mut ordered: Vec<_> = entries.iter_mut().collect();
-    ordered.sort_unstable_by_key(|(_, entry)| entry.offset);
-    let mut end = base;
-    for (key, entry) in ordered {
-        if entry.offset % alignment != 0 {
-            return Err(format!(
-                "GGUF tensor {key:?} offset {} is not aligned to {alignment}",
-                entry.offset
-            ));
-        }
-        entry.offset = base
-            .checked_add(entry.offset)
-            .ok_or("GGUF tensor offset overflows")?;
-        if (entry.len != 0 && entry.offset < end)
-            || entry
-                .offset
-                .checked_add(entry.len)
-                .is_none_or(|e| e > file_len)
-        {
-            return Err(format!(
-                "GGUF tensor {key:?} overlaps or extends beyond the file"
-            ));
-        }
-        if entry.len != 0 {
-            end = entry.offset + entry.len;
-        }
-    }
+    let header_bytes = data.len() - reader.rest.len();
 
     // GGML type IDs and the ONNX DequantizePacked opset-29 (elements, bytes)
     // contract. The importer takes the exact span and never decodes these blocks.
@@ -237,7 +228,92 @@ pub(super) fn index_with_metadata(
             _ => return None,
         })
     }
-    Ok((entries, facts))
+    Ok(ParsedMember {
+        metadata: facts,
+        entries,
+        header_bytes,
+        file_len,
+        declared_alignment: alignment,
+        own_encoding: EncodingContext {
+            alignment: alignment.unwrap_or(32),
+            quantization_version,
+        },
+    })
+}
+/// Resolve absolute extents once using the actual local/group encoding. No
+/// bytes or metadata entries are modified to invent a per-member declaration.
+pub(super) fn finalize_member<'a>(
+    mut member: ParsedMember<'a>,
+    encoding: EncodingContext,
+) -> Result<(Entries, BTreeMap<&'a str, GgufMetadataValue<'a>>), String> {
+    if member
+        .declared_alignment
+        .is_some_and(|n| n != encoding.alignment)
+    {
+        return Err(format!(
+            "GGUF member general.alignment {:?} contradicts complete-group alignment {}; restore the same original export",
+            member.declared_alignment, encoding.alignment
+        ));
+    }
+    if member.own_encoding.quantization_version.is_some()
+        && member.own_encoding.quantization_version != encoding.quantization_version
+    {
+        return Err(format!(
+            "GGUF member general.quantization_version {:?} contradicts complete-group version {:?}; restore the same original export",
+            member.own_encoding.quantization_version, encoding.quantization_version
+        ));
+    }
+    for (key, entry) in &member.entries {
+        if let Some(format) = entry.packed_format
+            && encoding.quantization_version != Some(2)
+        {
+            return Err(format!(
+                "GGUF tensor {key:?} uses {format} but general.quantization_version is {:?}; supply a version-2 quantized GGUF",
+                encoding.quantization_version
+            ));
+        }
+    }
+    if !member.entries.is_empty() {
+        let base = member
+            .header_bytes
+            .checked_next_multiple_of(encoding.alignment)
+            .ok_or("GGUF data alignment overflows")?;
+        let mut ordered: Vec<_> = member.entries.iter_mut().collect();
+        ordered.sort_unstable_by_key(|(_, entry)| entry.offset);
+        let mut end = base;
+        for (key, entry) in ordered {
+            if entry.offset % encoding.alignment != 0 {
+                return Err(format!(
+                    "GGUF tensor {key:?} offset {} is not aligned to {}",
+                    entry.offset, encoding.alignment
+                ));
+            }
+            entry.offset = base
+                .checked_add(entry.offset)
+                .ok_or("GGUF tensor offset overflows")?;
+            if (entry.len != 0 && entry.offset < end)
+                || entry
+                    .offset
+                    .checked_add(entry.len)
+                    .is_none_or(|n| n > member.file_len)
+            {
+                return Err(format!(
+                    "GGUF tensor {key:?} overlaps or extends beyond the file"
+                ));
+            }
+            if entry.len != 0 {
+                end = entry.offset + entry.len;
+            }
+        }
+    }
+    Ok((member.entries, member.metadata))
+}
+pub(super) fn parse_group_member(
+    data: &[u8],
+    encoding: EncodingContext,
+) -> Result<Entries, String> {
+    finalize_member(parse_member_layout(data, data.len() as u64)?, encoding)
+        .map(|(entries, _)| entries)
 }
 
 fn reject_nul_name(name: &str, role: &str) -> Result<(), String> {
