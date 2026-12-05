@@ -186,6 +186,7 @@ include proposed work; use implementation notes, tests, and dated validation
 records to establish what a particular revision supports.
 
 - [Runtime architecture](docs/architecture/ORT2.md) and [GenAI design](docs/architecture/DESIGN.md).
+- [Crate boundaries and inventory](docs/architecture/CRATE_BOUNDARIES.md).
 - [Execution-provider conformance](docs/execution/EP_CONFORMANCE.md) and [claim diagnostics](docs/execution/EP_CLAIM_DIAGNOSTICS.md).
 - [Resource-limit principles](docs/architecture/RESOURCE_LIMITS.md) and [memory architecture](docs/memory/MEMORY_ARCHITECTURE.md).
 - [Quantization and MoE](docs/quantization/MOE_SUPPORT.md).
