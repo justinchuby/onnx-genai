@@ -3247,10 +3247,14 @@ dependencies = [
 [[package]]
 name = "onnx-runtime-ep-nxrt-abi"
 version = "0.1.0-dev.6"
+
+[[package]]
+name = "onnx-runtime-ep-nxrt-export"
+version = "0.1.0-dev.6"
 dependencies = [
- "libloading 0.8.9",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
+ "onnx-runtime-ep-nxrt-abi",
  "onnx-runtime-ir",
 ]
 
@@ -3272,6 +3276,7 @@ version = "0.1.0-dev.6"
 dependencies = [
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-nxrt-abi",
+ "onnx-runtime-ep-nxrt-export",
  "onnx-runtime-ir",
 ]
 

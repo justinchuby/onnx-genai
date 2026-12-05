@@ -8,13 +8,5 @@ repository.workspace = true
 keywords = ["onnx", "execution-provider", "ffi", "abi", "nxrt"]
 categories = ["science", "hardware-support"]
 
-[dependencies]
-onnx-runtime-ep-api = { workspace = true }
-onnx-runtime-ir = { workspace = true }
-
-[dev-dependencies]
-libloading = { workspace = true }
-onnx-runtime-ep-cpu = { workspace = true }
-
 [lints]
 workspace = true

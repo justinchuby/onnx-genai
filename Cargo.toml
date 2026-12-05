@@ -86,6 +86,7 @@ members = [
 
     # ── Native nxrt dynamic EP ABI (§524 native half) ──
     "crates/onnx-runtime-ep-nxrt-abi",
+    "crates/onnx-runtime-ep-nxrt-export",
     "crates/onnx-runtime-ep-nxrt-host",
     "crates/onnx-runtime-ep-nxrt-testplugin",
 
@@ -261,6 +262,7 @@ onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-plugin = { path = "crates/onnx-runtime-ep-plugin", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cpu-plugin = { path = "crates/onnx-runtime-ep-cpu-plugin", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cuda-plugin = { path = "crates/onnx-runtime-ep-cuda-plugin", version = "=0.1.0-dev.6" }
+onnx-runtime-ep-nxrt-export = { path = "crates/onnx-runtime-ep-nxrt-export", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-abi = { path = "crates/onnx-runtime-ep-nxrt-abi", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-host = { path = "crates/onnx-runtime-ep-nxrt-host", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-nxrt-testplugin = { path = "crates/onnx-runtime-ep-nxrt-testplugin", version = "=0.1.0-dev.6" }
