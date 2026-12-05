@@ -9,7 +9,8 @@ pub(crate) struct NativeEagleLoadResources {
     pub(crate) portable_files: bool,
     pub(crate) target_output_vocabulary: usize,
     pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) mapping:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
 }
 impl NativeEagleExecutor {

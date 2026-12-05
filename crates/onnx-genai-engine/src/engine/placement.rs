@@ -1,7 +1,8 @@
 use super::*;
 use onnx_runtime_ep_cpu::{LayerWeightRegions, PlacementPlan, plan_placement};
 use onnx_runtime_ir::{Graph, Node, WeightRef};
-use onnx_runtime_loader::{WeightRegionCatalog, qmoe_expert_tensor_layout};
+
+use onnx_runtime_ir::weight_layout::{WeightRegionCatalog, qmoe_expert_tensor_layout};
 use onnx_runtime_session::InferenceSession;
 
 impl From<PlacementPlan> for WeightPlacementReport {

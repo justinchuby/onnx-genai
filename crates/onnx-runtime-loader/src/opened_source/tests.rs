@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    KeyedWeightFile,
-    weights::{ExternalMappingLease, WeightStore},
-};
+use crate::{KeyedWeightFile, weights::WeightStore};
+use onnx_runtime_memory_api::source_mapping::ExternalMappingLease;
 use std::sync::atomic::{AtomicUsize, Ordering};
 mod wire {
     include!(concat!(

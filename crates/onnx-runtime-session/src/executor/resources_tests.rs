@@ -276,7 +276,7 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
                 // caller envelope: compilation must not authorize this object.
                 let foreign = Arc::new(
                     original
-                        .with_initializer_sources(&WeightStore::new())
+                        .with_initializer_sources(WeightStore::new().retained_external_mappings())
                         .unwrap(),
                 );
                 assert!(!Arc::ptr_eq(&original, &foreign));
@@ -868,7 +868,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         previous_identity = Some(step.identity());
         let resources = ExecutionResources::new(domain.clone(), vec![persistent.clone(), step])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 3);
         let owned = quantized_projection_inputs(4, rows, 0);
@@ -1103,7 +1103,7 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
         .unwrap();
     let resources = ExecutionResources::new(domain, vec![persistent, step])
         .unwrap()
-        .with_initializer_sources(&store)
+        .with_initializer_sources(store.retained_external_mappings())
         .unwrap();
     drop(store);
     for iteration in 0..3 {

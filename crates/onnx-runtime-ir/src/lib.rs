@@ -95,6 +95,7 @@ pub mod space_depth;
 pub mod standard_math;
 pub mod topk;
 pub mod trig;
+pub mod weight_layout;
 
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =

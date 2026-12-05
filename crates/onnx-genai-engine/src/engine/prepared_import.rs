@@ -329,7 +329,7 @@ pub(crate) struct PreparedImport {
     chat_template: Option<onnx_genai_model_io::ChatTemplate>,
     pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     pub(super) planning: super::governor::HostPlanningDomain,
-    pub(super) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+    pub(super) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
     pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,

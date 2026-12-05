@@ -2,8 +2,8 @@
 //!
 //! These declarations prove neither ownership nor residency. The caller must
 //! separately establish immutable initializer provenance and backing extent.
+use onnx_runtime_ir::weight_layout::ExpertTensorLayout;
 use onnx_runtime_ir::{Graph, Node, ValueId};
-use onnx_runtime_loader::ExpertTensorLayout;
 
 /// A contiguous expert partition of one source operand. This is metadata, not
 /// an admission, an allocation, or permission to page a bank independently.
@@ -48,7 +48,12 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
                 continue;
             };
             let Some(layout) = blocks.and_then(|blocks| {
-                onnx_runtime_loader::qmoe_expert_tensor_layout(bits, block, blocks, weight.dims())
+                onnx_runtime_ir::weight_layout::qmoe_expert_tensor_layout(
+                    bits,
+                    block,
+                    blocks,
+                    weight.dims(),
+                )
             }) else {
                 continue;
             };
@@ -61,8 +66,8 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onnx_runtime_ir::weight_layout::ExpertStorageOrder;
     use onnx_runtime_ir::{Attribute, DataType, NodeId, WeightRef, static_shape};
-    use onnx_runtime_loader::ExpertStorageOrder;
 
     #[test]
     fn qmoe_factories_share_slots_but_never_follow_cast_payload_origins() {

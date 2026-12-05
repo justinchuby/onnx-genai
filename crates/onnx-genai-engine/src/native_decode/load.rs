@@ -84,7 +84,7 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) parameter_overlay_sources:
         &'a [onnx_runtime_ir::parameter_overlay::ParameterSource],
     pub(crate) external_mapping_admission:
-        Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) keyed_weight_files: &'a [onnx_runtime_session::KeyedWeightFile],
     pub(crate) cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-cuda")]

@@ -672,8 +672,9 @@ pub struct SessionBuilder {
     model_graph: Option<ModelGraphSource>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
-    external_mapping_admission:
-        Option<std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    external_mapping_admission: Option<
+        std::sync::Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    >,
     device: DevicePreference,
     execution_providers: Option<ExecutionProviderOrder>,
     fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
@@ -707,7 +708,9 @@ impl SessionBuilder {
     /// The mapping retains its returned lease until the final shared store is dropped.
     pub fn external_weight_mapping_admission(
         mut self,
-        admission: std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+        admission: std::sync::Arc<
+            dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission,
+        >,
     ) -> Self {
         self.external_mapping_admission = Some(admission);
         self

@@ -1,6 +1,6 @@
 //! Pure Phase-3a VRAM placement, arbitration, and transfer-tile sizing.
 
-use onnx_runtime_loader::{Pageability, WeightRegionCatalog};
+use onnx_runtime_ir::weight_layout::{Pageability, WeightRegionCatalog};
 
 /// One model layer and the expert regions that must share its compute device.
 #[derive(Clone, Copy, Debug)]
@@ -388,7 +388,8 @@ fn affine_block_bytes(block_size: u64, bits: u64) -> Result<u64, TileSizeError> 
 #[cfg(test)]
 mod tests {
     use onnx_runtime_ir::DataType;
-    use onnx_runtime_loader::{
+
+    use onnx_runtime_ir::weight_layout::{
         ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
     };
 

@@ -403,7 +403,9 @@ impl NativeComponentSet {
         sources: NativeComponentSources<'_>,
         device: &NativeDecodeDevice,
         cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-        mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+        mapping_admission: Option<
+            Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+        >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::new();
@@ -1119,7 +1121,9 @@ fn load_native_component(
     keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    mapping_admission: Option<
+        Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    >,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
     let governed_host = cpu_resources.buffer_memory().is_some();
@@ -1261,7 +1265,8 @@ pub(crate) struct NativeProposerGraphLoad<'a> {
     pub(crate) graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     pub(crate) device: &'a NativeDecodeDevice,
     pub(crate) resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) mapping_admission:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) portable_files: bool,
 }
 

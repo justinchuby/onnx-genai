@@ -953,7 +953,7 @@ pub(crate) struct PreparedWorkflow {
     pub(crate) directory: PipelineModelDirectory,
     pub(crate) graphs: BTreeMap<String, native_component::NativeComponentGraph>,
     pub(crate) tokenizer: onnx_genai_model_io::Tokenizer,
-    pub(crate) mapping: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+    pub(crate) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     /// Unique original admitted container bytes, not a per-component sum.
     pub(crate) source_bytes: u64,
 }

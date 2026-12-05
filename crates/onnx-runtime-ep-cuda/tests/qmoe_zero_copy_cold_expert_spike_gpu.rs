@@ -1509,15 +1509,15 @@ fn crate_residency_for_stress(
 /// unit test in `weight_paging.rs` uses -- reused here rather than
 /// reinvented so this stress test proves the SAME catalog/guard code path,
 /// not a bespoke stand-in.
-fn qmoe_style_catalog() -> onnx_runtime_loader::WeightRegionCatalog {
-    let layout = onnx_runtime_loader::ExpertTensorLayout {
+fn qmoe_style_catalog() -> onnx_runtime_ir::weight_layout::WeightRegionCatalog {
+    let layout = onnx_runtime_ir::weight_layout::ExpertTensorLayout {
         version: 1,
         source_shape: vec![QWEN15_MOE_A27B.experts, 2, 4],
         experts: QWEN15_MOE_A27B.experts,
         rows_per_expert: 2,
         storage_elements_per_row: 4,
-        order: onnx_runtime_loader::ExpertStorageOrder::ExpertMajor,
-        quantization: Some(onnx_runtime_loader::ExpertQuantization {
+        order: onnx_runtime_ir::weight_layout::ExpertStorageOrder::ExpertMajor,
+        quantization: Some(onnx_runtime_ir::weight_layout::ExpertQuantization {
             bits: 4,
             block_size: 16,
             blocks_per_row: 1,
@@ -1534,7 +1534,7 @@ fn qmoe_style_catalog() -> onnx_runtime_loader::WeightRegionCatalog {
             layout.storage_elements_per_row,
         ],
     };
-    onnx_runtime_loader::WeightRegionCatalog::classify(&weight, layout)
+    onnx_runtime_ir::weight_layout::WeightRegionCatalog::classify(&weight, layout)
 }
 
 #[test]

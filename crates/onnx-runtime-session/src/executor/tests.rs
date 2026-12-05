@@ -6262,7 +6262,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         &self,
         _key: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
-        catalog: &onnx_runtime_loader::WeightRegionCatalog,
+        catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>>
     {
         self.routed_residency_calls.fetch_add(1, Ordering::Relaxed);
@@ -17812,8 +17812,8 @@ fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handle
     let catalog = &executor.expert_region_candidates()[&packed_value];
     assert_eq!(
         catalog.pageability(),
-        &onnx_runtime_loader::Pageability::NonPageable(
-            onnx_runtime_loader::NonPageableReason::ExternalLengthMismatch {
+        &onnx_runtime_ir::weight_layout::Pageability::NonPageable(
+            onnx_runtime_ir::weight_layout::NonPageableReason::ExternalLengthMismatch {
                 expected: 24,
                 actual: 23
             }

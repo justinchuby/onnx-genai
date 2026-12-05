@@ -196,7 +196,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         drop(mapping);
         let envelope = ExecutionResources::new(domain.clone(), scopes.clone())
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         (store, envelope, pointer, identity, weak)
     };

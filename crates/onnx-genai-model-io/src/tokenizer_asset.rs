@@ -374,13 +374,13 @@ mod tests {
                 .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    impl onnx_runtime_loader::weights::ExternalMappingAdmission for OpenedPolicy {
+    impl onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission for OpenedPolicy {
         fn reserve(
             &self,
             _: &Path,
             bytes: u64,
         ) -> std::result::Result<
-            Box<dyn onnx_runtime_loader::weights::ExternalMappingLease>,
+            Box<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingLease>,
             Box<dyn std::error::Error + Send + Sync>,
         > {
             let bytes = usize::try_from(bytes)?;

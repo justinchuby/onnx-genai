@@ -21,7 +21,7 @@ struct SnapshotResidencyDriver<'a> {
     provider: &'a dyn ExecutionProvider,
     executor: onnx_runtime_ep_api::ExecutorInstanceId,
     inputs: &'a [Option<ValueId>],
-    catalogs: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    catalogs: &'a HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     handles: &'a HashMap<ValueId, WeightHandle>,
 }
 impl onnx_runtime_ep_api::routed_execution::RoutedDriver for SnapshotResidencyDriver<'_> {
@@ -1932,7 +1932,8 @@ struct KernelDispatchContext<'a> {
     graph: &'a Graph,
     external: &'a ExternalBindings<'a>,
     weight_handles: &'a HashMap<ValueId, WeightHandle>,
-    expert_region_candidates: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    expert_region_candidates:
+        &'a HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     buffers: &'a mut HashMap<ValueId, DeviceBuffer>,
     buffer_shapes: &'a mut HashMap<ValueId, Vec<usize>>,
     shared_buffers: &'a mut HashMap<ValueId, Arc<TensorBackingOwner>>,

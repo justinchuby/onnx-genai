@@ -5,7 +5,8 @@ use onnx_runtime_ep_api::{
     resources::{ExecutionResources, KernelExecutionContext, ResourceDomain},
 };
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape};
-use onnx_runtime_loader::{ExternalMappingAdmission, ExternalMappingLease};
+
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_session::{InferenceSession, Tensor};
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};

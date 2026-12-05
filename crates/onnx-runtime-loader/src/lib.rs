@@ -87,12 +87,8 @@ pub use keyed_weights::{
     KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index, gguf_split_filename,
     gguf_split_info, gguf_views, safetensors_index, safetensors_views, scan_gguf_header,
 };
-pub use weights::{
-    ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, ExpertWeightRegion,
-    ExternalMappingAdmission, ExternalMappingLease, NamedInitializer, NonPageableReason,
-    Pageability, RetainedExternalMapping, WeightRegionCatalog, WeightStore,
-    qmoe_expert_tensor_layout,
-};
+use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
+pub use weights::{NamedInitializer, RetainedExternalMapping, WeightStore};
 pub use writer::{EpContextDumpConfig, EpContextPartition, dump_ep_context};
 
 fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {

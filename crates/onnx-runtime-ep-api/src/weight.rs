@@ -276,7 +276,7 @@ pub struct FinalizedExpertWeight {
     /// Exact external-data property that produced the live mmap identity.
     pub external_path: std::path::PathBuf,
     pub weight: LazyWeight,
-    pub catalog: onnx_runtime_loader::WeightRegionCatalog,
+    pub catalog: onnx_runtime_ir::weight_layout::WeightRegionCatalog,
 }
 
 /// One graph-structural routed expert bank and the exact finalized tensors that
@@ -898,9 +898,9 @@ pub enum WeightHandleError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidencyDegradationReason {
     /// The catalog itself was non-pageable (see
-    /// [`onnx_runtime_loader::NonPageableReason`]) — the plan cannot promise
+    /// [`onnx_runtime_ir::weight_layout::NonPageableReason`]) — the plan cannot promise
     /// per-expert placement for this value at all.
-    NonPageableCatalog(onnx_runtime_loader::NonPageableReason),
+    NonPageableCatalog(onnx_runtime_ir::weight_layout::NonPageableReason),
     /// The policy chose to keep this value fully resident rather than emit
     /// per-expert placement (the default/only shipped behavior today).
     PolicyDeclinedSplit,
@@ -1005,7 +1005,7 @@ impl ResidencyPlan {
 ///
 /// Deliberately excludes model names, op allowlists, and quantization-format
 /// branches: a policy may only look at [`LazyWeightBoundary`], the
-/// [`onnx_runtime_loader::WeightRegionCatalog`] (byte layout/pageability), and
+/// [`onnx_runtime_ir::weight_layout::WeightRegionCatalog`] (byte layout/pageability), and
 /// the caller-supplied budget/capability context.
 pub struct ResidencyPolicyInput<'a> {
     /// The [`ValueId`] of the weight initializer this decision covers. Used
@@ -1014,7 +1014,7 @@ pub struct ResidencyPolicyInput<'a> {
     /// (like [`WholeBankResidentPolicy`]) simply ignore it.
     pub value_id: ValueId,
     pub boundary: LazyWeightBoundary,
-    pub catalog: &'a onnx_runtime_loader::WeightRegionCatalog,
+    pub catalog: &'a onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     /// Advisory device byte budget available for expert-bank residency, if
     /// the caller has one. `None` means "unconstrained" (today's default).
     pub budget_bytes: Option<u64>,
@@ -1101,10 +1101,10 @@ impl ResidencyPolicy for WholeBankResidentPolicy {
             None
         } else {
             match input.catalog.pageability() {
-                onnx_runtime_loader::Pageability::NonPageable(reason) => Some(
+                onnx_runtime_ir::weight_layout::Pageability::NonPageable(reason) => Some(
                     ResidencyDegradationReason::NonPageableCatalog(reason.clone()),
                 ),
-                onnx_runtime_loader::Pageability::Pageable => None,
+                onnx_runtime_ir::weight_layout::Pageability::Pageable => None,
             }
         };
         ResidencyDecision::WholeBankResident { reason }
@@ -1482,7 +1482,7 @@ pub trait RoutedResidencyGuardHandle: Send + Sync {
 ///   [`WholeBankReason::InvalidExactSet`].
 pub fn prove_routed_residency(
     requirement: RoutedResidencyRequirement<'_>,
-    catalog: &onnx_runtime_loader::WeightRegionCatalog,
+    catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
 ) -> RoutedResidencyProof {
     let coverage = match requirement {
         RoutedResidencyRequirement::FusedRoutingUnknown => RoutedResidencyCoverage::WholeBank {
@@ -1535,7 +1535,7 @@ pub fn plan_residency<'a>(
         Item = (
             ValueId,
             LazyWeightBoundary,
-            &'a onnx_runtime_loader::WeightRegionCatalog,
+            &'a onnx_runtime_ir::weight_layout::WeightRegionCatalog,
         ),
     >,
     policy: &dyn ResidencyPolicy,
@@ -1563,7 +1563,7 @@ pub fn plan_residency<'a>(
 /// Never panics: any inconsistency degrades to `WholeBankResident` with an
 /// explicit `RejectedByValidation` reason.
 fn validate_decision(
-    catalog: &onnx_runtime_loader::WeightRegionCatalog,
+    catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,
     decision: ResidencyDecision,
 ) -> ResidencyDecision {
     match decision {
@@ -2308,7 +2308,8 @@ mod tests {
     // -- ResidencyPlan / ResidencyPolicy tests -----------------------------
 
     use onnx_runtime_ir::WeightRef;
-    use onnx_runtime_loader::{
+
+    use onnx_runtime_ir::weight_layout::{
         ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
     };
 
@@ -2445,7 +2446,7 @@ mod tests {
             plan.decision(value(1)),
             Some(&ResidencyDecision::WholeBankResident {
                 reason: Some(ResidencyDegradationReason::NonPageableCatalog(
-                    onnx_runtime_loader::NonPageableReason::NotExpertMajor
+                    onnx_runtime_ir::weight_layout::NonPageableReason::NotExpertMajor
                 ))
             })
         );

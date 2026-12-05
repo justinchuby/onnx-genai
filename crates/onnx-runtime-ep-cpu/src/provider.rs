@@ -1652,7 +1652,10 @@ mod tests {
     #[test]
     fn expert_metadata_forwarding_selects_effective_registry_revision_without_compilation() {
         use onnx_runtime_ep_api::{ExpertBankMetadata, KernelFactory, OpKey, WorkspacePlanning};
-        use onnx_runtime_loader::{ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout};
+
+        use onnx_runtime_ir::weight_layout::{
+            ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout,
+        };
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},

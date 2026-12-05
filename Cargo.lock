@@ -3338,6 +3338,7 @@ dependencies = [
 name = "onnx-runtime-loader"
 version = "0.1.0-dev.6"
 dependencies = [
+ "onnx-runtime-memory-api",
  "memmap2",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ir",

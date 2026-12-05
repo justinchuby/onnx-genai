@@ -2,7 +2,8 @@
 use super::*;
 use onnx_runtime_ep_api::ExpertBankMetadata;
 use onnx_runtime_ir::Graph;
-use onnx_runtime_loader::{ExpertStorageOrder, ExpertTensorLayout};
+
+use onnx_runtime_ir::weight_layout::{ExpertStorageOrder, ExpertTensorLayout};
 
 pub(super) fn discover<S: Semantics>(
     graph: &Graph,
@@ -114,7 +115,7 @@ pub(super) fn discover<S: Semantics>(
                     order: ExpertStorageOrder::ExpertMajor,
                     quantization: match encoding {
                         BankFormat::Affine { block, .. } => {
-                            Some(onnx_runtime_loader::ExpertQuantization {
+                            Some(onnx_runtime_ir::weight_layout::ExpertQuantization {
                                 bits: 4,
                                 block_size: *block,
                                 blocks_per_row: shapes[start + 1][2],

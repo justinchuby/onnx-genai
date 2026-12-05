@@ -3799,7 +3799,8 @@ fn build_mtp_model_from_resolved(
 struct NativeMtpPackage<'a> {
     onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     target_initializers: Arc<onnx_runtime_loader::WeightStore>,
-    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    mapping_admission:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     portable_files: bool,

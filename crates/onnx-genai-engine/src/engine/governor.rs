@@ -265,7 +265,7 @@ impl HostPlanningDomain {
     #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 }
@@ -916,7 +916,7 @@ impl EngineResourceGovernor {
     #[cfg(feature = "native-backend")]
     pub(crate) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 

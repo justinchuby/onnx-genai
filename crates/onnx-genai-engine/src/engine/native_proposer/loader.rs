@@ -15,7 +15,8 @@ use std::sync::Arc;
 pub(crate) struct NativeDraftLoadResources {
     pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) mapping:
+        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
     #[cfg(feature = "native-cuda")]
     pub(crate) governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,

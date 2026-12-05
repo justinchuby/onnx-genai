@@ -1889,10 +1889,11 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
                 faulted_buffer: Default::default(),
             });
             let files = ArenaSourceFiles::new();
-            let policy: Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> = Arc::new(
-                onnx_runtime_ep_api::sources::ResourceMappingAdmission::new(funding.clone())
-                    .unwrap(),
-            );
+            let policy: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> =
+                Arc::new(
+                    onnx_runtime_ep_api::sources::ResourceMappingAdmission::new(funding.clone())
+                        .unwrap(),
+                );
             let weak_policy = Arc::downgrade(&policy);
             let mut store = WeightStore::with_mapping_admission(policy.clone());
             drop(policy);

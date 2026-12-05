@@ -4,11 +4,11 @@ use crate::{
     EpError, Result, TensorBacking, TensorView,
     resources::{ResourceClass, ResourceDomain, ResourceFunding, ResourceGrant},
 };
-use onnx_runtime_loader::{
-    ExternalMappingAdmission, ExternalMappingLease, RetainedExternalMapping, WeightStore,
-};
+use onnx_runtime_memory_api::source_mapping::ImmutableSourceMapping;
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use onnx_runtime_memory_api::{DeviceKey, Tier};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Admission before the loader opens/maps a source. Its private receipt is the
 /// certificate: arbitrary user provenance flags or numeric limits cannot mint it.
@@ -57,7 +57,7 @@ impl ExternalMappingAdmission for ResourceMappingAdmission {
 }
 #[derive(Clone)]
 struct SourceEntry {
-    mapping: RetainedExternalMapping,
+    mapping: Arc<dyn ImmutableSourceMapping>,
     funded_bytes: u64,
     funding_device: DeviceKey,
 }
@@ -68,13 +68,13 @@ pub(crate) struct SourceCatalog {
     entries: Vec<SourceEntry>,
 }
 impl SourceCatalog {
-    pub(crate) fn merged_from_store(
+    pub(crate) fn merged_mappings<M: ImmutableSourceMapping + 'static>(
         &self,
         domain: &ResourceDomain,
-        store: &WeightStore,
+        mappings: impl IntoIterator<Item = M>,
     ) -> Result<Self> {
         let mut entries = Vec::new();
-        for mapping in store.retained_external_mappings() {
+        for mapping in mappings {
             let Some(receipt) = mapping
                 .admission_lease()
                 .and_then(|lease| lease.as_any().downcast_ref::<MappingGrant>())
@@ -101,7 +101,7 @@ impl SourceCatalog {
             let funded_bytes = receipt.grant.bytes();
             let funding_device = receipt.grant.source_device();
             entries.push(SourceEntry {
-                mapping,
+                mapping: Arc::new(mapping),
                 funded_bytes,
                 funding_device,
             });
@@ -214,7 +214,7 @@ impl SourceView<'_> {
 /// payload grant is issued: native imported storage borrows this same backing.
 #[derive(Clone)]
 pub struct SourceLease {
-    mapping: RetainedExternalMapping,
+    mapping: Arc<dyn ImmutableSourceMapping>,
     offset: usize,
     len: usize,
     funded_bytes: u64,
@@ -249,6 +249,7 @@ mod tests {
         resources::{ExecutionResources, KernelExecutionContext},
     };
     use onnx_runtime_ir::{DataType, DeviceId};
+    use onnx_runtime_loader::WeightStore;
     use onnx_runtime_memory_governor::{
         LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
     };
@@ -305,7 +306,7 @@ mod tests {
         drop(map);
         let resources = ExecutionResources::new(domain.clone(), vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         let shape = [2usize];
         let strides = [1i64];
@@ -384,7 +385,7 @@ mod tests {
         let other = ResourceDomain::new(&manager);
         let error = match ExecutionResources::new(other, vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
         {
             Ok(_) => panic!("foreign funding accepted"),
             Err(error) => error,
@@ -399,7 +400,7 @@ mod tests {
         drop(map);
         let resources = ExecutionResources::new(domain, vec![])
             .unwrap()
-            .with_initializer_sources(&store)
+            .with_initializer_sources(store.retained_external_mappings())
             .unwrap();
         let shape = [3usize];
         let strides = [1i64];
@@ -479,7 +480,7 @@ mod tests {
         }));
         let unproven = ExecutionResources::new(ResourceDomain::new(&manager), vec![])
             .unwrap()
-            .with_initializer_sources(&unfunded)
+            .with_initializer_sources(unfunded.retained_external_mappings())
             .unwrap();
         assert!(
             unproven.input_source(&fake).unwrap().is_none(),
