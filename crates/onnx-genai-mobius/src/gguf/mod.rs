@@ -3,6 +3,7 @@
 mod dense;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
+mod starcoder2;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
@@ -19,7 +20,7 @@ pub struct BuildOptions {
     pub max_inline_bytes: usize,
 }
 /// Build the architecture actually declared by this admitted GGUF index.
-/// Current direct production coverage is explicit dense causal LLAMA/Qwen2/Qwen3/Gemma profiles. Other
+/// Current direct production coverage is explicit dense causal LLAMA/Qwen2/Qwen3/Gemma and explicit-window StarCoder2 profiles. Other
 /// Mobius architecture routes remain explicit work, not a generic fallback.
 pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel> {
     resolve(index, options)?.build(
@@ -93,6 +94,9 @@ pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedD
 /// Resolve original parameter roles once; tasks choose their sequence input separately.
 fn resolve_dense(index: &GgufIndex<'_>, options: BuildOptions) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("starcoder2")) => {
+            model::DenseDecoder::new(starcoder2::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("llama")) => {
             let config = dense::resolve_dense(
                 index, dense::DenseProfile::Llama, options.cache_dtype, options.max_layers, options.max_tensors,
@@ -130,6 +134,11 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
+        (
+            "nn/attention_window.rs",
+            include_bytes!("../nn/attention_window.rs"),
+        ),
         ("models/mod.rs", include_bytes!("../models/mod.rs")),
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
         ("builder.rs", include_bytes!("../builder.rs")),

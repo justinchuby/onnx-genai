@@ -44,6 +44,7 @@ standard or a limit on the port's scope.
 | Product/profile | Current scope |
 | --- | --- |
 | LLAMA dense decoder | Direct typed IR: causal RMSNorm, full adjacent-pair RoPE, SwiGLU and GQA; declared geometry, optional bias/tied output, supported scale/frequency factors and source storage remain validated |
+| StarCoder2 | Explicit-window sequential LayerNorm + biased affine/plain GELU MLP, shared GQA/split-half RoPE; original-source Native/HF/NumPy reference and public Engine cancellation/cache/no-Disk acceptance; missing window metadata refuses, no guessed 4096 default |
 | Shared dense topology | Also exercised with arbitrary semantic bindings and SafeTensors; this demonstrates format-independent topology, not a completed Hugging Face frontend |
 | Qwen2 dense decoder | Bounded full-causal split-half RoPE, actual optional Q/K/V biases and shared RMSNorm/SwiGLU/GQA; explicit field/tensor closure, original keyed backing, F32/representative Q4 weights and F32/F16/BF16 KV numeric acceptance |
 | Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
@@ -179,6 +180,8 @@ and actual full-table allocation refusal have separate tests. These scoped
 results do not claim a full public checkpoint, every precision/device, vision,
 MTP, or task-level padding/packing support.
 
-StarCoder2 remains a separate source-only candidate. Full GGUF architecture,
+StarCoder2 now has bounded original-source Native and independent reference acceptance. Full GGUF architecture,
 companion-component and multimedia coverage stays an active goal; this text
 profile and paired CLIP product do not close it.
+
+Explicit scalar `llama.attention.sliding_window` selects the same shared local mask; missing/zero remains full causal attention. Positive uniform windows preserve full retained KV. Native tests cross the window during prefill and decode in F32/F16/BF16 and with nonconsecutive RoPE positions. Alternating/nonuniform window declarations remain explicit unsupported profiles. This is explicit-field support, not a claim that the pinned upstream Mistral converter exports the field or that its llama.cpp path honors it. See the [StarCoder2 reference](../../crates/onnx-genai-mobius/tests/fixtures/starcoder2/PROVENANCE.md).

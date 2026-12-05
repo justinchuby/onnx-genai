@@ -27,6 +27,70 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/gguf_decoder_bare_source.rs"
     ));
+    // Engine-only StarCoder2 fixture.
+
+    // The independent scalar fixture is shared with all direct decoder tests.
+    impl Fixture {
+        pub fn starcoder2_bare_source() -> Self {
+            let mut fixture = Self::new(32, vec![8, 8]);
+            fixture.layer_norm = true;
+            fixture.plain_mlp = true;
+            fixture.gelu_tanh = true;
+            fixture.rotary_split_half = true;
+            fixture.attention_window = Some(2);
+            for layer in 0..2 {
+                let gate = format!("blk.{layer}.ffn_gate.weight");
+                fixture.weights.remove(&gate);
+                fixture.wire.retain(|row| row.0 != gate);
+                for kind in ["attn_norm", "ffn_norm"] {
+                    fixture.add(format!("blk.{layer}.{kind}.bias"), &[32], false);
+                }
+                for (kind, rows) in [
+                    ("attn_q", 32),
+                    ("attn_k", 8),
+                    ("attn_v", 8),
+                    ("attn_output", 32),
+                    ("ffn_up", 64),
+                    ("ffn_down", 32),
+                ] {
+                    fixture.add(format!("blk.{layer}.{kind}.bias"), &[rows], false);
+                }
+            }
+            fixture.add("output_norm.bias".into(), &[32], false);
+            fixture
+        }
+        pub fn starcoder2_bare_container(&self) -> Vec<u8> {
+            let mut facts = self.bare_facts(128);
+            for (name, _, value) in &mut facts {
+                if name == "general.architecture" {
+                    *value = wire::string("starcoder2");
+                } else if let Some(suffix) = name.strip_prefix("llama.") {
+                    *name = format!("starcoder2.{suffix}");
+                }
+                if name == "starcoder2.attention.layer_norm_rms_epsilon" {
+                    *name = "starcoder2.attention.layer_norm_epsilon".into();
+                }
+                if name == "tokenizer.chat_template" {
+                    *value =
+                        wire::string("{% if add_generation_prompt %}a c b{% else %}e{% endif %}");
+                }
+            }
+            for (name, value) in [
+                ("vocab_size", self.vocab),
+                ("feed_forward_length", 2 * self.hidden),
+                ("rope.dimension_count", 8),
+                ("attention.sliding_window", 2),
+            ] {
+                facts.push((
+                    format!("starcoder2.{name}"),
+                    4,
+                    (value as u32).to_le_bytes().to_vec(),
+                ));
+            }
+            wire::container(&facts, &self.wire)
+        }
+    }
+
     impl Fixture {
         pub fn qwen3moe_bare_source(selected: usize, per_layer_width: bool) -> Self {
             let mut fixture = Self::new(32, vec![8, 8]);
@@ -1258,6 +1322,154 @@ fn qwen4_prepared_native_public_text_after_forward_cancel_restores_then_retries(
     assert_eq!(retry.token_ids, expected.token_ids);
     assert_eq!(retry.text, expected.text);
     assert_eq!(primary.session_token_count(session)?, 6);
+    assert_eq!(tree(root.path())?, before);
+    Ok(())
+}
+
+// StarCoder2 public route; local mask and LayerNorm reuse the shared decoder.
+fn starcoder2_source() -> anyhow::Result<(tempfile::TempDir, PathBuf, oracle::Fixture)> {
+    let root = tempfile::tempdir()?;
+    let fixture = oracle::Fixture::starcoder2_bare_source();
+    let path = root.path().join("original-container");
+    std::fs::write(&path, fixture.starcoder2_bare_container())?;
+    std::fs::write(
+        root.path().join("tokenizer_config.json"),
+        b"{invalid-sidecar",
+    )?;
+    Ok((root, path, fixture))
+}
+
+#[cfg(unix)]
+#[test]
+fn starcoder2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_tokens()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = starcoder2_source()?;
+    let before = tree(root.path())?;
+    let _readonly = ReadOnlySource::new(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let rendered = prepared
+        .chat_template()
+        .context("StarCoder2 embedded template must survive preparation")?
+        .render(&[], None, true)?;
+    assert_eq!(rendered, "a c b");
+    let mut engine = Engine::from_prepared(prepared, config)?;
+    let prompt = [1, 3, 2];
+    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let native = engine
+        .native_decode_session_mut()
+        .context("explicit Native Engine owns decoder")?;
+    let scored = native.decode(&prompt, 0)?;
+    let actual = scored.iter().flatten().copied().collect::<Vec<_>>();
+    drop(scored);
+    near(&actual, &expected["logits"]);
+    let rows = actual.chunks_exact(fixture.vocab).collect::<Vec<_>>();
+    assert!(
+        rows.windows(2).any(|rows| rows[0] != rows[1]),
+        "fixture must actually produce input-dependent logits"
+    );
+    // Real cached steps cross the local window with retained K/V. Compare
+    // every returned logit against LayerNorm/plain-MLP/local-mask scalar math.
+    let mut history = vec![1usize, 3, 2];
+    for token in [5u32, 4] {
+        let offset = history.len();
+        history.push(token as usize);
+        let expected_decode = fixture.reference(&history, 1., DataType::Float32.to_onnx());
+        let decoded = native.decode(&[token], offset)?;
+        let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
+        drop(decoded);
+        near(
+            &actual_decode,
+            &expected_decode["logits"][offset * fixture.vocab..],
+        );
+    }
+    native.reset()?;
+    let session = engine.create_session()?;
+    let mut text_request = request(&prompt, 3);
+    text_request.prompt = GeneratePrompt::Text(rendered);
+    let generated = engine.generate_in_session(session, text_request)?;
+    assert_eq!(generated.token_ids.as_ref(), greedy(&fixture, &prompt, 3));
+    assert_eq!(engine.session_token_count(session)?, prompt.len() + 3);
+    assert_eq!(
+        tree(root.path())?,
+        before,
+        "loading/generation must not publish ONNX, metadata, cache or edit the original source"
+    );
+    Ok(())
+}
+
+#[test]
+fn starcoder2_prepared_native_owners_cancel_after_forward_and_retry_without_publication()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = starcoder2_source()?;
+    let before = tree(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    // Real public consumers retain one prepared capability. Private backing-ID
+    // witnesses belong to Engine unit tests; identical output is NOT such proof.
+    let rendered = prepared
+        .chat_template()
+        .context("StarCoder2 template must be retained by prepared source")?
+        .render(&[], None, true)?;
+    assert_eq!(rendered, "a c b");
+    drop(prepared);
+    let prompt = [1, 3, 2];
+    let expected = greedy(&fixture, &prompt, 3);
+    let other_session = other.create_session()?;
+    let mut text_request = request(&prompt, 3);
+    text_request.prompt = GeneratePrompt::Text(rendered);
+    let other_result = other.generate_in_session(other_session, text_request.clone())?;
+    assert_eq!(other_result.token_ids.as_ref(), expected);
+    let session = primary.create_session()?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&forwards);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    let mut callbacks = 0;
+    let error = primary
+        .generate_in_session_with_control_callbacks(
+            session,
+            text_request.clone(),
+            control,
+            None,
+            Some(&mut |_| {
+                callbacks += 1;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<onnx_genai_engine::pipeline::GenerationCancelled>()),
+        "{error:#}"
+    );
+    assert!(
+        forwards.load(Ordering::SeqCst) > 0,
+        "cancellation must follow actual Native execution"
+    );
+    assert_eq!(callbacks, 0);
+    assert_eq!(primary.session_token_count(session)?, 0);
+    assert_eq!(
+        other.session_token_count(other_session)?,
+        prompt.len() + 3,
+        "one owner's cancellation cannot rewind another owner"
+    );
+    let retry = primary.generate_in_session(session, text_request)?;
+    assert_eq!(retry.token_ids.as_ref(), expected);
     assert_eq!(tree(root.path())?, before);
     Ok(())
 }

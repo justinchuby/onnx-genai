@@ -83,6 +83,7 @@ fn definition(
     for (i, &width) in fixture.head_dims.iter().enumerate() {
         let key = |role: &str| format!("blk.{i}.{role}.weight");
         layers.push(DenseLayerDefinition {
+            attention_window: None,
             query_heads: fixture.hidden / width,
             kv_heads: 1,
             rotary_width: Some(width),
@@ -92,7 +93,9 @@ fn definition(
             weights: DenseLayerWeights {
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: roles[&key("attn_norm")].clone(),
+                attention_norm_bias: None,
                 feed_forward_norm: roles[&key("ffn_norm")].clone(),
+                feed_forward_norm_bias: None,
                 query: projection(roles, &key("attn_q")),
                 key: projection(roles, &key("attn_k")),
                 value: projection(roles, &key("attn_v")),
@@ -106,8 +109,9 @@ fn definition(
         });
     }
     DenseDefinition {
+        normalization: onnx_genai_mobius::models::dense::NormalizationKind::Rms,
         embedding_gain: 1.,
-        gated_activation: onnx_genai_mobius::nn::Activation::Silu,
+        activation: onnx_genai_mobius::nn::Activation::Silu,
         hidden: fixture.hidden,
         max_sequence_length: 64,
         declared_input_vocab: Some(fixture.vocab),
@@ -120,6 +124,7 @@ fn definition(
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
             output_norm: roles["output_norm.weight"].clone(),
+            output_norm_bias: None,
             output: projection(
                 roles,
                 if roles.contains_key("output.weight") {

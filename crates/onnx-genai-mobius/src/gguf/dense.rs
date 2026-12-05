@@ -21,7 +21,7 @@ fn require(field: &str, condition: bool, reason: &str) -> Result<()> {
         Err(invalid(field, reason))
     }
 }
-fn integer(value: M<'_>, field: &str) -> Result<usize> {
+pub(super) fn integer(value: M<'_>, field: &str) -> Result<usize> {
     let value = match value {
         M::Uint8(v) => u64::from(v),
         M::Uint16(v) => u64::from(v),
@@ -52,7 +52,7 @@ fn numeric(value: M<'_>, field: &str) -> Result<f64> {
     require(field, n.is_finite(), "number must be finite")?;
     Ok(n)
 }
-fn scalar(index: &GgufIndex<'_>, key: &str) -> Result<usize> {
+pub(super) fn scalar(index: &GgufIndex<'_>, key: &str) -> Result<usize> {
     integer(
         *index
             .metadata
@@ -61,7 +61,7 @@ fn scalar(index: &GgufIndex<'_>, key: &str) -> Result<usize> {
         key,
     )
 }
-fn layer_integer(
+pub(super) fn layer_integer(
     index: &GgufIndex<'_>,
     key: &str,
     layer: usize,
@@ -90,7 +90,7 @@ fn layer_integer(
         Some(value) => integer(*value, key),
     }
 }
-fn number(index: &GgufIndex<'_>, key: &str, default: Option<f64>) -> Result<f64> {
+pub(super) fn number(index: &GgufIndex<'_>, key: &str, default: Option<f64>) -> Result<f64> {
     index
         .metadata
         .get(key)
@@ -165,7 +165,7 @@ impl DenseProfile {
     }
 }
 
-fn optional_layer_integer(
+pub(super) fn optional_layer_integer(
     index: &GgufIndex<'_>,
     key: &str,
     layer: usize,
@@ -177,13 +177,33 @@ fn optional_layer_integer(
         Ok(None)
     }
 }
-fn projection(tensors: &BTreeMap<String, TensorBinding>, stem: &str) -> LinearWeights {
+pub(super) fn projection(tensors: &BTreeMap<String, TensorBinding>, stem: &str) -> LinearWeights {
     let weight = format!("{stem}.weight");
     let bias = format!("{stem}.bias");
     LinearWeights {
         weight,
         bias: tensors.contains_key(&bias).then_some(bias),
     }
+}
+pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding> {
+    let mut tensors = BTreeMap::new();
+    for (name, tensor) in &index.tensors {
+        tensors.insert(
+            name.clone(),
+            TensorBinding {
+                name: name.clone(),
+                storage_dtype: tensor.storage.dtype,
+                storage_shape: tensor.storage.shape.clone(),
+                logical_shape: tensor
+                    .decoded_shape
+                    .as_ref()
+                    .unwrap_or(&tensor.storage.shape)
+                    .clone(),
+                packed_format: tensor.packed_format.map(str::to_owned),
+            },
+        );
+    }
+    tensors
 }
 pub(super) fn resolve_dense(
     index: &GgufIndex<'_>,
@@ -236,7 +256,9 @@ pub(super) fn resolve_dense(
     ] {
         let field = key(suffix);
         if let Some(value) = index.metadata.get(field.as_str()) {
-            if suffix == "expert_count" && matches!(profile, DenseProfile::Qwen3Moe) {
+            if (suffix == "expert_count" && matches!(profile, DenseProfile::Qwen3Moe))
+                || (suffix == "attention.sliding_window" && matches!(profile, DenseProfile::Llama))
+            {
                 continue;
             }
             require(
@@ -246,6 +268,20 @@ pub(super) fn resolve_dense(
             )?;
         }
     }
+    // This frontend interprets only an explicitly declared uniform scalar
+    // window. Missing and zero retain full attention; no Mistral default or
+    // alternating layer schedule is inferred from a model name.
+    let attention_window = if matches!(profile, DenseProfile::Llama) {
+        match index.metadata.get(key("attention.sliding_window").as_str()) {
+            None => None,
+            Some(value) => match integer(*value, &key("attention.sliding_window"))? {
+                0 => None,
+                width => Some(width),
+            },
+        }
+    } else {
+        None
+    };
     require(
         &key("rope.scaling.type"),
         matches!(
@@ -254,29 +290,14 @@ pub(super) fn resolve_dense(
         ),
         "rotary-scaling topology needs its actual structural implementation",
     )?;
-    let mut tensors = BTreeMap::new();
-    for (name, tensor) in &index.tensors {
-        tensors.insert(
-            name.clone(),
-            TensorBinding {
-                name: name.clone(),
-                storage_dtype: tensor.storage.dtype,
-                storage_shape: tensor.storage.shape.clone(),
-                logical_shape: tensor
-                    .decoded_shape
-                    .as_ref()
-                    .unwrap_or(&tensor.storage.shape)
-                    .clone(),
-                packed_format: tensor.packed_format.map(str::to_owned),
-            },
-        );
-    }
+    let tensors = bindings(index);
     let mut layers = Vec::with_capacity(count);
     for i in 0..count {
         let stem = format!("blk.{i}");
         let qh = layer_integer(index, &key("attention.head_count"), i, count, None)?;
         let kh = layer_integer(index, &key("attention.head_count_kv"), i, count, Some(qh))?;
         layers.push(DenseLayerDefinition {
+            attention_window,
             query_heads: qh,
             kv_heads: kh,
             rotary_width: optional_layer_integer(index, &key("rope.dimension_count"), i, count)?,
@@ -323,7 +344,9 @@ pub(super) fn resolve_dense(
                     }
                 },
                 attention_norm: format!("{stem}.attn_norm.weight"),
+                attention_norm_bias: None,
                 feed_forward_norm: format!("{stem}.ffn_norm.weight"),
+                feed_forward_norm_bias: None,
                 query: projection(&tensors, &format!("{stem}.attn_q")),
                 key: projection(&tensors, &format!("{stem}.attn_k")),
                 value: projection(&tensors, &format!("{stem}.attn_v")),
@@ -362,6 +385,7 @@ pub(super) fn resolve_dense(
     let weights = DenseWeights {
         embedding: "token_embd.weight".into(),
         output_norm: "output_norm.weight".into(),
+        output_norm_bias: None,
         output: if output_stem == "output" {
             projection(&tensors, output_stem)
         } else {
@@ -383,12 +407,13 @@ pub(super) fn resolve_dense(
     }
     let hidden = scalar(index, &key("embedding_length"))?;
     let def = DenseDefinition {
+        normalization: crate::models::dense::NormalizationKind::Rms,
         embedding_gain: if matches!(profile, DenseProfile::Gemma) {
             (hidden as f32).sqrt()
         } else {
             1.
         },
-        gated_activation: if matches!(profile, DenseProfile::Gemma) {
+        activation: if matches!(profile, DenseProfile::Gemma) {
             crate::nn::Activation::GeluTanh
         } else {
             crate::nn::Activation::Silu
@@ -591,6 +616,46 @@ mod tests {
             .tensors
             .insert("unmodeled.branch.weight".into(), extra);
         assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
+    }
+    #[test]
+    fn llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern() -> Result<()> {
+        let mut index = fixture(false, false);
+        for window in [None, Some(0), Some(2)] {
+            index.metadata.remove("llama.attention.sliding_window");
+            if let Some(window) = window {
+                index
+                    .metadata
+                    .insert("llama.attention.sliding_window", M::Uint32(window));
+            }
+            let model = lower(
+                &resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?,
+                2048,
+                8192,
+            )?;
+            let attention = model
+                .graph
+                .nodes
+                .iter()
+                .find(|(_, node)| node.op_type == "Attention")
+                .unwrap()
+                .1;
+            assert_eq!(attention.inputs[3].is_some(), window == Some(2));
+        }
+        for (field, value) in [
+            ("llama.attention.sliding_window_pattern", M::Uint32(2)),
+            ("llama.attention.sliding_window", M::Int32(-1)),
+            ("llama.attention.sliding_window", M::Float32(2.)),
+            ("llama.attention.sliding_window", M::Bool(true)),
+        ] {
+            index.metadata.insert(field, value);
+            let error = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(field), "{error}");
+            index.metadata.remove(field);
+            assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_ok());
+        }
+        Ok(())
     }
     #[test]
     fn direct_dense_unknown_architecture_facts_refuse_then_same_index_retries() -> Result<()> {

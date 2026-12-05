@@ -128,8 +128,9 @@ ngram test validates selected-row fusion under a limit that rejects a genuinely
 observable full decoded table; this is not a process RSS ceiling.
 
 Qwen4 vision, MTP, task-level padding/packing, full checkpoints and GPU acceptance
-remain open. Other GGUF architectures (including the source-only StarCoder2
-candidate), arbitrary companion formats and multimedia also remain work. The
+remain open. Other GGUF architectures, arbitrary companion formats and multimedia remain work. The
 earlier 86-test receipt is scoped historical evidence; later code requires its
 own tests. No architecture aliases or unsupported-declaration fallback imply
 support.
+
+StarCoder2 now reuses LayerNorm, plain GELU MLP and a portable local causal mask. Its explicit-window profile has independent same-source HF/NumPy comparison on24 full Native arrays and public Engine text/cache/cancellation acceptance. The committed [reference](tests/fixtures/starcoder2/PROVENANCE.md) is exercised by ordinary Cargo tests. LLAMA's explicitly declared uniform window reuses this mask and has scalar Native coverage with nonconsecutive RoPE positions and three KV dtypes. Missing StarCoder2 window metadata is refused; full checkpoint, GPU and broader architecture coverage remain work.

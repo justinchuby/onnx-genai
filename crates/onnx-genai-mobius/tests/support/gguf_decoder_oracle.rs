@@ -4,6 +4,9 @@ mod wire {
     include!("build_gguf_lora.rs");
 }
 pub struct Fixture {
+    pub layer_norm: bool,
+    pub plain_mlp: bool,
+    pub attention_window: Option<usize>,
     pub hidden: usize,
     pub vocab: usize,
     pub head_dims: Vec<usize>,
@@ -24,6 +27,9 @@ impl Fixture {
     }
     pub fn with_vocab(hidden: usize, head_dims: Vec<usize>, vocab: usize) -> Self {
         let mut f = Self {
+            layer_norm: false,
+            plain_mlp: false,
+            attention_window: None,
             hidden,
             vocab,
             head_dims,
@@ -143,10 +149,25 @@ impl Fixture {
         x.iter().map(|v| v / scale).collect()
     }
     fn weighted_norm(&self, values: &[f32], scale: &str) -> Vec<f32> {
-        Self::norm(values)
+        let units = if self.layer_norm {
+            let mean = values.iter().sum::<f32>() / values.len() as f32;
+            let variance =
+                values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / values.len() as f32;
+            values
+                .iter()
+                .map(|v| (v - mean) / (variance + 0.00001).sqrt())
+                .collect::<Vec<_>>()
+        } else {
+            Self::norm(values)
+        };
+        let bias = scale
+            .strip_suffix(".weight")
+            .and_then(|stem| self.weights.get(&format!("{stem}.bias")));
+        units
             .into_iter()
             .zip(&self.weights[scale])
-            .map(|(value, scale)| value * scale)
+            .enumerate()
+            .map(|(i, (value, scale))| bias.map_or(value * scale, |v| value * scale + v[i]))
             .collect()
     }
     pub fn reference(
@@ -155,6 +176,20 @@ impl Fixture {
         factor: f32,
         cache_dtype: i32,
     ) -> BTreeMap<String, Vec<f32>> {
+        let positions = (0..ids.len())
+            .map(|position| position as i64)
+            .collect::<Vec<_>>();
+        self.reference_positions(ids, &positions, factor, cache_dtype)
+    }
+    /// RoPE positions are independent of physical cache append/local-mask indices.
+    pub fn reference_positions(
+        &self,
+        ids: &[usize],
+        positions: &[i64],
+        factor: f32,
+        cache_dtype: i32,
+    ) -> BTreeMap<String, Vec<f32>> {
+        assert_eq!(ids.len(), positions.len());
         let h = self.hidden;
         let mut xs = ids
             .iter()
@@ -194,7 +229,7 @@ impl Fixture {
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..d / 2 {
-                            let angle = position as f32
+                            let angle = positions[position] as f32
                                 * 10000f32.powf(-2.0 * pair as f32 / d as f32)
                                 / factor;
                             let (sin, cos) = angle.sin_cos();
@@ -234,7 +269,10 @@ impl Fixture {
             for t in 0..ids.len() {
                 let mut attended = vec![0f32; h];
                 for head in 0..nh {
-                    let mut scores = (0..=t)
+                    let start = self
+                        .attention_window
+                        .map_or(0, |width| (t + 1).saturating_sub(width));
+                    let mut scores = (start..=t)
                         .map(|j| {
                             (0..d).map(|c| qs[t][head * d + c] * ks[j][c]).sum::<f32>()
                                 / (d as f32).sqrt()
@@ -246,7 +284,9 @@ impl Fixture {
                     }
                     let sum = scores.iter().sum::<f32>();
                     for c in 0..d {
-                        attended[head * d + c] = (0..=t).map(|j| scores[j] / sum * vs[j][c]).sum();
+                        attended[head * d + c] = (start..=t)
+                            .map(|j| scores[j - start] / sum * vs[j][c])
+                            .sum();
                     }
                 }
                 let attn = self.linear(&attended, &format!("{stem}.attn_output.weight"), h);
@@ -258,6 +298,20 @@ impl Fixture {
                 let n = self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"));
                 let down = if let Some((experts, selected)) = self.routed_experts {
                     self.routed_ffn(&n, &stem, experts, selected)
+                } else if self.plain_mlp {
+                    let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
+                    let activated = up
+                        .into_iter()
+                        .map(|x| {
+                            0.5 * x
+                                * (1.
+                                    + (std::f32::consts::FRAC_2_PI.sqrt()
+                                        * x
+                                        * (1. + 0.044715 * x * x))
+                                        .tanh())
+                        })
+                        .collect::<Vec<_>>();
+                    self.linear(&activated, &format!("{stem}.ffn_down.weight"), h)
                 } else {
                     let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
                     let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);

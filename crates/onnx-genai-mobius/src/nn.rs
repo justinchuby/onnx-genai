@@ -387,3 +387,6 @@ pub use indexed_sparse_attention::{
     IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
     IndexedSparseAttentionOutputs,
 };
+
+mod attention_window;
+pub use attention_window::{SlidingWindowMask, WindowInputs};
