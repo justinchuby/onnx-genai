@@ -39,12 +39,14 @@ use crate::NxrtStatus;
 pub struct NxrtTensorDesc {
     /// Number of dimensions.
     pub ndim: u32,
-    _pad: u32,
+    /// Reserved padding; producers must initialize it to zero.
+    pub _pad: u32,
     /// Pointer to `ndim` dimension sizes. Borrowed for the callback frame.
     pub dims: *const i64,
     /// Element dtype (mirrors `onnx_runtime_ir::DataType` discriminant).
     pub dtype: u32,
-    _pad2: u32,
+    /// Reserved padding; producers must initialize it to zero.
+    pub _pad2: u32,
 }
 
 // --- Node capability claim ---------------------------------------------------
@@ -76,7 +78,8 @@ pub struct NxrtNodeCapability {
 pub struct NxrtAllocatorVtable {
     /// Size of this struct (forward compat).
     pub struct_size: u32,
-    _pad: u32,
+    /// Reserved padding; producers must initialize it to zero.
+    pub _pad: u32,
     /// Allocate `size` bytes with `alignment`. Returns null on failure.
     pub alloc: unsafe extern "C" fn(ctx: *mut c_void, size: usize, align: usize) -> *mut c_void,
     /// Free a previously allocated pointer. No-op if ptr is null.
@@ -116,7 +119,8 @@ pub struct NxrtAllocatorVtable {
 pub struct NxrtKernelVtable {
     /// Size of this struct (forward compat).
     pub struct_size: u32,
-    _pad: u32,
+    /// Reserved padding; producers must initialize it to zero.
+    pub _pad: u32,
     /// Execute the kernel.
     pub execute: unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -147,7 +151,8 @@ pub struct NxrtEpVtable {
     pub device_type: u32,
     /// Device ordinal.
     pub device_id: u32,
-    _pad: u32,
+    /// Reserved padding; producers must initialize it to zero.
+    pub _pad: u32,
     /// Human-readable EP name (null-terminated UTF-8, valid for EP lifetime).
     /// Owned by the EP -- the host must not free it.
     pub name: *const u8,
