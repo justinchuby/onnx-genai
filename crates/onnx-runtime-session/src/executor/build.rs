@@ -736,6 +736,35 @@ pub(super) fn format_node_identity(scope: &str, node_id: NodeId, node: &Node) ->
     }
 }
 
+/// One final selected node's cold execution contract. Claim and input delivery
+/// are resolved together, then consumed without further provider queries.
+pub(super) struct SelectedNodeContract {
+    graph_kernel: bool,
+    weight_delivery: onnx_runtime_ep_api::NodeWeightDelivery,
+}
+
+pub(super) fn resolve_selected_node_contracts(
+    graph: &Graph,
+    ep: &dyn ExecutionProvider,
+) -> onnx_runtime_ep_api::Result<HashMap<NodeId, SelectedNodeContract>> {
+    let claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
+    graph
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            let weight_delivery = ep.weight_delivery(node, effective_opset(graph, node));
+            weight_delivery.validate_for(node)?;
+            Ok((
+                id,
+                SelectedNodeContract {
+                    graph_kernel: claims.contains(id),
+                    weight_delivery,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Discover selected factories' immutable backed expert-bank geometry cold.
 /// Discovery is independent of paging capability; existing lazy-weight handles
 /// and actual delivery remain paging-capability gated.
@@ -743,7 +772,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
-    deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
+    contracts: &HashMap<NodeId, SelectedNodeContract>,
 ) -> Result<(
     HashMap<ValueId, WeightHandle>,
     HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
@@ -787,7 +816,9 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     {
         return Ok((handles, candidates));
     }
-    for candidate in lazy_weight_candidates(graph, |node| deliveries[&node.id].clone()) {
+    for candidate in
+        lazy_weight_candidates(graph, |node| contracts[&node.id].weight_delivery.clone())
+    {
         let value = candidate.value;
         let boundary = candidate.boundary;
         let weight = &graph.initializers[&value];
@@ -819,7 +850,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         })?;
         handles.insert(value, WeightHandle::Lazy(lazy));
     }
-    let groups = expert_weight_groups(graph, |node| deliveries[&node.id].clone());
+    let groups = expert_weight_groups(graph, |node| contracts[&node.id].weight_delivery.clone());
     let mut eligible: HashSet<_> = handles.keys().copied().collect();
     // The group can only be admitted when every source has independently
     // validated geometry and actual backing; geometry does not define membership.
@@ -860,11 +891,11 @@ pub(super) fn plan_default_residency(
 
 pub(super) fn finalized_expert_banks(
     graph: &Graph,
-    deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
+    contracts: &HashMap<NodeId, SelectedNodeContract>,
     handles: &HashMap<ValueId, WeightHandle>,
     catalogs: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
 ) -> std::result::Result<Vec<FinalizedExpertBank>, onnx_runtime_ep_api::WeightHandleError> {
-    expert_weight_groups(graph, |node| deliveries[&node.id].clone())
+    expert_weight_groups(graph, |node| contracts[&node.id].weight_delivery.clone())
         .into_iter()
         .map(|group| {
             let members: Option<Vec<_>> = group
@@ -1697,25 +1728,15 @@ impl Executor {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         // Topological order up front: also validates the selected graph is a DAG.
         let order = graph.topological_order()?;
-        let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep.as_ref(), &graph)?;
-        // Resolve the selected factory exactly once per final node, after whole
-        // graph claim/fusion. All consumer/group and runtime plans derive from it.
-        let weight_deliveries: HashMap<_, _> = graph
-            .nodes
-            .iter()
-            .map(|(id, node)| {
-                let declaration = ep.weight_delivery(node, effective_opset(&graph, node));
-                declaration.validate_for(node)?;
-                Ok((id, declaration))
-            })
-            .collect::<onnx_runtime_ep_api::Result<_>>()?;
+        // Resolve once after whole-graph claim/fusion; all cold plans share it.
+        let selected_contracts = resolve_selected_node_contracts(&graph, ep.as_ref())?;
         let (weight_handles, expert_region_candidates) = {
             let mut span = trace_span("session.lazy_weight_handles", "session");
             let (handles, candidates) = build_lazy_weight_handles_and_candidates(
                 &graph,
                 &weights,
                 ep.as_ref(),
-                &weight_deliveries,
+                &selected_contracts,
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
@@ -1747,7 +1768,7 @@ impl Executor {
         {
             finalized_expert_banks(
                 &graph,
-                &weight_deliveries,
+                &selected_contracts,
                 &weight_handles,
                 &expert_region_candidates,
             )
@@ -1790,8 +1811,7 @@ impl Executor {
             &value_dtypes,
             has_symbols,
             &weight_handles,
-            &graph_claims,
-            &weight_deliveries,
+            &selected_contracts,
             ep.as_ref(),
         )?;
 
@@ -2517,8 +2537,7 @@ impl Executor {
         value_dtypes: &HashMap<ValueId, DataType>,
         has_symbols: bool,
         weight_handles: &HashMap<ValueId, WeightHandle>,
-        graph_claims: &onnx_runtime_ep_api::GraphKernelClaims,
-        weight_deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
+        contracts: &HashMap<NodeId, SelectedNodeContract>,
         ep: &dyn ExecutionProvider,
     ) -> Result<Vec<NodePlan>> {
         let capabilities = ep.capabilities();
@@ -2542,7 +2561,7 @@ impl Executor {
             // Claim, compilation and execution must describe the same source
             // positions, including omitted trailing optional inputs. Only graph
             // kernels append captures to that unchanged positional prefix.
-            let graph_kernel = graph_claims.contains(nid);
+            let graph_kernel = contracts[&nid].graph_kernel;
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures_by_node.get(&nid).into_iter().flatten().copied())
             } else {
@@ -2571,7 +2590,7 @@ impl Executor {
             let lazy_weight_delivery: Vec<_> = inputs
                 .iter()
                 .enumerate()
-                .map(|(i, _)| weight_deliveries[&node.id].input(i))
+                .map(|(i, _)| contracts[&node.id].weight_delivery.input(i))
                 .collect();
             let has_lazy_bindings = inputs.iter().flatten().any(|value| {
                 weight_handles
@@ -2583,7 +2602,8 @@ impl Executor {
                     weight_handles
                         .get(&value)
                         .is_some_and(|handle| handle.is_lazy_for(&capabilities))
-                }) && weight_deliveries[&node.id]
+                }) && contracts[&node.id]
+                    .weight_delivery
                     .atomic_bank()
                     .is_some_and(|bank| bank.slots().contains(&slot))
             });

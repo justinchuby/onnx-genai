@@ -5691,20 +5691,11 @@ impl Kernel for WorkspaceOnlyKernel {
     }
 }
 
-fn test_weight_deliveries(
+fn test_selected_node_contracts(
     graph: &Graph,
     provider: &dyn ExecutionProvider,
-) -> HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery> {
-    graph
-        .nodes
-        .iter()
-        .map(|(id, node)| {
-            let declaration =
-                provider.weight_delivery(node, graph.effective_opset(node).unwrap_or(0));
-            declaration.validate_for(node).unwrap();
-            (id, declaration)
-        })
-        .collect()
+) -> HashMap<NodeId, super::build::SelectedNodeContract> {
+    super::build::resolve_selected_node_contracts(graph, provider).unwrap()
 }
 
 type NativeDeliveryQuery = (String, String, u64, usize);
@@ -7041,7 +7032,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
     );
     let banks = super::build::finalized_expert_banks(
         &graph,
-        &test_weight_deliveries(&graph, observer.as_ref()),
+        &test_selected_node_contracts(&graph, observer.as_ref()),
         &exec.weight_handles,
         &exec.expert_region_candidates,
     )
@@ -7274,7 +7265,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             );
             let banks = super::build::finalized_expert_banks(
                 &child_exec.graph,
-                &test_weight_deliveries(&child_exec.graph, observer.as_ref()),
+                &test_selected_node_contracts(&child_exec.graph, observer.as_ref()),
                 &child_exec.weight_handles,
                 &child_exec.expert_region_candidates,
             )
@@ -7501,7 +7492,7 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
         &Default::default(),
     )
     .unwrap();
-    let declarations = test_weight_deliveries(&graph, observer.as_ref());
+    let declarations = test_selected_node_contracts(&graph, observer.as_ref());
     let groups = super::build::finalized_expert_banks(
         &graph,
         &declarations,
@@ -7629,7 +7620,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
             &graph,
             &weights,
             &cpu,
-            &test_weight_deliveries(&graph, &cpu),
+            &test_selected_node_contracts(&graph, &cpu),
         )
         .unwrap();
         assert!(handles.is_empty());
@@ -7680,7 +7671,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
                 assert!(exec.weight_handles.is_empty());
                 let bank_delivery = super::build::finalized_expert_banks(
                     &exec.graph,
-                    &test_weight_deliveries(&exec.graph, observer.as_ref()),
+                    &test_selected_node_contracts(&exec.graph, observer.as_ref()),
                     &exec.weight_handles,
                     &exec.expert_region_candidates,
                 )
@@ -7724,7 +7715,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
             &graph,
             &weights,
             &cpu,
-            &test_weight_deliveries(&graph, &cpu),
+            &test_selected_node_contracts(&graph, &cpu),
         )
         .unwrap();
         assert_eq!(filtered.len(), banks.len() - 1);
@@ -7749,7 +7740,7 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
         &graph,
         &weights,
         &ep,
-        &test_weight_deliveries(&graph, &ep),
+        &test_selected_node_contracts(&graph, &ep),
     )
     .unwrap();
     assert!(handles.is_empty());
@@ -7761,7 +7752,7 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
         &graph,
         &weights,
         &ep,
-        &test_weight_deliveries(&graph, &ep),
+        &test_selected_node_contracts(&graph, &ep),
     )
     .unwrap();
     assert_eq!(
