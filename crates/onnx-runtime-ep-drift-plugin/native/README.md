@@ -79,17 +79,23 @@ crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drif
 BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
   IPHONEOS_DEPLOYMENT_TARGET=17.0 \
   cargo build --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
-    --lib --example strict_session
+    --lib
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+  cargo test --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
+    --test strict_session --no-run
 ```
 
 For simulator validation, use Apple platform `ios_sim_arm64`, Rust target
 `aarch64-apple-ios-sim`, and `xcrun --sdk iphonesimulator --show-sdk-path`.
 The native Metal shared library and Rust plugin must both use the simulator
-SDK. With an available, booted simulator, run:
+SDK. With an available, booted simulator, use the integration test executable
+path printed by Cargo after building the test with `--no-run`:
 
 ```sh
 SIMCTL_CHILD_NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal_sim.dylib \
-  xcrun simctl spawn booted \
-  /absolute/path/target/aarch64-apple-ios-sim/debug/examples/strict_session \
-  /absolute/path/target/aarch64-apple-ios-sim/debug/libonnx_runtime_ep_drift_plugin.dylib metal
+  SIMCTL_CHILD_NXRT_ML_DRIFT_TEST_PLUGIN=/absolute/path/libonnx_runtime_ep_drift_plugin.dylib \
+  SIMCTL_CHILD_NXRT_ML_DRIFT_TEST_DEVICE=metal \
+  xcrun simctl spawn booted /absolute/path/strict_session-test-executable \
+  --ignored --nocapture
 ```

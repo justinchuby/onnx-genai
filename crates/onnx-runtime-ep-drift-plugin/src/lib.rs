@@ -193,6 +193,7 @@ enum LayoutOp {
     Softmax = 1,
     Mean = 2,
     LogSoftmax = 16,
+    Hardmax = 17,
 }
 
 #[cfg(test)]
@@ -380,16 +381,16 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         {
             (Lowering::Layout(LayoutOp::Transpose), 1)
         }
-        "Softmax" | "LogSoftmax"
+        "Softmax" | "LogSoftmax" | "Hardmax"
             if node
                 .attributes
                 .iter()
                 .all(|(name, value)| name == "axis" && value.as_int().is_some()) =>
         {
-            let op = if node.op_type == "LogSoftmax" {
-                LayoutOp::LogSoftmax
-            } else {
-                LayoutOp::Softmax
+            let op = match node.op_type.as_str() {
+                "LogSoftmax" => LayoutOp::LogSoftmax,
+                "Hardmax" => LayoutOp::Hardmax,
+                _ => LayoutOp::Softmax,
             };
             let minimum = if node.op_type == "LogSoftmax" { 1 } else { 13 };
             (Lowering::Layout(op), minimum)
@@ -553,7 +554,7 @@ fn layout_shape(
                 return None;
             }
         }
-        LayoutOp::LogSoftmax => {
+        LayoutOp::LogSoftmax | LayoutOp::Hardmax => {
             let default_axis = if opset < 13 { 1 } else { -1 };
             let raw_axis = node
                 .attr("axis")

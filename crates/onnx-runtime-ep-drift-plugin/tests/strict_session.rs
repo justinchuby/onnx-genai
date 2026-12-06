@@ -1228,17 +1228,20 @@ fn check_trilu(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let path = PathBuf::from(
-        args.next()
-            .ok_or_else(|| anyhow::anyhow!("Pass the ML Drift EP plugin library path"))?,
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_session() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
+        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
     );
-    let device = args
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .unwrap_or_else(|| "metal".into());
-    // SAFETY: both symbols use the plugin's published zero-argument diagnostics ABI.
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
+            anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
+        })?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    // SAFETY: the diagnostics symbols use the plugin's published ABI.
     let diagnostics = unsafe { libloading::Library::new(&path)? };
     let region_count = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_compiled_regions")?
@@ -1532,6 +1535,22 @@ fn main() -> anyhow::Result<()> {
             Some(("axis", Attribute::Int(0))),
             [1000.; 6],
             vec![-6_f32.ln(); 6],
+        ),
+        (
+            "Hardmax",
+            14,
+            [2, 3],
+            None,
+            [4., 4., -1., 0., 5., 5.],
+            vec![1., 0., 0., 0., 1., 0.],
+        ),
+        (
+            "Hardmax",
+            14,
+            [2, 3],
+            Some(("axis", Attribute::Int(0))),
+            [3., 2., -1., 3., 3., -2.],
+            vec![1., 0., 1., 0., 1., 0.],
         ),
         (
             "ReduceMean",

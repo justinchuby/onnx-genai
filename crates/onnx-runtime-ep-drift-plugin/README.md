@@ -9,20 +9,21 @@ and row-wise Gather from an FP32 matrix with integer indices.
 
 To exercise the physical GPU through the Session on macOS, first build the
 Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
-and strict example.
+and run the hardware integration test.
 
 ```sh
 crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
-cargo build -p onnx-runtime-ep-drift-plugin --lib --example strict_session
+cargo build -p onnx-runtime-ep-drift-plugin --lib
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  target/debug/examples/strict_session \
-  target/debug/libonnx_runtime_ep_drift_plugin.dylib metal
+  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/debug/libonnx_runtime_ep_drift_plugin.dylib" \
+  NXRT_ML_DRIFT_TEST_DEVICE=metal \
+  cargo test -p onnx-runtime-ep-drift-plugin --test strict_session -- --ignored --nocapture
 ```
 
-The example requires `PluginExecutionProvider::without_cpu_fallback()`.
+The integration test uses `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
 compares six runs to a host calculation, and checks that an unsupported Mod causes Session construction to fail.
-The strict example also checks that multiple operations compile together,
+The integration test also checks that multiple operations compile together,
 that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
 
@@ -56,7 +57,8 @@ including signed cropping that leaves a nonempty input. FP32 ConvTranspose
 supports NCHW with explicit padding, unit dilation, runtime weights and
 optional bias.
 FP32 LogSoftmax supports both legacy flattened and modern axis semantics.
-FP32 PRelu accepts a runtime slope broadcastable to the input.
+FP32 PRelu accepts a runtime slope broadcastable to the input. FP32 Hardmax
+selects the first maximum along any valid axis from opset 13.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

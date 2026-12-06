@@ -748,6 +748,115 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
   }
 }
 
+static ml_drift::TensorHandle SelectAxisIndex(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const int32_t axis) {
+  using namespace ml_drift;
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  int32_t extents[] = {shape.b, shape.h, shape.w, shape.c};
+  const auto length = extents[axis];
+  extents[axis] = 1;
+  const auto output = builder.AddTensor(
+      BHWC(extents[0], extents[1], extents[2], extents[3]), DataType::kInt32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("src", source.tensor_desc);
+  operation->AddDstTensor("dst", output.tensor_desc);
+  operation->args_.AddInt("axis", axis);
+  operation->args_.AddInt("length", length);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int x = linear / args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  args.dst::type indices;
+  for (int lane = 0; lane < 4; ++lane) {
+    int c = s * 4 + lane;
+    indices[lane] = 0;
+    if (c < args.dst.Channels()) {
+      float4 first = args.src.Read(x, y, s, b);
+      float best = first[lane];
+      for (int i = 1; i < args.length; ++i) {
+        int src_b = args.axis == 0 ? i : b;
+        int src_y = args.axis == 1 ? i : y;
+        int src_x = args.axis == 2 ? i : x;
+        int src_c = args.axis == 3 ? i : c;
+        float4 packed = args.src.Read(src_x, src_y, src_c / 4, src_b);
+        float candidate = packed[src_c % 4];
+        if (candidate > best) {
+          best = candidate;
+          indices[lane] = i;
+        }
+      }
+    }
+  }
+  args.dst.Write(indices, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(operation),
+                          "onnx_select_axis_index");
+  return output;
+}
+
+static ml_drift::TensorHandle Hardmax(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const int32_t *parameters) {
+  using namespace ml_drift;
+  if (!parameters || parameters[0] < 0 || parameters[0] >= 4) {
+    throw std::invalid_argument("ML Drift Hardmax axis must be in [0, 4)");
+  }
+  const int32_t axis = parameters[0];
+  const auto indices = SelectAxisIndex(builder, source, axis);
+  const auto output = builder.AddTensor(source.tensor_desc.GetBHWCShape(),
+                                        DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("indices", indices.tensor_desc);
+  operation->AddDstTensor("dst", output.tensor_desc);
+  operation->args_.AddInt("axis", axis);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int x = linear / args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  int src_b = args.axis == 0 ? 0 : b;
+  int src_y = args.axis == 1 ? 0 : y;
+  int src_x = args.axis == 2 ? 0 : x;
+  int src_s = args.axis == 3 ? 0 : s;
+  args.indices::type selected = args.indices.Read(src_x, src_y, src_s, src_b);
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int c = s * 4 + lane;
+    int coordinate = x;
+    int selected_lane = lane;
+    if (args.axis == 0) {
+      coordinate = b;
+    } else if (args.axis == 1) {
+      coordinate = y;
+    } else if (args.axis == 3) {
+      coordinate = c;
+      selected_lane = 0;
+    }
+    if (c < args.dst.Channels() && selected[selected_lane] == coordinate) {
+      result[lane] = 1.0f;
+    }
+  }
+  args.dst.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation({indices}, output, std::move(operation),
+                          "onnx_hardmax_one_hot");
+  return output;
+}
+
 static ml_drift::TensorHandle LogSoftmax(
     ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &input, const int32_t *parameters) {
@@ -836,7 +945,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           (node.op < NXRT_DRIFT_REGION_PAD_CONSTANT ||
            node.op > NXRT_DRIFT_REGION_PAD_WRAP) &&
           node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D &&
-          node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX) {
+          node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX &&
+          node.op != NXRT_DRIFT_REGION_HARDMAX) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -1264,6 +1374,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             builder.Transpose(left, BHWC(perm[0], perm[1], perm[2], perm[3])));
       } else if (node.op == NXRT_DRIFT_REGION_SOFTMAX) {
         values.push_back(builder.Softmax(left));
+      } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {
+        values.push_back(Hardmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LOG_SOFTMAX) {
         values.push_back(LogSoftmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_MEAN) {
@@ -1502,6 +1614,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         break;
       case NXRT_DRIFT_SOFTMAX_LAST:
         result = builder.Softmax(value);
+        break;
+      case NXRT_DRIFT_HARDMAX:
+        result = Hardmax(builder, value, permutation);
         break;
       case NXRT_DRIFT_LOG_SOFTMAX:
         result = LogSoftmax(builder, value, permutation);
