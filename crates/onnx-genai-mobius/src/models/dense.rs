@@ -340,7 +340,7 @@ fn validate_norm_bias(
     }
     Ok(())
 }
-fn source_projection(
+pub(crate) fn source_projection(
     tensors: &BTreeMap<String, TensorBinding>,
     weights: &QkvWeights,
     used: &mut BTreeSet<String>,

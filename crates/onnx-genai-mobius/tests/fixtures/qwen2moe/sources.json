@@ -1,0 +1,35 @@
+{
+  "hf_config": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen2_moe/configuration_qwen2_moe.py",
+    "sha256": "c81df9e5d59e354a8b9c60a9cb8f171dc5b4c1a7f7e4cb4c06ec94e90ea9e472"
+  },
+  "hf_model": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen2_moe/modeling_qwen2_moe.py",
+    "sha256": "6acb1bd468afdb74343cb74b6eb3f3d0a43536338d73ad70ded706fa0d49af38"
+  },
+  "gguf_reader": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+    "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83"
+  },
+  "mobius_model": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/models/moe.py",
+    "sha256": "9f734db585158d5d6aafdfbb3f0829e5170ab17e788426dace8aaa7b8185660d"
+  },
+  "mobius_config_mapping": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_config_mapping.py",
+    "sha256": "35e7dd04aff3dbee9b66236ee77fc0eccb214bc8d67c60501dcc5dec890e01e1"
+  },
+  "cpp_model": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/qwen2moe.cpp",
+    "sha256": "54db4e4420c6afb9999b446a92388eda171332f0d6bb79588a68680f2f18c1c7"
+  },
+  "cpp_graph": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp",
+    "sha256": "6ba334466877545bb99fa90a60205afbc4f32ad91e860f258f121258111e7ebd"
+  },
+  "cpp_converter": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/qwen.py",
+    "sha256": "7b864f7e4aaaf4afc78a80131f77cde3eb2bf8e701cd6250b06f2f40fbe7460b"
+  },
+  "cpp_commit": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d"
+}

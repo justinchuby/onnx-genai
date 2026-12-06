@@ -9,6 +9,7 @@ mod gpt2;
 mod gptneox;
 mod linear_rope;
 mod phi2;
+mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
@@ -104,6 +105,15 @@ pub fn resolve(
             "GGUF companion model configuration {:?} is not consumed by this source frontend; omit it or select a frontend with a complete typed companion contract",
             companion.map(CompanionModelConfig::origin)
         )));
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("qwen2moe"))
+    ) {
+        return Ok(ResolvedDecoder {
+            model: ResolvedKind::Sequential(Box::new(qwen2moe::resolve(index, options)?)),
+            context_limit: options.context_limit,
+        });
     }
     if matches!(
         index.metadata.get("general.architecture"),
@@ -210,6 +220,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
+        ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
         (
             "models/sequential_hybrid.rs",
             include_bytes!("../models/sequential_hybrid.rs"),

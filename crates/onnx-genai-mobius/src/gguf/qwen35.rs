@@ -11,9 +11,9 @@ use crate::{
     models::{
         dense::{FeedForwardWeights, RotaryLayout},
         sequential_hybrid::{
-            self as model, Definition, DeltaWeights, ExpertProjection, FfnDefinition,
-            GatedMhaDefinition, LayerDefinition, MixerDefinition, RoutedDefinition,
-            SequentialHybrid, SourcePair,
+            self as model, AttentionDefinition, AttentionProjection, Definition, DeltaWeights,
+            ExpertProjection, FfnDefinition, HeadNormalization, LayerDefinition, MixerDefinition,
+            RoutedDefinition, SequentialHybrid, SourcePair,
         },
     },
     nn::{
@@ -495,13 +495,17 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                     ),
                 ));
             }
-            MixerDefinition::GatedMha(GatedMhaDefinition {
-                query_gate: projection(&tensors, &format!("{stem}.attn_q")),
-                key: projection(&tensors, &format!("{stem}.attn_k")),
-                value: projection(&tensors, &format!("{stem}.attn_v")),
+            MixerDefinition::Attention(AttentionDefinition {
+                projection: AttentionProjection::HeadwiseGate {
+                    query: projection(&tensors, &format!("{stem}.attn_q")),
+                    key: projection(&tensors, &format!("{stem}.attn_k")),
+                    value: projection(&tensors, &format!("{stem}.attn_v")),
+                },
                 output: projection(&tensors, &format!("{stem}.attn_output")),
-                query_norm: qnorm,
-                key_norm: format!("{stem}.attn_k_norm.weight"),
+                head_norm: HeadNormalization::Rms {
+                    query: qnorm,
+                    key: format!("{stem}.attn_k_norm.weight"),
+                },
                 query_heads: heads,
                 kv_heads: kv,
                 head_width: width,
