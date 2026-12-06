@@ -1,0 +1,34 @@
+data: {"content":" the","tokens":[262],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" capital","tokens":[3139],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" of","tokens":[286],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" the","tokens":[262],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" Republic","tokens":[2066],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" of","tokens":[286],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" France","tokens":[4881],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":",","tokens":[11],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" and","tokens":[290],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" the","tokens":[262],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" capital","tokens":[3139],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" of","tokens":[286],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" the","tokens":[262],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" Republic","tokens":[2066],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" of","tokens":[286],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":" the","tokens":[262],"stop":false,"index":0,"id_slot":0}
+
+data: {"content":"","tokens":[],"stop":true,"index":0,"model":"gpt2.Q4_K_M.gguf","tokens_predicted":16,"tokens_evaluated":5,"tokens_cached":20,"stop_type":"limit","truncated":false,"timings":{"cache_n":4,"prompt_n":1,"prompt_ms":11726.871,"prompt_per_token_ms":11726.871,"prompt_per_second":0.08527423896792248,"predicted_n":16,"predicted_ms":175885.614622,"predicted_per_token_ms":11725.707641466666,"predicted_per_second":0.08528269939663265},"prompt":"The capital of France is","generation_settings":{"temperature":0.0,"top_k":0,"top_p":1.0,"min_p":0.0,"top_a":0.0,"typical_p":1.0,"top_n_sigma":-1.0,"repeat_penalty":1.0,"repeat_last_n":64,"presence_penalty":0.0,"frequency_penalty":0.0,"adaptive_target":-1.0,"adaptive_decay":0.8999999761581421,"n_predict":16,"max_tokens":16,"n_indent":0,"ignore_eos":false,"stream":true,"stop":[],"samplers":["penalties","dry","top_n_sigma","top_k","typ_p","top_p","min_p","top_a","xtc","temperature"],"grammar_trigger_collation":"libcxx","n_probs":0,"post_sampling_probs":false,"cache_prompt":true,"preserved_tokens":[],"dynatemp_range":0.0,"dry_multiplier":0.0,"xtc_probability":0.0,"mirostat":0,"timings_per_token":false,"logit_bias":[],"speculative.types":"none"},"has_new_line":false,"stopping_word":"","id_slot":0}
+

@@ -1,0 +1,46 @@
+{
+  "tiny_math": {
+    "source_path_at_review": "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/gpt2_reference.py",
+    "sha256": "800f3ddcff9e3d587610221167a461e7135acb0b40c46fc37d583be9a88524f7",
+    "relative_path": "crates/onnx-genai-mobius/tests/fixtures/gpt2_reference.py"
+  },
+  "comparator": {
+    "source_path_at_review": "/private/tmp/nxrt-jinja-negative-string-index-20261130/scripts/compare_checkpoint_logits.py",
+    "sha256": "fecf4bac6066efa69724cc9d38e47a490bca612e981f9b559623883accc41a92",
+    "relative_path": "scripts/compare_checkpoint_logits.py"
+  },
+  "gguf_reader": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/gguf/gguf_reader.py",
+    "sha256": "91cb9e81f1a67f5856f012cf3f526ad9ffdb6b887d2aa66e2593ee6f63764aad"
+  },
+  "gguf_quants": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/gguf/quants.py",
+    "sha256": "db403c3b2292d3f2c5cfef4109d4b5745f437b5599c7afc94d4b97feca7e9247"
+  },
+  "gguf_constants": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/gguf/constants.py",
+    "sha256": "19e98ab20fb4d197efb4e23e5fc8de21a8c0d528af1dffc14695af84a0015f24"
+  },
+  "hf_config": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/gpt2/configuration_gpt2.py",
+    "sha256": "89534907f56552b9a31ac4dfc3dafb365526e229402735f5c868173667cee3d5"
+  },
+  "hf_model": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/gpt2/modeling_gpt2.py",
+    "sha256": "2d77d6a0260f1ee3779e418fef228d98914a32f33b35198be0fd3ebec9700b1a"
+  },
+  "hf_activations": {
+    "source_path_at_review": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/activations.py",
+    "sha256": "5b20c0a3625edc0001a98f09ce3c6b5baa1100e1d7ad8dee649e4d45c8468665"
+  },
+  "audited_header": {
+    "source_path_at_review": "/private/tmp/nxrt-real-gpt2-reference-source-r1/audited-header.json",
+    "sha256": "4ac9dbf41d75fb1f34309fc6390843977c87a0b49b070a4c92ac6ee48f24fe96"
+  },
+  "runtime_versions": {
+    "numpy": "2.3.4",
+    "gguf": "0.19.0",
+    "torch": "2.15.0",
+    "transformers": "5.16.0.dev0"
+  }
+}

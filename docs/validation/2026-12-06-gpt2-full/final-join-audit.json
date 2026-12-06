@@ -1,0 +1,16 @@
+{
+  "status": "passed cold actual-artifact/source/build join audit; not new model execution",
+  "r2_receipt_sha256": "4108d971e434263cc56d090642b7d761985df694bbd6f2f6fccfc0f7af92bdc5",
+  "r3_receipt_sha256": "07a231e31647569c925d20ede3f152c1b661c884e43b5e48629991b88f2e6ebd",
+  "summary_deep_equality_verified": true,
+  "independent_reference_receipt_raw_and_native_rows_match_original_comparator_hashes": true,
+  "inputs_match_actual_production_tokenizer": true,
+  "actual_cli_http_budget_and_observed_token_counts": {
+    "8": 8,
+    "16": 16
+  },
+  "sse_closure_text_tokens_and_cross_budget_prefix_verified": true,
+  "source_build_binary_and_passed_command_logs_unchanged": true,
+  "source_provenance": "R2/R3 actualsourceFD/SHA/buildbinary/commandexit chain establishes actualsameoriginalNative separately from referencecandidate arithmetic",
+  "scope": "18tokenizer cases;2complete50257rows atfixedrelative2e-4;first actualgreedytoken independent row; full8/16trajectory onlyCLI/HTTP path consistency, not independentgreedytrajectory comparison"
+}

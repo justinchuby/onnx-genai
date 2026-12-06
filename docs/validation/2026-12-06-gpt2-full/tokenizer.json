@@ -1,0 +1,307 @@
+{
+  "status": "passed actualHTTP embedded versus pinned official tokenizer IDs and raw decode",
+  "official_sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+  "cases": [
+    {
+      "text": "",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [],
+      "decoded": ""
+    },
+    {
+      "text": "The capital of France is",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        464,
+        3139,
+        286,
+        4881,
+        318
+      ],
+      "decoded": "The capital of France is"
+    },
+    {
+      "text": " leading and  repeated  spaces",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        3756,
+        290,
+        220,
+        5100,
+        220,
+        9029
+      ],
+      "decoded": " leading and  repeated  spaces"
+    },
+    {
+      "text": "line1\n\n\tline2\r\n",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        1370,
+        16,
+        628,
+        197,
+        1370,
+        17,
+        201,
+        198
+      ],
+      "decoded": "line1\n\n\tline2\r\n"
+    },
+    {
+      "text": "Hello, world! Don't stop: 123.45",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        15496,
+        11,
+        995,
+        0,
+        2094,
+        470,
+        2245,
+        25,
+        17031,
+        13,
+        2231
+      ],
+      "decoded": "Hello, world! Don't stop: 123.45"
+    },
+    {
+      "text": "café naïve résumé",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        66,
+        1878,
+        2634,
+        41492,
+        40560,
+        16345,
+        2634
+      ],
+      "decoded": "café naïve résumé"
+    },
+    {
+      "text": "你好，世界 🌍🙂",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        19526,
+        254,
+        25001,
+        121,
+        171,
+        120,
+        234,
+        10310,
+        244,
+        45911,
+        234,
+        12520,
+        234,
+        235,
+        8582,
+        25081
+      ],
+      "decoded": "你好，世界 🌍🙂"
+    },
+    {
+      "text": "<|endoftext|>",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        50256
+      ],
+      "decoded": "<|endoftext|>"
+    },
+    {
+      "text": "a<|endoftext|>b<|endoftext|>",
+      "add_special": false,
+      "parse_special": true,
+      "official_encode_special_tokens": false,
+      "ids": [
+        64,
+        50256,
+        65,
+        50256
+      ],
+      "decoded": "a<|endoftext|>b<|endoftext|>"
+    },
+    {
+      "text": "",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [],
+      "decoded": ""
+    },
+    {
+      "text": "The capital of France is",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        464,
+        3139,
+        286,
+        4881,
+        318
+      ],
+      "decoded": "The capital of France is"
+    },
+    {
+      "text": " leading and  repeated  spaces",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        3756,
+        290,
+        220,
+        5100,
+        220,
+        9029
+      ],
+      "decoded": " leading and  repeated  spaces"
+    },
+    {
+      "text": "line1\n\n\tline2\r\n",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        1370,
+        16,
+        628,
+        197,
+        1370,
+        17,
+        201,
+        198
+      ],
+      "decoded": "line1\n\n\tline2\r\n"
+    },
+    {
+      "text": "Hello, world! Don't stop: 123.45",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        15496,
+        11,
+        995,
+        0,
+        2094,
+        470,
+        2245,
+        25,
+        17031,
+        13,
+        2231
+      ],
+      "decoded": "Hello, world! Don't stop: 123.45"
+    },
+    {
+      "text": "café naïve résumé",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        66,
+        1878,
+        2634,
+        41492,
+        40560,
+        16345,
+        2634
+      ],
+      "decoded": "café naïve résumé"
+    },
+    {
+      "text": "你好，世界 🌍🙂",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        19526,
+        254,
+        25001,
+        121,
+        171,
+        120,
+        234,
+        10310,
+        244,
+        45911,
+        234,
+        12520,
+        234,
+        235,
+        8582,
+        25081
+      ],
+      "decoded": "你好，世界 🌍🙂"
+    },
+    {
+      "text": "<|endoftext|>",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        27,
+        91,
+        437,
+        1659,
+        5239,
+        91,
+        29
+      ],
+      "decoded": "<|endoftext|>"
+    },
+    {
+      "text": "a<|endoftext|>b<|endoftext|>",
+      "add_special": false,
+      "parse_special": false,
+      "official_encode_special_tokens": true,
+      "ids": [
+        64,
+        27,
+        91,
+        437,
+        1659,
+        5239,
+        91,
+        29,
+        65,
+        27,
+        91,
+        437,
+        1659,
+        5239,
+        91,
+        29
+      ],
+      "decoded": "a<|endoftext|>b<|endoftext|>"
+    }
+  ],
+  "prompt_ids": [
+    464,
+    3139,
+    286,
+    4881,
+    318
+  ]
+}

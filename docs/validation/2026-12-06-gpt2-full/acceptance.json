@@ -1,0 +1,737 @@
+{
+  "status": "passed actual original mixed-quant GPT2 Native CPU checkpoint and product paths",
+  "base_commit": "6ccee4365a1a23c0cfa1078a27543b3caae5b7ea",
+  "tested_tree": "faa357df44b1dbb36bf6ec28684dc7339a89bb96",
+  "model_source": {
+    "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+    "bytes": 111285760,
+    "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+    "fd_identity": [
+      16777234,
+      358689175,
+      111285760,
+      1796547194725539974,
+      1796547194829098863
+    ],
+    "mode": 292
+  },
+  "source_conversion": "Community GGUF conversion, not first-party GGUF; exact repository/revisions in download-source.json",
+  "retained_native_binaries": {
+    "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai": {
+      "sha256": "8877e15473f8afcd1b63166c8f33de8a102931c157e33805b2bdd9955aa6b09f",
+      "bytes": 300343184,
+      "source_sha256": "8877e15473f8afcd1b63166c8f33de8a102931c157e33805b2bdd9955aa6b09f"
+    },
+    "/private/tmp/nxrt-real-gpt2-actual-r2/native_checkpoint_probe": {
+      "sha256": "8e75abb9c17ea5b507afa380ecfe8bbae1ecd970912693e0b1646abad74250f3",
+      "bytes": 195610528,
+      "source_sha256": "8e75abb9c17ea5b507afa380ecfe8bbae1ecd970912693e0b1646abad74250f3"
+    }
+  },
+  "actual_build_and_completed_stages": [
+    {
+      "name": "build-cli",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "build",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-cli",
+        "--no-default-features",
+        "--features",
+        "native-backend",
+        "--bin",
+        "onnx-genai"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 157.3841621670872,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "6a6947088bd274091fa2a5f3a11794883cf30afbaebeb229784ccff7b206d212"
+    },
+    {
+      "name": "build-probe",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "build",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--no-default-features",
+        "--features",
+        "native-backend",
+        "--example",
+        "native_checkpoint_probe"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 107.53868116694503,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "6da40498ae951a528f6e66b19ce393265497b3ee385e4fb297df2d7bd6c7535d"
+    },
+    {
+      "name": "cli-generate-help",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "generate",
+        "--help"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 2.238831458147615,
+      "stdout_sha256": "52b38ff00394d8e197f10be362e1276e921bd6261140bd0672d4707267b05787",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "cli-serve-help",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "serve",
+        "--help"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 0.02760766609571874,
+      "stdout_sha256": "10e8af9e32287681caa679bd65042df4a886ee43170bc47b192d6bed06e866ac",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "native-two-full-rows",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native_checkpoint_probe",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native",
+        "4294967296",
+        "64",
+        "464",
+        "3139",
+        "286",
+        "4881",
+        "318"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 29.277137083001435,
+      "stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+      "stderr_sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+    },
+    {
+      "name": "independent-numpy-hf-reference",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-real-gpt2-reference-source-r2/full_gpt2_reference.py",
+        "--model",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "--repo-root",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130",
+        "--inputs-json",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/inputs.json",
+        "--out",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/reference",
+        "--max-seconds",
+        "900",
+        "--native-prefix",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native",
+        "--native-stdout",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native-two-full-rows.stdout"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 14.158167333109304,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "cli-generate-8",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "generate",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "--backend",
+        "native",
+        "--device",
+        "cpu",
+        "--cpu-cores",
+        "1",
+        "--host-ram-limit",
+        "4GiB",
+        "--spec-type",
+        "none",
+        "--raw",
+        "--greedy",
+        "--max-context",
+        "64",
+        "--max-new-tokens",
+        "8",
+        "--no-stats",
+        "--prompt",
+        "The capital of France is"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 98.95113025000319,
+      "stdout_sha256": "d1d77702ce511120f6f97a800c68a71fedc325721873c4d317b3e8c33a71c614",
+      "stderr_sha256": "2fc532c2da1a09ec655bd4fec98ec20ebcea435478c24e37ceda9a4aa9f50658"
+    }
+  ],
+  "continuation_stages": [
+    {
+      "name": "cli-generate-16",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "generate",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "--backend",
+        "native",
+        "--device",
+        "cpu",
+        "--cpu-cores",
+        "1",
+        "--host-ram-limit",
+        "4GiB",
+        "--spec-type",
+        "none",
+        "--raw",
+        "--greedy",
+        "--max-context",
+        "64",
+        "--max-new-tokens",
+        "16",
+        "--no-stats",
+        "--prompt",
+        "The capital of France is"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 194.45044979196973,
+      "stdout_sha256": "0fc1469dcf6d984719d9b5b6a93701c093151060fe06bbc789538e8ed446fc08",
+      "stderr_sha256": "df439a898e567816fe5dff645feea12bd21c3cd5d220f42028373ffd01027d9c"
+    }
+  ],
+  "actual_servers": [
+    {
+      "label": "tokenizer",
+      "pid": 23276,
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "serve",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "--addr",
+        "127.0.0.1:65101",
+        "--parallel",
+        "1",
+        "--ctx-size",
+        "64",
+        "--backend",
+        "native",
+        "--device",
+        "cpu",
+        "--cpu-cores",
+        "1",
+        "--host-ram-limit",
+        "4GiB",
+        "--spec-type",
+        "none",
+        "--model-cache-dir",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/model-cache"
+      ],
+      "binary_sha256": "8877e15473f8afcd1b63166c8f33de8a102931c157e33805b2bdd9955aa6b09f",
+      "model_source_before": {
+        "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "bytes": 111285760,
+        "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+        "fd_identity": [
+          16777234,
+          358689175,
+          111285760,
+          1796547194725539974,
+          1796547194829098863
+        ],
+        "mode": 292
+      },
+      "port": 65101,
+      "exit": 0
+    },
+    {
+      "label": "completion",
+      "pid": 24690,
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/onnx-genai",
+        "serve",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "--addr",
+        "127.0.0.1:65511",
+        "--parallel",
+        "1",
+        "--ctx-size",
+        "64",
+        "--backend",
+        "native",
+        "--device",
+        "cpu",
+        "--cpu-cores",
+        "1",
+        "--host-ram-limit",
+        "4GiB",
+        "--spec-type",
+        "none",
+        "--model-cache-dir",
+        "/private/tmp/nxrt-real-gpt2-actual-r3/model-cache"
+      ],
+      "binary_sha256": "8877e15473f8afcd1b63166c8f33de8a102931c157e33805b2bdd9955aa6b09f",
+      "model_source_before": {
+        "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "bytes": 111285760,
+        "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+        "fd_identity": [
+          16777234,
+          358689175,
+          111285760,
+          1796547194725539974,
+          1796547194829098863
+        ],
+        "mode": 292
+      },
+      "port": 65511,
+      "exit": 0
+    }
+  ],
+  "actual_native_source_process_build_join": {
+    "source_before": {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+      "bytes": 111285760,
+      "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+      "fd_identity": [
+        16777234,
+        358689175,
+        111285760,
+        1796547194725539974,
+        1796547194829098863
+      ],
+      "mode": 292
+    },
+    "source_after": {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+      "bytes": 111285760,
+      "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+      "fd_identity": [
+        16777234,
+        358689175,
+        111285760,
+        1796547194725539974,
+        1796547194829098863
+      ],
+      "mode": 292
+    },
+    "binary": {
+      "sha256": "8e75abb9c17ea5b507afa380ecfe8bbae1ecd970912693e0b1646abad74250f3",
+      "bytes": 195610528,
+      "source_sha256": "8e75abb9c17ea5b507afa380ecfe8bbae1ecd970912693e0b1646abad74250f3"
+    },
+    "step": {
+      "name": "native-two-full-rows",
+      "command": [
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native_checkpoint_probe",
+        "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+        "/private/tmp/nxrt-real-gpt2-actual-r2/native",
+        "4294967296",
+        "64",
+        "464",
+        "3139",
+        "286",
+        "4881",
+        "318"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 29.277137083001435,
+      "stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+      "stderr_sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+    },
+    "source_and_build": {
+      "head": "6ccee4365a1a23c0cfa1078a27543b3caae5b7ea",
+      "tree": "faa357df44b1dbb36bf6ec28684dc7339a89bb96",
+      "fenced_source_content_unchanged": true
+    },
+    "scope": "actualRoot-authorized Native command/build/source joins separate reference numerical-history evidence"
+  },
+  "numerical_reference": {
+    "status": "passed complete supplied-candidate/NumPy/HF numerical-history comparisons; Native execution/source/build identity external",
+    "runner_sha256": "5c0fe4e83f3699d8f3212785cdabe0a70388ce38e233d954a1ec452320572fff",
+    "pins_sha256": "2cdefdaa91db2082767ee4d78697b9651642396a254d383b2ae6151988b7d02d",
+    "atol": 0.0002,
+    "rtol": 0.0002,
+    "actual_runtime": {
+      "numpy": "2.3.4",
+      "gguf": "0.19.0",
+      "torch": "2.15.0",
+      "transformers": "5.16.0.dev0"
+    },
+    "Native_outputs_used_as_math_inputs": false,
+    "native_source_identity_verified": false,
+    "native_provenance_requirement": "Separate actual Root source SHA/size, binary/build identity and process command/exit receipt required; probe stdout only carries numerical/history fields",
+    "python": "3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 11:23:37) [Clang 14.0.6 ]",
+    "platform": "darwin",
+    "HF_vs_NumPy": [
+      {
+        "values": 50257,
+        "maximum_absolute_error": 7.62939453125e-05,
+        "maximum_error_over_allowed": 0.003331976996563932,
+        "rms_error": 1.6232533650197897e-05,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262
+      },
+      {
+        "values": 50257,
+        "maximum_absolute_error": 8.392333984375e-05,
+        "maximum_error_over_allowed": 0.0038376032367601638,
+        "rms_error": 4.5369511161642994e-05,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262
+      }
+    ],
+    "Native_vs_NumPy": {
+      "status": "passed complete same-history F32 row comparison",
+      "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+      "atol": 0.0002,
+      "rtol": 0.0002,
+      "reference_receipt_sha256": "8e81262b7a293292f89df1b30617c3319cf78d53081f0b937e5f95614afd87dc",
+      "reference_raw_sha256": "c868481bf36066249c0dd90f75950f7a949125b0bc2b95ea7034443cde2cde0b",
+      "native_stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+      "consumed_ids": [
+        [
+          464,
+          3139,
+          286,
+          4881,
+          318
+        ],
+        [
+          318
+        ]
+      ],
+      "context_lengths": [
+        5,
+        6
+      ],
+      "rows": [
+        {
+          "values": 50257,
+          "maximum_absolute_error": 0.00011444091796875,
+          "maximum_error_over_allowed": 0.005029189415366789,
+          "rms_error": 4.9191258571621434e-05,
+          "failed_values": 0,
+          "first_failed": null,
+          "reference_argmax": 262,
+          "candidate_argmax": 262,
+          "row": 0,
+          "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step0.f32",
+          "native_sha256": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14"
+        },
+        {
+          "values": 50257,
+          "maximum_absolute_error": 0.00028228759765625,
+          "maximum_error_over_allowed": 0.012791432920515764,
+          "rms_error": 0.00010646452944137109,
+          "failed_values": 0,
+          "first_failed": null,
+          "reference_argmax": 262,
+          "candidate_argmax": 262,
+          "row": 1,
+          "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step1.f32",
+          "native_sha256": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af"
+        }
+      ]
+    },
+    "Native_vs_HF": {
+      "status": "passed complete same-history F32 row comparison",
+      "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+      "atol": 0.0002,
+      "rtol": 0.0002,
+      "reference_receipt_sha256": "a683bb9723f23ed54033d8b2e774cbdce5f7805082cdb418023e803314f7664f",
+      "reference_raw_sha256": "6886c3308b843f347c03d65ee9375b3d2037a5039b8367838265087da485c5f2",
+      "native_stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+      "consumed_ids": [
+        [
+          464,
+          3139,
+          286,
+          4881,
+          318
+        ],
+        [
+          318
+        ]
+      ],
+      "context_lengths": [
+        5,
+        6
+      ],
+      "rows": [
+        {
+          "values": 50257,
+          "maximum_absolute_error": 0.0001068115234375,
+          "maximum_error_over_allowed": 0.0047120905916918305,
+          "rms_error": 4.4943114588577525e-05,
+          "failed_values": 0,
+          "first_failed": null,
+          "reference_argmax": 262,
+          "candidate_argmax": 262,
+          "row": 0,
+          "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step0.f32",
+          "native_sha256": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14"
+        },
+        {
+          "values": 50257,
+          "maximum_absolute_error": 0.000244140625,
+          "maximum_error_over_allowed": 0.011062864728821528,
+          "rms_error": 6.762189710007846e-05,
+          "failed_values": 0,
+          "first_failed": null,
+          "reference_argmax": 262,
+          "candidate_argmax": 262,
+          "row": 1,
+          "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step1.f32",
+          "native_sha256": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af"
+        }
+      ]
+    },
+    "greedy_ids_equal": true,
+    "source_unchanged": true,
+    "geometry": {
+      "hidden": 768,
+      "layers": 12,
+      "query_heads": 12,
+      "head_width": 64,
+      "ffn": 3072,
+      "source_context": 1024,
+      "vocabulary": 50257,
+      "explicit_untied_head": true
+    },
+    "retained_original_descriptor_identity": [
+      16777234,
+      358689175,
+      111285760,
+      1796547194725539974,
+      1796547194829098863
+    ]
+  },
+  "tokenizer_cases": 18,
+  "prompt_ids": [
+    464,
+    3139,
+    286,
+    4881,
+    318
+  ],
+  "generation": [
+    {
+      "max_new_tokens": 8,
+      "cli_http_text_equal": true,
+      "buffered_sse_text_and_tokens_equal": true,
+      "tokens": [
+        262,
+        3139,
+        286,
+        262,
+        2066,
+        286,
+        4881,
+        11
+      ],
+      "tokens_evaluated": 5,
+      "content": " the capital of the Republic of France,",
+      "first_greedy_token_matches_independent_prompt_row": true,
+      "scope": "same actualCLI/HTTP path consistency beyondfirst token, not independent full16token trajectory oracle"
+    },
+    {
+      "max_new_tokens": 16,
+      "cli_http_text_equal": true,
+      "buffered_sse_text_and_tokens_equal": true,
+      "tokens": [
+        262,
+        3139,
+        286,
+        262,
+        2066,
+        286,
+        4881,
+        11,
+        290,
+        262,
+        3139,
+        286,
+        262,
+        2066,
+        286,
+        262
+      ],
+      "tokens_evaluated": 5,
+      "content": " the capital of the Republic of France, and the capital of the Republic of the",
+      "first_greedy_token_matches_independent_prompt_row": true,
+      "scope": "same actualCLI/HTTP path consistency beyondfirst token, not independent full16token trajectory oracle"
+    }
+  ],
+  "compiled_operator_counts": {
+    "::Add": 25,
+    "::Attention": 12,
+    "::Cast": 1,
+    "::DequantizePacked": 48,
+    "::Gather": 1,
+    "::Gelu": 12,
+    "::LayerNormalization": 25,
+    "::Less": 1,
+    "::Slice": 36,
+    "::Transpose": 48,
+    "::Where": 1,
+    "com.microsoft::FusedMatMulBias": 48,
+    "pkg.nxrt._private::BlockQuantizedMatMul": 1,
+    "pkg.nxrt._private::DequantizePackedGather": 1
+  },
+  "compiled_plan_scope": "The compiled graph retains48 DequantizePacked and48 FusedMatMulBias, plus1 packed output matmul and1 packed embedding gather. This does not establish all weights streamed or a memory/performance ceiling.",
+  "actual_r2_receipt_sha256": "4108d971e434263cc56d090642b7d761985df694bbd6f2f6fccfc0f7af92bdc5",
+  "actual_r3_receipt_sha256": "07a231e31647569c925d20ede3f152c1b661c884e43b5e48629991b88f2e6ebd",
+  "final_join_audit_sha256": "f4a5aa2dfd881512bee8cb695d4586c2c0fff59190e7ea0ff51ef05d361b6ec4",
+  "published_artifacts": {
+    "reference-runner/full_gpt2_reference.py": {
+      "sha256": "5c0fe4e83f3699d8f3212785cdabe0a70388ce38e233d954a1ec452320572fff",
+      "bytes": 19971
+    },
+    "reference-runner/source-pins.json": {
+      "sha256": "2cdefdaa91db2082767ee4d78697b9651642396a254d383b2ae6151988b7d02d",
+      "bytes": 2355
+    },
+    "reference-runner/audited-header.json": {
+      "sha256": "4ac9dbf41d75fb1f34309fc6390843977c87a0b49b070a4c92ac6ee48f24fe96",
+      "bytes": 22449
+    },
+    "reference-runner/inputs.template.json": {
+      "sha256": "3d6ff1ea197322f9a075da6a705e3847f2e110cdb142d9348182cc79770acadd",
+      "bytes": 453
+    },
+    "measured-inputs.json": {
+      "sha256": "8757afc9c2f921db2d52a0d7f9078419d77db0a83fdbe989c238e7d9b9400597",
+      "bytes": 267
+    },
+    "native.plan.json": {
+      "sha256": "c8f47b60f38090417e0e3c2dfb7d0e20f6dc5d8a238809c0bb45db9a8a2b3f02",
+      "bytes": 21196
+    },
+    "native.stdout": {
+      "sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+      "bytes": 335
+    },
+    "native.step0.f32": {
+      "sha256": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14",
+      "bytes": 201028
+    },
+    "native.step1.f32": {
+      "sha256": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af",
+      "bytes": 201028
+    },
+    "reference-summary.json": {
+      "sha256": "23a102b8190db8c912eb750561fe6779dafcaa7430906a4efe153ce5e1dd31ad",
+      "bytes": 5456
+    },
+    "final-join-audit.json": {
+      "sha256": "f4a5aa2dfd881512bee8cb695d4586c2c0fff59190e7ea0ff51ef05d361b6ec4",
+      "bytes": 1053
+    },
+    "numpy/logits.f32": {
+      "sha256": "c868481bf36066249c0dd90f75950f7a949125b0bc2b95ea7034443cde2cde0b",
+      "bytes": 402056
+    },
+    "numpy/receipt.json": {
+      "sha256": "8e81262b7a293292f89df1b30617c3319cf78d53081f0b937e5f95614afd87dc",
+      "bytes": 8503
+    },
+    "hf/logits.f32": {
+      "sha256": "6886c3308b843f347c03d65ee9375b3d2037a5039b8367838265087da485c5f2",
+      "bytes": 402056
+    },
+    "hf/receipt.json": {
+      "sha256": "a683bb9723f23ed54033d8b2e774cbdce5f7805082cdb418023e803314f7664f",
+      "bytes": 8520
+    },
+    "http-8.json": {
+      "sha256": "55b0bbf8163c6eb8f1ba995cd043fca6e03cf3e162a07428ff27af4782ca45d4",
+      "bytes": 1321
+    },
+    "http-8.sse": {
+      "sha256": "789e5cf7bce905387b8c0d983cbf001ba45fff855d419c06dcc15373d9f948f9",
+      "bytes": 1872
+    },
+    "http-16.json": {
+      "sha256": "41ac255428825e2bdf0c5bcbf88270062660d677c876ef9954e5bbb65d02d1d5",
+      "bytes": 1417
+    },
+    "http-16.sse": {
+      "sha256": "3378291577516e0ffa8ec558b0b23bd332c33750477e1c3e4ed3a0f59528849b",
+      "bytes": 2495
+    },
+    "cli-8.stdout": {
+      "sha256": "d1d77702ce511120f6f97a800c68a71fedc325721873c4d317b3e8c33a71c614",
+      "bytes": 40
+    },
+    "cli-16.stdout": {
+      "sha256": "0fc1469dcf6d984719d9b5b6a93701c093151060fe06bbc789538e8ed446fc08",
+      "bytes": 79
+    },
+    "tokenizer.json": {
+      "sha256": "2e15992ee2e8a879851ac0395edc5d72b3948c0c6f6fd5adb69616fa342a87ea",
+      "bytes": 6026
+    },
+    "download-source.json": {
+      "sha256": "0b0c70e3420d61c42601c49eca28c33de9202e25cd4c391352ac1d98c14a032f",
+      "bytes": 8222
+    }
+  },
+  "preserved_failures": [
+    "R1 source fence preflight rejected a gitlink directory; no runtime result",
+    "R2 only CLI16 local180second diagnostic timeout; successful stages retained with exact source/model/binary/log/artifact join; R3 runs remaining stages with bounded600second limits"
+  ],
+  "limits": [
+    "Only two complete50257-vocabulary teacher-forced rows have independent NumPy/HF numerical evidence",
+    "Tolerance is per-value abs(error)<=2e-4+2e-4*abs(reference), not a uniform absolute2e-4 bound",
+    "Only the first greedy token is independently checked; the remaining8/16-token trajectories establish CLI/HTTPbuffered/SSE path consistency",
+    "No whole GPT2 family, all quant layouts, GPU, throughput, browser, media or whole-project completion claim",
+    "Reference numerical comparator does not establish source identity alone; actual command/build/source join is recorded separately"
+  ],
+  "post_runtime_documentation_delta": {
+    "path": "crates/onnx-genai-mobius/README.md",
+    "before_sha256": "20fbfe26f6c657bc67030c462e1f5b9c83a3b8fe7cd40a09ddbd88eef2d302a8",
+    "after_sha256": "140c6530f1c8d1dea5ced06065a6a9715aceb3f44a88467cea74d54799f2d9e3"
+  },
+  "changed_source_sha256": {
+    "crates/onnx-genai-mobius/README.md": "140c6530f1c8d1dea5ced06065a6a9715aceb3f44a88467cea74d54799f2d9e3",
+    "docs/validation/2026-12-06-gpt2-full/README.md": "0b73e74a4b68c0c4ee82890db49f7d4a795c4c2636915414f734ef0d5c844035",
+    "docs/validation/2026-12-06-gpt2-full/cli-16.stdout": "0fc1469dcf6d984719d9b5b6a93701c093151060fe06bbc789538e8ed446fc08",
+    "docs/validation/2026-12-06-gpt2-full/cli-8.stdout": "d1d77702ce511120f6f97a800c68a71fedc325721873c4d317b3e8c33a71c614",
+    "docs/validation/2026-12-06-gpt2-full/download-source.json": "0b0c70e3420d61c42601c49eca28c33de9202e25cd4c391352ac1d98c14a032f",
+    "docs/validation/2026-12-06-gpt2-full/final-join-audit.json": "f4a5aa2dfd881512bee8cb695d4586c2c0fff59190e7ea0ff51ef05d361b6ec4",
+    "docs/validation/2026-12-06-gpt2-full/hf/logits.f32": "6886c3308b843f347c03d65ee9375b3d2037a5039b8367838265087da485c5f2",
+    "docs/validation/2026-12-06-gpt2-full/hf/receipt.json": "a683bb9723f23ed54033d8b2e774cbdce5f7805082cdb418023e803314f7664f",
+    "docs/validation/2026-12-06-gpt2-full/http-16.json": "41ac255428825e2bdf0c5bcbf88270062660d677c876ef9954e5bbb65d02d1d5",
+    "docs/validation/2026-12-06-gpt2-full/http-16.sse": "3378291577516e0ffa8ec558b0b23bd332c33750477e1c3e4ed3a0f59528849b",
+    "docs/validation/2026-12-06-gpt2-full/http-8.json": "55b0bbf8163c6eb8f1ba995cd043fca6e03cf3e162a07428ff27af4782ca45d4",
+    "docs/validation/2026-12-06-gpt2-full/http-8.sse": "789e5cf7bce905387b8c0d983cbf001ba45fff855d419c06dcc15373d9f948f9",
+    "docs/validation/2026-12-06-gpt2-full/measured-inputs.json": "8757afc9c2f921db2d52a0d7f9078419d77db0a83fdbe989c238e7d9b9400597",
+    "docs/validation/2026-12-06-gpt2-full/native.plan.json": "c8f47b60f38090417e0e3c2dfb7d0e20f6dc5d8a238809c0bb45db9a8a2b3f02",
+    "docs/validation/2026-12-06-gpt2-full/native.stdout": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+    "docs/validation/2026-12-06-gpt2-full/native.step0.f32": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14",
+    "docs/validation/2026-12-06-gpt2-full/native.step1.f32": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af",
+    "docs/validation/2026-12-06-gpt2-full/numpy/logits.f32": "c868481bf36066249c0dd90f75950f7a949125b0bc2b95ea7034443cde2cde0b",
+    "docs/validation/2026-12-06-gpt2-full/numpy/receipt.json": "8e81262b7a293292f89df1b30617c3319cf78d53081f0b937e5f95614afd87dc",
+    "docs/validation/2026-12-06-gpt2-full/reference-runner/audited-header.json": "4ac9dbf41d75fb1f34309fc6390843977c87a0b49b070a4c92ac6ee48f24fe96",
+    "docs/validation/2026-12-06-gpt2-full/reference-runner/full_gpt2_reference.py": "5c0fe4e83f3699d8f3212785cdabe0a70388ce38e233d954a1ec452320572fff",
+    "docs/validation/2026-12-06-gpt2-full/reference-runner/inputs.template.json": "3d6ff1ea197322f9a075da6a705e3847f2e110cdb142d9348182cc79770acadd",
+    "docs/validation/2026-12-06-gpt2-full/reference-runner/source-pins.json": "2cdefdaa91db2082767ee4d78697b9651642396a254d383b2ae6151988b7d02d",
+    "docs/validation/2026-12-06-gpt2-full/reference-summary.json": "23a102b8190db8c912eb750561fe6779dafcaa7430906a4efe153ce5e1dd31ad",
+    "docs/validation/2026-12-06-gpt2-full/tokenizer.json": "2e15992ee2e8a879851ac0395edc5d72b3948c0c6f6fd5adb69616fa342a87ea"
+  },
+  "published_row_rechecks": {
+    "numpy": "b9bb44854e2340c8e2a6843e94a21ddf8ed1e01b61674fe9652c6270a404cd91",
+    "hf": "5712e54eb7b2fa2000d5ad4f79f72cdfd93ba009b7f392428c47ed47502c4e05"
+  }
+}
