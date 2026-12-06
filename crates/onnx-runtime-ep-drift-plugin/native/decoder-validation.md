@@ -141,6 +141,15 @@ Separately, a 32-token prefill followed by one decode also passed on Metal
 with one EP partition and zero host nodes in each stage. Maximum absolute
 logits/KV error was 1.37e-4 for prefill and 4.6e-5 for decode.
 
+The sequential-token prompts `1..64` and `1..128` reached prefill output
+with zero host nodes in the Drift plan and exceeded the unchanged
+CPU-reference tolerance. The 64-token case kept the reference's greedy
+token. Its maximum absolute logits/KV deviation against nxrt CPU was
+0.052266 for Drift and 0.023746 for MLX. On the 64-token logits alone,
+the maximum deviations from ONNX Runtime CPU were 0.005927 for Drift
+and 0.046339 for nxrt CPU. These prompts did not pass the parity gate
+and are excluded from the timing table.
+
 ```sh
 cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib \
   -p onnx-runtime-session --example ml_drift_decoder
