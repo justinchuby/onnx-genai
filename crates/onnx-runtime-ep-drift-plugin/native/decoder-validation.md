@@ -115,3 +115,36 @@ When constant indices prove that a ScatterND overwrites every element
 with the corresponding update, optimization bypasses the scatter.
 Runtime nodes such as embedding lookup, rotary position-ID casts, dynamic
 mask selection, and KV concatenation execute in the selected EP.
+
+### Full EP comparison on Apple M1 Max
+
+The pinned FP32 SmolLM2 export ran with input IDs `1,42,314` and one
+cached decode token on both EPs. The same release nxrt binary ran the EPs
+serially, with five timed iterations per stage after the first traced
+inference. Session construction was excluded. Each EP used the KV cache it
+produced during its own prefill.
+
+| Stage | ML Drift Metal | MLX | Drift / MLX latency |
+| --- | ---: | ---: | ---: |
+| Three-token prefill | 5,188.440 ms | 14.238 ms | 364.4× |
+| Cached one-token decode | 5,244.805 ms | 8.850 ms | 592.6× |
+
+Each EP executed one nxrt partition per stage, and each plan reported
+`host_nodes=0`. Both returned greedy tokens 357 and 253. Maximum absolute
+logits/KV error versus standalone nxrt CPU was 7.3e-5 and 3.4e-5 for Drift,
+and 6.9e-5 and 3.8e-5 for MLX. Timings include host staging and GPU
+synchronization. The current Drift partition dispatches and stages data
+for each of its operators, so one nxrt partition still entails many
+individual GPU submissions and transfers.
+
+```sh
+cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib \
+  -p onnx-runtime-session --example ml_drift_decoder
+NXRT_DECODER_REQUIRE_FULL_EP=1 \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
+  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
+NXRT_DECODER_REQUIRE_FULL_EP=1 \
+  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  /absolute/path/libonnxruntime_mlx_ep.dylib 1,42,314 5 mlx
+```
