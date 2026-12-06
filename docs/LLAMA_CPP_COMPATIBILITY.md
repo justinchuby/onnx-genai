@@ -1532,3 +1532,10 @@ check one compiled pattern. Neither setting is a hard process RSS ceiling.
 Ordinary text, token counts and output byte limits retain their own semantics.
 A library operation that exhausts its guard fails with a resource error; it does
 not turn a candidate into invalid language, truncate history, or fabricate EOF.
+
+
+### Model construction lifecycle snapshots
+
+`/models` and `/models/sse` expose the registry's current `unloaded`, `loading`, or `loaded` construction state. `loading` means a real eligible constructor owns the current registration's load control; it is not a fabricated transfer percentage or stage. Existing admin `loaded` booleans remain a projection of the same snapshot. Status polling does not own or cancel the load, and a short construction may finish between polls; this is not a lossless per-attempt event journal. Download progress remains separate.
+
+Unloading a pending constructor acknowledges revocation of its actual ticket (`/models/unload` success; admin DELETE 204), while an idle model still reports not loaded. The constructor and any retired worker retain their real completion/backing owners until teardown; an unloaded snapshot or cancellation acknowledgement is not a synchronous RSS-release guarantee. Failed unpublished loads clear only their own ticket and allow a fresh retry. A post-publication warmup error preserves the genuinely loaded handle and its original HTTP error. Old load/unload HTTP completions never broadcast an authoritative stale boolean over a replacement model.
