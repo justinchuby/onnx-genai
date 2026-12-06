@@ -35,7 +35,7 @@ impl NativeComponentSet {
             .metadata_path
             .as_ref()
             .context("portable workflow state identity requires the original native inference metadata; retain the canonical package declaration")?;
-        let document = std::fs::read_to_string(&metadata).with_context(|| {
+        let document = std::fs::read_to_string(metadata).with_context(|| {
             format!("read workflow state identity metadata '{}'; retain the immutable metadata used to load this package", metadata.display())
         })?;
         crate::state_identity::part(
