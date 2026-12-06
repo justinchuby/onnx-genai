@@ -2607,7 +2607,6 @@ dependencies = [
  "libc",
  "memmap2",
  "onnx-genai-fancy-regex",
- "onnx-genai-genai-config",
  "onnx-genai-kv",
  "onnx-genai-llguidance",
  "onnx-genai-metadata",
@@ -2659,18 +2658,6 @@ dependencies = [
  "quickcheck",
  "regex",
  "regex-syntax",
-]
-
-[[package]]
-name = "onnx-genai-genai-config"
-version = "0.1.0-dev.6"
-dependencies = [
- "onnx-genai-metadata",
- "onnx-genai-preprocess",
- "onnx-runtime-ir",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2780,7 +2767,6 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "onnx-genai-cuda-version-guard",
- "onnx-genai-genai-config",
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",
@@ -2807,7 +2793,6 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "onnx-genai-cuda-version-guard",
- "onnx-genai-genai-config",
  "onnx-genai-kv",
  "onnx-genai-metadata",
  "onnx-genai-model-io",
