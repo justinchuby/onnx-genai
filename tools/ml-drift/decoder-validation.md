@@ -45,3 +45,31 @@ and 0.000003 for decode. CPU and the mixed path selected token IDs 38513 and
 for this shape and host-staged implementation. The example reports Session
 construction time and median execution separately for each device and
 phase.
+
+### Trained SmolLM2
+
+The same command also exercised the pretrained FP32 [SmolLM2-135M-Instruct
+ONNX export](https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX).
+Use the following model file in place of the tiny Llama file, run the same
+annotation step, and pass `3` repeats for the recorded case.
+
+```sh
+model_dir=/tmp/nxrt-drift-smollm2
+mkdir -p "$model_dir"
+curl --fail --location --output "$model_dir/model.onnx" \
+  https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/resolve/b8a5c0f183b78c55955a5364f610c36668b5e681/onnx/model.onnx
+printf '%s  %s\n' \
+  7a3eafc5fb6caed38b8a7176186791cd4424f2bdff6be2edbb485572d38d2f2b \
+  "$model_dir/model.onnx" | shasum --algorithm 256 --check
+```
+
+| Stage | CPU median | Mixed median | Metal calls | Host nodes in plan | Max absolute error | Greedy token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Three-token prefill | 3,258 ms | 4,790 ms | 150 / 150 | 2,664 | 0.000043 | 357 |
+| Cached one-token decode | 4,224 ms | 4,322 ms | 150 / 150 | 2,664 | 0.000025 | 253 |
+
+These are development-build measurements on the Apple M1 Max. The
+host-staged mixed path was slower than CPU for both measured stages. The
+timings exclude Session construction and host preparation of the feeds,
+include Session execution and output allocation, and do not establish
+release-build throughput.

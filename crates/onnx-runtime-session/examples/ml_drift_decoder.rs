@@ -176,7 +176,7 @@ fn run_stage(
     builder = if let Some((path, device_label)) = plugin {
         builder.execution_provider(Arc::new(PluginExecutionProvider::new(
             path.to_path_buf(),
-            None,
+            Some(format!("ml_drift:{device_label}")),
             "ml_drift",
             device_label,
             host,
@@ -187,12 +187,22 @@ fn run_stage(
     let start = Instant::now();
     let mut session = builder.build()?;
     let build = start.elapsed();
-    let partitions = session
+    let expected_partitions = session
         .graph()
         .nodes
         .values()
         .filter(|node| node.domain == RUNTIME_DOMAIN && node.op_type == "NativePluginFused")
-        .count();
+        .map(|node| {
+            let device = node
+                .device
+                .ok_or_else(|| invalid(format!("Drift partition {} has no device", node.id.0)))?;
+            Ok((
+                u64::from(node.id.0),
+                device.device_type.trace_name().into_owned(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let partitions = expected_partitions.len();
     let host_nodes = session.graph().nodes.len() - partitions;
 
     let values = inputs(&session, tokens, past, previous)?;
@@ -203,11 +213,31 @@ fn run_stage(
     let (trace, events) = TraceContext::in_memory();
     session.set_trace_context(trace);
     let first = session.run(&feeds)?;
-    let observed_partitions = events
-        .events()
-        .iter()
-        .filter(|event| event.name == "NativePluginFused")
-        .count();
+    let mut observed = BTreeMap::new();
+    for event in events.events() {
+        if event.cat != "op" || event.name != "NativePluginFused" {
+            continue;
+        }
+        let args = event
+            .args
+            .ok_or_else(|| invalid("Drift trace has no node metadata"))?;
+        let node = args["node_id"]
+            .as_u64()
+            .ok_or_else(|| invalid("Drift trace has no node identifier"))?;
+        let device = args["device"]
+            .as_str()
+            .ok_or_else(|| invalid(format!("Drift trace for node {node} has no device")))?;
+        if observed.insert(node, device.to_owned()).is_some() {
+            return Err(invalid(format!("Drift partition {node} executed more than once")).into());
+        }
+    }
+    if observed != expected_partitions {
+        return Err(invalid(format!(
+            "Drift compiled partitions {expected_partitions:?} do not match trace {observed:?}",
+        ))
+        .into());
+    }
+    let observed_partitions = observed.len();
     session.set_trace_context(TraceContext::noop());
 
     let mut latencies = Vec::with_capacity(repeats);
