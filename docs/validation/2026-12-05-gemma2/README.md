@@ -1,0 +1,9 @@
+# Gemma2 direct GGUF acceptance
+
+Native CPU reuses shared dense decoder/NN modules for original folded RMS scales, exact embedding gain, attention/output softcaps and local/global attention. Explicit `--hf-config FILE` supplies missing attention scale only after matching the original source geometry and semantics. JSON parsing is bounded and rejects duplicate keys recursively. Config bytes/presence bind prepared/cache identity; original context differs from a requested load cap.
+
+Fourteen positively discovered test wrappers pass, including eight Gemma2 Native cases, generic JSON boundaries, both original real-header graph constructions, Engine raw identity/source mutation/retry, CLI flag, INI precedence and per-model cold policy. All targets of Mobius, Engine and Server pass strict Clippy. Two authored F32 cohorts each pass 40 complete Native/NumPy and 40 HF/NumPy array comparisons with unchanged tolerances. The new missing-scale path executes complete Native states against the independent scalar fixture. ORT library paths are deliberately invalid for Native tests.
+
+Real 9B/27B checks consume exact pinned metadata+tensor-directory+alignment prefixes only. Original complete object lengths validate directory bounds; no weight payload is available or executed. Tests verify missing-scale refusal, explicit matching config, complete original role graph construction, conflicting declarations, source-context/load-cap distinction and healthy retries. Checked-in config fixtures derive public pinned Google code plus original header geometry; they are not downloaded official HF JSON. Provenance is in `crates/onnx-genai-mobius/tests/fixtures/gemma2/real-header-provenance.json`.
+
+`acceptance.json` records actual commands, test names, hashes, executable identities and comparison results. Full-weight Gemma2, GPU and performance validation remain outside this evidence. Documentation is the only change after the runtime source fence.

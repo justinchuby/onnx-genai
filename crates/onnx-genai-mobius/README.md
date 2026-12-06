@@ -79,8 +79,8 @@ Python/NumPy golden and public Engine owner/cancellation/no-Disk tests. The
 [provenance](tests/fixtures/GEMMA_PROVENANCE.md) scopes the actual Python fixture
 to hidden64 (exact gain8). A separate hidden32 Native/IR control requires the
 unrounded sqrtf32 gain bits rather than Python's rounded5.66. This is not
-Python parity for non-square hidden widths or support for Gemma2/Gemma3 and
-other variants. Full architecture and mmproj coverage remain unfinished.
+Python parity for non-square hidden widths or evidence for Gemma2/Gemma3.
+Gemma2 has separate acceptance below; broader architecture and mmproj coverage remain unfinished.
 
 
 Qwen3MoE adds actual expert-major gate/up/down banks and F32 router computation:
@@ -127,14 +127,20 @@ shard followed by complete download, load and buffered/SSE generation. The IQ4
 ngram test validates selected-row fusion under a limit that rejects a genuinely
 observable full decoded table; this is not a process RSS ceiling.
 
-Qwen4 vision, MTP, task-level padding/packing, full checkpoints and GPU acceptance
-remain open. Other GGUF architectures, arbitrary companion formats and multimedia remain work. The
+Qwen4 vision, MTP, task-level padding/packing and GPU acceptance remain open.
+Full-checkpoint Native CPU acceptance is recorded separately below. Other GGUF architectures, arbitrary companion formats and multimedia remain work. The
 earlier 86-test receipt is scoped historical evidence; later code requires its
 own tests. No architecture aliases or unsupported-declaration fallback imply
 support.
 
 StarCoder2 now reuses LayerNorm, plain GELU MLP and a portable local causal mask. Its explicit-window profile has independent same-source HF/NumPy comparison on24 full Native arrays and public Engine text/cache/cancellation acceptance. The committed [reference](tests/fixtures/starcoder2/PROVENANCE.md) is exercised by ordinary Cargo tests. LLAMA's explicitly declared uniform window reuses this mask and has scalar Native coverage with nonconsecutive RoPE positions and three KV dtypes. Missing StarCoder2 window metadata is refused; full checkpoint, GPU and broader architecture coverage remain work.
 
-A separate [mixed-storage Qwen4 reference](tests/fixtures/qwen4_mixed/PROVENANCE.md) executes original Q4_K, Q8_0, IQ4_NL, BF16 and F32 weights together. Independent NumPy validates50 complete Native output/state arrays; public Engine tests cover its tokenizer/template, cached execution and cancellation/retry. The frozen original source and full expected arrays are ordinary Cargo regressions. This remains a bounded synthetic CPU cohort with equal QSA/index/rotary widths; unequal-width geometry has the separate cohort below, and full checkpoint acceptance remains work.
+A separate [mixed-storage Qwen4 reference](tests/fixtures/qwen4_mixed/PROVENANCE.md) executes original Q4_K, Q8_0, IQ4_NL, BF16 and F32 weights together. Independent NumPy validates50 complete Native output/state arrays; public Engine tests cover its tokenizer/template, cached execution and cancellation/retry. The frozen original source and full expected arrays are ordinary Cargo regressions. This remains a bounded synthetic CPU cohort with equal QSA/index/rotary widths; unequal-width geometry has the separate cohort below, and does not itself establish full-checkpoint acceptance.
 
-The [unequal-width cohort](tests/fixtures/qwen4_unequal/PROVENANCE.md) independently checks60 Task arrays and3 observable indexer arrays for attention256/index128/rotary64 with GDN8, including cached group-phase boundaries and nontrivial ranking. Complete source-group interpretation also honors split-zero version/alignment for omitted member metadata while retaining strict standalone validation. The real pinned882-tensor Qwen4 Q4_K_M headers construct an11,686-node graph; actual full weight execution remains separate work.
+The [unequal-width cohort](tests/fixtures/qwen4_unequal/PROVENANCE.md) independently checks60 Task arrays and3 observable indexer arrays for attention256/index128/rotary64 with GDN8, including cached group-phase boundaries and nontrivial ranking. Complete source-group interpretation also honors split-zero version/alignment for omitted member metadata while retaining strict standalone validation. The real pinned882-tensor Qwen4 Q4_K_M headers construct an11,686-node graph; full-weight execution is covered by the separate checkpoint evidence below.
+
+Phi-2 uses original separate/fused QKV, partial split-half RoPE and a parallel shared-LayerNorm residual through the same dense decoder. Independent scalar/HF and applicable Python comparisons cover original F32 fixtures, complete states and cached execution; [validation](../../docs/validation/2026-12-05-phi2/) records the exact scope.
+
+Gemma2 adds original folded RMS scales, attention/output softcaps and alternating local/global attention through shared typed NN modules. A selected `--hf-config FILE` may supply a missing attention scale only after validating original geometry, context, rotary, normalization, caps and schedule. No model-size guess or automatic config discovery is used. Config bytes/presence bind prepared and cache identity. [Validation](../../docs/validation/2026-12-05-gemma2/) distinguishes tiny actual Native/scalar/HF cohorts from original 9B/27B header-only graph construction. The two real-header configs are explicitly Google-derived fact fixtures, not downloaded official HF JSON; full-weight Gemma2 and GPU execution are not claimed.
+
+The separate [full Qwen4 Native CPU acceptance](../../docs/validation/2026-12-05-qwen4-full-native/) executes the pinned original 35B-A3B Q4_K_M checkpoint, compares complete logits with an independent reference, and exercises CLI and server generation. Its arithmetic profile, exact prefixes and limits are scoped there; earlier synthetic cohorts and header-only probes remain separate evidence.

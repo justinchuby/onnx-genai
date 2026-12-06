@@ -39,6 +39,7 @@ impl ServeInvocation {
             ("jinja", "jinja"),
             ("mmproj_auto", "mmproj-auto"),
             ("mmproj", "mmproj"),
+            ("hf_config", "hf-config"),
             ("hf_file", "hf-file"),
         ] {
             let Some(mut values) = matches.try_get_raw(id).ok().flatten() else {

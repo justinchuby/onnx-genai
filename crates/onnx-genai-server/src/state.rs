@@ -1078,10 +1078,15 @@ fn selected_model_config(spec: &ModelSpec, config: &ServerConfig) -> anyhow::Res
                 .unwrap_or(config.engine_config.decode_backend),
             device: preset.device,
             mmproj: preset.mmproj.clone(),
+            hf_config: preset.hf_config.clone(),
             ..Default::default()
         };
         let selection = args.to_config().with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
         selected_config.engine_config.decode_backend = selection.decode_backend;
+        selected_config.engine_config.gguf_import.hf_config = preset
+            .hf_config
+            .clone()
+            .or_else(|| config.engine_config.gguf_import.hf_config.clone());
         if let Some(context) = preset.context.and_then(std::num::NonZeroUsize::new) {
             selected_config.engine_config.context_limit = Some(
                 selected_config
@@ -1907,4 +1912,47 @@ fn authored_capacity_advertisement_intersects_global_and_preset_before_handle_pu
         Some(8)
     );
     assert!(validate_preset_context(&spec, Some(8), selected.engine_config.context_limit).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_hf_config_per_model_policy_reaches_every_cold_loader_without_discovery() {
+    let mut spec = ModelSpec {
+        id: "not-opened".into(),
+        path: std::sync::Arc::from(std::path::Path::new("/missing/original.gguf")),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+        preset: Some(crate::ModelPresetRuntime {
+            hf_config: Some("original model/config.json".into()),
+            ..Default::default()
+        }),
+    };
+    let mut global = ServerConfig::default();
+    global.engine_config.gguf_import.hf_config = Some("global.json".into());
+    let selected = selected_model_config(&spec, &global).unwrap();
+    assert_eq!(
+        selected.engine_config.gguf_import.hf_config.as_deref(),
+        Some(std::path::Path::new("original model/config.json"))
+    );
+    spec.preset = Some(crate::ModelPresetRuntime::default());
+    assert_eq!(
+        selected_model_config(&spec, &global)
+            .unwrap()
+            .engine_config
+            .gguf_import
+            .hf_config
+            .as_deref(),
+        Some(std::path::Path::new("global.json"))
+    );
+    global.engine_config.gguf_import.hf_config = None;
+    assert!(
+        selected_model_config(&spec, &global)
+            .unwrap()
+            .engine_config
+            .gguf_import
+            .hf_config
+            .is_none(),
+        "a neighboring config.json is never discovered by selection"
+    );
 }

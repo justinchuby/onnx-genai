@@ -43,6 +43,9 @@ pub enum SpeculationType {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    /// Explicit original HF config for missing GGUF semantic facts. No automatic discovery or download.
+    #[arg(long, value_name = "FILE")]
+    pub hf_config: Option<std::path::PathBuf>,
     /// Original GGUF vision/projector companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
@@ -217,6 +220,7 @@ impl EngineArgs {
                 .map(onnx_genai_engine::GgufSourceSelection::Discover),
             ..EngineConfig::default()
         };
+        config.gguf_import.hf_config = self.hf_config.clone();
         if let Some(limit) = self.vram_limit {
             config.limits.vram_limit = limit;
         }
@@ -709,5 +713,30 @@ mod mmproj_cli_tests {
             Some(std::path::Path::new("weights folder/mmproj-F16.gguf"))
         );
         assert!(EngineArgs::default().to_config().unwrap().mmproj.is_none());
+    }
+}
+
+#[cfg(test)]
+mod model_config_cli_tests {
+    use super::*;
+    #[test]
+    fn explicit_hf_config_selection_reaches_engine_without_automatic_discovery() {
+        let command = EngineArgs::augment_args(clap::Command::new("nxrt"));
+        let matches = command
+            .try_get_matches_from(["nxrt", "--hf-config", "original model/config.json"])
+            .unwrap();
+        let args = <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
+        assert_eq!(
+            args.to_config().unwrap().gguf_import.hf_config.as_deref(),
+            Some(std::path::Path::new("original model/config.json"))
+        );
+        assert!(
+            EngineArgs::default()
+                .to_config()
+                .unwrap()
+                .gguf_import
+                .hf_config
+                .is_none()
+        );
     }
 }

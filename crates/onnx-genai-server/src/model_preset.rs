@@ -172,6 +172,7 @@ pub(crate) enum SourceMmproj {
 /// process-owned; a preset cannot silently create another resource authority.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelPresetRuntime {
+    pub(crate) hf_config: Option<std::path::PathBuf>,
     pub(crate) mmproj: Option<std::path::PathBuf>,
     pub(crate) mmproj_auto: Option<bool>,
     pub(crate) source_mmproj: Option<SourceMmproj>,
@@ -322,6 +323,10 @@ impl ModelPresetRuntime {
         stage: OutputResolutionStage<'_>,
     ) -> anyhow::Result<Self> {
         let get = |key: &str| options.get(key).map(|v| v.value.as_str());
+        let hf_config=get("hf-config").map(|value|{
+            ensure!(!value.is_empty(),"preset hf-config path is empty; specify the original model config file or remove the explicit companion option");
+            Ok::<_,anyhow::Error>(std::path::PathBuf::from(value))
+        }).transpose()?;
         let mmproj = get("mmproj").map(|value| {
             ensure!(!value.is_empty(), "preset mmproj path is empty; specify the original companion file or remove mmproj");
             Ok::<_, anyhow::Error>(std::path::PathBuf::from(value))
@@ -419,6 +424,7 @@ impl ModelPresetRuntime {
             }
         };
         Ok(Self {
+            hf_config,
             mmproj,
             mmproj_auto,
             source_mmproj: None,
@@ -446,6 +452,7 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
         "m" | "model" | "LLAMA_ARG_MODEL" => "model",
         "hf" | "hfr" | "hf-repo" | "LLAMA_ARG_HF_REPO" => "hf-repo",
         "hff" | "hf-file" | "LLAMA_ARG_HF_FILE" => "hf-file",
+        "hf-config" => "hf-config",
         "mm" | "mmproj" | "LLAMA_ARG_MMPROJ" => "mmproj",
         "mmproj-auto" | "no-mmproj" | "no-mmproj-auto" | "LLAMA_ARG_MMPROJ_AUTO" => "mmproj-auto",
         "load-on-startup" => "load-on-startup",
@@ -1287,5 +1294,49 @@ mod mmproj_source_policy_tests {
                 "per-model.gguf".into()
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod model_config_preset_tests {
+    use super::*;
+    #[test]
+    fn explicit_hf_config_is_retained_as_per_model_source_policy() {
+        let presets = ModelPresets::parse(
+            std::path::Path::new("fixture.ini"),
+            b"[original]\nhf-config=original config.json\n",
+        )
+        .unwrap();
+        let options = &presets.models["original"];
+        assert_eq!(options["hf-config"].value.as_str(), "original config.json");
+        assert_eq!(option_key("hf-config").unwrap(), "hf-config");
+        assert_eq!(
+            ModelPresetRuntime::resolve(options)
+                .unwrap()
+                .hf_config
+                .as_deref(),
+            Some(std::path::Path::new("original config.json"))
+        );
+        let invocation = PresetOptions::from([(
+            "hf-config".into(),
+            PresetValue {
+                value: "explicit CLI config.json".into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        )]);
+        let selected = presets.layered("original", &invocation).unwrap();
+        assert_eq!(
+            ModelPresetRuntime::resolve(&selected)
+                .unwrap()
+                .hf_config
+                .as_deref(),
+            Some(std::path::Path::new("explicit CLI config.json"))
+        );
+        let empty = ModelPresets::parse(
+            std::path::Path::new("fixture.ini"),
+            b"[original]\nhf-config=\n",
+        )
+        .unwrap();
+        assert!(ModelPresetRuntime::resolve(&empty.models["original"]).is_err());
     }
 }

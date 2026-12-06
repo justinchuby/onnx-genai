@@ -138,6 +138,9 @@ impl PreparedModel {
             for source in &imported.companion_sources {
                 source.verify_unchanged()?;
             }
+            if let Some(source) = &imported.model_config_source {
+                source.verify_unchanged()?;
+            }
         }
         Ok(())
     }
@@ -163,6 +166,10 @@ impl PreparedModel {
         config: &EngineConfig,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<()> {
+        ensure!(
+            self.is_imported() || config.gguf_import.hf_config.is_none(),
+            "prepared package has no GGUF companion model configuration consumer; remove hf_config or prepare the original GGUF source with that explicit configuration"
+        );
         if self.is_imported() {
             #[cfg(feature = "native-backend")]
             {
@@ -170,6 +177,21 @@ impl PreparedModel {
                 if !config.startup_lora.is_empty() {
                     imported.adapter_product.as_ref().context("prepared GGUF has no complete original GGUF linear adapter source product; prepare a fresh model with the actual startup sources before enabling LoRA")?.validate_capacity(config.startup_lora.len())?;
                 }
+                let requested_config = config
+                    .gguf_import
+                    .hf_config
+                    .as_deref()
+                    .map(absolute_model_config_selection)
+                    .transpose()?;
+                let canonical_config = imported
+                    .model_config_source
+                    .as_ref()
+                    .map(|source| source.source().path());
+                ensure!(
+                    requested_config == imported.model_config_selection
+                        || requested_config.as_deref() == canonical_config,
+                    "prepared GGUF model configuration selection changed; prepare a fresh capability for the new source instead of adding/removing/replacing its admitted config role"
+                );
                 let requested = config
                     .mmproj
                     .as_ref()
@@ -264,6 +286,10 @@ impl PreparedModel {
         ensure!(
             config.mmproj.is_none() || path.is_file(),
             "mmproj companion configuration requires an explicit GGUF decoder file; authored packages already declare their own component sources"
+        );
+        ensure!(
+            config.gguf_import.hf_config.is_none() || path.is_file(),
+            "explicit HF configuration requires an original GGUF decoder file; authored packages declare their own semantic metadata, so remove hf_config for package loads"
         );
         if path.is_file() {
             #[cfg(feature = "native-backend")]
@@ -365,6 +391,9 @@ pub(crate) struct PreparedImport {
     pub(super) adapter_product: Option<super::gguf_adapters::ImportedAdapterProduct>,
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
     pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    // A semantic JSON source is not a weight file and never enters mmproj roles.
+    pub(super) model_config_source: Option<onnx_runtime_loader::AdmittedWeightSource>,
+    pub(super) model_config_selection: Option<std::path::PathBuf>,
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
@@ -418,6 +447,54 @@ impl PreparedImport {
             super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
+        let model_config_selection = policy
+            .hf_config
+            .as_deref()
+            .map(absolute_model_config_selection)
+            .transpose()?;
+        let model_config_source = if let Some(path) = &model_config_selection {
+            let parent = path
+                .parent()
+                .context("explicit model configuration has no containing source directory")?;
+            let member = path
+                .file_name()
+                .context("explicit model configuration needs a regular file name")?;
+            let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
+                parent,
+                std::path::Path::new(member),
+                "model-config.json",
+            )
+            .with_context(|| {
+                format!(
+                    "open explicitly selected original model configuration {}",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                opened.length() <= policy.metadata_bytes.get() as u64,
+                "model configuration '{}' has {} bytes, above coarse metadata_bytes={}; select the original small config or raise that construction bound",
+                path.display(),
+                opened.length(),
+                policy.metadata_bytes
+            );
+            Some(opened.admit_and_map(mapping.clone(), || {
+                control
+                    .check(ModelLoadPhase::ResolveModel)
+                    .map_err(|error| Box::new(error) as onnx_runtime_loader::SourceCheckError)
+            })?)
+        } else {
+            None
+        };
+        let model_config = model_config_source
+            .as_ref()
+            .map(|source| {
+                gguf::CompanionModelConfig::parse(
+                    source.bytes(),
+                    source.source().path().display().to_string(),
+                    policy.metadata_bytes.get(),
+                )
+            })
+            .transpose()?;
         let sources =
             super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
         let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
@@ -442,6 +519,9 @@ impl PreparedImport {
             control.check(phase)?;
             for source in &sources {
                 source.verify_unchanged()?
+            }
+            if let Some(source) = &model_config_source {
+                source.verify_unchanged()?;
             }
             Ok(())
         };
@@ -511,8 +591,8 @@ impl PreparedImport {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let module =
-            gguf::resolve(index, options).context("resolve original GGUF semantic roles once")?;
+        let module = gguf::resolve(index, options, model_config.as_ref())
+            .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
         let mut product = module
             .build(
@@ -606,7 +686,14 @@ impl PreparedImport {
                 include_bytes!("gguf_adapters.rs"),
             );
         }
-        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v2");
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v3");
+        match &model_config_source {
+            Some(source) => {
+                crate::state_identity::part(&mut hash, b"model-config.present");
+                crate::state_identity::part(&mut hash, &source.digest());
+            }
+            None => crate::state_identity::part(&mut hash, b"model-config.absent"),
+        }
         for &ordinal in &group.index().source_order {
             crate::state_identity::part(&mut hash, &sources[ordinal].digest());
         }
@@ -638,6 +725,8 @@ impl PreparedImport {
         let mut imported = Self {
             paired_workflow: None,
             companion_sources: Vec::new(),
+            model_config_source,
+            model_config_selection,
             companion_selection: None,
             image_geometry: None,
             adapter_product,
@@ -673,3 +762,12 @@ impl PreparedImport {
 #[cfg(all(test, feature = "native-backend"))]
 #[path = "prepared_import_tests.rs"]
 mod tests;
+
+#[cfg(feature = "native-backend")]
+fn absolute_model_config_selection(path: &Path) -> anyhow::Result<std::path::PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir().context("resolve explicitly selected relative model configuration from the current directory")?.join(path))
+    }
+}

@@ -92,6 +92,8 @@ fn definition(
             declared_value_width: Some(width),
             declared_feed_forward: Some(2 * fixture.hidden),
             weights: DenseLayerWeights {
+                attention_post_norm: None,
+                feed_forward_post_norm: None,
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: roles[&key("attn_norm")].clone(),
                 attention_norm_bias: None,
@@ -112,6 +114,8 @@ fn definition(
         });
     }
     DenseDefinition {
+        attention_softcap: None,
+        final_softcap: None,
         normalization: onnx_genai_mobius::models::dense::NormalizationKind::Rms,
         embedding_gain: 1.,
         activation: onnx_genai_mobius::nn::Activation::Silu,

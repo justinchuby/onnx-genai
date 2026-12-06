@@ -3,7 +3,15 @@ use std::collections::BTreeMap;
 mod wire {
     include!("build_gguf_lora.rs");
 }
+#[derive(Clone)]
 pub struct Fixture {
+    pub query_heads: Option<usize>,
+    pub layer_windows: Option<Vec<Option<usize>>>,
+    pub attention_scale: Option<f32>,
+    pub attention_softcap: Option<f32>,
+    pub final_softcap: Option<f32>,
+    pub post_attention_norm: bool,
+    pub post_ffn_norm: bool,
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
     pub feed_forward_width: Option<usize>,
@@ -32,6 +40,13 @@ impl Fixture {
     }
     pub fn with_vocab(hidden: usize, head_dims: Vec<usize>, vocab: usize) -> Self {
         let mut f = Self {
+            query_heads: None,
+            layer_windows: None,
+            attention_scale: None,
+            attention_softcap: None,
+            final_softcap: None,
+            post_attention_norm: false,
+            post_ffn_norm: false,
             kv_heads: 1,
             rotary_width: None,
             feed_forward_width: None,
@@ -213,7 +228,8 @@ impl Fixture {
         let mut outputs = BTreeMap::new();
         for (layer, &d) in self.head_dims.iter().enumerate() {
             let stem = format!("blk.{layer}");
-            let nh = h / d;
+            let nh = self.query_heads.unwrap_or(h / d);
+            let query_width = nh * d;
             let kh = self.kv_heads;
             assert!(kh > 0 && nh.is_multiple_of(kh));
             let rotary = self.rotary_width.unwrap_or(d);
@@ -224,7 +240,7 @@ impl Fixture {
             for (position, x) in xs.iter().enumerate() {
                 let normalized = self.weighted_norm(x, &format!("{stem}.attn_norm.weight"));
                 normalized_inputs.push(normalized.clone());
-                let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), h);
+                let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), query_width);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), kh * d);
                 let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
                 if self.per_head_qk_norm {
@@ -284,18 +300,24 @@ impl Fixture {
             outputs.insert(format!("present.{layer}.key"), cache(&ks));
             outputs.insert(format!("present.{layer}.value"), cache(&vs));
             for t in 0..ids.len() {
-                let mut attended = vec![0f32; h];
+                let mut attended = vec![0f32; query_width];
                 for head in 0..nh {
                     let kv_head = head / (nh / kh);
-                    let start = self
-                        .attention_window
-                        .map_or(0, |width| (t + 1).saturating_sub(width));
+                    let window = self
+                        .layer_windows
+                        .as_ref()
+                        .map_or(self.attention_window, |windows| windows[layer]);
+                    let start = window.map_or(0, |width| (t + 1).saturating_sub(width));
                     let mut scores = (start..=t)
                         .map(|j| {
-                            (0..d)
+                            let dot = (0..d)
                                 .map(|c| qs[t][head * d + c] * ks[j][kv_head * d + c])
-                                .sum::<f32>()
-                                / (d as f32).sqrt()
+                                .sum::<f32>();
+                            let score = self
+                                .attention_scale
+                                .map_or_else(|| dot / (d as f32).sqrt(), |scale| dot * scale);
+                            self.attention_softcap
+                                .map_or(score, |cap| cap * (score / cap).tanh())
                         })
                         .collect::<Vec<_>>();
                     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -310,6 +332,11 @@ impl Fixture {
                     }
                 }
                 let attn = self.linear(&attended, &format!("{stem}.attn_output.weight"), h);
+                let attn = if self.post_attention_norm {
+                    self.weighted_norm(&attn, &format!("{stem}.post_attention_norm.weight"))
+                } else {
+                    attn
+                };
                 let residual = xs[t]
                     .iter()
                     .zip(&attn)
@@ -345,8 +372,16 @@ impl Fixture {
                         .collect::<Vec<_>>();
                     self.linear(&activated, &format!("{stem}.ffn_down.weight"), h)
                 } else {
-                    let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
-                    let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
+                    let gate = self.linear(
+                        &n,
+                        &format!("{stem}.ffn_gate.weight"),
+                        self.feed_forward_width.unwrap_or(2 * h),
+                    );
+                    let up = self.linear(
+                        &n,
+                        &format!("{stem}.ffn_up.weight"),
+                        self.feed_forward_width.unwrap_or(2 * h),
+                    );
                     let product = gate
                         .iter()
                         .zip(up)
@@ -365,6 +400,11 @@ impl Fixture {
                         })
                         .collect::<Vec<_>>();
                     self.linear(&product, &format!("{stem}.ffn_down.weight"), h)
+                };
+                let down = if self.post_ffn_norm {
+                    self.weighted_norm(&down, &format!("{stem}.post_ffw_norm.weight"))
+                } else {
+                    down
                 };
                 xs[t] = if self.parallel_shared_norm && !self.shared_norm_sequential_control {
                     xs[t]
@@ -397,6 +437,12 @@ impl Fixture {
                         output_name,
                         self.weights[output_name].len() / self.hidden,
                     )
+                    .into_iter()
+                    .map(|value| {
+                        self.final_softcap
+                            .map_or(value, |cap| cap * (value / cap).tanh())
+                    })
+                    .collect::<Vec<_>>()
                 })
                 .collect(),
         );

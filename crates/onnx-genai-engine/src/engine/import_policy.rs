@@ -1,4 +1,4 @@
-//! Explicit bounded opaque-constructor policy for bare-container preparation.
+//! Explicit semantic source selection and coarse guards for bare GGUF preparation.
 use std::num::NonZeroUsize;
 
 /// Actual authored ONNX cache storage, separate from the paged logical KV codec.
@@ -12,6 +12,9 @@ pub enum ImportedKvStorage {
 /// third-party constructor inputs; they do not claim aggregate Host/RSS coverage.
 #[derive(Clone, Debug)]
 pub struct GgufImportPolicy {
+    /// Explicit original HF model configuration; never discovered or downloaded.
+    /// Its typed source frontend may supplement missing semantic facts only.
+    pub hf_config: Option<std::path::PathBuf>,
     pub kv_storage: ImportedKvStorage,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
@@ -22,6 +25,7 @@ pub struct GgufImportPolicy {
 impl Default for GgufImportPolicy {
     fn default() -> Self {
         Self {
+            hf_config: None,
             kv_storage: ImportedKvStorage::Float32,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
