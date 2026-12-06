@@ -1,0 +1,1180 @@
+{
+  "scope": "actual_compiled_native_graph_before_forward",
+  "provider": "native",
+  "context_ceiling": 64,
+  "planned_prompt_ids": [
+    464,
+    3139,
+    286,
+    4881,
+    318
+  ],
+  "planned_teacher_forced_id": 318,
+  "operators": {
+    "::Add": 73,
+    "::Attention": 12,
+    "::Cast": 1,
+    "::Gather": 1,
+    "::Gelu": 12,
+    "::LayerNormalization": 25,
+    "::Less": 1,
+    "::Slice": 36,
+    "::Where": 1,
+    "pkg.nxrt._private::BlockQuantizedMatMul": 49,
+    "pkg.nxrt._private::DequantizePackedGather": 1
+  },
+  "packed_operators": [
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "DequantizePackedGather",
+      "inputs": [
+        {
+          "name": "token_embd.weight",
+          "shape": "[Static(21711024)]",
+          "dtype": "Uint8"
+        },
+        {
+          "name": "input_ids",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1))]",
+          "dtype": "Int64"
+        }
+      ],
+      "attributes": {
+        "format": "gguf:q4_k",
+        "output_dtype": 1,
+        "shape": [
+          50257,
+          768
+        ]
+      },
+      "stream_decoded_rows": null
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v9",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v22",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v30",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v35",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v41",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v49",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v57",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v62",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v68",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v76",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v84",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v89",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v95",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v103",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v111",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v116",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v122",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v130",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v138",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v143",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v149",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v157",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v165",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v170",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v176",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v184",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v192",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v197",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v203",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v211",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v219",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v224",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v230",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v238",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v246",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v251",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v257",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v265",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v273",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v278",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v284",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v292",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v300",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v305",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v311",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(2304), Static(3), Static(176)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 2304,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q5_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v319",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v327",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(3072), Static(3), Static(144)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 3072,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q4_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "_mobius_v332",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(3072)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(768), Static(12), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 3072,
+        "N": 768,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    },
+    {
+      "domain": "pkg.nxrt._private",
+      "op": "BlockQuantizedMatMul",
+      "inputs": [
+        {
+          "name": "last_hidden_state",
+          "shape": "[Symbolic(SymbolId(0)), Symbolic(SymbolId(1)), Static(768)]",
+          "dtype": "Float32"
+        },
+        {
+          "name": null,
+          "shape": "[Static(50257), Static(3), Static(210)]",
+          "dtype": "Uint8"
+        }
+      ],
+      "attributes": {
+        "K": 768,
+        "N": 50257,
+        "_nxrt_stream_decoded_rows": 1,
+        "format": "gguf:q6_k"
+      },
+      "stream_decoded_rows": 1
+    }
+  ]
+}

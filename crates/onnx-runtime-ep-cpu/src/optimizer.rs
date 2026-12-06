@@ -92,6 +92,16 @@ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     if projection_fusion.enabled() {
         passes.push(Box::new(projection_fusion));
     }
+    // Preserve immutable quantized RHS topology before generic MatMul+Add
+    // becomes FusedMatMulBias. Packed bases keep two inputs and the original
+    // Add, including its broadcasting and overlay/base-output identity.
+    passes.push(Box::new(
+        onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
+            single_row_only: false,
+            max_columns: usize::MAX,
+            gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
+        },
+    ));
     // The generic fusion machinery emits contrib/private fused ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.
@@ -122,13 +132,6 @@ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     // affine transform back into the Conv weight/bias and folds a trailing Relu
     // into the Conv activation epilogue, eliminating standalone BN/Relu kernels.
     passes.push(Box::new(ConvBatchNormActivationFusion::new()));
-    passes.push(Box::new(
-        onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
-            single_row_only: false,
-            max_columns: usize::MAX,
-            gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-        },
-    ));
     passes
 }
 
