@@ -28,8 +28,7 @@
           "executor_info": {
             "nxrt": {
               "schema_version": "1.0",
-              "model_file": "model.onnx.textproto",
-              "genai_config": "genai_config.json"
+              "model_file": "model.onnx.textproto"
             }
           },
           "additional_metadata": {

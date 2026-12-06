@@ -49,3 +49,6 @@ pub use pipeline_admission::validate_prepared_graph_admission;
 
 mod proposer_graph;
 pub use proposer_graph::ProposerGraphExecution;
+
+mod decoder_abi;
+pub use decoder_abi::derive_decoder_abi_from_graph;
