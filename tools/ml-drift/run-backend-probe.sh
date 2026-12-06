@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 && $# != 3 ]]; then
-  printf 'Usage: %s /path/to/ml-drift-checkout {metal|opencl|opengl_es|webgpu} [output-library]\n' "$0" >&2
+usage() {
+  printf 'Usage: %s /path/to/ml-drift-checkout {metal|opencl|opengl_es|webgpu} [output-library] [-- bazel-flags...]\n' "$0" >&2
   exit 2
-fi
+}
+if [[ $# -lt 2 ]]; then usage; fi
 
 backend=$2
 case "$backend" in
@@ -13,13 +14,18 @@ case "$backend" in
   *) printf 'Unsupported ML Drift probe backend: %s\n' "$backend" >&2; exit 2 ;;
 esac
 
-output_library=
-if [[ $# == 3 ]]; then
-  output_library=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
-fi
-
 source_dir=$(cd "$(dirname "$0")" && pwd)
 drift_dir=$(cd "$1" && pwd)
+shift 2
+output_library=
+if [[ $# -gt 0 && $1 != -- ]]; then
+  output_library=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  shift
+fi
+if [[ $# -gt 0 ]]; then
+  if [[ $1 != -- ]]; then usage; fi
+  shift
+fi
 revision=a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
 if [[ $(git -C "$drift_dir" rev-parse HEAD) != "$revision" ]]; then
   printf 'Check out ML Drift %s before running the probe.\n' "$revision" >&2
@@ -37,7 +43,15 @@ trap cleanup EXIT
 for file in "${probe_files[@]}"; do cp "$source_dir/$file" "$probe_dir/"; done
 cd "$drift_dir"
 bazel_flags=(-c opt)
-if [[ $(uname -s) == Darwin ]]; then bazel_flags+=(--config=macos); fi
+platform=$(uname -s)
+if [[ $platform == Darwin ]]; then bazel_flags+=(--config=macos); fi
+if [[ $backend == webgpu ]]; then
+  case "$platform" in
+    MINGW*|MSYS*|CYGWIN*) bazel_flags+=(--cxxopt=/std:c++20) ;;
+    *) bazel_flags+=(--cxxopt=-std=c++20) ;;
+  esac
+fi
+bazel_flags+=("$@")
 package="//${probe_dir##*/}"
 if [[ -z "$output_library" ]]; then
   "${BAZEL:-bazel}" run "${bazel_flags[@]}" "$package:${backend}_probe"
