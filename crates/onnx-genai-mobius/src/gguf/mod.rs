@@ -6,6 +6,8 @@ mod dense;
 mod gemma2;
 mod gemma2_companion;
 mod gpt2;
+mod gptneox;
+mod linear_rope;
 mod phi2;
 mod qwen35;
 pub mod qwen4exp_facts;
@@ -157,6 +159,9 @@ fn resolve_dense(
         Some(GgufMetadataValue::String("gemma2")) => {
             model::DenseDecoder::new(gemma2::resolve(index, options, companion)?, options.max_inline_bytes)
         }
+        Some(GgufMetadataValue::String("gptneox")) => {
+            model::DenseDecoder::new(gptneox::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("phi2")) => {
             model::DenseDecoder::new(phi2::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -200,6 +205,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
+        ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
+        ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         (
             "models/sequential_hybrid.rs",
