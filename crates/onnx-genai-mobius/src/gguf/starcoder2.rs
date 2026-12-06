@@ -131,11 +131,25 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         let stem = format!("blk.{i}");
         let qh = layer_integer(index, &key("attention.head_count"), i, count, None)?;
         let kh = layer_integer(index, &key("attention.head_count_kv"), i, count, Some(qh))?;
+        let rotary_width = optional_layer_integer(index, &key("rope.dimension_count"), i, count)?;
+        if let Some(rotary) = rotary_width {
+            let rows = tensors
+                .get(&format!("{stem}.attn_q.weight"))
+                .and_then(|t| t.logical_shape.first())
+                .copied();
+            if rotary.checked_mul(qh) != rows {
+                return Err(bad(
+                    "starcoder2.rope.dimension_count",
+                    "the pinned source profile is full-width split-half; partial rotation needs a verified source basis contract",
+                ));
+            }
+        }
         layers.push(DenseLayerDefinition {
+            residual: crate::models::dense::ResidualKind::Sequential,
             attention_window: (window != 0).then_some(window),
             query_heads: qh,
             kv_heads: kh,
-            rotary_width: optional_layer_integer(index, &key("rope.dimension_count"), i, count)?,
+            rotary_width,
             declared_key_width: optional_layer_integer(
                 index,
                 &key("attention.key_length"),
@@ -159,11 +173,13 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: format!("{stem}.attn_norm.weight"),
                 attention_norm_bias: Some(format!("{stem}.attn_norm.bias")),
-                query: projection(&tensors, &format!("{stem}.attn_q")),
-                key: projection(&tensors, &format!("{stem}.attn_k")),
-                value: projection(&tensors, &format!("{stem}.attn_v")),
+                qkv: crate::models::dense::QkvWeights::Separate {
+                    query: projection(&tensors, &format!("{stem}.attn_q")),
+                    key: projection(&tensors, &format!("{stem}.attn_k")),
+                    value: projection(&tensors, &format!("{stem}.attn_v")),
+                },
                 attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                feed_forward_norm: format!("{stem}.ffn_norm.weight"),
+                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
                 feed_forward_norm_bias: Some(format!("{stem}.ffn_norm.bias")),
                 feed_forward: FeedForwardWeights::Plain {
                     up: projection(&tensors, &format!("{stem}.ffn_up")),

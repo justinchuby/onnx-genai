@@ -1,6 +1,7 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
 mod dense;
+mod phi2;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
 mod starcoder2;
@@ -108,6 +109,9 @@ pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedD
 /// Resolve original parameter roles once; tasks choose their sequence input separately.
 fn resolve_dense(index: &GgufIndex<'_>, options: BuildOptions) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("phi2")) => {
+            model::DenseDecoder::new(phi2::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("starcoder2")) => {
             model::DenseDecoder::new(starcoder2::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -149,6 +153,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
+        ("gguf/phi2.rs", include_bytes!("phi2.rs")),
+        ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
         (
             "nn/attention_window.rs",
             include_bytes!("../nn/attention_window.rs"),

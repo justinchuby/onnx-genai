@@ -8,8 +8,8 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
-        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, LayerNorm, Linear, Mlp, RmsNorm,
-        RoutedMlp, Routing, SlidingWindowMask, WindowInputs,
+        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, LayerNorm, Linear, Mlp,
+        Projection3, RmsNorm, RoutedMlp, Routing, SlidingWindowMask, WindowInputs,
     },
 };
 use onnx_runtime_ir::{Attribute, DataType, TensorData};
@@ -53,6 +53,25 @@ pub struct DenseWeights {
     pub output_norm_bias: Option<String>,
     pub output: LinearWeights,
     pub rotary_factors: Option<String>,
+}
+/// Original three-way affine source layout, independent of model/container names.
+#[derive(Clone, Debug)]
+pub enum QkvWeights {
+    Separate {
+        query: LinearWeights,
+        key: LinearWeights,
+        value: LinearWeights,
+    },
+    Fused {
+        projection: LinearWeights,
+        widths: [usize; 3],
+        output_biases: Option<[String; 3]>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidualKind {
+    Sequential,
+    ParallelSharedNorm,
 }
 /// Explicit per-head preprocessing of query/key projections, before RoPE.
 /// Scales refer to original source tensors, never transformed or inferred names.
@@ -119,11 +138,9 @@ pub struct DenseLayerWeights {
     pub query_key_norm: QueryKeyNorm,
     pub attention_norm: String,
     pub attention_norm_bias: Option<String>,
-    pub query: LinearWeights,
-    pub key: LinearWeights,
-    pub value: LinearWeights,
+    pub qkv: QkvWeights,
     pub attention_output: LinearWeights,
-    pub feed_forward_norm: String,
+    pub feed_forward_norm: Option<String>,
     pub feed_forward_norm_bias: Option<String>,
     pub feed_forward: FeedForwardWeights,
 }
@@ -146,6 +163,7 @@ impl RotaryLayout {
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
+    pub residual: ResidualKind,
     /// Positive width includes the current token; None means full attention.
     /// Local masks retain complete KV and use actual cache append indices.
     pub attention_window: Option<usize>,
@@ -179,6 +197,9 @@ pub struct DenseDefinition {
 }
 #[derive(Clone, Debug)]
 struct DenseLayer {
+    residual: ResidualKind,
+    projection: Projection3,
+    rotary_width: usize,
     attention_window: Option<usize>,
     query_heads: usize,
     kv_heads: usize,
@@ -285,6 +306,39 @@ fn validate_norm_bias(
         used.insert(name.into());
     }
     Ok(())
+}
+fn source_projection(
+    tensors: &BTreeMap<String, TensorBinding>,
+    weights: &QkvWeights,
+    used: &mut BTreeSet<String>,
+) -> Result<Projection3> {
+    match weights {
+        QkvWeights::Separate { query, key, value } => Projection3::separate(
+            source_affine(tensors, query, used)?,
+            source_affine(tensors, key, used)?,
+            source_affine(tensors, value, used)?,
+        ),
+        QkvWeights::Fused {
+            projection,
+            widths,
+            output_biases,
+        } => {
+            let projection = source_affine(tensors, projection, used)?;
+            let biases = match output_biases {
+                None => None,
+                Some([query, key, value]) => {
+                    let actual = [
+                        source_parameter(tensors, query)?,
+                        source_parameter(tensors, key)?,
+                        source_parameter(tensors, value)?,
+                    ];
+                    used.extend([query.clone(), key.clone(), value.clone()]);
+                    Some(actual)
+                }
+            };
+            Projection3::fused(projection, *widths, biases)
+        }
+    }
 }
 fn feed_forward(
     tensors: &BTreeMap<String, TensorBinding>,
@@ -484,24 +538,19 @@ pub fn resolve(
             qh > 0 && kh > 0 && qh % kh == 0,
             "query/KV heads must be positive and integrally grouped",
         )?;
-        let (q, qi) = linear_shape(&def.tensors, &w.query, &mut used)?;
-        let (k, ki) = linear_shape(&def.tensors, &w.key, &mut used)?;
-        let (v, vi) = linear_shape(&def.tensors, &w.value, &mut used)?;
+        let projection = source_projection(&def.tensors, &w.qkv, &mut used)?;
+        let [q, k, v] = projection.output_widths();
+        let qi = projection.input_width();
         require(
             "query/key/value",
-            qi == def.hidden
-                && ki == def.hidden
-                && vi == def.hidden
-                && q % qh == 0
-                && k % kh == 0
-                && v % kh == 0,
+            qi == def.hidden && q % qh == 0 && k % kh == 0 && v % kh == 0,
             "projection inputs or output/head grouping disagree",
         )?;
         let width = q / qh;
         require(
             "head width",
-            width > 0 && width % 2 == 0 && k / kh == width && v / kh == width,
-            "complete Q/K/V head widths must match and be positive/even",
+            width > 0 && k / kh == width && v / kh == width,
+            "complete Q/K/V head widths must match and be positive",
         )?;
         if let QueryKeyNorm::PerHeadRms {
             query,
@@ -523,10 +572,11 @@ pub fn resolve(
                 used.insert(role.clone());
             }
         }
+        let rotary_width = layer.rotary_width.unwrap_or(width);
         require(
             "rotary width",
-            layer.rotary_width.is_none_or(|n| n == width),
-            "partial rotary topology needs its actual structural implementation",
+            rotary_width > 0 && rotary_width <= width && rotary_width.is_multiple_of(2),
+            "rotary prefix must be positive, even and no wider than the actual head; the tail remains unrotated",
         )?;
         require(
             "declared head width",
@@ -540,7 +590,7 @@ pub fn resolve(
             o == def.hidden && oi == q,
             "attention projection does not match concatenated query heads/residual width",
         )?;
-        for key in [&w.attention_norm, &w.feed_forward_norm] {
+        for key in std::iter::once(&w.attention_norm).chain(w.feed_forward_norm.iter()) {
             require(
                 key,
                 shape(&def.tensors, key)? == [def.hidden],
@@ -548,6 +598,16 @@ pub fn resolve(
             )?;
             used.insert(key.clone());
         }
+        require(
+            "residual norm",
+            match layer.residual {
+                ResidualKind::Sequential => w.feed_forward_norm.is_some(),
+                ResidualKind::ParallelSharedNorm => {
+                    w.feed_forward_norm.is_none() && w.feed_forward_norm_bias.is_none()
+                }
+            },
+            "sequential residual requires its own FFN norm; shared-norm parallel residual must reuse the actual attention-normalized Value, not a second norm",
+        )?;
         validate_norm_bias(
             &def.tensors,
             def.normalization,
@@ -584,12 +644,15 @@ pub fn resolve(
         if let Some(factors) = &def.weights.rotary_factors {
             require(
                 factors,
-                shape(&def.tensors, factors)? == [width / 2],
+                shape(&def.tensors, factors)? == [rotary_width / 2],
                 "rotary factors must have one value per consuming pair",
             )?;
             used.insert(factors.clone());
         }
         layers.push(DenseLayer {
+            residual: layer.residual,
+            projection,
+            rotary_width,
             attention_window: layer.attention_window,
             query_heads: qh,
             kv_heads: kh,
@@ -755,16 +818,19 @@ struct BlockOutputs {
     cache: KvValues,
 }
 #[derive(Clone)]
+enum ResidualModule {
+    Sequential(NormalizationModule),
+    ParallelSharedNorm,
+}
+#[derive(Clone)]
 struct DenseBlock {
     window: Option<SlidingWindowMask>,
     attention_norm: NormalizationModule,
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    qkv: Projection3,
     output: Linear,
     head_norm: Option<HeadNorm>,
     rotary: Rotary,
-    feed_forward_norm: NormalizationModule,
+    residual: ResidualModule,
     mlp: FeedForwardModule,
     query_heads: usize,
     kv_heads: usize,
@@ -777,9 +843,8 @@ impl Module for DenseBlock {
     type Outputs = BlockOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: BlockInputs) -> Result<BlockOutputs> {
         let normalized = self.attention_norm.forward(op, input.hidden.clone())?;
-        let mut query = self.query.forward(op, normalized.clone())?;
-        let mut key = self.key.forward(op, normalized.clone())?;
-        let mut value = self.value.forward(op, normalized)?;
+        let projected = self.qkv.forward(op, normalized.clone())?;
+        let (mut query, mut key, mut value) = (projected.query, projected.key, projected.value);
         if let Some(norm) = &self.head_norm {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
@@ -848,11 +913,21 @@ impl Module for DenseBlock {
             value = op.cast(&value, self.cache_dtype)?;
         }
         let projected = self.output.forward(op, context)?;
-        let residual = op.add(&input.hidden, &projected)?;
-        let normalized = self.feed_forward_norm.forward(op, residual.clone())?;
-        let projected = self.mlp.forward(op, normalized)?;
+        let hidden = match &self.residual {
+            ResidualModule::Sequential(norm) => {
+                let residual = op.add(&input.hidden, &projected)?;
+                let unit = norm.forward(op, residual.clone())?;
+                let ffn = self.mlp.forward(op, unit)?;
+                op.add(&residual, &ffn)?
+            }
+            ResidualModule::ParallelSharedNorm => {
+                let ffn = self.mlp.forward(op, normalized)?;
+                let branches = op.add(&projected, &ffn)?;
+                op.add(&input.hidden, &branches)?
+            }
+        };
         Ok(BlockOutputs {
-            hidden: op.add(&residual, &projected)?,
+            hidden,
             cache: KvValues { key, value },
         })
     }
@@ -882,7 +957,7 @@ impl DenseDecoder {
             .layers
             .iter()
             .try_fold(0usize, |sum, l| {
-                (l.head_width / 2)
+                (l.rotary_width / 2)
                     .checked_mul(4)
                     .and_then(|n| sum.checked_add(n))
             })
@@ -901,15 +976,17 @@ impl DenseDecoder {
         for layer in &c.layers {
             let mut frequencies = Vec::new();
             frequencies
-                .try_reserve_exact(layer.head_width / 2 * 4)
+                .try_reserve_exact(layer.rotary_width / 2 * 4)
                 .map_err(|e| {
                     invalid(
                         "rotary constants",
                         format!("allocate bounded numeric scratch: {e}"),
                     )
                 })?;
-            frequencies.extend((0..layer.head_width / 2).flat_map(|f| {
-                (c.rotary_base.powf(-2. * f as f64 / layer.head_width as f64) as f32).to_le_bytes()
+            frequencies.extend((0..layer.rotary_width / 2).flat_map(|f| {
+                (c.rotary_base
+                    .powf(-2. * f as f64 / layer.rotary_width as f64) as f32)
+                    .to_le_bytes()
             }));
             let weights = &layer.weights;
             let head_norm = match &weights.query_key_norm {
@@ -933,15 +1010,13 @@ impl DenseDecoder {
                     &weights.attention_norm,
                     weights.attention_norm_bias.as_deref(),
                 )?,
-                query: affine(&c, &weights.query)?,
-                key: affine(&c, &weights.key)?,
-                value: affine(&c, &weights.value)?,
+                qkv: layer.projection.clone(),
                 output: affine(&c, &weights.attention_output)?,
                 head_norm,
                 rotary: Rotary {
                     frequencies: TensorData::from_raw(
                         DataType::Float32,
-                        vec![layer.head_width / 2],
+                        vec![layer.rotary_width / 2],
                         frequencies,
                     ),
                     factors: c
@@ -951,14 +1026,19 @@ impl DenseDecoder {
                         .map(|name| parameter(&c, name))
                         .transpose()?,
                     scale: c.rotary_scale,
-                    width: layer.head_width as i64,
+                    width: layer.rotary_width as i64,
                     layout: c.rotary_layout,
                 },
-                feed_forward_norm: normalization(
-                    &c,
-                    &weights.feed_forward_norm,
-                    weights.feed_forward_norm_bias.as_deref(),
-                )?,
+                residual: match layer.residual {
+                    ResidualKind::ParallelSharedNorm => ResidualModule::ParallelSharedNorm,
+                    ResidualKind::Sequential => ResidualModule::Sequential(normalization(
+                        &c,
+                        weights.feed_forward_norm.as_deref().ok_or_else(|| {
+                            invalid("residual norm", "validated sequential norm is absent")
+                        })?,
+                        weights.feed_forward_norm_bias.as_deref(),
+                    )?),
+                },
                 mlp: layer.mlp.clone(),
                 query_heads: layer.query_heads,
                 kv_heads: layer.kv_heads,
@@ -1129,11 +1209,13 @@ mod tests {
             query_key_norm: QueryKeyNorm::None,
             attention_norm: tensor(&mut tensors, "attention scale", &[16]),
             attention_norm_bias: None,
-            query: projection(&mut tensors, "query matrix", 16, 16),
-            key: projection(&mut tensors, "key matrix", 8, 16),
-            value: projection(&mut tensors, "value matrix", 8, 16),
+            qkv: crate::models::dense::QkvWeights::Separate {
+                query: projection(&mut tensors, "query matrix", 16, 16),
+                key: projection(&mut tensors, "key matrix", 8, 16),
+                value: projection(&mut tensors, "value matrix", 8, 16),
+            },
             attention_output: projection(&mut tensors, "mix heads", 16, 16),
-            feed_forward_norm: tensor(&mut tensors, "ff scale", &[16]),
+            feed_forward_norm: Some(tensor(&mut tensors, "ff scale", &[16])),
             feed_forward_norm_bias: None,
             feed_forward: FeedForwardWeights::Gated {
                 gate: projection(&mut tensors, "gate matrix", 24, 16),
@@ -1162,6 +1244,7 @@ mod tests {
                 rotary_factors: None,
             },
             layers: vec![DenseLayerDefinition {
+                residual: crate::models::dense::ResidualKind::Sequential,
                 attention_window: None,
                 query_heads: 4,
                 kv_heads: 2,
@@ -1224,7 +1307,11 @@ mod tests {
         wrong.tensors.get_mut("query matrix").unwrap().storage_shape[0] = 15;
         assert!(resolve(wrong, 4, 64).is_err());
         let mut wrong = definition();
-        wrong.layers[0].weights.key.bias = Some("missing scale".into());
+        if let QkvWeights::Separate { key, .. } = &mut wrong.layers[0].weights.qkv {
+            key.bias = Some("missing scale".into());
+        } else {
+            panic!("fixture uses separate projections");
+        }
         assert!(resolve(wrong, 4, 64).is_err());
         let mut wrong = definition();
         tensor(&mut wrong.tensors, "unclaimed semantic branch", &[16]);

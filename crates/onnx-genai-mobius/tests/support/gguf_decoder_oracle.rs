@@ -4,6 +4,11 @@ mod wire {
     include!("build_gguf_lora.rs");
 }
 pub struct Fixture {
+    pub kv_heads: usize,
+    pub rotary_width: Option<usize>,
+    pub feed_forward_width: Option<usize>,
+    pub parallel_shared_norm: bool,
+    pub shared_norm_sequential_control: bool,
     pub layer_norm: bool,
     pub plain_mlp: bool,
     pub attention_window: Option<usize>,
@@ -27,6 +32,11 @@ impl Fixture {
     }
     pub fn with_vocab(hidden: usize, head_dims: Vec<usize>, vocab: usize) -> Self {
         let mut f = Self {
+            kv_heads: 1,
+            rotary_width: None,
+            feed_forward_width: None,
+            parallel_shared_norm: false,
+            shared_norm_sequential_control: false,
             layer_norm: false,
             plain_mlp: false,
             attention_window: None,
@@ -204,14 +214,19 @@ impl Fixture {
         for (layer, &d) in self.head_dims.iter().enumerate() {
             let stem = format!("blk.{layer}");
             let nh = h / d;
+            let kh = self.kv_heads;
+            assert!(kh > 0 && nh.is_multiple_of(kh));
+            let rotary = self.rotary_width.unwrap_or(d);
+            let mut normalized_inputs = Vec::new();
             let mut qs = vec![];
             let mut ks = vec![];
             let mut vs = vec![];
             for (position, x) in xs.iter().enumerate() {
                 let normalized = self.weighted_norm(x, &format!("{stem}.attn_norm.weight"));
+                normalized_inputs.push(normalized.clone());
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), h);
-                let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), d);
-                let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), d);
+                let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), kh * d);
+                let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
                 if self.per_head_qk_norm {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
@@ -228,13 +243,13 @@ impl Fixture {
                 }
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
-                        for pair in 0..d / 2 {
+                        for pair in 0..rotary / 2 {
                             let angle = positions[position] as f32
-                                * 10000f32.powf(-2.0 * pair as f32 / d as f32)
+                                * 10000f32.powf(-2.0 * pair as f32 / rotary as f32)
                                 / factor;
                             let (sin, cos) = angle.sin_cos();
                             let (left, right) = if self.rotary_split_half {
-                                (pair, pair + d / 2)
+                                (pair, pair + rotary / 2)
                             } else {
                                 (2 * pair, 2 * pair + 1)
                             };
@@ -258,23 +273,28 @@ impl Fixture {
                 ks.push(k.into_iter().map(round).collect::<Vec<_>>());
                 vs.push(v.into_iter().map(round).collect::<Vec<_>>());
             }
-            outputs.insert(
-                format!("present.{layer}.key"),
-                ks.iter().flatten().copied().collect(),
-            );
-            outputs.insert(
-                format!("present.{layer}.value"),
-                vs.iter().flatten().copied().collect(),
-            );
+            let cache = |rows: &[Vec<f32>]| {
+                (0..kh)
+                    .flat_map(|head| {
+                        rows.iter()
+                            .flat_map(move |row| row[head * d..(head + 1) * d].iter().copied())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            outputs.insert(format!("present.{layer}.key"), cache(&ks));
+            outputs.insert(format!("present.{layer}.value"), cache(&vs));
             for t in 0..ids.len() {
                 let mut attended = vec![0f32; h];
                 for head in 0..nh {
+                    let kv_head = head / (nh / kh);
                     let start = self
                         .attention_window
                         .map_or(0, |width| (t + 1).saturating_sub(width));
                     let mut scores = (start..=t)
                         .map(|j| {
-                            (0..d).map(|c| qs[t][head * d + c] * ks[j][c]).sum::<f32>()
+                            (0..d)
+                                .map(|c| qs[t][head * d + c] * ks[j][kv_head * d + c])
+                                .sum::<f32>()
                                 / (d as f32).sqrt()
                         })
                         .collect::<Vec<_>>();
@@ -285,21 +305,33 @@ impl Fixture {
                     let sum = scores.iter().sum::<f32>();
                     for c in 0..d {
                         attended[head * d + c] = (start..=t)
-                            .map(|j| scores[j - start] / sum * vs[j][c])
+                            .map(|j| scores[j - start] / sum * vs[j][kv_head * d + c])
                             .sum();
                     }
                 }
                 let attn = self.linear(&attended, &format!("{stem}.attn_output.weight"), h);
                 let residual = xs[t]
                     .iter()
-                    .zip(attn)
-                    .map(|(&a, b)| a + b)
+                    .zip(&attn)
+                    .map(|(&a, &b)| a + b)
                     .collect::<Vec<_>>();
-                let n = self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"));
+                let n = if self.parallel_shared_norm {
+                    if self.shared_norm_sequential_control {
+                        self.weighted_norm(&residual, &format!("{stem}.attn_norm.weight"))
+                    } else {
+                        normalized_inputs[t].clone()
+                    }
+                } else {
+                    self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"))
+                };
                 let down = if let Some((experts, selected)) = self.routed_experts {
                     self.routed_ffn(&n, &stem, experts, selected)
                 } else if self.plain_mlp {
-                    let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
+                    let up = self.linear(
+                        &n,
+                        &format!("{stem}.ffn_up.weight"),
+                        self.feed_forward_width.unwrap_or(2 * h),
+                    );
                     let activated = up
                         .into_iter()
                         .map(|x| {
@@ -334,7 +366,16 @@ impl Fixture {
                         .collect::<Vec<_>>();
                     self.linear(&product, &format!("{stem}.ffn_down.weight"), h)
                 };
-                xs[t] = residual.iter().zip(down).map(|(&a, b)| a + b).collect();
+                xs[t] = if self.parallel_shared_norm && !self.shared_norm_sequential_control {
+                    xs[t]
+                        .iter()
+                        .zip(attn)
+                        .zip(down)
+                        .map(|((&x, a), f)| x + (a + f))
+                        .collect()
+                } else {
+                    residual.iter().zip(down).map(|(&a, b)| a + b).collect()
+                };
             }
         }
         let hidden = xs

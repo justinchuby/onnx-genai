@@ -296,11 +296,24 @@ pub(super) fn resolve_dense(
         let stem = format!("blk.{i}");
         let qh = layer_integer(index, &key("attention.head_count"), i, count, None)?;
         let kh = layer_integer(index, &key("attention.head_count_kv"), i, count, Some(qh))?;
+        let rotary_width = optional_layer_integer(index, &key("rope.dimension_count"), i, count)?;
+        if let Some(rotary) = rotary_width {
+            let rows = tensors
+                .get(&format!("{stem}.attn_q.weight"))
+                .and_then(|t| t.logical_shape.first())
+                .copied();
+            require(
+                &key("rope.dimension_count"),
+                rotary.checked_mul(qh) == rows,
+                "this source frontend requires its declared full-width rotary basis; use a source frontend with a verified partial-prefix basis contract",
+            )?;
+        }
         layers.push(DenseLayerDefinition {
+            residual: crate::models::dense::ResidualKind::Sequential,
             attention_window,
             query_heads: qh,
             kv_heads: kh,
-            rotary_width: optional_layer_integer(index, &key("rope.dimension_count"), i, count)?,
+            rotary_width,
             declared_key_width: optional_layer_integer(
                 index,
                 &key("attention.key_length"),
@@ -345,11 +358,13 @@ pub(super) fn resolve_dense(
                 },
                 attention_norm: format!("{stem}.attn_norm.weight"),
                 attention_norm_bias: None,
-                feed_forward_norm: format!("{stem}.ffn_norm.weight"),
+                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
                 feed_forward_norm_bias: None,
-                query: projection(&tensors, &format!("{stem}.attn_q")),
-                key: projection(&tensors, &format!("{stem}.attn_k")),
-                value: projection(&tensors, &format!("{stem}.attn_v")),
+                qkv: crate::models::dense::QkvWeights::Separate {
+                    query: projection(&tensors, &format!("{stem}.attn_q")),
+                    key: projection(&tensors, &format!("{stem}.attn_k")),
+                    value: projection(&tensors, &format!("{stem}.attn_v")),
+                },
                 attention_output: projection(&tensors, &format!("{stem}.attn_output")),
                 feed_forward: if matches!(profile, DenseProfile::Qwen3Moe) {
                     FeedForwardWeights::Routed(RoutedWeights {

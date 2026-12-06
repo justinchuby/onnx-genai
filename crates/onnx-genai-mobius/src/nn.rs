@@ -390,3 +390,6 @@ pub use indexed_sparse_attention::{
 
 mod attention_window;
 pub use attention_window::{SlidingWindowMask, WindowInputs};
+
+mod projection;
+pub use projection::{Projection3, ProjectionValues};
