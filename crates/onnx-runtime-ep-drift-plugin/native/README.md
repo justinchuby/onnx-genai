@@ -60,9 +60,9 @@ Mul. The remaining decoder operators and KV state are on the host.
 | macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
 | macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn strict Session on the physical Apple M1 Max GPU. Validated with Dawn release v20261204.172925. |
-| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. App signing, packaging, and device execution are pending. |
+| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed strict Session. Signed physical-device execution remains pending. |
 | Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
-| Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. Browser execution needs a WASM Session host, a browser WebGPU device entry point and suspendable readback through ML Drift's Emscripten path. |
+| Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. A WASM Session build additionally stops on the memory governor's 64-bit allocation hash, getrandom configuration, and the missing target C sysroot. Browser execution needs a WASM Session host, an externally created WebGPU device and suspendable readback through ML Drift's Emscripten path. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
@@ -80,4 +80,16 @@ BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --s
   IPHONEOS_DEPLOYMENT_TARGET=17.0 \
   cargo build --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
     --lib --example strict_session
+```
+
+For simulator validation, use Apple platform `ios_sim_arm64`, Rust target
+`aarch64-apple-ios-sim`, and `xcrun --sdk iphonesimulator --show-sdk-path`.
+The native Metal shared library and Rust plugin must both use the simulator
+SDK. With an available, booted simulator, run:
+
+```sh
+SIMCTL_CHILD_NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal_sim.dylib \
+  xcrun simctl spawn booted \
+  /absolute/path/target/aarch64-apple-ios-sim/debug/examples/strict_session \
+  /absolute/path/target/aarch64-apple-ios-sim/debug/libonnx_runtime_ep_drift_plugin.dylib metal
 ```
