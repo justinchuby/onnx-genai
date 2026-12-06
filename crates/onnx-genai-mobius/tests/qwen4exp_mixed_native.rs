@@ -100,14 +100,14 @@ fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();
     options.sequence_source = SequenceInputKind::InputsEmbeds;
-    let error = gguf::build(&index, options).err().unwrap();
+    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
     options.cache_dtype = DataType::Float16;
-    let error = gguf::build(&index, options).err().unwrap();
+    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("F32"), "{error}");
     options.cache_dtype = DataType::Float32;
-    assert!(gguf::build(&index, options).is_ok());
+    assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }
 
 fn check_independent_reference(
@@ -198,12 +198,12 @@ fn qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources() {
     );
     for cap in [16, 17, 2_097_152] {
         opts.context_limit = std::num::NonZeroUsize::new(cap);
-        let built = gguf::build(&index, opts).unwrap();
+        let built = gguf::inspect_headers(&index, opts, None).unwrap();
         let effective = cap.min(geometry.context);
-        assert_eq!(built.max_sequence_length, effective);
+        assert_eq!(built.max_sequence_length(), effective);
         let mut kv_ports = 0;
         let mut pooled_ports = 0;
-        for group in &built.decoder.state_groups {
+        for group in &built.decoder_abi().state_groups {
             for port in &group.ports {
                 if group.name.ends_with(".kv") {
                     kv_ports += 1;
@@ -226,10 +226,12 @@ fn qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources() {
             pooled_ports, qsa_layers,
             "every QSA layer must expose its bounded pooled index table"
         );
-        assert!(!built.source_bindings.is_empty());
+        assert!(!built.source_bindings().is_empty());
     }
     assert_eq!(
-        gguf::build(&index, options()).unwrap().max_sequence_length,
+        gguf::inspect_headers(&index, options(), None)
+            .unwrap()
+            .max_sequence_length(),
         1_048_576
     );
     // The same borrowed source index is unchanged throughout construction.

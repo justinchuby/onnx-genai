@@ -290,6 +290,13 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let mut seen = BTreeSet::new();
     for (name, kind, shape, payload) in &fixture.wire {
         let dtype = match kind {
@@ -336,7 +343,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         Storage::Mixed => assert_eq!(seen, BTreeSet::from([0, 1, 30])),
     }
     let model = gguf::build(
-        &index,
+        &admitted_group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -499,6 +506,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         .named_initializer("token_embd.weight")
         .unwrap();
     drop(index);
+    drop(admitted_group);
     drop(source);
     drop(session);
     drop(cache);

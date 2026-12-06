@@ -122,24 +122,31 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
         .unwrap();
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let wrong_bytes = f.bytes_with_heads(Some(&[2, 0, 2, 2, 2]));
     let wrong_index =
         onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
-        gguf::build(&wrong_index, options(false))
+        gguf::inspect_headers(&wrong_index, options(false), None)
             .err()
             .unwrap()
             .to_string()
             .contains("including unused declared GDN slots")
     );
     assert_eq!(
-        gguf::resolve(&index, options(false), None)
+        gguf::resolve(&admitted_group, options(false), None)
             .unwrap()
             .source_context(),
         19
     );
     let make = |embeds| {
-        let built = gguf::build(&index, options(embeds)).unwrap();
+        let built = gguf::build(&admitted_group, options(embeds)).unwrap();
         assert_eq!(built.max_sequence_length, 6);
         assert_eq!(built.decoder.state_groups.len(), 5);
         for g in &built.decoder.state_groups {
@@ -302,7 +309,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
         .tensors
         .remove("blk.1.post_attention_norm.weight")
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index
         .tensors
         .insert("blk.1.post_attention_norm.weight".into(), norm);
@@ -319,7 +326,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
         )
         .unwrap();
     assert!(
-        gguf::build(&index, options(false))
+        gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap()
             .to_string()
@@ -333,7 +340,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             .insert("qwen35moe.feed_forward_length", M::String("24"))
             .unwrap();
         assert!(
-            gguf::build(&index, options(false)).is_err(),
+            gguf::inspect_headers(&index, options(false), None).is_err(),
             "ordinary FFN fallback declaration must be typed even when explicit expert width wins"
         );
         index
@@ -344,14 +351,14 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             .remove("qwen35moe.expert_feed_forward_length")
             .unwrap();
         assert!(
-            gguf::build(&index, options(false)).is_ok(),
+            gguf::inspect_headers(&index, options(false), None).is_ok(),
             "primary fallback24/selected2 matches original expert width12"
         );
         index
             .metadata
             .insert("qwen35moe.feed_forward_length", M::Uint32(26));
         assert!(
-            gguf::build(&index, options(false)).is_err(),
+            gguf::inspect_headers(&index, options(false), None).is_err(),
             "fallback13 differs from original bank width12"
         );
         index
@@ -362,7 +369,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             .remove("qwen35moe.expert_shared_feed_forward_length")
             .unwrap();
         assert!(
-            gguf::build(&index, options(false)).is_err(),
+            gguf::inspect_headers(&index, options(false), None).is_err(),
             "shared fallback24 differs from original shared width10"
         );
         index
@@ -377,8 +384,8 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
     }
     let mut half = options(false);
     half.cache_dtype = DataType::Float16;
-    assert!(gguf::build(&index, half).is_err());
-    assert!(gguf::build(&index, options(false)).is_ok());
+    assert!(gguf::inspect_headers(&index, half, None).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     assert_eq!(
         policy.reserves.load(Ordering::SeqCst),
         1,

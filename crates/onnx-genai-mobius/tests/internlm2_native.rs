@@ -66,14 +66,21 @@ fn check(geometry: (usize, usize, usize, usize, usize), fused: bool, bias: bool,
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(
-        gguf::resolve(&index, options(false), None)
+        gguf::resolve(&admitted_group, options(false), None)
             .unwrap()
             .source_context(),
         19
     );
     let make = |embeds| {
-        let built = gguf::build(&index, options(embeds)).unwrap();
+        let built = gguf::build(&admitted_group, options(embeds)).unwrap();
         assert_eq!(built.max_sequence_length, 6);
         assert_eq!(built.graph.opset_imports.get(""), Some(&29));
         assert_eq!(built.source_bindings.len(), index.tensors.len());
@@ -309,20 +316,22 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
         ),
     ] {
         let old = index.metadata.insert(key, value);
-        let error = gguf::build(&index, options(false)).err().unwrap();
+        let error = gguf::inspect_headers(&index, options(false), None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains(diagnostic), "{error}");
         index.metadata.remove(key);
         if let Some(old) = old {
             index.metadata.insert(key, old);
         }
-        assert!(gguf::build(&index, options(false)).is_ok());
+        assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     }
     let epsilon = index
         .metadata
         .remove("internlm2.attention.layer_norm_rms_epsilon")
         .unwrap();
     assert!(
-        gguf::build(&index, options(false))
+        gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap()
             .to_string()
@@ -332,7 +341,9 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
         .metadata
         .insert("internlm2.attention.layer_norm_rms_epsilon", epsilon);
     let head = index.tensors.remove("output.weight").unwrap();
-    let error = gguf::build(&index, options(false)).err().unwrap();
+    let error = gguf::inspect_headers(&index, options(false), None)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("output.weight"), "{error}");
     index.tensors.insert("output.weight".into(), head);
     let mut trimmed = Internlm2Source::new(24, 4, 2, 6, 40, false);
@@ -346,7 +357,9 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
     output.3.truncate(6 * 24 * 4);
     let raw = trimmed.bytes(false, 1.);
     let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
-    let error = gguf::build(&bad, options(false)).err().unwrap();
+    let error = gguf::inspect_headers(&bad, options(false), None)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("complete vocabulary"), "{error}");
     for role in ["blk.0.attn_output.bias", "blk.0.attn_q_norm.weight"] {
         let mut wrong = Internlm2Source::new(24, 4, 2, 6, 40, false);
@@ -356,7 +369,9 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
             .push((role.into(), 0, vec![24], vec![0; 24 * 4]));
         let raw = wrong.bytes(false, 1.);
         let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
-        let error = gguf::build(&bad, options(false)).err().unwrap();
+        let error = gguf::inspect_headers(&bad, options(false), None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains(role), "{error}");
     }
     let mut wrong = Internlm2Source::new(24, 4, 2, 6, 40, false);
@@ -370,7 +385,9 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
     key.3.truncate(6 * 24 * 4);
     let raw = wrong.bytes(false, 1.);
     let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
-    let error = gguf::build(&bad, options(false)).err().unwrap();
+    let error = gguf::inspect_headers(&bad, options(false), None)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("head width"), "{error}");
     let mut wrong = Internlm2Source::new(24, 4, 2, 6, 40, false);
     let values = ["q", "k", "v"]
@@ -385,16 +402,18 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
     ));
     let raw = wrong.bytes(false, 1.);
     let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
-    let error = gguf::build(&bad, options(false)).err().unwrap();
+    let error = gguf::inspect_headers(&bad, options(false), None)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("coexist"), "{error}");
     let mut limited = options(false);
     limited.max_tensors = 0;
     assert!(
-        gguf::build(&index, limited)
+        gguf::inspect_headers(&index, limited, None)
             .err()
             .unwrap()
             .to_string()
             .contains("max_tensors")
     );
-    assert!(gguf::build(&index, options(false)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
 }

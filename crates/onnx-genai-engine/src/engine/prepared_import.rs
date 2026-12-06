@@ -591,7 +591,7 @@ impl PreparedImport {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let module = gguf::resolve(index, options, model_config.as_ref())
+        let module = gguf::resolve(&group, options, model_config.as_ref())
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
         let mut product = module

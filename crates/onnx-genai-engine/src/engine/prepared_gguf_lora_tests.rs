@@ -261,9 +261,16 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
         ModelLoadControl::uncancelled(),
     )
     .unwrap();
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let imported = prepared.import().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        &imported.sources,
+        imported.sources.len(),
+        bytes.len(),
+        || Ok(()),
+    )
+    .unwrap();
     let mut built = onnx_genai_mobius::gguf::build(
-        &index,
+        &admitted_group,
         onnx_genai_mobius::gguf::BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,

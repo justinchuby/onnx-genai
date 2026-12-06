@@ -85,9 +85,16 @@ fn check(fused_qkv: bool, bias: bool) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let make = |embeds| {
         let opts = options(embeds);
-        let module = gguf::resolve(&index, opts, None).unwrap();
+        let module = gguf::resolve(&admitted_group, opts, None).unwrap();
         assert_eq!(module.source_context(), 19);
         let built = module
             .build(
@@ -352,7 +359,7 @@ fn check(fused_qkv: bool, bias: bool) {
         gguf::CompanionModelConfig::parse(br#"{"model_type":"olmoe"}"#, "original.json", 4096)
             .unwrap();
     assert!(
-        gguf::resolve(&index, options(false), Some(&config))
+        gguf::inspect_headers(&index, options(false), Some(&config))
             .err()
             .unwrap()
             .to_string()
@@ -369,27 +376,27 @@ fn check(fused_qkv: bool, bias: bool) {
     };
     let original = index.tensors.remove(missing).unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "incomplete original QKV cannot be synthesized"
     );
     index.tensors.insert(missing.to_owned(), original);
     let expert_name = "blk.0.ffn_up_exps.weight";
     let original = index.tensors.remove(expert_name).unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "missing expert bank cannot be zero-filled"
     );
     index.tensors.insert(expert_name.to_owned(), original);
     let original = index.tensors.remove("blk.0.attn_k_norm.weight").unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "full K normalization is required original source, not synthesized"
     );
     index
         .tensors
         .insert("blk.0.attn_k_norm.weight".to_owned(), original);
     assert!(
-        gguf::build(&index, options(false)).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy source retries after role rejection"
     );
     let old = index
@@ -399,7 +406,7 @@ fn check(fused_qkv: bool, bias: bool) {
             onnx_runtime_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.metadata.insert("olmoe.expert_count", old);
     let ordinary = index
         .metadata
@@ -408,7 +415,7 @@ fn check(fused_qkv: bool, bias: bool) {
             onnx_runtime_loader::GgufMetadataValue::String("12"),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.metadata.insert("olmoe.feed_forward_length", ordinary);
     let used = index
         .metadata
@@ -417,9 +424,9 @@ fn check(fused_qkv: bool, bias: bool) {
             onnx_runtime_loader::GgufMetadataValue::Uint32((E + 1) as u32),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.metadata.insert("olmoe.expert_used_count", used);
-    assert!(gguf::build(&index, options(false)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     // Every original axis remains authoritative: no divided-FFN fallback,
     // per-head QK norm reinterpretation, or unsupported config extensions.
     for (field, value) in [
@@ -435,12 +442,12 @@ fn check(fused_qkv: bool, bias: bool) {
             .insert(field, onnx_runtime_loader::GgufMetadataValue::Uint32(value))
             .unwrap();
         assert!(
-            gguf::build(&index, options(false)).is_err(),
+            gguf::inspect_headers(&index, options(false), None).is_err(),
             "unsupported original fact {field}"
         );
         index.metadata.insert(field, previous);
         assert!(
-            gguf::build(&index, options(false)).is_ok(),
+            gguf::inspect_headers(&index, options(false), None).is_ok(),
             "healthy retry after {field}"
         );
     }
@@ -456,7 +463,7 @@ fn check(fused_qkv: bool, bias: bool) {
                 .is_none()
         );
         assert!(
-            gguf::build(&index, options(false)).is_err(),
+            gguf::inspect_headers(&index, options(false), None).is_err(),
             "unconsumed semantic fact {field} must not be ignored"
         );
         index.metadata.remove(field);
@@ -471,7 +478,7 @@ fn check(fused_qkv: bool, bias: bool) {
         vec![D],
     );
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "per-head scale is not full-projection normalization"
     );
     index
@@ -481,7 +488,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .storage
         .shape = original_shape;
     assert!(
-        gguf::build(&index, options(false)).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy original source after all rejected counterfactuals"
     );
     // This is a complete fresh authored GGUF with a physically valid [E]
@@ -497,7 +504,7 @@ fn check(fused_qkv: bool, bias: bool) {
     let mut counterfactual =
         onnx_runtime_loader::gguf_index(&counterfactual_bytes, counterfactual_bytes.len() as u64)
             .unwrap();
-    let error = gguf::build(&counterfactual, options(false))
+    let error = gguf::inspect_headers(&counterfactual, options(false), None)
         .err()
         .unwrap()
         .to_string();
@@ -511,7 +518,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .remove("blk.0.ffn_gate_inp.bias")
         .unwrap();
     assert!(
-        gguf::build(&counterfactual, options(false)).is_ok(),
+        gguf::inspect_headers(&counterfactual, options(false), None).is_ok(),
         "healthy after rejected original router bias role"
     );
     // A physically valid smaller head is accepted by generic Dense for other
@@ -531,7 +538,7 @@ fn check(fused_qkv: bool, bias: bool) {
         trimmed_index.tensors["output.weight"].storage.shape,
         vec![V - 1, H]
     );
-    let error = gguf::build(&trimmed_index, options(false))
+    let error = gguf::inspect_headers(&trimmed_index, options(false), None)
         .err()
         .unwrap()
         .to_string();
@@ -540,7 +547,7 @@ fn check(fused_qkv: bool, bias: bool) {
         "{error}"
     );
     assert!(
-        gguf::build(&index, options(false)).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "matching original source remains healthy after valid trimmed-head refusal"
     );
     source.verify_unchanged().unwrap();

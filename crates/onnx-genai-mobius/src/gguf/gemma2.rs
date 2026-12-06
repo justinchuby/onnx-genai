@@ -343,8 +343,10 @@ pub(super) fn resolve(
                     bias: None,
                 }),
                 feed_forward: FeedForwardWeights::Gated {
-                    gate: unbiased(&format!("{stem}.ffn_gate"))?,
-                    up: unbiased(&format!("{stem}.ffn_up"))?,
+                    gate_up: crate::models::dense::GateUpWeights::Separate {
+                        gate: unbiased(&format!("{stem}.ffn_gate"))?,
+                        up: unbiased(&format!("{stem}.ffn_up"))?,
+                    },
                     down: unbiased(&format!("{stem}.ffn_down"))?,
                 },
             },
@@ -369,7 +371,8 @@ pub(super) fn resolve(
                 base,
                 scale: 1.0,
                 layout: RotaryLayout::SplitHalves,
-                factors: None,
+                factors: crate::models::dense::RotaryFactors::None,
+                cos_sin_scale: 1.,
             },
             attention_scale: scale,
             cache_dtype: options.cache_dtype,

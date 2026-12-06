@@ -293,9 +293,15 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let model = gguf::build(
-        &index,
+        &admitted_group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -525,7 +531,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         .initializer_store()
         .named_initializer("token_embd.weight")
         .unwrap();
-    drop(index);
+    drop(admitted_group);
     drop(source);
     drop(session);
     drop(full);
@@ -580,7 +586,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
     for fixture in [missing, invalid] {
         let bytes = fixture.gguf_bytes();
         let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
-        let error = match gguf::build(
+        let error = match gguf::inspect_headers(
             &index,
             BuildOptions {
                 sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
@@ -591,6 +597,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
                 max_nodes: 2000,
                 max_inline_bytes: 65536,
             },
+            None,
         ) {
             Ok(_) => panic!("invalid expert source admitted"),
             Err(error) => error,
@@ -606,7 +613,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
         "qwen3moe.expert_shared_count",
         onnx_runtime_loader::GgufMetadataValue::Uint32(1),
     );
-    let error = match gguf::build(
+    let error = match gguf::inspect_headers(
         &unknown,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
@@ -617,6 +624,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
             max_nodes: 2000,
             max_inline_bytes: 65536,
         },
+        None,
     ) {
         Ok(_) => panic!("unimplemented shared-expert fact admitted"),
         Err(error) => error,

@@ -1,4 +1,7 @@
 //! StableLM Native/original-wire full scalar and source-bound observation tests.
+// HeaderInspection graphs below are used only for explicit counterfactual IR
+// controls. Canonical positive Native graphs use the original admitted group.
+
 use onnx_genai_mobius::gguf::{self, BuildOptions};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
@@ -193,7 +196,14 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
         .unwrap();
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let model = gguf::build(&index, options(DataType::Float32)).unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let model = gguf::build(&admitted_group, options(DataType::Float32)).unwrap();
     let make = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -259,7 +269,7 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
     }
     let ids = [1i64, 3, 2, 5];
     let mut full = make(
-        gguf::build(&index, options(DataType::Float32))
+        gguf::build(&admitted_group, options(DataType::Float32))
             .unwrap()
             .graph,
     );
@@ -287,9 +297,10 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
         )
         .unwrap();
     let mut wrong = make(
-        gguf::build(&index, options(DataType::Float32))
+        gguf::inspect_headers(&index, options(DataType::Float32), None)
             .unwrap()
-            .graph,
+            .graph()
+            .clone(),
     );
     index
         .metadata
@@ -356,9 +367,9 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
             onnx_runtime_loader::GgufMetadataValue::Bool(!parallel),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.insert("stablelm.use_parallel_residual", old);
-    assert!(gguf::build(&index, options(DataType::Float32)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
 }
 #[test]
 fn stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources() {
@@ -383,24 +394,24 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
             onnx_runtime_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.insert("stablelm.attention.head_count", old);
     let q = index.tensors.remove("blk.0.attn_q_norm.weight").unwrap();
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.tensors.insert("blk.0.attn_q_norm.weight".into(), q);
     index.metadata.insert(
         "stablelm.unimplemented_fact",
         onnx_runtime_loader::GgufMetadataValue::Uint32(1),
     );
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("stablelm.unimplemented_fact");
     index.metadata.insert(
         "general.type",
         onnx_runtime_loader::GgufMetadataValue::String("adapter"),
     );
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("general.type");
-    assert!(gguf::build(&index, options(DataType::Float32)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
     let mut wrong_shape = Fixture::stablelm(false, true);
     wrong_shape
         .wire
@@ -412,7 +423,7 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     let wrong_index =
         onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
-        gguf::build(&wrong_index, options(DataType::Float32)).is_err(),
+        gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
         "rank-one same-count shared scale must not impersonate original head-specific scale"
     );
 }

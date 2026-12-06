@@ -630,8 +630,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         } else {
             (
                 FfnDefinition::Dense(FeedForwardWeights::Gated {
-                    gate: projection(&tensors, &format!("{stem}.ffn_gate")),
-                    up: projection(&tensors, &format!("{stem}.ffn_up")),
+                    gate_up: crate::models::dense::GateUpWeights::Separate {
+                        gate: projection(&tensors, &format!("{stem}.ffn_gate")),
+                        up: projection(&tensors, &format!("{stem}.ffn_up")),
+                    },
                     down: projection(&tensors, &format!("{stem}.ffn_down")),
                 }),
                 Some(ordinary_ffn[i].filter(|&n| n > 0).ok_or_else(|| {

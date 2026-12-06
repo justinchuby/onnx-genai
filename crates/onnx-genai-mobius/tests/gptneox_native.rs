@@ -104,14 +104,21 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
         .unwrap();
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(
-        gguf::resolve(&index, options(dtype, false), None)
+        gguf::resolve(&admitted_group, options(dtype, false), None)
             .unwrap()
             .source_context(),
         19
     );
     let make = |embeds| {
-        let model = gguf::build(&index, options(dtype, embeds)).unwrap();
+        let model = gguf::build(&admitted_group, options(dtype, embeds)).unwrap();
         assert_eq!(model.max_sequence_length, 4);
         assert_eq!(model.graph.opset_imports.get(""), Some(&29));
         let expected_inputs: Vec<String> = (0..2)
@@ -273,7 +280,7 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
         .remove("gptneox.use_parallel_residual")
         .unwrap();
     assert!(
-        gguf::build(&index, options(dtype, false))
+        gguf::inspect_headers(&index, options(dtype, false), None)
             .err()
             .unwrap()
             .to_string()
@@ -281,10 +288,10 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
     );
     index.metadata.insert("gptneox.use_parallel_residual", flag);
     let bias = index.tensors.remove("blk.0.ffn_norm.bias").unwrap();
-    assert!(gguf::build(&index, options(dtype, false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(dtype, false), None).is_err());
     index.tensors.insert("blk.0.ffn_norm.bias".into(), bias);
     assert!(
-        gguf::build(&index, options(dtype, false)).is_ok(),
+        gguf::inspect_headers(&index, options(dtype, false), None).is_ok(),
         "healthy retry after source metadata refusal"
     );
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
@@ -294,6 +301,7 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
         "all actual workers retain the one admitted original map"
     );
     drop(index);
+    drop(admitted_group);
     drop(source);
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
