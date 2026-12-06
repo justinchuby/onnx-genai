@@ -60,6 +60,10 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 /// shape-computation-sized tensors.
 const MAX_FOLD_ELEMS: usize = 1024;
 
+/// Allow bounded proofs of coordinate columns without materializing a larger
+/// Concat initializer. Each individual column still fits the ordinary fold cap.
+const MAX_SCATTER_COLUMN_CHECKS: usize = 64 * 1024;
+
 /// Upper bound on the number of elements `Reshape`/`Transpose` will
 /// materialize. These ops never grow data (output size == input size) and
 /// perform no arithmetic, so they are safe to fold at weight scale; this is
@@ -310,9 +314,11 @@ fn fold_scatter_overwrites(graph: &mut Graph) {
         .into_values()
         .flatten()
         .collect();
+    let mut column_budget = MAX_SCATTER_COLUMN_CHECKS;
     for id in candidates {
         let node = graph.node(id);
-        let Some((output, updates)) = full_scatter_overwrite(graph, node) else {
+        let Some((output, updates)) = full_scatter_overwrite(graph, node, &mut column_budget)
+        else {
             continue;
         };
         if graph.value(output).is_graph_output || captures.contains(&output) {
@@ -334,6 +340,7 @@ fn fold_scatter_overwrites(graph: &mut Graph) {
 fn full_scatter_overwrite(
     graph: &Graph,
     node: &onnx_runtime_ir::Node,
+    column_budget: &mut usize,
 ) -> Option<(ValueId, ValueId)> {
     let opset = graph.effective_opset(node)?;
     if opset < 11 {
@@ -369,29 +376,88 @@ fn full_scatter_overwrite(
     let shape = as_static_shape(data.tensor_shape()?)?;
     let rank = shape.len();
     let indices_value = graph.try_value(*indices)?;
-    let indices = inline_const(graph, *indices)?;
-    if indices_value.dtype != indices.dtype
-        || as_static_shape(indices_value.tensor_shape()?)? != indices.dims
-    {
+    if rank == 0 || indices_value.dtype != DataType::Int64 || indices_value.is_graph_input {
         return None;
     }
-    let [index_grid @ .., index_depth] = indices.dims.as_slice() else {
+    let indices_shape = as_static_shape(indices_value.tensor_shape()?)?;
+    let [index_grid @ .., index_depth] = indices_shape.as_slice() else {
         return None;
     };
-    if rank == 0 || *index_depth != rank || index_grid != shape || indices.dtype != DataType::Int64
+    if *index_depth != rank || index_grid != shape {
+        return None;
+    }
+    if let Some(indices) = inline_const(graph, *indices) {
+        if indices.dtype != DataType::Int64 || indices.dims != indices_shape {
+            return None;
+        }
+        let values = read_bounded_int(indices)?;
+        for (mut row, actual) in values.chunks_exact(rank).enumerate() {
+            for (&extent, &coordinate) in shape.iter().rev().zip(actual.iter().rev()) {
+                if coordinate != (row % extent) as i64 {
+                    return None;
+                }
+                row /= extent;
+            }
+        }
+    } else {
+        prove_scatter_concat_columns(graph, indices_value.producer?, &shape, column_budget)?;
+    }
+    Some((*output, *updates))
+}
+
+/// Each singleton column supplies one axis of every coordinate. Test those
+/// columns directly so a wide index tuple cannot force Concat materialization.
+fn prove_scatter_concat_columns(
+    graph: &Graph,
+    concat: NodeId,
+    shape: &[usize],
+    budget: &mut usize,
+) -> Option<()> {
+    let rows = bounded_numel(shape)?;
+    let concat = graph.try_node(concat)?;
+    let rank = shape.len();
+    if concat.op_type != "Concat"
+        || !matches!(concat.domain.as_str(), "" | "ai.onnx")
+        || !concat.overload.is_empty()
+        || concat.has_runtime_artifact()
+        || graph.effective_opset(concat)? < 4
+        || concat.attributes.len() != 1
+        || normalize_axis(concat.attr("axis")?.as_int()?, rank + 1)? != rank
+        || concat.inputs.len() != rank
+        || concat.inputs.iter().any(Option::is_none)
+        || concat.outputs.len() != 1
     {
         return None;
     }
-    let values = read_bounded_int(indices)?;
-    for (mut row, actual) in values.chunks_exact(rank).enumerate() {
-        for (&extent, &coordinate) in shape.iter().rev().zip(actual.iter().rev()) {
-            if coordinate != (row % extent) as i64 {
+
+    // Charge attempted proofs too. For an empty grid, each input still needs
+    // its metadata and initializer checked.
+    *budget = budget.checked_sub(rows.max(1).checked_mul(rank)?)?;
+    let column_shape: Vec<_> = shape.iter().copied().chain([1]).collect();
+    for (axis, input) in concat.input_values().enumerate() {
+        let value = graph.try_value(input)?;
+        let column = inline_const(graph, input)?;
+        if value.dtype != DataType::Int64
+            || as_static_shape(value.tensor_shape()?)? != column_shape
+            || column.dtype != DataType::Int64
+            || column.dims != column_shape
+        {
+            return None;
+        }
+        let coordinates = read_bounded_int(column)?;
+        if rows != 0 {
+            let stride = checked_numel(&shape[axis + 1..])?;
+            let extent = shape[axis];
+            if coordinates
+                .iter()
+                .enumerate()
+                .any(|(row, &actual)| i64::try_from((row / stride) % extent).ok() != Some(actual))
+            {
                 return None;
             }
-            row /= extent;
         }
     }
-    Some((*output, *updates))
+    Some(())
 }
 
 /// The inline constant tensor backing `value`, if any (external weights, which
@@ -1649,11 +1715,16 @@ mod tests {
         assert!(graph.validate().is_ok());
     }
 
+    fn scatter_overwrite_is_proven(graph: &Graph, scatter: NodeId) -> bool {
+        let mut budget = MAX_SCATTER_COLUMN_CHECKS;
+        full_scatter_overwrite(graph, graph.node(scatter), &mut budget).is_some()
+    }
+
     #[test]
     fn retains_scatter_without_exact_overwrite_proof() {
         let (graph, _, _, scatter) = scatter_case(&[2, 2], &[0, 0, 0, 1, 1, 0, 1, 0]);
         assert!(
-            full_scatter_overwrite(&graph, graph.node(scatter)).is_none(),
+            !scatter_overwrite_is_proven(&graph, scatter),
             "duplicated index leaves an uncovered coordinate"
         );
 
@@ -1662,13 +1733,60 @@ mod tests {
             .node_mut(scatter)
             .attributes
             .insert("reduction".into(), Attribute::String(b"add".to_vec()));
-        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
+        assert!(!scatter_overwrite_is_proven(&graph, scatter));
         graph.node_mut(scatter).attributes.clear();
         graph.value_mut(output).dtype = DataType::Float64;
-        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
+        assert!(!scatter_overwrite_is_proven(&graph, scatter));
         graph.value_mut(output).dtype = DataType::Float32;
         graph.value_mut(updates).shape = static_shape([1, 2]);
-        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
+        assert!(!scatter_overwrite_is_proven(&graph, scatter));
+    }
+
+    fn scatter_coordinate_columns() -> (Graph, NodeId, NodeId, ValueId) {
+        let coordinates: Vec<_> = (0..1024).flat_map(|row| [row / 32, row % 32]).collect();
+        let (mut graph, output, _, scatter) = scatter_case(&[32, 32], &coordinates);
+        let rows: Vec<_> = (0..1024).map(|row| row / 32).collect();
+        let columns: Vec<_> = (0..1024).map(|row| row % 32).collect();
+        let rows = const_init(&mut graph, "rows", vec![32, 32, 1], &rows);
+        let columns = const_init(&mut graph, "columns", vec![32, 32, 1], &columns);
+        let indices = graph.create_named_value("grid", DataType::Int64, static_shape([32, 32, 2]));
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(rows), Some(columns)],
+            vec![indices],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(-1));
+        let concat = graph.insert_node(concat);
+        graph.replace_input(scatter, 1, Some(indices));
+        graph.add_output(output);
+        (graph, scatter, concat, indices)
+    }
+
+    #[test]
+    fn proves_wide_scatter_overwrite_from_constant_coordinate_columns() {
+        let (mut graph, scatter, concat, indices) = scatter_coordinate_columns();
+        assert!(fold_concat(&graph, graph.node(concat)).is_none());
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.node(scatter).op_type, "Identity");
+        assert!(!graph.initializers.contains_key(&indices));
+        crate::DeadNodeElimination
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(graph.try_node(concat).is_none());
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn declines_incorrect_or_over_budget_coordinate_columns() {
+        let (mut graph, scatter, concat, _) = scatter_coordinate_columns();
+        let mut budget = 2047;
+        assert!(full_scatter_overwrite(&graph, graph.node(scatter), &mut budget).is_none());
+        let wrong = graph.node(concat).inputs[1];
+        graph.replace_input(concat, 0, wrong);
+        assert!(!scatter_overwrite_is_proven(&graph, scatter));
     }
 
     fn run_reference_ascending_fixpoint(graph: &mut Graph) {
