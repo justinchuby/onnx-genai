@@ -31,8 +31,11 @@ FP32 Add and Mul. Host staging is explicit.
 | `webgpu` | `nxrt_drift_webgpu_backend` | Native Dawn registered as `@dawn` using the pinned checkout’s WebGPU setup |
 
 The three portable targets receive their library prefix and extension from
-Bazel. The WebGPU adapter uses native Dawn's synchronous readback. Browser
-WebGPU requires an async host integration and a browser-compatible nxrt build.
+Bazel. The WebGPU adapter uses native Dawn's synchronous readback. Current Dawn
+headers use C++20. For direct Bazel invocations against these headers, pass
+`--cxxopt=-std=c++20` with Clang or GCC and `--cxxopt=/std:c++20` with MSVC.
+Browser WebGPU requires an async host integration and a browser-compatible
+nxrt build.
 
 ## Cross-platform acceptance
 
