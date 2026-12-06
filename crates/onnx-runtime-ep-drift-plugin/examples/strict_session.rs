@@ -42,23 +42,54 @@ fn check_unary_math(
         ("Relu", |x| x.max(0.0)),
         ("HardSwish", |x| x * (x / 6.0 + 0.5).clamp(0.0, 1.0)),
         ("Sign", |x| if x == 0.0 { 0.0 } else { x.signum() }),
+        ("Mish", |x| x * x.exp().ln_1p().tanh()),
+        ("Reciprocal", f32::recip),
+        ("Softsign", |x| x / (1.0 + x.abs())),
+        ("Tan", f32::tan),
+        ("Sinh", f32::sinh),
+        ("Cosh", f32::cosh),
+        ("Atan", f32::atan),
+        ("Asinh", f32::asinh),
+        ("Gelu", |x| {
+            let gate = match x.abs() as u32 {
+                0 => 0.0,
+                1 => 0.6826895,
+                _ => 0.9544997,
+            };
+            x * (1.0 + x.signum() * gate) * 0.5
+        }),
+        ("GeluTanh", |x| {
+            0.5 * x * (1.0 + (0.7978846 * (x + 0.044715 * x.powi(3))).tanh())
+        }),
     ];
     for (op, reference) in ops {
         let values = if op == "Log" {
             [0.0, -0.0, -1.0, 0.125, f32::INFINITY]
+        } else if matches!(op, "Gelu" | "GeluTanh") {
+            [-2., -1., 0., 1., 2.]
         } else {
             [-3.25, -0.5, 0.0, 0.25, 2.75]
         };
         let data = Tensor::from_f32(&[1, 5], &values)?;
         for fused in [false, true] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 18);
+            graph.opset_imports.insert(String::new(), 20);
             let mut value =
                 |name| graph.create_named_value(name, DataType::Float32, static_shape([1, 5]));
             let (input, unary, result) = (value("input"), value("unary"), value("result"));
             graph.add_input(input);
             graph.add_output(unary);
-            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![unary]));
+            let mut node = Node::new(
+                NodeId(0),
+                if op == "GeluTanh" { "Gelu" } else { op },
+                vec![Some(input)],
+                vec![unary],
+            );
+            if op == "GeluTanh" {
+                node.attributes
+                    .insert("approximate".into(), Attribute::String("tanh".into()));
+            }
+            graph.insert_node(node);
             if fused {
                 graph.add_output(result);
                 graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(unary)], vec![result]));
@@ -772,6 +803,30 @@ fn main() -> anyhow::Result<()> {
 
     // SAFETY: the region diagnostic remains backed by the live library.
     check_unary_math(build, || unsafe { region_count() })?;
+    let mut squeeze = Graph::new();
+    squeeze.opset_imports.insert(String::new(), 13);
+    let input = squeeze.create_named_value("data", DataType::Float32, static_shape([1, 2, 1, 5]));
+    let axes = squeeze.create_named_value("axes", DataType::Int64, static_shape([2]));
+    let output = squeeze.create_named_value("output", DataType::Float32, static_shape([2, 5]));
+    squeeze.add_input(input);
+    squeeze.add_input(axes);
+    squeeze.add_output(output);
+    squeeze.insert_node(Node::new(
+        NodeId(0),
+        "Squeeze",
+        vec![Some(input), Some(axes)],
+        vec![output],
+    ));
+    let values: Vec<f32> = (0..10).map(|value| value as f32).collect();
+    let data = Tensor::from_f32(&[1, 2, 1, 5], &values)?;
+    let axes = Tensor::from_i64(&[2], &[0, -2])?;
+    let result = build(squeeze)?.run(&[("data", &data), ("axes", &axes)])?;
+    anyhow::ensure!(
+        result[0].to_vec_f32() == values,
+        "strict Squeeze changed tensor values"
+    );
+    println!("PASS: strict FP32 Squeeze with runtime negative axes");
+
     check_trilu(build)?;
 
     let mut slice = Graph::new();

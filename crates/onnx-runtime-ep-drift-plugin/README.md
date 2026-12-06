@@ -26,8 +26,11 @@ The strict example also checks that multiple operations compile together,
 that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
 
-The FP32 unary kernels include Abs, Ceil, Exp, Floor, HardSwish, Log, Relu, Sign and Tanh.
-Each can run as a standalone Drift kernel or inside a compiled region.
+The FP32 unary kernels include Abs, Asinh, Atan, Ceil, Cosh, Exp, Floor,
+Gelu (including its tanh approximation), HardSwish, Log, Mish, Reciprocal,
+Relu, Sign, Sinh, Softsign, Tan and Tanh. Each can run as a standalone
+Drift kernel or inside a compiled region. Squeeze supports the explicit
+INT64 axes input introduced in opset 13, including runtime axes.
 
 Within an nxrt partition, the plugin groups eligible static FP32 operations
 into Drift graphs. A region submits once and keeps its intermediate tensors

@@ -100,6 +100,12 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
     return OperationType::kHardSwish;
   case NXRT_DRIFT_SIGN:
     return OperationType::kSign;
+  case NXRT_DRIFT_MISH:
+    return OperationType::kMish;
+  case NXRT_DRIFT_GELU:
+    return OperationType::kGelu;
+  case NXRT_DRIFT_GELU_TANH:
+    return OperationType::kGeluTanhApprox;
   default:
     throw std::invalid_argument("ML Drift unary operation is unsupported");
   }
@@ -107,7 +113,8 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
 
 bool IsUnary(uint32_t op) {
   return (op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT) ||
-         (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN);
+         (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN) ||
+         (op >= NXRT_DRIFT_MISH && op <= NXRT_DRIFT_GELU_TANH);
 }
 
 bool IsBinary(uint32_t op) {
@@ -121,6 +128,17 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
   using namespace ml_drift;
   if (opcode == NXRT_DRIFT_RELU) {
     return builder.ReLU(source, ReLUAttributes{});
+  }
+  if (opcode >= NXRT_DRIFT_RECIPROCAL && opcode <= NXRT_DRIFT_ASINH) {
+    const char *expressions[] = {
+        "ucl::Init<float4>(1.0f) / in_value",
+        "in_value / (ucl::Init<float4>(1.0f) + abs(in_value))",
+        "tan(in_value)", "sinh(in_value)", "cosh(in_value)", "atan(in_value)", "asinh(in_value)",
+    };
+    ElementwiseDescriptor descriptor;
+    descriptor.code =
+        std::string("out_value = ") + expressions[opcode - NXRT_DRIFT_RECIPROCAL] + ";";
+    return builder.Elementwise(source, std::move(descriptor), "onnx_unary");
   }
   if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
     return builder.Elementwise(source, UnaryOperation(opcode));

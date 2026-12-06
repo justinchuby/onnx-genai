@@ -273,6 +273,71 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             9,
         ),
+        "Mish" => (
+            Lowering::Elementwise {
+                code: 30,
+                inputs: 1,
+            },
+            18,
+        ),
+        "Reciprocal" => (
+            Lowering::Elementwise {
+                code: 31,
+                inputs: 1,
+            },
+            6,
+        ),
+        "Softsign" => (
+            Lowering::Elementwise {
+                code: 32,
+                inputs: 1,
+            },
+            1,
+        ),
+        "Tan" => (
+            Lowering::Elementwise {
+                code: 33,
+                inputs: 1,
+            },
+            7,
+        ),
+        "Sinh" => (
+            Lowering::Elementwise {
+                code: 34,
+                inputs: 1,
+            },
+            9,
+        ),
+        "Cosh" => (
+            Lowering::Elementwise {
+                code: 35,
+                inputs: 1,
+            },
+            9,
+        ),
+        "Atan" => (
+            Lowering::Elementwise {
+                code: 36,
+                inputs: 1,
+            },
+            7,
+        ),
+        "Asinh" => (
+            Lowering::Elementwise {
+                code: 37,
+                inputs: 1,
+            },
+            9,
+        ),
+        "Gelu" if node.attributes.keys().all(|key| key == "approximate") => {
+            let code = match node.attr("approximate") {
+                None => 38,
+                Some(value) if value.as_str() == Some("none") => 38,
+                Some(value) if value.as_str() == Some("tanh") => 39,
+                _ => return None,
+            };
+            (Lowering::Elementwise { code, inputs: 1 }, 20)
+        }
         "Sub" => (
             Lowering::Elementwise {
                 code: SUB_CODE,
@@ -339,7 +404,8 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         || (!matches!(
             lowering,
             Lowering::Gather | Lowering::Concat | Lowering::Layout(_)
-        ) && !node.attributes.is_empty())
+        ) && node.op_type != "Gelu"
+            && !node.attributes.is_empty())
     {
         return None;
     }
@@ -1672,6 +1738,7 @@ impl Kernel for CastF32Kernel {
 #[derive(Clone, Copy)]
 enum WordLayout {
     Unsqueeze,
+    Squeeze,
     Reshape { allow_zero: bool },
 }
 
@@ -1686,6 +1753,7 @@ impl WordLayout {
         }
         match node.op_type.as_str() {
             "Unsqueeze" if opset >= 13 && node.attributes.is_empty() => Some(Self::Unsqueeze),
+            "Squeeze" if opset >= 13 && node.attributes.is_empty() => Some(Self::Squeeze),
             "Reshape" if opset >= 5 && node.attributes.is_empty() => {
                 Some(Self::Reshape { allow_zero: false })
             }
@@ -1738,6 +1806,20 @@ impl WordLayout {
                     .into_iter()
                     .map(|insert| if insert { Some(1) } else { dims.next() })
                     .collect()
+            }
+            Self::Squeeze => {
+                let axes = onnx_runtime_ir::squeeze::normalize_axes(params, input.len()).ok()?;
+                for &axis in &axes {
+                    onnx_runtime_ir::squeeze::validate_extent(axis, Some(input[axis] as i128))
+                        .ok()?;
+                }
+                Some(
+                    input
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(axis, &extent)| (!axes.contains(&axis)).then_some(extent))
+                        .collect(),
+                )
             }
             Self::Reshape { allow_zero } => {
                 let elements = input.iter().product::<usize>();
