@@ -52,7 +52,6 @@ pub struct DenseWeights {
     pub output_norm: String,
     pub output_norm_bias: Option<String>,
     pub output: LinearWeights,
-    pub rotary_factors: Option<String>,
 }
 /// Original three-way affine source layout, independent of model/container names.
 #[derive(Clone, Debug)]
@@ -168,6 +167,20 @@ impl RotaryLayout {
         }
     }
 }
+/// Explicit positional policy. Learned indices are independent of the append
+/// clock; rotary prefix None continues to mean full-width rotation only here.
+#[derive(Clone, Debug)]
+pub enum PositionEncoding {
+    Rotary {
+        base: f64,
+        scale: f32,
+        layout: RotaryLayout,
+        factors: Option<String>,
+    },
+    LearnedAbsolute {
+        embedding: String,
+    },
+}
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
@@ -196,9 +209,7 @@ pub struct DenseDefinition {
     pub max_sequence_length: usize,
     pub declared_input_vocab: Option<usize>,
     pub epsilon: f32,
-    pub rotary_base: f64,
-    pub rotary_scale: f32,
-    pub rotary_layout: RotaryLayout,
+    pub position: PositionEncoding,
     pub attention_scale: Option<f32>,
     pub cache_dtype: DataType,
     pub weights: DenseWeights,
@@ -209,7 +220,7 @@ pub struct DenseDefinition {
 struct DenseLayer {
     residual: ResidualKind,
     projection: Projection3,
-    rotary_width: usize,
+    rotary_width: Option<usize>,
     attention_window: Option<usize>,
     query_heads: usize,
     kv_heads: usize,
@@ -228,9 +239,7 @@ pub struct ResolvedDenseModel {
     output_vocab: usize,
     layers: Vec<DenseLayer>,
     epsilon: f32,
-    rotary_base: f64,
-    rotary_scale: f32,
-    rotary_layout: RotaryLayout,
+    position: PositionEncoding,
     attention_scale: Option<f32>,
     attention_softcap: Option<f32>,
     final_softcap: Option<f32>,
@@ -447,15 +456,17 @@ pub fn resolve(
         "lookup gain must be finite and positive; it never changes the raw tied output weights",
     )?;
     require(
-        "norm/rotary",
-        def.epsilon.is_finite()
-            && def.epsilon > 0.
-            && def.rotary_base.is_finite()
-            && def.rotary_base > 0.
-            && def.rotary_scale.is_finite()
-            && def.rotary_scale > 0.,
-        "norm and rotary parameters must be finite positive values representable by their compute types",
+        "norm epsilon",
+        def.epsilon.is_finite() && def.epsilon > 0.,
+        "normalization epsilon must be finite and positive",
     )?;
+    if let PositionEncoding::Rotary { base, scale, .. } = &def.position {
+        require(
+            "rotary parameters",
+            base.is_finite() && *base > 0. && scale.is_finite() && *scale > 0.,
+            "rotary base/scale must be finite and positive",
+        )?;
+    }
     require(
         "attention scale",
         def.attention_scale.is_none_or(f32::is_finite),
@@ -592,12 +603,25 @@ pub fn resolve(
                 used.insert(role.clone());
             }
         }
-        let rotary_width = layer.rotary_width.unwrap_or(width);
-        require(
-            "rotary width",
-            rotary_width > 0 && rotary_width <= width && rotary_width.is_multiple_of(2),
-            "rotary prefix must be positive, even and no wider than the actual head; the tail remains unrotated",
-        )?;
+        let rotary_width = match &def.position {
+            PositionEncoding::Rotary { .. } => {
+                let prefix = layer.rotary_width.unwrap_or(width);
+                require(
+                    "rotary width",
+                    prefix > 0 && prefix <= width && prefix.is_multiple_of(2),
+                    "rotary prefix must be positive, even and no wider than the actual head",
+                )?;
+                Some(prefix)
+            }
+            PositionEncoding::LearnedAbsolute { .. } => {
+                require(
+                    "learned position policy",
+                    layer.rotary_width.is_none(),
+                    "learned absolute positions cannot declare a rotary prefix; remove the incompatible rotary fact",
+                )?;
+                None
+            }
+        };
         require(
             "declared head width",
             layer.declared_key_width.is_none_or(|n| n == width)
@@ -679,7 +703,14 @@ pub fn resolve(
             layer.declared_feed_forward.is_none_or(|n| n == ff),
             "declared feed-forward width differs from source projections",
         )?;
-        if let Some(factors) = &def.weights.rotary_factors {
+        if let (
+            PositionEncoding::Rotary {
+                factors: Some(factors),
+                ..
+            },
+            Some(rotary_width),
+        ) = (&def.position, rotary_width)
+        {
             require(
                 factors,
                 shape(&def.tensors, factors)? == [rotary_width / 2],
@@ -699,6 +730,14 @@ pub fn resolve(
             mlp,
         });
     }
+    if let PositionEncoding::LearnedAbsolute { embedding } = &def.position {
+        require(
+            embedding,
+            shape(&def.tensors, embedding)? == [def.max_sequence_length, def.hidden],
+            "learned position table must preserve the full original [source_context,hidden] geometry; do not truncate it to the task context cap",
+        )?;
+        used.insert(embedding.clone());
+    }
     for key in def.tensors.keys() {
         require(
             key,
@@ -715,9 +754,7 @@ pub fn resolve(
         output_vocab,
         layers,
         epsilon: def.epsilon,
-        rotary_base: def.rotary_base,
-        rotary_scale: def.rotary_scale,
-        rotary_layout: def.rotary_layout,
+        position: def.position,
         attention_scale: def.attention_scale,
         attention_softcap: def.attention_softcap,
         final_softcap: def.final_softcap,
@@ -876,7 +913,7 @@ struct DenseBlock {
     qkv: Projection3,
     output: Linear,
     head_norm: Option<HeadNorm>,
-    rotary: Rotary,
+    rotary: Option<Rotary>,
     residual: ResidualModule,
     mlp: FeedForwardModule,
     query_heads: usize,
@@ -896,11 +933,11 @@ impl Module for DenseBlock {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
         }
-        let (cos, sin) = self.rotary.phases(op, &input.positions)?;
-        let query = self
-            .rotary
-            .rotate(op, &query, &cos, &sin, self.query_heads)?;
-        key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        if let Some(rotary) = &self.rotary {
+            let (cos, sin) = rotary.phases(op, &input.positions)?;
+            query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
+            key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        }
         let (mut past_key, mut past_value) = (input.cache.key, input.cache.value);
         if self.cache_dtype != DataType::Float32 {
             let stored = op.cast(&key, self.cache_dtype)?;
@@ -999,6 +1036,7 @@ impl Module for DenseBlock {
 #[derive(Clone)]
 pub struct DenseDecoder {
     pub input_embedding: Parameter,
+    learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
     output_norm: NormalizationModule,
     output: Linear,
@@ -1020,7 +1058,7 @@ impl DenseDecoder {
             .layers
             .iter()
             .try_fold(0usize, |sum, l| {
-                (l.rotary_width / 2)
+                (l.rotary_width.unwrap_or(0) / 2)
                     .checked_mul(4)
                     .and_then(|n| sum.checked_add(n))
             })
@@ -1037,20 +1075,49 @@ impl DenseDecoder {
         )?;
         let mut blocks = Vec::new();
         for layer in &c.layers {
-            let mut frequencies = Vec::new();
-            frequencies
-                .try_reserve_exact(layer.rotary_width / 2 * 4)
-                .map_err(|e| {
-                    invalid(
-                        "rotary constants",
-                        format!("allocate bounded numeric scratch: {e}"),
-                    )
-                })?;
-            frequencies.extend((0..layer.rotary_width / 2).flat_map(|f| {
-                (c.rotary_base
-                    .powf(-2. * f as f64 / layer.rotary_width as f64) as f32)
-                    .to_le_bytes()
-            }));
+            let rotary = match (&c.position, layer.rotary_width) {
+                (
+                    PositionEncoding::Rotary {
+                        base,
+                        scale,
+                        layout,
+                        factors,
+                    },
+                    Some(width),
+                ) => {
+                    let mut frequencies = Vec::new();
+                    frequencies.try_reserve_exact(width / 2 * 4).map_err(|e| {
+                        invalid(
+                            "rotary constants",
+                            format!("allocate bounded numeric scratch: {e}"),
+                        )
+                    })?;
+                    frequencies.extend((0..width / 2).flat_map(|f| {
+                        (base.powf(-2. * f as f64 / width as f64) as f32).to_le_bytes()
+                    }));
+                    Some(Rotary {
+                        frequencies: TensorData::from_raw(
+                            DataType::Float32,
+                            vec![width / 2],
+                            frequencies,
+                        ),
+                        factors: factors
+                            .as_ref()
+                            .map(|name| parameter(&c, name))
+                            .transpose()?,
+                        scale: *scale,
+                        width: width as i64,
+                        layout: *layout,
+                    })
+                }
+                (PositionEncoding::LearnedAbsolute { .. }, None) => None,
+                _ => {
+                    return Err(invalid(
+                        "position encoding",
+                        "validated positional policy and layer prefix disagree; rebuild the typed definition",
+                    ));
+                }
+            };
             let weights = &layer.weights;
             let head_norm = match &weights.query_key_norm {
                 QueryKeyNorm::None => None,
@@ -1082,22 +1149,7 @@ impl DenseDecoder {
                 qkv: layer.projection.clone(),
                 output: affine(&c, &weights.attention_output)?,
                 head_norm,
-                rotary: Rotary {
-                    frequencies: TensorData::from_raw(
-                        DataType::Float32,
-                        vec![layer.rotary_width / 2],
-                        frequencies,
-                    ),
-                    factors: c
-                        .weights
-                        .rotary_factors
-                        .as_ref()
-                        .map(|name| parameter(&c, name))
-                        .transpose()?,
-                    scale: c.rotary_scale,
-                    width: layer.rotary_width as i64,
-                    layout: c.rotary_layout,
-                },
+                rotary,
                 residual: match layer.residual {
                     ResidualKind::ParallelSharedNorm => ResidualModule::ParallelSharedNorm {
                         post: weights
@@ -1131,6 +1183,12 @@ impl DenseDecoder {
         }
         Ok(Self {
             input_embedding: parameter(&c, &c.weights.embedding)?,
+            learned_position: match &c.position {
+                PositionEncoding::LearnedAbsolute { embedding } => {
+                    Some(nn::LearnedAbsolutePosition::new(parameter(&c, embedding)?)?)
+                }
+                PositionEncoding::Rotary { .. } => None,
+            },
             output_norm: normalization(
                 &c,
                 &c.weights.output_norm,
@@ -1155,6 +1213,9 @@ impl Module for DenseDecoder {
     fn forward(&self, op: &mut OpBuilder<'_>, input: DenseInputs) -> Result<DenseOutputs> {
         op.type_info(&input.embeddings)?;
         op.type_info(&input.positions)?;
+        if let Some(position) = &self.learned_position {
+            position.validate_ids(op, &input.positions)?;
+        }
         for cache in &input.caches {
             op.type_info(&cache.key)?;
             op.type_info(&cache.value)?;
@@ -1173,6 +1234,10 @@ impl Module for DenseDecoder {
                 &[],
             )?
         };
+        if let Some(position) = &self.learned_position {
+            let positional = position.forward(op, input.positions.clone())?;
+            hidden = op.add(&hidden, &positional)?;
+        }
         let mut caches = Vec::new();
         for (block, cache) in self.blocks.iter().zip(input.caches) {
             let result = block.forward(
@@ -1322,9 +1387,12 @@ mod tests {
             max_sequence_length: 64,
             declared_input_vocab: Some(13),
             epsilon: 1e-5,
-            rotary_base: 10000.,
-            rotary_scale: 1.,
-            rotary_layout: RotaryLayout::AdjacentPairs,
+            position: PositionEncoding::Rotary {
+                base: 10000.,
+                scale: 1.,
+                layout: RotaryLayout::AdjacentPairs,
+                factors: None,
+            },
             attention_scale: None,
             cache_dtype: DataType::Float32,
             weights: DenseWeights {
@@ -1332,7 +1400,6 @@ mod tests {
                 output_norm,
                 output_norm_bias: None,
                 output,
-                rotary_factors: None,
             },
             layers: vec![DenseLayerDefinition {
                 residual: crate::models::dense::ResidualKind::Sequential,
@@ -1388,6 +1455,99 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(_, node)| node.op_type == "Attention")
+        );
+        Ok(())
+    }
+    #[test]
+    fn learned_position_policy_preserves_source_table_and_rejects_rotary_prefix() -> Result<()> {
+        let mut def = definition();
+        let embedding = tensor(&mut def.tensors, "original absolute table", &[64, 16]);
+        def.position = PositionEncoding::LearnedAbsolute { embedding };
+        def.embedding_gain = 2.;
+        let resolved = resolve(def.clone(), 4, 64)?;
+        // No frequency constants and no RotaryEmbedding for absolute positions.
+        let module = DenseDecoder::new(resolved, 0)?;
+        let mut probe = GraphBuilder::new(Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        });
+        let embeddings = probe.input(
+            "embeddings",
+            DataType::Float32,
+            vec![1.into(), 1.into(), 16.into()],
+        )?;
+        let positions = probe.input(
+            "wrong positions",
+            DataType::Float32,
+            vec![1.into(), 1.into()],
+        )?;
+        assert!(
+            module
+                .forward(
+                    &mut probe.ops(),
+                    DenseInputs {
+                        embeddings: embeddings.clone(),
+                        positions,
+                        caches: vec![]
+                    }
+                )
+                .is_err()
+        );
+        probe.output("probe", &embeddings)?;
+        let rejected = probe.finish()?;
+        assert_eq!(
+            rejected.num_nodes(),
+            1,
+            "learned ID dtype must be checked before non-unit gain nodes"
+        );
+        assert!(rejected.initializers.is_empty());
+        let built = CausalLMTask {
+            options: crate::models::decoder::TaskOptions {
+                context_limit: std::num::NonZeroUsize::new(4),
+                ..Default::default()
+            },
+        }
+        .build(
+            &module,
+            Limits {
+                max_nodes: 1024,
+                max_inline_bytes: 4096,
+            },
+        )?;
+        assert!(
+            !built
+                .graph
+                .nodes
+                .iter()
+                .any(|(_, n)| n.op_type == "RotaryEmbedding")
+        );
+        assert_eq!(
+            built
+                .source_bindings
+                .iter()
+                .find(|t| t.name == "original absolute table")
+                .unwrap()
+                .logical_shape,
+            [64, 16]
+        );
+        let mut wrong = def.clone();
+        wrong.layers[0].rotary_width = Some(4);
+        assert!(
+            resolve(wrong, 4, 64)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cannot declare a rotary prefix")
+        );
+        let table = def.tensors.get_mut("original absolute table").unwrap();
+        table.logical_shape[0] = 4;
+        table.storage_shape[0] = 4;
+        assert!(
+            resolve(def, 4, 64)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("full original")
         );
         Ok(())
     }

@@ -216,9 +216,12 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             max_sequence_length: scalar(index, &key("context_length"))?,
             declared_input_vocab,
             epsilon: number(index, &key("attention.layer_norm_epsilon"), None)? as f32,
-            rotary_base: number(index, &key("rope.freq_base"), Some(10000.))?,
-            rotary_scale: scale as f32,
-            rotary_layout: RotaryLayout::SplitHalves,
+            position: crate::models::dense::PositionEncoding::Rotary {
+                base: number(index, &key("rope.freq_base"), Some(10000.))?,
+                scale: scale as f32,
+                layout: RotaryLayout::SplitHalves,
+                factors: None,
+            },
             attention_scale: None,
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
@@ -226,7 +229,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 output_norm: "output_norm.weight".into(),
                 output_norm_bias: Some("output_norm.bias".into()),
                 output,
-                rotary_factors: None,
             },
             layers,
             tensors,

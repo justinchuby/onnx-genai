@@ -1,0 +1,211 @@
+//! GPT-2 original GGUF affine roles into shared learned-position topology.
+//! Conv1D tensors were transposed by the GGUF exporter: bind logical [out,in]
+//! directly, without copying, splitting or transposing their source payload.
+use super::{
+    BuildOptions,
+    dense::{bindings, integer, layer_integer, number, projection, scalar},
+};
+use crate::{
+    MobiusError, Result,
+    component::{LinearWeights, TensorBinding},
+    models::dense::{
+        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
+        FeedForwardWeights, NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm,
+        ResidualKind, ResolvedDenseModel,
+    },
+    nn::Activation,
+};
+use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use std::collections::BTreeMap;
+fn bad(field: &str, why: &str) -> MobiusError {
+    MobiusError::InvalidArgument(format!("GPT-2 GGUF {field:?}: {why}"))
+}
+const FACTS: &[&str] = &[
+    "block_count",
+    "embedding_length",
+    "context_length",
+    "vocab_size",
+    "feed_forward_length",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.value_length",
+    "attention.layer_norm_epsilon",
+    "attention.causal",
+];
+fn biased(tensors: &BTreeMap<String, TensorBinding>, stem: &str) -> Result<LinearWeights> {
+    let source = projection(tensors, stem);
+    if source.bias.is_none() {
+        return Err(bad(
+            stem,
+            "the conventional GPT-2 affine requires its original bias; supply the complete source tensor rather than synthesizing zeros",
+        ));
+    }
+    Ok(source)
+}
+pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedDenseModel> {
+    if index.tensors.len() > options.max_tensors {
+        return Err(bad(
+            "tensor inventory",
+            &format!(
+                "{} entries exceed configured max_tensors={}; raise this coarse construction bound or select a valid smaller original inventory before building parameter bindings or layers",
+                index.tensors.len(),
+                options.max_tensors
+            ),
+        ));
+    }
+    if !matches!(
+        index.metadata.get("general.type"),
+        None | Some(M::String("model"))
+    ) {
+        return Err(bad(
+            "general.type",
+            "this source profile is a decoder model, not an adapter/projector; supply an original GPT-2 model container",
+        ));
+    }
+    for key in index.metadata.keys() {
+        if let Some(suffix) = key.strip_prefix("gpt2.")
+            && !FACTS.contains(&suffix)
+        {
+            return Err(bad(
+                key,
+                "architectural fact has no semantic consumer in this conventional GPT-2 profile; export ordinary causal learned-position GPT-2 or implement the declared extension",
+            ));
+        }
+    }
+    if !matches!(
+        index.metadata.get("gpt2.attention.causal"),
+        None | Some(M::Bool(true))
+    ) {
+        return Err(bad(
+            "gpt2.attention.causal",
+            "this profile requires causal attention; provide a causal checkpoint",
+        ));
+    }
+    let count = scalar(index, "gpt2.block_count")?;
+    if count == 0 || count > options.max_layers {
+        return Err(bad(
+            "gpt2.block_count",
+            "stored block count must be positive and within construction limits",
+        ));
+    }
+    let hidden = scalar(index, "gpt2.embedding_length")?;
+    let tensors = bindings(index);
+    let mut layers = Vec::with_capacity(count);
+    for layer in 0..count {
+        let stem = format!("blk.{layer}");
+        let heads = layer_integer(index, "gpt2.attention.head_count", layer, count, None)?;
+        let kv_heads = layer_integer(
+            index,
+            "gpt2.attention.head_count_kv",
+            layer,
+            count,
+            Some(heads),
+        )?;
+        if heads == 0 || hidden == 0 || !hidden.is_multiple_of(heads) || kv_heads != heads {
+            return Err(bad(
+                "gpt2.attention.head_count",
+                "ordinary GPT-2 requires MHA with positive integral hidden/head width; export matching head geometry",
+            ));
+        }
+        let width = hidden / heads;
+        let key = layer_integer(
+            index,
+            "gpt2.attention.key_length",
+            layer,
+            count,
+            Some(width),
+        )?;
+        let value = layer_integer(
+            index,
+            "gpt2.attention.value_length",
+            layer,
+            count,
+            Some(width),
+        )?;
+        if key != width || value != width {
+            return Err(bad(
+                "gpt2.attention.key_length/value_length",
+                "declared head widths must equal actual hidden/head count in this MHA profile",
+            ));
+        }
+        layers.push(DenseLayerDefinition {
+            residual: ResidualKind::Sequential,
+            attention_window: None,
+            query_heads: heads,
+            kv_heads,
+            rotary_width: None,
+            declared_key_width: Some(key),
+            declared_value_width: Some(value),
+            declared_feed_forward: Some(layer_integer(
+                index,
+                "gpt2.feed_forward_length",
+                layer,
+                count,
+                None,
+            )?),
+            weights: DenseLayerWeights {
+                attention_post_norm: None,
+                feed_forward_post_norm: None,
+                query_key_norm: QueryKeyNorm::None,
+                attention_norm: format!("{stem}.attn_norm.weight"),
+                attention_norm_bias: Some(format!("{stem}.attn_norm.bias")),
+                qkv: QkvWeights::Fused {
+                    projection: biased(&tensors, &format!("{stem}.attn_qkv"))?,
+                    widths: [hidden; 3],
+                    output_biases: None,
+                },
+                attention_output: biased(&tensors, &format!("{stem}.attn_output"))?,
+                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
+                feed_forward_norm_bias: Some(format!("{stem}.ffn_norm.bias")),
+                feed_forward: FeedForwardWeights::Plain {
+                    up: biased(&tensors, &format!("{stem}.ffn_up"))?,
+                    down: biased(&tensors, &format!("{stem}.ffn_down"))?,
+                },
+            },
+        });
+    }
+    let output = LinearWeights {
+        weight: if tensors.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        }
+        .into(),
+        bias: tensors
+            .contains_key("output.bias")
+            .then(|| "output.bias".into()),
+    };
+    dense::resolve(
+        DenseDefinition {
+            attention_softcap: None,
+            final_softcap: None,
+            normalization: NormalizationKind::Layer,
+            embedding_gain: 1.,
+            activation: Activation::GeluTanh,
+            hidden,
+            max_sequence_length: scalar(index, "gpt2.context_length")?,
+            declared_input_vocab: index
+                .metadata
+                .get("gpt2.vocab_size")
+                .map(|v| integer(*v, "gpt2.vocab_size"))
+                .transpose()?,
+            epsilon: number(index, "gpt2.attention.layer_norm_epsilon", None)? as f32,
+            position: PositionEncoding::LearnedAbsolute {
+                embedding: "position_embd.weight".into(),
+            },
+            attention_scale: None,
+            cache_dtype: options.cache_dtype,
+            weights: DenseWeights {
+                embedding: "token_embd.weight".into(),
+                output_norm: "output_norm.weight".into(),
+                output_norm_bias: Some("output_norm.bias".into()),
+                output,
+            },
+            layers,
+            tensors,
+        },
+        options.max_layers,
+        options.max_tensors,
+    )
+}

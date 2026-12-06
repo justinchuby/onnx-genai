@@ -1,0 +1,11 @@
+# GPT-2 original GGUF acceptance
+
+Shared typed positions distinguish original learned tables from rotary policy. Original fused QKV/Conv1D-derived matrices bind directly with no second transpose or payload rewrite. The complete source table remains intact under a smaller state/context cap; explicit learned IDs may exceed that cap while valid source-table rows remain available. Negative IDs cannot wrap through ONNX Gather.
+
+Initial strict all-target checks and 92 positively discovered Native test definitions pass, including existing dense, Phi-2, Gemma2, Qwen, window, SafeTensors and NN cases. The explicit real Gemma2 9B/27B header wrapper also passes after the positional-policy migration. The final source delta changes only test observation capture and its independent Python comparer; unchanged production and regression hashes bind those results to the final code. Both GPT2 test wrappers run again on the final source.
+
+Four authored original F32 GGUF sources cover tied/untied output and optional head bias. Each compares 42 complete actual Native arrays against independent original-source NumPy across whole, cached and InputsEmbeds execution (168 arrays total). The two no-head-bias sources additionally compare 84 complete arrays directly with actual unmodified HF outputs. Optional head-bias sources are explicitly HF N/A; their NumPy/scalar comparisons remain active. Maximum absolute error is 4.7684e-7 for Native/NumPy and 5.9605e-7 for Native/HF. Existing tolerances were not changed. Native execution deliberately uses invalid ORT paths.
+
+Tests also cover non-4H FFN width, source positions above the load cap, negative/upper-bound ID rejection followed by healthy retry, F16/BF16 KV boundaries, typed preflight/interning and early coarse tensor-count refusal. The append-clock wrong control is sensitive. The exact-ERF-vs-tanh GELU control does not distinguish at the declared tolerance and is not counted as a successful semantic discrimination.
+
+`acceptance.json` records actual commands, array comparisons, source/executable hashes and unchanged reference environment. `source-provenance.json` records design-source inspection inputs; it is not an executed C++ comparison. No Python Mobius, full GPT2 checkpoint, tokenizer/generated-text, quantized GPT2, GPU or performance parity is claimed. Documentation is the only post-runtime change.

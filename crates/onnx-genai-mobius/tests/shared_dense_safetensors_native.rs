@@ -123,9 +123,12 @@ fn definition(
         max_sequence_length: 64,
         declared_input_vocab: Some(fixture.vocab),
         epsilon: 1e-5,
-        rotary_base: 10000.,
-        rotary_scale: 1.,
-        rotary_layout: dense::RotaryLayout::AdjacentPairs,
+        position: onnx_genai_mobius::models::dense::PositionEncoding::Rotary {
+            base: 10000.,
+            scale: 1.,
+            layout: dense::RotaryLayout::AdjacentPairs,
+            factors: None,
+        },
         attention_scale: None,
         cache_dtype: DataType::Float32,
         weights: DenseWeights {
@@ -140,7 +143,6 @@ fn definition(
                     "token_embd.weight"
                 },
             ),
-            rotary_factors: None,
         },
         layers,
         tensors,
