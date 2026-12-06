@@ -32,6 +32,7 @@ type Compile = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
+type CompileTrilu = unsafe extern "C" fn(i32, i32, i32, u32, *mut c_char, usize) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 type CompileBroadcast =
@@ -56,6 +57,7 @@ struct Backend {
     name: String,
     compile: Compile,
     compile_matmul: CompileMatMul,
+    compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
@@ -108,6 +110,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_concat: *library
                     .get(b"nxrt_drift_compile_concat")
+                    .map_err(symbol_error)?,
+                compile_trilu: *library
+                    .get(b"nxrt_drift_compile_trilu")
                     .map_err(symbol_error)?,
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather")
@@ -511,6 +516,9 @@ impl ExecutionProvider for DriftProvider {
             if let Some(select) = SelectOp::for_node(node, opset) {
                 return dtypes == select.inputs() && select_shape(shapes).is_some();
             }
+            if let Some(trilu) = Trilu::for_node(node, opset) {
+                return trilu.accepts_dtypes(dtypes) && trilu.geometry(shapes).is_some();
+            }
             if is_expand(node, opset) {
                 return dtypes == [DataType::Float32, DataType::Int64]
                     && expand_input_shape(shapes).is_some();
@@ -543,7 +551,7 @@ impl ExecutionProvider for DriftProvider {
         });
         if !supported {
             return KernelMatch::unsupported(
-                "ML Drift requires static nonempty inputs: FP32 elementwise with matching or broadcastable shapes, FP32 MatMul with matching or shared right batches, axis-0 FP32 matrix Gather with integer indices, or a supported FP32 layout/reduction",
+                "ML Drift requires static nonempty inputs: FP32 elementwise with matching or broadcastable shapes, FP32 MatMul with matching or shared right batches, axis-0 FP32 matrix Gather with integer indices, or a supported FP32 layout/reduction including Trilu with optional scalar INT64 k",
             );
         }
         KernelMatch::Supported {
@@ -585,6 +593,36 @@ impl ExecutionProvider for DriftProvider {
                 select,
                 input_shapes: shapes.to_vec(),
                 output_shape,
+            }));
+        }
+        if let Some(trilu) = Trilu::for_node(node, opset) {
+            let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift Trilu needs a static nonempty matrix and optional scalar k, got {shapes:?}"
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: dimensions are positive and within the backend's index range.
+            let handle = unsafe {
+                (self.backend.compile_trilu)(
+                    matrices,
+                    rows,
+                    columns,
+                    u32::from(trilu.upper),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(TriluKernel {
+                graph: DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Trilu", &error))?,
+                    backend: Arc::clone(&self.backend),
+                },
+                spec: trilu,
+                shape: shapes[0].clone(),
+                rows,
+                columns,
             }));
         }
         if is_expand(node, opset) {
@@ -1082,6 +1120,159 @@ impl Kernel for ExpandKernel {
             backend: Arc::clone(&self.backend),
         });
         kernel.execute(&inputs[..1], outputs)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Trilu {
+    upper: bool,
+    has_diagonal: bool,
+}
+
+impl Trilu {
+    fn for_node(node: &Node, opset: u64) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.op_type != "Trilu"
+            || opset < 14
+            || node.outputs.len() != 1
+        {
+            return None;
+        }
+        let has_diagonal = match node.inputs.as_slice() {
+            [Some(_)] | [Some(_), None] => false,
+            [Some(_), Some(_)] => true,
+            _ => return None,
+        };
+        let upper = match node.attributes.len() {
+            0 => true,
+            1 => match node.attr("upper")?.as_int()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            upper,
+            has_diagonal,
+        })
+    }
+
+    fn accepts_dtypes(self, dtypes: &[DataType]) -> bool {
+        if self.has_diagonal {
+            dtypes == [DataType::Float32, DataType::Int64]
+        } else {
+            // An omitted trailing input may be carried as an undefined slot.
+            matches!(dtypes, [DataType::Float32] | [DataType::Float32, _])
+        }
+    }
+
+    fn geometry(self, shapes: &[Vec<usize>]) -> Option<[i32; 3]> {
+        let shape = match (self.has_diagonal, shapes) {
+            (true, [matrix, diagonal]) if diagonal.is_empty() => matrix,
+            (false, [matrix]) => matrix,
+            (false, [matrix, absent]) if absent.is_empty() => matrix,
+            _ => return None,
+        };
+        let dimensions = checked_dims(shape)?;
+        let [leading @ .., rows, columns] = dimensions.as_slice() else {
+            return None;
+        };
+        Some([leading.iter().product(), *rows, *columns])
+    }
+
+    fn diagonal(self, inputs: &[TensorView], rows: i32, columns: i32) -> Result<i32> {
+        let bad_diagonal = || {
+            EpError::KernelFailed(
+                "ML Drift Trilu k must be an aligned dense host scalar INT64 tensor".into(),
+            )
+        };
+        if !self.has_diagonal {
+            return match inputs {
+                [_] => Ok(0),
+                [_, absent] if absent.is_absent() => Ok(0),
+                _ => Err(bad_diagonal()),
+            };
+        }
+        let [_, input] = inputs else {
+            return Err(bad_diagonal());
+        };
+        let value = input.data_ptr::<i64>();
+        if input.dtype != DataType::Int64
+            || !input.shape.is_empty()
+            || !input.device.device_type.is_host_accessible()
+            || input.is_absent()
+            || value.is_null()
+            || !value.is_aligned()
+        {
+            return Err(bad_diagonal());
+        }
+        // SAFETY: the checked, live scalar contains one aligned INT64.
+        let k = unsafe { *value };
+        // Every actual col - row is strictly between these bounds. Clamping
+        // outside them preserves both inequalities, including INT64 extrema.
+        Ok(k.clamp(-i64::from(rows), i64::from(columns)) as i32)
+    }
+}
+
+struct TriluKernel {
+    graph: DeviceGraph,
+    spec: Trilu,
+    shape: Vec<usize>,
+    rows: i32,
+    columns: i32,
+}
+
+impl Kernel for TriluKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let (Some(input), [output]) = (inputs.first(), outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Trilu requires one matrix input and output".into(),
+            ));
+        };
+        let source = input.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if input.dtype != DataType::Float32
+            || output.dtype != DataType::Float32
+            || input.shape != self.shape
+            || output.shape != self.shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+            || source.is_null()
+            || destination.is_null()
+            || !source.is_aligned()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Trilu requires aligned dense host FP32 input and output of shape {:?}",
+                self.shape,
+            )));
+        }
+        let diagonal = self.spec.diagonal(inputs, self.rows, self.columns)?;
+        let mut error = [0; 1024];
+        // SAFETY: matrix views span the compiled shape, and the scalar and
+        // views remain live until this synchronous run returns.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [
+                    source.cast::<c_void>(),
+                    (&raw const diagonal).cast::<c_void>(),
+                ]
+                .as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Trilu", &error));
+        }
+        Ok(())
     }
 }
 

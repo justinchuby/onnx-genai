@@ -28,6 +28,102 @@ fn graph(channels: usize, second_op: &str) -> Graph {
     graph
 }
 
+fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 14);
+    let data = graph.create_named_value(
+        "data",
+        DataType::Float32,
+        static_shape(shape.iter().copied()),
+    );
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        static_shape(shape.iter().copied()),
+    );
+    graph.add_input(data);
+    let mut inputs = vec![Some(data)];
+    if k {
+        let diagonal = graph.create_named_value("k", DataType::Int64, static_shape([]));
+        graph.add_input(diagonal);
+        inputs.push(Some(diagonal));
+    }
+    let mut node = Node::new(NodeId(0), "Trilu", inputs, vec![output]);
+    if let Some(upper) = upper {
+        node.attributes
+            .insert("upper".into(), Attribute::Int(i64::from(upper)));
+    }
+    graph.add_output(output);
+    graph.insert_node(node);
+    graph
+}
+
+fn check_trilu(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let shape = [2, 3, 5];
+    let bits: Vec<u32> = [0x8000_0000, 0x7fc0_1234, 1, 0xff80_0000, 0x3f80_0000]
+        .into_iter()
+        .cycle()
+        .take(shape.iter().product())
+        .collect();
+    let values: Vec<f32> = bits.iter().copied().map(f32::from_bits).collect();
+    let data = Tensor::from_f32(&shape, &values)?;
+    for upper in [true, false] {
+        let mut session = build(trilu_graph(&shape, Some(upper), true))?;
+        for diagonal in [i64::MIN, -3, -1, 0, 1, 4, 5, i64::MAX] {
+            let k = Tensor::from_i64(&[], &[diagonal])?;
+            let actual = session.run(&[("data", &data), ("k", &k)])?;
+            let expected = bits.iter().enumerate().map(|(i, &value)| {
+                let difference = (i % 5) as i64 - (i / 5 % 3) as i64;
+                if (upper && difference >= diagonal) || (!upper && difference <= diagonal) {
+                    value
+                } else {
+                    0
+                }
+            });
+            anyhow::ensure!(
+                actual[0]
+                    .to_vec_f32()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .eq(expected),
+                "strict Trilu differs from bit-exact reference for upper={upper} k={diagonal}"
+            );
+        }
+    }
+    let actual = build(trilu_graph(&[2, 2], None, false))?
+        .run(&[("data", &Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [1., 2., 0., 4.],
+        "default Trilu should keep upper triangle"
+    );
+    println!("PASS: strict FP32 Trilu preserves bits, batch axes and runtime INT64 diagonals");
+    if std::env::var_os("NXRT_DRIFT_TRILU_BENCH").is_some() {
+        let mask_shape = [1, 1, 128, 128];
+        let input = Tensor::from_f32(&mask_shape, &vec![f32::NEG_INFINITY; 128 * 128])?;
+        let diagonal = Tensor::from_i64(&[], &[1])?;
+        let feeds = [("data", &input), ("k", &diagonal)];
+        let mut session = build(trilu_graph(&mask_shape, None, true))?;
+        let expected = (0..128).flat_map(|row| {
+            (0..128).map(move |column| if column > row { f32::NEG_INFINITY } else { 0. })
+        });
+        let output = session.run(&feeds)?;
+        anyhow::ensure!(
+            output[0].to_vec_f32().into_iter().eq(expected),
+            "causal mask parity"
+        );
+        const ITERATIONS: usize = 30;
+        let start = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            let _ = session.run(&feeds)?;
+        }
+        let microseconds = start.elapsed().as_secs_f64() * 1e6 / ITERATIONS as f64;
+        println!(
+            "Trilu causal mask 128×128: {microseconds:.2} µs mean end-to-end over {ITERATIONS} warm strict Session runs"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(
@@ -464,6 +560,8 @@ fn main() -> anyhow::Result<()> {
         "strict FP32 Equal/Where selection mismatch"
     );
     println!("PASS: strict broadcast FP32 Equal/Where with BOOL intermediate");
+
+    check_trilu(build)?;
 
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),

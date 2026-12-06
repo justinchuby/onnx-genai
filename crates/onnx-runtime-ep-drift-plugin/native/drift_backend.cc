@@ -477,6 +477,72 @@ nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
+                         uint32_t upper, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    const int32_t dimensions[] = {matrices, rows, columns};
+    Channels(dimensions, 3);
+    if (upper > 1) {
+      throw std::invalid_argument("ML Drift Trilu upper must be 0 or 1");
+    }
+    const BHWC shape(1, 1, matrices * rows, columns);
+    const BHWC scalar_shape(1, 1, 1, 1);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    // A mask only selects or zeros words. INT32 storage avoids changing NaN
+    // payloads, negative zero, or subnormal inputs on any device.
+    const auto input = builder.AddTensor(shape, DataType::kInt32);
+    const auto diagonal = builder.AddTensor(scalar_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("input", input.tensor_desc);
+    op->AddSrcTensor("diagonal", diagonal.tensor_desc);
+    op->AddDstTensor("output", output.tensor_desc);
+    op->args_.AddInt("matrix_rows", rows);
+    op->args_.AddInt("upper", upper);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int matrix_row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (matrix_row >= args.output.Width() || slice >= args.output.Slices()) {
+    return;
+  }
+  int row = matrix_row % args.matrix_rows;
+  int k = args.diagonal.Read(0, 0, 0).x;
+  int difference = slice * 4 - row;
+  int4 words = args.input.Read(matrix_row, 0, slice);
+  bool upper = args.upper != 0;
+  words.x = (upper ? difference >= k : difference <= k) ? words.x : 0;
+  words.y = (upper ? difference + 1 >= k : difference + 1 <= k) ? words.y : 0;
+  words.z = (upper ? difference + 2 >= k : difference + 2 <= k) ? words.z : 0;
+  words.w = (upper ? difference + 3 >= k : difference + 3 <= k) ? words.w : 0;
+  args.output.Write(words, matrix_row, 0, slice);
+}
+)";
+    builder.AddGpuOperation(std::vector<TensorHandle>{input, diagonal}, output,
+                            std::move(op), "onnx_trilu");
+    graph->inputs = {input.id, diagonal.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{shape, DataType::kInt32}, {scalar_shape, DataType::kInt32}};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Trilu",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size) {
   try {
