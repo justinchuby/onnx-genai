@@ -336,6 +336,20 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             9,
         ),
+        "Round" => (
+            Lowering::Elementwise {
+                code: 50,
+                inputs: 1,
+            },
+            11,
+        ),
+        "Softplus" => (
+            Lowering::Elementwise {
+                code: 51,
+                inputs: 1,
+            },
+            1,
+        ),
         "Gelu" if node.attributes.keys().all(|key| key == "approximate") => {
             let code = match node.attr("approximate") {
                 None => 38,
@@ -1360,6 +1374,11 @@ enum SelectOp {
     Or = 7,
     Xor = 8,
     Not = 9,
+    IsNaN = 10,
+    IsInf = 11,
+    IsPositiveInf = 12,
+    IsNegativeInf = 13,
+    IsNeitherInf = 14,
 }
 
 impl SelectOp {
@@ -1367,7 +1386,7 @@ impl SelectOp {
         if !node.is_default_domain()
             || node.outputs.len() != 1
             || node.inputs.iter().any(Option::is_none)
-            || !node.attributes.is_empty()
+            || (node.op_type != "IsInf" && !node.attributes.is_empty())
         {
             return None;
         }
@@ -1382,6 +1401,30 @@ impl SelectOp {
             ("Or", 2) if opset >= 7 => Some(Self::Or),
             ("Xor", 2) if opset >= 7 => Some(Self::Xor),
             ("Not", 1) if opset >= 1 => Some(Self::Not),
+            ("IsNaN", 1) if opset >= 9 => Some(Self::IsNaN),
+            ("IsInf", 1) if opset >= 10 => {
+                if node
+                    .attributes
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "detect_positive" | "detect_negative"))
+                {
+                    return None;
+                }
+                let flag = |name| match node.attr(name) {
+                    None => Some(true),
+                    Some(value) => match value.as_int()? {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    },
+                };
+                Some(match (flag("detect_positive")?, flag("detect_negative")?) {
+                    (true, true) => Self::IsInf,
+                    (true, false) => Self::IsPositiveInf,
+                    (false, true) => Self::IsNegativeInf,
+                    (false, false) => Self::IsNeitherInf,
+                })
+            }
             _ => None,
         }
     }
@@ -1390,6 +1433,11 @@ impl SelectOp {
         match self {
             Self::And | Self::Or | Self::Xor => &[DataType::Bool; 2],
             Self::Not => &[DataType::Bool],
+            Self::IsNaN
+            | Self::IsInf
+            | Self::IsPositiveInf
+            | Self::IsNegativeInf
+            | Self::IsNeitherInf => &[DataType::Float32],
             Self::Equal | Self::Less | Self::LessOrEqual | Self::Greater | Self::GreaterOrEqual => {
                 &[DataType::Float32; 2]
             }

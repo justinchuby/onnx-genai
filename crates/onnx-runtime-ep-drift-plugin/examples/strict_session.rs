@@ -50,6 +50,8 @@ fn check_unary_math(
         ("Cosh", f32::cosh),
         ("Atan", f32::atan),
         ("Asinh", f32::asinh),
+        ("Round", f32::round_ties_even),
+        ("Softplus", |x| x.max(0.0) + (-x.abs()).exp().ln_1p()),
         ("Gelu", |x| {
             let gate = match x.abs() as u32 {
                 0 => 0.0,
@@ -65,6 +67,10 @@ fn check_unary_math(
     for (op, reference) in ops {
         let values = if op == "Log" {
             [0.0, -0.0, -1.0, 0.125, f32::INFINITY]
+        } else if op == "Round" {
+            [-3.5, -0.5, 0.5, 1.5, 2.5]
+        } else if op == "Softplus" {
+            [-100., -10., 0., 10., 100.]
         } else if matches!(op, "Gelu" | "GeluTanh") {
             [-2., -1., 0., 1., 2.]
         } else {
@@ -104,6 +110,12 @@ fn check_unary_math(
                 for (x, produced) in values.into_iter().zip(output.to_vec_f32()) {
                     let expected = reference(x);
                     let expected = if index == 0 { expected } else { -expected };
+                    if op == "Round" {
+                        anyhow::ensure!(
+                            produced.to_bits() == expected.to_bits(),
+                            "strict round-to-even changed the value or its zero sign for {x}"
+                        );
+                    }
                     anyhow::ensure!(
                         produced == expected
                             || (produced.is_nan() && expected.is_nan())
@@ -165,6 +177,35 @@ fn check_predicates(
             "strict {op} result differs"
         );
         println!("PASS: strict {op} predicate");
+    }
+    let values = Tensor::from_f32(&[5], &[f32::NEG_INFINITY, f32::INFINITY, -0., 0., f32::NAN])?;
+    for (op, flags, expected) in [
+        ("IsNaN", None, [0, 0, 0, 0, 1]),
+        ("IsInf", None, [1, 1, 0, 0, 0]),
+        ("IsInf", Some((1, 0)), [0, 1, 0, 0, 0]),
+        ("IsInf", Some((0, 1)), [1, 0, 0, 0, 0]),
+        ("IsInf", Some((0, 0)), [0, 0, 0, 0, 0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([5]));
+        let y = graph.create_named_value("y", DataType::Bool, static_shape([5]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        if let Some((positive, negative)) = flags {
+            node.attributes
+                .insert("detect_positive".into(), Attribute::Int(positive));
+            node.attributes
+                .insert("detect_negative".into(), Attribute::Int(negative));
+        }
+        graph.insert_node(node);
+        let result = build(graph)?.run(&[("x", &values)])?;
+        anyhow::ensure!(
+            result[0].as_bytes() == expected,
+            "strict {op} flags={flags:?} differs"
+        );
+        println!("PASS: strict {op} predicate with flags {flags:?}");
     }
     Ok(())
 }

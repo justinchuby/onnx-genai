@@ -116,7 +116,8 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
 bool IsUnary(uint32_t op) {
   return (op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT) ||
          (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN) ||
-         (op >= NXRT_DRIFT_MISH && op <= NXRT_DRIFT_GELU_TANH);
+         (op >= NXRT_DRIFT_MISH && op <= NXRT_DRIFT_GELU_TANH) ||
+         op == NXRT_DRIFT_ROUND_EVEN || op == NXRT_DRIFT_SOFTPLUS;
 }
 
 bool IsBinary(uint32_t op) {
@@ -133,6 +134,42 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
   using namespace ml_drift;
   if (opcode == NXRT_DRIFT_RELU) {
     return builder.ReLU(source, ReLUAttributes{});
+  }
+  if (opcode == NXRT_DRIFT_ROUND_EVEN || opcode == NXRT_DRIFT_SOFTPLUS) {
+    ElementwiseDescriptor descriptor;
+    for (char lane : {'x', 'y', 'z', 'w'}) {
+      const std::string input = std::string("in_value.") + lane;
+      const std::string output = std::string("out_value.") + lane;
+      descriptor.code += "{\n  float value = " + input + ";\n";
+      if (opcode == NXRT_DRIFT_ROUND_EVEN) {
+        descriptor.code += R"(
+  uint bits = ucl::Reinterpret<float, uint>(value);
+  uint magnitude = bits & 0x7fffffffu;
+  if (magnitude < 0x7f800000u) {
+    float absolute = fabs(value);
+    float integral = floor(absolute);
+    float fraction = absolute - integral;
+    float even = 2.0f * floor(0.5f * integral);
+    if (fraction > 0.5f || (fraction == 0.5f && integral != even)) {
+      integral += 1.0f;
+    }
+    value = ucl::Reinterpret<uint, float>(
+        ucl::Reinterpret<float, uint>(integral) | (bits & 0x80000000u));
+  }
+)";
+      } else {
+        descriptor.code += R"(
+  float exponential = exp(-fabs(value));
+  float correction = exponential < 0.0001f
+      ? exponential * (1.0f - 0.5f * exponential)
+      : log(1.0f + exponential);
+  value = max(value, 0.0f) + correction;
+)";
+      }
+      descriptor.code += "  " + output + " = value;\n}\n";
+    }
+    return builder.Elementwise(source, std::move(descriptor),
+        opcode == NXRT_DRIFT_ROUND_EVEN ? "onnx_round_even" : "onnx_softplus");
   }
   if (opcode >= NXRT_DRIFT_RECIPROCAL && opcode <= NXRT_DRIFT_ASINH) {
     const char *expressions[] = {
@@ -1642,12 +1679,12 @@ nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (select > 9 || !shapes || !output) {
+    if (select > 14 || !shapes || !output) {
       throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
     }
     const bool where = select == 1;
-    const bool logical = select >= 6;
-    const size_t count = where ? 3 : (select == 9 ? 1 : 2);
+    const bool logical = select >= 6 && select <= 9;
+    const size_t count = where ? 3 : (select >= 9 ? 1 : 2);
     Channels(output, 4);
     const BHWC output_shape(output[0], output[1], output[2], output[3]);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
@@ -1710,7 +1747,12 @@ MAIN_FUNCTION($0) {
       const char *tests[] = {"a.$ == c.$", "", "a.$ < c.$", "a.$ <= c.$",
                              "a.$ > c.$", "a.$ >= c.$", "(a.$ & c.$) != 0",
                              "(a.$ | c.$) != 0", "(a.$ ^ c.$) != 0",
-                             "a.$ == 0"};
+                             "a.$ == 0",
+                             "(ucl::Reinterpret<float, uint>(a.$) & 0x7fffffffu) > 0x7f800000u",
+                             "(ucl::Reinterpret<float, uint>(a.$) & 0x7fffffffu) == 0x7f800000u",
+                             "ucl::Reinterpret<float, uint>(a.$) == 0x7f800000u",
+                             "ucl::Reinterpret<float, uint>(a.$) == 0xff800000u",
+                             "false"};
       for (char lane : {'x', 'y', 'z', 'w'}) {
         std::string test = tests[select];
         std::replace(test.begin(), test.end(), '$', lane);

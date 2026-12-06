@@ -66,6 +66,8 @@ enum NxrtDriftOp {
   NXRT_DRIFT_GELU_TANH = 39,
   NXRT_DRIFT_MAXIMUM = 40,
   NXRT_DRIFT_MINIMUM = 41,
+  NXRT_DRIFT_ROUND_EVEN = 50,
+  NXRT_DRIFT_SOFTPLUS = 51,
 };
 
 typedef struct NxrtDriftNode {
