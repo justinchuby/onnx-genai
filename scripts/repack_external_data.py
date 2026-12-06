@@ -99,7 +99,6 @@ with open(dst_dir / "model.onnx", "wb") as fout:
 
 for name in (
     "config.json",
-    "genai_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "inference_metadata.yaml",

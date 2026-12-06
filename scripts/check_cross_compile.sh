@@ -82,7 +82,6 @@ ARCH_TARGET="aarch64-unknown-linux-gnu"
 # Keep this native package list aligned with the offline CI lane.
 CRATES_FULL=(
     onnx-genai-metadata
-    onnx-genai-genai-config
     onnx-genai-kv
     onnx-genai-runtime-config
     onnx-genai-scheduler
@@ -121,7 +120,6 @@ CRATES_FULL=(
 #   onnx-runtime-cpuinfo                     — cmake build script needs gcc
 CRATES_NO_FFI=(
     onnx-genai-metadata
-    onnx-genai-genai-config
     onnx-genai-kv
     onnx-genai-runtime-config
     onnx-genai-scheduler
