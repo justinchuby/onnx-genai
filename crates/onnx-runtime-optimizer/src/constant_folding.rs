@@ -64,6 +64,14 @@ const MAX_FOLD_ELEMS: usize = 1024;
 /// Concat initializer. Each individual column still fits the ordinary fold cap.
 const MAX_SCATTER_COLUMN_CHECKS: usize = 64 * 1024;
 
+/// Limit dense comparison, fill, broadcast, and mask transforms independently
+/// from shape arithmetic. Cap rank to bound per-element coordinate work.
+const MAX_DENSE_FOLD_ELEMS: usize = 16 * 1024;
+const MAX_DENSE_FOLD_RANK: usize = 16;
+/// At most 4 MiB of additional materialization (the widest supported element
+/// takes eight bytes). Folded views also count, conservatively.
+const DENSE_FOLD_PASS_ELEMS: usize = 512 * 1024;
+
 /// Upper bound on the number of elements `Reshape`/`Transpose` will
 /// materialize. These ops never grow data (output size == input size) and
 /// perform no arithmetic, so they are safe to fold at weight scale; this is
@@ -120,6 +128,7 @@ impl OptimizationPass for ConstantFolding {
             }
         }
 
+        let mut dense_elements_left = DENSE_FOLD_PASS_ELEMS;
         while !current_wave.is_empty() {
             while let Some(Reverse(raw_nid)) = current_wave.pop() {
                 let nid = NodeId(raw_nid);
@@ -128,7 +137,10 @@ impl OptimizationPass for ConstantFolding {
                 }
                 let (out, folded) = {
                     let node = graph.node(nid);
-                    (node.outputs[0], fold_node(graph, node))
+                    (
+                        node.outputs[0],
+                        fold_node(graph, node, &mut dense_elements_left),
+                    )
                 };
                 let Some(tensor) = folded else { continue };
                 let Some(out) = out else { continue };
@@ -272,22 +284,36 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
     }
 }
 
-fn fold_node(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_node(
+    graph: &Graph,
+    node: &onnx_runtime_ir::Node,
+    dense_elements_left: &mut usize,
+) -> Option<TensorData> {
+    let mut fold_dense = |fold: fn(&Graph, &onnx_runtime_ir::Node, usize) -> Option<TensorData>| {
+        let limit = (*dense_elements_left).clamp(MAX_FOLD_ELEMS, MAX_DENSE_FOLD_ELEMS);
+        let tensor = fold(graph, node, limit)?;
+        let elements = tensor.data.len() / tensor.dtype.byte_size();
+        if elements > MAX_FOLD_ELEMS {
+            *dense_elements_left -= elements;
+        }
+        Some(tensor)
+    };
     match node.op_type.as_str() {
         "Constant" => eval_constant(node),
         "Shape" => fold_shape(graph, node),
-        "Add" | "Sub" | "Mul" | "Equal" | "Greater" => fold_binary_int(graph, node),
+        "Add" | "Sub" | "Mul" | "Equal" => fold_binary_int(graph, node, MAX_FOLD_ELEMS),
+        "Greater" => fold_dense(fold_binary_int),
         "Where" => fold_where(graph, node),
-        "ConstantOfShape" => fold_constant_of_shape(graph, node),
-        "Expand" => fold_expand(graph, node),
+        "ConstantOfShape" => fold_dense(fold_constant_of_shape),
+        "Expand" => fold_dense(fold_expand),
         "Slice" => fold_slice(graph, node),
-        "Cast" => fold_bool_to_float(graph, node),
-        "Trilu" => fold_trilu(graph, node),
+        "Cast" => fold_dense(fold_bool_to_float),
+        "Trilu" => fold_dense(fold_trilu),
         "Concat" => fold_concat(graph, node),
         "Reshape" => fold_reshape(graph, node),
         "Transpose" => fold_transpose(graph, node),
         "Gather" => fold_gather(graph, node),
-        "Unsqueeze" => fold_unsqueeze(graph, node),
+        "Unsqueeze" => fold_dense(fold_unsqueeze),
         "Range" => fold_range(graph, node),
         _ => None,
     }
@@ -413,7 +439,7 @@ fn prove_scatter_concat_columns(
     shape: &[usize],
     budget: &mut usize,
 ) -> Option<()> {
-    let rows = bounded_numel(shape)?;
+    let rows = bounded_dense_numel(shape, MAX_DENSE_FOLD_ELEMS)?;
     let concat = graph.try_node(concat)?;
     let rank = shape.len();
     if concat.op_type != "Concat"
@@ -444,7 +470,8 @@ fn prove_scatter_concat_columns(
         {
             return None;
         }
-        let coordinates = read_bounded_int(column)?;
+        bounded_dense_int_numel(column, MAX_DENSE_FOLD_ELEMS)?;
+        let coordinates = read_i64(column)?;
         if rows != 0 {
             let stride = checked_numel(&shape[axis + 1..])?;
             let extent = shape[axis];
@@ -549,7 +576,11 @@ fn broadcast_offset(shape: &[usize], output: &[usize], mut index: usize) -> usiz
 type IntegerBinary = fn(i64, i64) -> Option<i64>;
 
 /// Fold checked integer arithmetic and comparisons in a bounded shape cone.
-fn fold_binary_int(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_binary_int(
+    graph: &Graph,
+    node: &onnx_runtime_ir::Node,
+    limit: usize,
+) -> Option<TensorData> {
     let [Some(a), Some(b)] = node.inputs.as_slice() else {
         return None;
     };
@@ -575,7 +606,7 @@ fn fold_binary_int(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Tensor
     };
     let (left, right) = (read_bounded_int(a)?, read_bounded_int(b)?);
     let output = broadcast_shapes(&a.dims, &b.dims).ok()?;
-    let count = bounded_numel(&output)?;
+    let count = bounded_dense_numel(&output, limit)?;
     let mut bytes = Vec::with_capacity(count * dtype.byte_size());
     for i in 0..count {
         let lhs = left[broadcast_offset(&a.dims, &output, i)];
@@ -630,7 +661,7 @@ fn fold_where(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData>
     Some(TensorData::from_raw(left.dtype, output, bytes))
 }
 
-fn fold_expand(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_expand(graph: &Graph, node: &onnx_runtime_ir::Node, limit: usize) -> Option<TensorData> {
     if graph.effective_opset(node)? < 8 || !node.attributes.is_empty() {
         return None;
     }
@@ -648,7 +679,7 @@ fn fold_expand(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData
         .map(|dim| usize::try_from(dim).ok())
         .collect::<Option<Vec<_>>>()?;
     let output = broadcast_shapes(&data.dims, &requested).ok()?;
-    let count = bounded_numel(&output)?;
+    let count = bounded_dense_numel(&output, limit)?;
     let width = data.dtype.byte_size();
     let mut bytes = Vec::with_capacity(count * width);
     for i in 0..count {
@@ -718,7 +749,11 @@ fn fold_slice(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData>
     ))
 }
 
-fn fold_bool_to_float(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_bool_to_float(
+    graph: &Graph,
+    node: &onnx_runtime_ir::Node,
+    limit: usize,
+) -> Option<TensorData> {
     if graph.effective_opset(node)? < 6
         || node.attributes.len() != 1
         || node.attr("to").and_then(Attribute::as_int)
@@ -731,7 +766,7 @@ fn fold_bool_to_float(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Ten
     };
     let data = inline_const(graph, *data)?;
     if data.dtype != DataType::Bool
-        || bounded_numel(&data.dims)? != data.data.len()
+        || bounded_dense_numel(&data.dims, limit)? != data.data.len()
         || data.data.iter().any(|&value| value > 1)
     {
         return None;
@@ -748,7 +783,7 @@ fn fold_bool_to_float(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Ten
     ))
 }
 
-fn fold_trilu(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_trilu(graph: &Graph, node: &onnx_runtime_ir::Node, limit: usize) -> Option<TensorData> {
     if graph.effective_opset(node)? < 14 || node.attributes.keys().any(|name| name != "upper") {
         return None;
     }
@@ -778,7 +813,7 @@ fn fold_trilu(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData>
     let [.., rows, columns] = data.dims.as_slice() else {
         return None;
     };
-    let count = bounded_numel(&data.dims)?;
+    let count = bounded_dense_numel(&data.dims, limit)?;
     let width = size_of::<f32>();
     if data.dtype != DataType::Float32 || data.data.len() != count * width {
         return None;
@@ -803,7 +838,11 @@ fn fold_trilu(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData>
 }
 
 /// Materialize a small constant shape using the exact scalar fill bytes.
-fn fold_constant_of_shape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_constant_of_shape(
+    graph: &Graph,
+    node: &onnx_runtime_ir::Node,
+    limit: usize,
+) -> Option<TensorData> {
     if graph.effective_opset(node)? < 9 || node.attributes.keys().any(|key| key != "value") {
         return None;
     }
@@ -818,7 +857,7 @@ fn fold_constant_of_shape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option
         .into_iter()
         .map(|dim| usize::try_from(dim).ok())
         .collect::<Option<Vec<_>>>()?;
-    let count = bounded_numel(&dims)?;
+    let count = bounded_dense_numel(&dims, limit)?;
     let (dtype, fill) = match node.attr("value") {
         Some(Attribute::Tensor(value))
             if value.dims == [1]
@@ -902,19 +941,28 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
 }
 
 fn bounded_numel(shape: &[usize]) -> Option<usize> {
+    bounded_dense_numel(shape, MAX_FOLD_ELEMS)
+}
+
+fn bounded_dense_numel(shape: &[usize], limit: usize) -> Option<usize> {
     if shape.len() > MAX_FOLD_ELEMS {
         return None;
     }
     let count = checked_numel(shape)?;
-    (count <= MAX_FOLD_ELEMS).then_some(count)
+    (count <= limit && (count <= MAX_FOLD_ELEMS || shape.len() <= MAX_DENSE_FOLD_RANK))
+        .then_some(count)
 }
 
 /// Bound work before reading bytes, including zero-element and scalar cases.
 fn bounded_int_numel(tensor: &TensorData) -> Option<usize> {
+    bounded_dense_int_numel(tensor, MAX_FOLD_ELEMS)
+}
+
+fn bounded_dense_int_numel(tensor: &TensorData, limit: usize) -> Option<usize> {
     if !matches!(tensor.dtype, DataType::Int32 | DataType::Int64) {
         return None;
     }
-    let count = bounded_numel(&tensor.dims)?;
+    let count = bounded_dense_numel(&tensor.dims, limit)?;
     (tensor.checked_expected_bytes()? == tensor.data.len()).then_some(count)
 }
 
@@ -966,10 +1014,10 @@ fn fold_gather(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData
 }
 
 /// Insert dimensions using ONNX's output-rank axes and preserve the bytes.
-fn fold_unsqueeze(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+fn fold_unsqueeze(graph: &Graph, node: &onnx_runtime_ir::Node, limit: usize) -> Option<TensorData> {
     let opset = graph.effective_opset(node)?;
     let data = inline_const(graph, node.inputs.first().copied().flatten()?)?;
-    bounded_int_numel(data)?;
+    let count = bounded_dense_int_numel(data, limit)?;
     let axes = match node.inputs.as_slice() {
         [Some(_)] if opset < 13 && node.attributes.len() == 1 => {
             let axes = node.attr("axes")?.as_ints()?;
@@ -988,7 +1036,7 @@ fn fold_unsqueeze(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorD
         _ => return None,
     };
     let rank = data.dims.len().checked_add(axes.len())?;
-    if rank > MAX_FOLD_ELEMS {
+    if rank > MAX_FOLD_ELEMS || (count > MAX_FOLD_ELEMS && rank > MAX_DENSE_FOLD_RANK) {
         return None;
     }
     let axes = onnx_runtime_ir::squeeze::normalize_axes(&axes, rank).ok()?;
@@ -1329,24 +1377,27 @@ mod tests {
             vec![Some(data), Some(axes)],
             vec![out],
         );
-        let result = fold_unsqueeze(&graph, &node).expect("Unsqueeze should fold");
+        let result = fold_unsqueeze(&graph, &node, MAX_FOLD_ELEMS).expect("Unsqueeze should fold");
         assert_eq!(result.dims, [1, 2, 1]);
         assert_eq!(read_i64(&result), Some(vec![50, -12]));
 
         node.inputs[1] = Some(repeated);
-        assert!(fold_unsqueeze(&graph, &node).is_none());
+        assert!(fold_unsqueeze(&graph, &node, MAX_FOLD_ELEMS).is_none());
         node.inputs.pop();
         node.attributes
             .insert("axes".into(), Attribute::Ints(vec![-1, 0]));
         assert!(
-            fold_unsqueeze(&graph, &node).is_none(),
+            fold_unsqueeze(&graph, &node, MAX_FOLD_ELEMS).is_none(),
             "opset 17 requires axes input"
         );
         graph.opset_imports.insert(String::new(), 12);
-        assert_eq!(fold_unsqueeze(&graph, &node).unwrap().dims, [1, 2, 1]);
+        assert_eq!(
+            fold_unsqueeze(&graph, &node, MAX_FOLD_ELEMS).unwrap().dims,
+            [1, 2, 1]
+        );
         graph.opset_imports.insert(String::new(), 10);
         assert!(
-            fold_unsqueeze(&graph, &node).is_none(),
+            fold_unsqueeze(&graph, &node, MAX_FOLD_ELEMS).is_none(),
             "opset 10 axes must be nonnegative"
         );
     }
@@ -1477,18 +1528,18 @@ mod tests {
             vec![out],
         );
         assert_eq!(
-            read_i64(&fold_binary_int(&graph, &node).unwrap()).unwrap(),
+            read_i64(&fold_binary_int(&graph, &node, MAX_FOLD_ELEMS).unwrap()).unwrap(),
             [8, 2]
         );
         graph.opset_imports.insert(String::new(), 6);
         assert!(
-            fold_binary_int(&graph, &node).is_none(),
+            fold_binary_int(&graph, &node, MAX_FOLD_ELEMS).is_none(),
             "legacy broadcast needs its own schema handling"
         );
         graph.opset_imports.insert(String::new(), 17);
         node.op_type = "Mul".into();
         node.inputs[0] = Some(too_large);
-        assert!(fold_binary_int(&graph, &node).is_none());
+        assert!(fold_binary_int(&graph, &node, MAX_FOLD_ELEMS).is_none());
     }
 
     #[test]
@@ -1515,16 +1566,16 @@ mod tests {
                 fill.to_vec(),
             )),
         );
-        let folded = fold_constant_of_shape(&graph, &node).unwrap();
+        let folded = fold_constant_of_shape(&graph, &node, MAX_FOLD_ELEMS).unwrap();
         assert_eq!(folded.dtype, DataType::Float32);
         assert_eq!(folded.dims, [2, 3]);
         assert_eq!(&folded.data[..], fill.repeat(6));
         node.inputs[0] = Some(oversized);
-        assert!(fold_constant_of_shape(&graph, &node).is_none());
+        assert!(fold_constant_of_shape(&graph, &node, MAX_FOLD_ELEMS).is_none());
         node.inputs[0] = Some(negative);
-        assert!(fold_constant_of_shape(&graph, &node).is_none());
+        assert!(fold_constant_of_shape(&graph, &node, MAX_FOLD_ELEMS).is_none());
         node.inputs[0] = Some(empty);
-        let folded = fold_constant_of_shape(&graph, &node).unwrap();
+        let folded = fold_constant_of_shape(&graph, &node, MAX_FOLD_ELEMS).unwrap();
         assert!(folded.dims.is_empty());
         assert_eq!(&folded.data[..], fill);
     }
@@ -1587,7 +1638,7 @@ mod tests {
             vec![Some(data), Some(shape)],
             vec![output],
         );
-        assert!(fold_expand(&graph, &expand).is_none());
+        assert!(fold_expand(&graph, &expand, MAX_FOLD_ELEMS).is_none());
     }
 
     #[test]
@@ -1608,12 +1659,12 @@ mod tests {
             "to".into(),
             Attribute::Int(i64::from(DataType::Float32.to_onnx())),
         );
-        let folded = fold_bool_to_float(&graph, &node).unwrap();
+        let folded = fold_bool_to_float(&graph, &node, MAX_FOLD_ELEMS).unwrap();
         assert_eq!(folded.dtype, DataType::Float32);
         assert_eq!(folded.dims, [3]);
         assert_eq!(read_vec_le::<f32>(&folded.data).unwrap(), [0.0, 1.0, 0.0]);
         node.inputs[0] = Some(malformed);
-        assert!(fold_bool_to_float(&graph, &node).is_none());
+        assert!(fold_bool_to_float(&graph, &node, MAX_FOLD_ELEMS).is_none());
     }
 
     #[test]
@@ -1626,7 +1677,7 @@ mod tests {
         let lower = const_init(&mut graph, "k", vec![], &[-1]);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 2, 2]));
         let mut trilu = Node::new(NodeId(0), "Trilu", vec![Some(input)], vec![output]);
-        let upper = fold_trilu(&graph, &trilu).unwrap();
+        let upper = fold_trilu(&graph, &trilu, MAX_FOLD_ELEMS).unwrap();
         assert_eq!(upper.dims, [2, 2, 2]);
         assert_eq!(
             upper.data,
@@ -1638,7 +1689,7 @@ mod tests {
 
         trilu.inputs.push(Some(lower));
         trilu.attributes.insert("upper".into(), Attribute::Int(0));
-        let lower = fold_trilu(&graph, &trilu).unwrap();
+        let lower = fold_trilu(&graph, &trilu, MAX_FOLD_ELEMS).unwrap();
         assert_eq!(
             lower.data,
             [0, 0, payload[2], 0, 0, 0, 3, 0]
@@ -1648,7 +1699,10 @@ mod tests {
         );
     }
 
-    fn scatter_case(dims: &[usize], coordinates: &[i64]) -> (Graph, ValueId, ValueId, NodeId) {
+    fn scatter_case(
+        dims: &[usize],
+        coordinates: Option<&[i64]>,
+    ) -> (Graph, ValueId, ValueId, NodeId) {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 17);
         let data = graph.create_named_value(
@@ -1663,18 +1717,20 @@ mod tests {
         );
         let out =
             graph.create_named_value("out", DataType::Float32, static_shape(dims.iter().copied()));
-        let indices = const_init(
-            &mut graph,
-            "indices",
-            dims.iter().copied().chain([dims.len()]).collect(),
-            coordinates,
-        );
+        let indices = coordinates.map(|coordinates| {
+            const_init(
+                &mut graph,
+                "indices",
+                dims.iter().copied().chain([dims.len()]).collect(),
+                coordinates,
+            )
+        });
         graph.add_input(data);
         graph.add_input(updates);
         let scatter = graph.insert_node(Node::new(
             NodeId(0),
             "ScatterND",
-            vec![Some(data), Some(indices), Some(updates)],
+            vec![Some(data), indices, Some(updates)],
             vec![out],
         ));
         (graph, out, updates, scatter)
@@ -1683,7 +1739,7 @@ mod tests {
     #[test]
     fn removes_full_scatter_overwrite_and_preserves_update_value() {
         let (mut graph, scattered, updates, scatter) =
-            scatter_case(&[2, 2], &[0, 0, 0, 1, 1, 0, 1, 1]);
+            scatter_case(&[2, 2], Some(&[0, 0, 0, 1, 1, 0, 1, 1]));
         let out = graph.create_named_value("out_abs", DataType::Float32, static_shape([2, 2]));
         let consumer = graph.insert_node(Node::new(
             NodeId(0),
@@ -1702,7 +1758,7 @@ mod tests {
 
     #[test]
     fn full_empty_scatter_preserves_public_output_identity() {
-        let (mut graph, out, updates, scatter) = scatter_case(&[0, 2], &[]);
+        let (mut graph, out, updates, scatter) = scatter_case(&[0, 2], Some(&[]));
         graph.add_output(out);
         ConstantFolding
             .run(&mut graph, &PassContext::new())
@@ -1722,13 +1778,13 @@ mod tests {
 
     #[test]
     fn retains_scatter_without_exact_overwrite_proof() {
-        let (graph, _, _, scatter) = scatter_case(&[2, 2], &[0, 0, 0, 1, 1, 0, 1, 0]);
+        let (graph, _, _, scatter) = scatter_case(&[2, 2], Some(&[0, 0, 0, 1, 1, 0, 1, 0]));
         assert!(
             !scatter_overwrite_is_proven(&graph, scatter),
             "duplicated index leaves an uncovered coordinate"
         );
 
-        let (mut graph, output, updates, scatter) = scatter_case(&[2], &[0, 1]);
+        let (mut graph, output, updates, scatter) = scatter_case(&[2], Some(&[0, 1]));
         graph
             .node_mut(scatter)
             .attributes
@@ -1742,18 +1798,26 @@ mod tests {
         assert!(!scatter_overwrite_is_proven(&graph, scatter));
     }
 
-    fn scatter_coordinate_columns() -> (Graph, NodeId, NodeId, ValueId) {
-        let coordinates: Vec<_> = (0..1024).flat_map(|row| [row / 32, row % 32]).collect();
-        let (mut graph, output, _, scatter) = scatter_case(&[32, 32], &coordinates);
-        let rows: Vec<_> = (0..1024).map(|row| row / 32).collect();
-        let columns: Vec<_> = (0..1024).map(|row| row % 32).collect();
-        let rows = const_init(&mut graph, "rows", vec![32, 32, 1], &rows);
-        let columns = const_init(&mut graph, "columns", vec![32, 32, 1], &columns);
-        let indices = graph.create_named_value("grid", DataType::Int64, static_shape([32, 32, 2]));
+    fn scatter_coordinate_columns(width: usize) -> (Graph, NodeId, NodeId, ValueId) {
+        let shape = [1, 1, width, width];
+        let (mut graph, output, _, scatter) = scatter_case(&shape, None);
+        let elements = width * width;
+        let zero = vec![0; elements];
+        let rows: Vec<_> = (0..elements).map(|row| (row / width) as i64).collect();
+        let columns: Vec<_> = (0..elements).map(|row| (row % width) as i64).collect();
+        let column_shape = vec![1, 1, width, width, 1];
+        let zero = const_init(&mut graph, "zero", column_shape.clone(), &zero);
+        let rows = const_init(&mut graph, "rows", column_shape.clone(), &rows);
+        let columns = const_init(&mut graph, "columns", column_shape, &columns);
+        let indices = graph.create_named_value(
+            "grid",
+            DataType::Int64,
+            static_shape([1, 1, width, width, 4]),
+        );
         let mut concat = Node::new(
             NodeId(0),
             "Concat",
-            vec![Some(rows), Some(columns)],
+            vec![Some(zero), Some(zero), Some(rows), Some(columns)],
             vec![indices],
         );
         concat.attributes.insert("axis".into(), Attribute::Int(-1));
@@ -1765,28 +1829,157 @@ mod tests {
 
     #[test]
     fn proves_wide_scatter_overwrite_from_constant_coordinate_columns() {
-        let (mut graph, scatter, concat, indices) = scatter_coordinate_columns();
-        assert!(fold_concat(&graph, graph.node(concat)).is_none());
-        ConstantFolding
-            .run(&mut graph, &PassContext::new())
-            .unwrap();
-        assert_eq!(graph.node(scatter).op_type, "Identity");
-        assert!(!graph.initializers.contains_key(&indices));
-        crate::DeadNodeElimination
-            .run(&mut graph, &PassContext::new())
-            .unwrap();
-        assert!(graph.try_node(concat).is_none());
-        assert!(graph.validate().is_ok());
+        for width in [32, 128] {
+            let (mut graph, scatter, concat, indices) = scatter_coordinate_columns(width);
+            assert!(fold_concat(&graph, graph.node(concat)).is_none());
+            ConstantFolding
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.node(scatter).op_type, "Identity");
+            assert!(!graph.initializers.contains_key(&indices));
+            DeadNodeElimination
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert!(graph.try_node(concat).is_none());
+            assert!(graph.validate().is_ok());
+        }
     }
 
     #[test]
     fn declines_incorrect_or_over_budget_coordinate_columns() {
-        let (mut graph, scatter, concat, _) = scatter_coordinate_columns();
-        let mut budget = 2047;
+        let (mut graph, scatter, concat, _) = scatter_coordinate_columns(32);
+        let mut budget = 4095;
         assert!(full_scatter_overwrite(&graph, graph.node(scatter), &mut budget).is_none());
-        let wrong = graph.node(concat).inputs[1];
-        graph.replace_input(concat, 0, wrong);
+        let wrong = graph.node(concat).inputs[3];
+        graph.replace_input(concat, 2, wrong);
         assert!(!scatter_overwrite_is_proven(&graph, scatter));
+    }
+
+    #[test]
+    fn folds_dense_static_mask_primitives_without_relaxing_integer_arithmetic() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let shape = const_init(&mut graph, "shape", vec![2], &[128, 128]);
+        let axes = const_init(&mut graph, "axes", vec![1], &[-1]);
+        let axis_values: Vec<_> = (0..128).collect();
+        let row = const_init(&mut graph, "row", vec![128, 1], &axis_values);
+        let column = const_init(&mut graph, "column", vec![128], &axis_values);
+        let add = |graph: &mut Graph, op, inputs: &[ValueId], dims, dtype| {
+            let out = graph.create_named_value(op, dtype, dims);
+            let node = Node::new(
+                NodeId(0),
+                op,
+                inputs.iter().copied().map(Some).collect(),
+                vec![out],
+            );
+            (graph.insert_node(node), out)
+        };
+        let (_, fill) = add(
+            &mut graph,
+            "ConstantOfShape",
+            &[shape],
+            static_shape([128, 128]),
+            DataType::Float32,
+        );
+        let (_, trilu) = add(
+            &mut graph,
+            "Trilu",
+            &[fill],
+            static_shape([128, 128]),
+            DataType::Float32,
+        );
+        let (_, condition) = add(
+            &mut graph,
+            "Greater",
+            &[row, column],
+            static_shape([128, 128]),
+            DataType::Bool,
+        );
+        let (cast_node, cast) = add(
+            &mut graph,
+            "Cast",
+            &[condition],
+            static_shape([128, 128]),
+            DataType::Float32,
+        );
+        graph.node_mut(cast_node).attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        let (_, expand) = add(
+            &mut graph,
+            "Expand",
+            &[row, shape],
+            static_shape([128, 128]),
+            DataType::Int64,
+        );
+        let (_, unsqueeze) = add(
+            &mut graph,
+            "Unsqueeze",
+            &[expand, axes],
+            static_shape([128, 128, 1]),
+            DataType::Int64,
+        );
+        let (arithmetic, sum) = add(
+            &mut graph,
+            "Add",
+            &[row, column],
+            static_shape([128, 128]),
+            DataType::Int64,
+        );
+        for output in [trilu, cast, unsqueeze, sum] {
+            graph.add_output(output);
+        }
+
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(graph.try_node(arithmetic).is_some());
+        let triangular = inline_const(&graph, trilu).unwrap();
+        assert_eq!(triangular.data.len(), 128 * 128 * 4);
+        let mask = read_vec_le::<f32>(&inline_const(&graph, cast).unwrap().data).unwrap();
+        assert_eq!(&mask[127..130], &[0.0, 1.0, 0.0]);
+        let coordinates = read_i64(inline_const(&graph, unsqueeze).unwrap()).unwrap();
+        assert_eq!(&coordinates[127..130], &[0, 1, 1]);
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn dense_folding_stops_at_per_pass_budget_and_keeps_small_folds() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let dense_shape = const_init(&mut graph, "dense_shape", vec![2], &[128, 128]);
+        let too_large = const_init(&mut graph, "oversized_shape", vec![2], &[128, 129]);
+        let small_shape = const_init(&mut graph, "small_shape", vec![2], &[2, 2]);
+        let output = |graph: &mut Graph, name, shape, dims| {
+            let out = graph.create_named_value(name, DataType::Float32, dims);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "ConstantOfShape",
+                vec![Some(shape)],
+                vec![out],
+            ));
+            graph.add_output(out);
+            out
+        };
+        let oversized = output(&mut graph, "oversized", too_large, static_shape([128, 129]));
+        let dense_count = DENSE_FOLD_PASS_ELEMS / MAX_DENSE_FOLD_ELEMS;
+        let outputs: Vec<_> = (0..=dense_count)
+            .map(|_| output(&mut graph, "", dense_shape, static_shape([128, 128])))
+            .collect();
+        let small = output(&mut graph, "small", small_shape, static_shape([2, 2]));
+
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(inline_const(&graph, oversized).is_none());
+        assert!(
+            outputs[..dense_count]
+                .iter()
+                .all(|&out| inline_const(&graph, out).is_some())
+        );
+        assert!(inline_const(&graph, outputs[dense_count]).is_none());
+        assert!(inline_const(&graph, small).is_some());
     }
 
     fn run_reference_ascending_fixpoint(graph: &mut Graph) {
@@ -1802,7 +1995,7 @@ mod tests {
                     continue;
                 }
                 let Some(out) = node.outputs[0] else { continue };
-                let folded = fold_node(graph, &node);
+                let folded = fold_node(graph, &node, &mut 0);
                 let Some(tensor) = folded else { continue };
                 let needed = graph.outputs.contains(&out)
                     || graph.try_value(out).is_some_and(|_| graph.has_uses(out));
