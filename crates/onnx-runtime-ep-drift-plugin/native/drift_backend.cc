@@ -1152,14 +1152,16 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (where > 1 || !shapes || !output) {
-      throw std::invalid_argument("ML Drift Equal/Where requires input and output shapes");
+    if (select > 9 || !shapes || !output) {
+      throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
     }
-    const size_t count = where ? 3 : 2;
+    const bool where = select == 1;
+    const bool logical = select >= 6;
+    const size_t count = where ? 3 : (select == 9 ? 1 : 2);
     Channels(output, 4);
     const BHWC output_shape(output[0], output[1], output[2], output[3]);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
@@ -1171,11 +1173,11 @@ nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
       Channels(dims, 4);
       for (int axis = 0; axis < 4; ++axis) {
         if (dims[axis] != 1 && dims[axis] != output[axis]) {
-          throw std::invalid_argument("ML Drift Equal/Where cannot broadcast an input");
+          throw std::invalid_argument("ML Drift comparison or selection cannot broadcast an input");
         }
       }
       const BHWC shape(dims[0], dims[1], dims[2], dims[3]);
-      const auto dtype = where && index == 0 ? DataType::kInt32 : DataType::kFloat32;
+      const auto dtype = logical || (where && index == 0) ? DataType::kInt32 : DataType::kFloat32;
       const auto value = builder.AddTensor(shape, dtype);
       graph->inputs.push_back(value.id);
       graph->input_ports.push_back({shape, dtype});
@@ -1185,7 +1187,9 @@ nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
     const auto result = builder.AddTensor(output_shape, result_dtype);
     auto op = std::make_unique<GPUOperation>();
     op->AddSrcTensor("left", expanded[0].tensor_desc);
-    op->AddSrcTensor("right", expanded[1].tensor_desc);
+    if (count >= 2) {
+      op->AddSrcTensor("right", expanded[1].tensor_desc);
+    }
     if (where) {
       op->AddSrcTensor("other", expanded[2].tensor_desc);
     }
@@ -1203,31 +1207,40 @@ MAIN_FUNCTION($0) {
     return;
   }
   args.left::type a = args.left.Read(x, y, s, b);
-  args.right::type c = args.right.Read(x, y, s, b);
   args.output::type result;
 )";
-    op->code_ += where ? R"(
+    if (count >= 2) {
+      op->code_ += "  args.right::type c = args.right.Read(x, y, s, b);\n";
+    }
+    if (where) {
+      op->code_ += R"(
   args.other::type d = args.other.Read(x, y, s, b);
   result.x = a.x != 0 ? c.x : d.x;
   result.y = a.y != 0 ? c.y : d.y;
   result.z = a.z != 0 ? c.z : d.z;
   result.w = a.w != 0 ? c.w : d.w;
-)" : R"(
-  result.x = a.x == c.x ? 1 : 0;
-  result.y = a.y == c.y ? 1 : 0;
-  result.z = a.z == c.z ? 1 : 0;
-  result.w = a.w == c.w ? 1 : 0;
 )";
+    } else {
+      const char *tests[] = {"a.$ == c.$", "", "a.$ < c.$", "a.$ <= c.$",
+                             "a.$ > c.$", "a.$ >= c.$", "(a.$ & c.$) != 0",
+                             "(a.$ | c.$) != 0", "(a.$ ^ c.$) != 0",
+                             "a.$ == 0"};
+      for (char lane : {'x', 'y', 'z', 'w'}) {
+        std::string test = tests[select];
+        std::replace(test.begin(), test.end(), '$', lane);
+        op->code_ += std::string("  result.") + lane + " = " + test + " ? 1 : 0;\n";
+      }
+    }
     op->code_ += R"(
   args.output.Write(result, x, y, s, b);
 }
 )";
     builder.AddGpuOperation(expanded, result, std::move(op),
-                            where ? "onnx_where" : "onnx_equal");
+                            where ? "onnx_where" : "onnx_predicate");
     graph->outputs = {result.id};
     graph->output_ports = {{output_shape, result_dtype}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Equal/Where",
+    nxrt_drift::Check("Finalize ML Drift comparison or selection",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

@@ -118,6 +118,57 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_predicates(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let floats = (
+        Tensor::from_f32(&[2, 3], &[0., 1., f32::NAN, 2., -1., 3.])?,
+        Tensor::from_f32(&[3], &[0., 2., 3.])?,
+    );
+    let bools = (
+        Tensor::from_raw(DataType::Bool, vec![2, 3], &[0, 1, 1, 1, 0, 1])?,
+        Tensor::from_raw(DataType::Bool, vec![3], &[1, 0, 1])?,
+    );
+    for (op, dtype, expected) in [
+        ("Less", DataType::Float32, [0, 1, 0, 0, 1, 0]),
+        ("LessOrEqual", DataType::Float32, [1, 1, 0, 0, 1, 1]),
+        ("Greater", DataType::Float32, [0, 0, 0, 1, 0, 0]),
+        ("GreaterOrEqual", DataType::Float32, [1, 0, 0, 1, 0, 1]),
+        ("And", DataType::Bool, [0, 0, 1, 1, 0, 1]),
+        ("Or", DataType::Bool, [1, 1, 1, 1, 0, 1]),
+        ("Xor", DataType::Bool, [1, 1, 0, 0, 0, 0]),
+        ("Not", DataType::Bool, [1, 0, 0, 0, 1, 0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let a = graph.create_named_value("a", dtype, static_shape([2, 3]));
+        let output = graph.create_named_value("output", DataType::Bool, static_shape([2, 3]));
+        let (left, right) = if dtype == DataType::Bool {
+            &bools
+        } else {
+            &floats
+        };
+        let mut inputs = vec![Some(a)];
+        let mut feeds = vec![("a", left)];
+        graph.add_input(a);
+        if op != "Not" {
+            let b = graph.create_named_value("b", dtype, static_shape([3]));
+            graph.add_input(b);
+            inputs.push(Some(b));
+            feeds.push(("b", right));
+        }
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+        let actual = build(graph)?.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].as_bytes() == expected,
+            "strict {op} result differs"
+        );
+        println!("PASS: strict {op} predicate");
+    }
+    Ok(())
+}
+
 fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 14);
@@ -854,6 +905,7 @@ fn main() -> anyhow::Result<()> {
         println!("PASS: strict FP32 {op} with one input");
     }
 
+    check_predicates(build)?;
     check_trilu(build)?;
 
     let mut slice = Graph::new();

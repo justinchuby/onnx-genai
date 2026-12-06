@@ -141,10 +141,11 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size);
 
-// Equal has two FP32 inputs and writes INT32 predicate lanes. Where takes
-// an INT32 predicate and two FP32 values. Shapes are positive BHWC.
+// Comparisons take two FP32 inputs. Logical operators take INT32 predicate
+// lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.
+// All shapes are positive BHWC.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

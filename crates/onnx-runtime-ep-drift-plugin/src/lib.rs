@@ -810,7 +810,7 @@ impl ExecutionProvider for DriftProvider {
             // SAFETY: the shape arrays contain the validated BHWC descriptors.
             let handle = unsafe {
                 (self.backend.compile_select)(
-                    u32::from(select == SelectOp::Where),
+                    select as u32,
                     input_dims.as_ptr().cast(),
                     output_dims.as_ptr(),
                     error.as_mut_ptr(),
@@ -820,7 +820,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(SelectKernel {
                 graph: DeviceGraph {
                     handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile Equal/Where", &error))?,
+                        .ok_or_else(|| diagnostic("compile comparison or selection", &error))?,
                     backend: Arc::clone(&self.backend),
                 },
                 select,
@@ -1207,9 +1207,18 @@ impl Kernel for FillKernel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 enum SelectOp {
-    Equal,
-    Where,
+    Equal = 0,
+    Where = 1,
+    Less = 2,
+    LessOrEqual = 3,
+    Greater = 4,
+    GreaterOrEqual = 5,
+    And = 6,
+    Or = 7,
+    Xor = 8,
+    Not = 9,
 }
 
 impl SelectOp {
@@ -1224,21 +1233,33 @@ impl SelectOp {
         match (node.op_type.as_str(), node.inputs.len()) {
             ("Equal", 2) if opset >= 11 => Some(Self::Equal),
             ("Where", 3) if opset >= 9 => Some(Self::Where),
+            ("Less", 2) if opset >= 7 => Some(Self::Less),
+            ("LessOrEqual", 2) if opset >= 12 => Some(Self::LessOrEqual),
+            ("Greater", 2) if opset >= 7 => Some(Self::Greater),
+            ("GreaterOrEqual", 2) if opset >= 12 => Some(Self::GreaterOrEqual),
+            ("And", 2) if opset >= 7 => Some(Self::And),
+            ("Or", 2) if opset >= 7 => Some(Self::Or),
+            ("Xor", 2) if opset >= 7 => Some(Self::Xor),
+            ("Not", 1) if opset >= 1 => Some(Self::Not),
             _ => None,
         }
     }
 
     fn inputs(self) -> &'static [DataType] {
         match self {
-            Self::Equal => &[DataType::Float32; 2],
+            Self::And | Self::Or | Self::Xor => &[DataType::Bool; 2],
+            Self::Not => &[DataType::Bool],
+            Self::Equal | Self::Less | Self::LessOrEqual | Self::Greater | Self::GreaterOrEqual => {
+                &[DataType::Float32; 2]
+            }
             Self::Where => &[DataType::Bool, DataType::Float32, DataType::Float32],
         }
     }
 
     fn output(self) -> DataType {
         match self {
-            Self::Equal => DataType::Bool,
             Self::Where => DataType::Float32,
+            _ => DataType::Bool,
         }
     }
 }
@@ -1268,7 +1289,7 @@ impl Kernel for SelectKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let [output] = outputs else {
             return Err(EpError::KernelFailed(
-                "ML Drift Equal/Where needs one output".into(),
+                "ML Drift comparison or selection needs one output".into(),
             ));
         };
         if inputs.len() != self.input_shapes.len()
@@ -1290,41 +1311,38 @@ impl Kernel for SelectKernel {
             || !output.device.device_type.is_host_accessible()
         {
             return Err(EpError::KernelFailed(
-                "ML Drift Equal/Where needs dense host tensors matching the compiled signature"
+                "ML Drift comparison or selection needs dense host tensors matching the compiled signature"
                     .into(),
             ));
         }
-        let condition = if self.select == SelectOp::Where {
-            let data = inputs[0].data_ptr::<u8>();
-            if data.is_null() {
-                return Err(EpError::KernelFailed(
-                    "ML Drift Where condition is null".into(),
-                ));
-            }
-            // SAFETY: the validated dense input contains one byte per BOOL.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(data, self.input_shapes[0].iter().product()) };
-            // The native GPU wire format uses 32-bit lanes for condition values.
-            bytes.iter().copied().map(i32::from).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let mut predicates = Vec::new();
         let mut source = Vec::with_capacity(inputs.len());
         for (input, dtype) in inputs.iter().zip(self.select.inputs()) {
             if *dtype == DataType::Bool {
-                source.push(condition.as_ptr().cast::<c_void>());
+                let data = input.data_ptr::<u8>();
+                if data.is_null() {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift predicate input is null".into(),
+                    ));
+                }
+                // SAFETY: this dense BOOL input contains one byte per element.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(data, input.shape.iter().product()) };
+                let lanes: Vec<i32> = bytes.iter().map(|&value| i32::from(value != 0)).collect();
+                source.push(lanes.as_ptr().cast::<c_void>());
+                predicates.push(lanes);
             } else {
                 let ptr = input.data_ptr::<f32>();
                 if ptr.is_null() || !ptr.is_aligned() {
                     return Err(EpError::KernelFailed(
-                        "ML Drift Equal/Where input is null or unaligned".into(),
+                        "ML Drift comparison or selection input is null or unaligned".into(),
                     ));
                 }
                 source.push(ptr.cast::<c_void>());
             }
         }
         let mut bool_lanes = Vec::new();
-        let destination = if self.select == SelectOp::Equal {
+        let destination = if self.select.output() == DataType::Bool {
             bool_lanes.resize(self.output_shape.iter().product(), 0i32);
             bool_lanes.as_mut_ptr().cast::<c_void>()
         } else {
@@ -1348,13 +1366,13 @@ impl Kernel for SelectKernel {
             )
         };
         if status != 0 {
-            return Err(diagnostic("execute Equal/Where", &error));
+            return Err(diagnostic("execute comparison or selection", &error));
         }
-        if self.select == SelectOp::Equal {
+        if self.select.output() == DataType::Bool {
             let ptr = output.data_ptr_mut::<u8>();
             if ptr.is_null() {
                 return Err(EpError::KernelFailed(
-                    "ML Drift Equal output is null".into(),
+                    "ML Drift predicate output is null".into(),
                 ));
             }
             // SAFETY: the dense BOOL output has one byte for every wire-format lane.
