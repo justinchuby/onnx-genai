@@ -40,8 +40,9 @@ The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization
 kernels support the primary output of LayerNormalization, RMSNormalization,
-InstanceNormalization and inference-mode BatchNormalization. CumSum accepts
-runtime INT32 or INT64 axes and supports the reverse and exclusive flags.
+InstanceNormalization and inference-mode BatchNormalization. FP32 CumSum and
+CumProd (opset 26) accept runtime INT32 or INT64 axes and support the reverse
+and exclusive flags.
 Tile accepts positive runtime repeats. HardSigmoid, Swish and SwiGLU
 support their scalar attributes and run inside a single Drift graph.
 

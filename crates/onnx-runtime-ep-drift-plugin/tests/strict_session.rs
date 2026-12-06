@@ -671,6 +671,69 @@ fn check_cumsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     Ok(())
 }
 
+fn check_cumprod(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let input = Tensor::from_f32(&[2, 5], &[2., -3., 0., 4., -2., 3., 1., 2., -1., 5.])?;
+    for (exclusive, reverse, along_channels, expected) in [
+        (
+            false,
+            false,
+            true,
+            [2., -6., -0., -0., 0., 3., 3., 6., -6., -30.],
+        ),
+        (
+            true,
+            false,
+            true,
+            [1., 2., -6., -0., -0., 1., 3., 3., 6., -6.],
+        ),
+        (
+            false,
+            true,
+            true,
+            [0., 0., -0., -8., -2., -30., -10., -10., -5., 5.],
+        ),
+        (
+            true,
+            true,
+            true,
+            [0., -0., -8., -2., 1., -10., -10., -5., 5., 1.],
+        ),
+        (true, true, false, [3., 1., 2., -1., 5., 1., 1., 1., 1., 1.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 26);
+        let data = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
+        let axis = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([2, 5]));
+        graph.add_input(data);
+        graph.add_input(axis);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "CumProd",
+            vec![Some(data), Some(axis)],
+            vec![output],
+        );
+        node.attributes
+            .insert("exclusive".into(), Attribute::Int(i64::from(exclusive)));
+        node.attributes
+            .insert("reverse".into(), Attribute::Int(i64::from(reverse)));
+        graph.insert_node(node);
+        let axis = Tensor::from_raw(
+            DataType::Int64,
+            vec![],
+            &(-i64::from(along_channels)).to_le_bytes(),
+        )?;
+        let actual = build(graph)?.run(&[("x", &input), ("axis", &axis)])?[0].to_vec_f32();
+        anyhow::ensure!(
+            actual == expected,
+            "strict CumProd channels={along_channels} exclusive={exclusive} reverse={reverse}: got {actual:?}, expected {expected:?}"
+        );
+    }
+    println!("PASS: strict FP32 CumProd across channel packs and a non-channel axis");
+    Ok(())
+}
+
 fn check_attr_activations(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -1974,6 +2037,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_channel_normalization(build)?;
     check_clip(build)?;
     check_cumsum(build)?;
+    check_cumprod(build)?;
     check_attr_activations(build)?;
     let mut tile = Graph::new();
     tile.opset_imports.insert(String::new(), 18);

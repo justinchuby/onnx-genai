@@ -893,7 +893,7 @@ impl ShapeInference {
             // `Quantize`/`DequantizeLinear` take scale and zero-point, which
             // change how values map, not the extent — including under blocked
             // quantization. `CumSum` accumulates along an axis.
-            "BitwiseNot" | "CastLike" | "CumSum" | "DequantizeLinear" | "EyeLike"
+            "BitwiseNot" | "CastLike" | "CumProd" | "CumSum" | "DequantizeLinear" | "EyeLike"
             | "QuantizeLinear" => Self::SameAsInput(0),
 
             // ── Shapes carried in input values ────────────────────────────

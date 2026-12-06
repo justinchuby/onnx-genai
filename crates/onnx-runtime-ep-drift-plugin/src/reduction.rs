@@ -19,6 +19,7 @@ enum Operation {
     LogSum = 11,
     LogSumExp = 12,
     CumSum = 13,
+    CumProd = 19,
 }
 
 #[derive(Clone, Copy)]
@@ -42,8 +43,13 @@ impl Reduction {
         if !node.is_default_domain() || node.outputs.len() != 1 {
             return None;
         }
-        if node.op_type == "CumSum" {
-            if opset < 11 || !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
+        let scan_operation = match node.op_type.as_str() {
+            "CumSum" => Some((Operation::CumSum, 11)),
+            "CumProd" => Some((Operation::CumProd, 26)),
+            _ => None,
+        };
+        if let Some((operation, minimum)) = scan_operation {
+            if opset < minimum || !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
                 return None;
             }
             let mut scan = Scan {
@@ -59,7 +65,7 @@ impl Reduction {
                 }
             }
             return Some(Self {
-                operation: Operation::CumSum,
+                operation,
                 keep_dims: true,
                 noop_empty_axes: false,
                 axes: None,
@@ -174,14 +180,20 @@ impl Reduction {
 
     fn plan(&self, input: &[usize], axes: &[i64]) -> Result<([i32; 4], Vec<usize>)> {
         if let Some(scan) = self.scan {
+            let product = matches!(self.operation, Operation::CumProd);
+            let op = if product { "CumProd" } else { "CumSum" };
             let [axis] = axes else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift CumSum requires one axis".into(),
-                ));
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift {op} requires one axis"
+                )));
             };
-            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[*axis], input.len())
-                .map_err(|error| EpError::KernelFailed(format!("ML Drift CumSum: {error}")))?[0];
-            if scan.exclusive {
+            let axis = if product {
+                onnx_runtime_ir::opset26::cum_prod_axis(*axis, input.len())
+            } else {
+                onnx_runtime_ir::squeeze::normalize_axes(&[*axis], input.len()).map(|axes| axes[0])
+            }
+            .map_err(|error| EpError::KernelFailed(format!("ML Drift {op}: {error}")))?;
+            if scan.exclusive && !product {
                 let mut padded = input.to_vec();
                 padded[axis] = padded[axis].checked_add(1).ok_or_else(|| {
                     EpError::KernelFailed("ML Drift CumSum axis is too large".into())

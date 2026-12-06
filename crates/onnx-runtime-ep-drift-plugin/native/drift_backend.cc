@@ -748,6 +748,80 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
   }
 }
 
+class ProductScanOperation final : public ml_drift::GPUOperation {
+ public:
+  explicit ProductScanOperation(ml_drift::int3 grid) : grid_(grid) {}
+
+  ml_drift::int3 GetGridSize() const override { return grid_; }
+
+ private:
+  ml_drift::int3 grid_;
+};
+
+static ml_drift::TensorHandle ProductScan(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    int axis, bool exclusive, bool reverse) {
+  using namespace ml_drift;
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const int slices = (shape.c + 3) / 4;
+  const int batches = axis == 0 ? 1 : shape.b;
+  const int height = axis == 1 ? 1 : shape.h;
+  const int width = axis == 2 ? 1 : shape.w;
+  const int packed = axis == 3 ? 1 : slices;
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<ProductScanOperation>(int3(width * batches, height, packed));
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddInt("batches", batches);
+  op->args_.AddInt("height", height);
+  op->args_.AddInt("width", width);
+  op->args_.AddInt("packed", packed);
+  const char *coordinates[] = {"b", "y", "x", "s"};
+  const char *limits[] = {"args.src.Batch()", "args.src.Height()",
+                          "args.src.Width()", "args.src.Slices()"};
+  const std::string index = coordinates[axis];
+  const std::string limit = limits[axis];
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int x = linear / args.batches;
+  int b = linear % args.batches;
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.width || y >= args.height || s >= args.packed) return;
+)";
+  const auto loop_start = [reverse](const std::string &variable, const std::string &count) {
+    if (reverse) {
+      return "  for (" + variable + " = " + count + " - 1; " +
+             variable + " >= 0; --" + variable + ") {\n";
+    }
+    return "  for (" + variable + " = 0; " + variable + " < " +
+           count + "; ++" + variable + ") {\n";
+  };
+  if (axis == 3) {
+    op->code_ += "  float accum = 1.0f;\n" + loop_start("s", limit);
+    op->code_ += R"(
+    float4 values = args.src.Read(x, y, s, b);
+    float4 result = ucl::Init<float4>(0.0f);
+    int count = min(4, args.src.Channels() - s * 4);
+    int lane;
+)";
+    op->code_ += loop_start("lane", "count");
+    if (exclusive) op->code_ += "      result[lane] = accum;\n";
+    op->code_ += "      accum = accum * values[lane];\n";
+    if (!exclusive) op->code_ += "      result[lane] = accum;\n";
+    op->code_ += "    }\n    args.dst.Write(result, x, y, s, b);\n";
+  } else {
+    op->code_ += "  float4 accum = ucl::Init<float4>(1.0f);\n" + loop_start(index, limit);
+    if (exclusive) op->code_ += "    args.dst.Write(accum, x, y, s, b);\n";
+    op->code_ += "    accum = accum * args.src.Read(x, y, s, b);\n";
+    if (!exclusive) op->code_ += "    args.dst.Write(accum, x, y, s, b);\n";
+  }
+  op->code_ += "  }\n}\n";
+  builder.AddGpuOperation({source}, output, std::move(op), "onnx_cumprod");
+  return output;
+}
+
 static ml_drift::TensorHandle SelectAxisIndex(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
     int32_t axis, bool minimum, bool last) {
@@ -1694,15 +1768,20 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         }
         break;
       }
+      case NXRT_DRIFT_CUMPROD:
       case NXRT_DRIFT_CUMSUM: {
         if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
             (permutation[1] != 0 && permutation[1] != 1) ||
             (permutation[2] != 0 && permutation[2] != 1)) {
-          throw std::invalid_argument("ML Drift CumSum has invalid scan parameters");
+          throw std::invalid_argument("ML Drift cumulative operation has invalid scan parameters");
         }
         const int axis = permutation[0];
         const bool exclusive = permutation[1];
         const bool reverse = permutation[2];
+        if (op == NXRT_DRIFT_CUMPROD) {
+          result = ProductScan(builder, value, axis, exclusive, reverse);
+          break;
+        }
         const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
         const int32_t dimensions[] = {shape.b, shape.h, shape.w, shape.c};
         const auto reverse_axis = [&](const TensorHandle &source) {
