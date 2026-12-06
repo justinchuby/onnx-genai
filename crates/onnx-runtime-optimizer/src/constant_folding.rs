@@ -15,6 +15,9 @@
 //!   overflow aborts the fold rather than emit a wrong constant.
 //! * **`Concat`** of constant tensors along a static axis (used to assemble a
 //!   `Reshape` shape from a literal prefix plus a folded `Shape` suffix).
+//! * **`Gather`**, **`Unsqueeze`**, and **`Range`** on small constant integer
+//!   tensors evaluate shape vectors, preserving signed indices, output-axis
+//!   semantics, and checked arithmetic.
 //! * **`Reshape`/`Transpose`** of a constant tensor are pure data relayouts —
 //!   no arithmetic, no precision loss, output size never exceeds input size —
 //!   so they are folded **regardless of tensor size** (see
@@ -28,9 +31,9 @@
 //!   initializers) fails on a semantically-valid graph.
 //!
 //! Everything else is left untouched. `Constant`/`Shape`/`Add`/`Sub`/`Mul`/
-//! `Concat` folding is bounded to [`MAX_FOLD_ELEMS`] elements — they exist
-//! for shape computation, so a larger operand indicates something other than
-//! a shape value. `Reshape`/`Transpose` use the much larger
+//! `Concat`/`Gather`/`Unsqueeze`/`Range` folding is bounded to [`MAX_FOLD_ELEMS`]
+//! elements. The limit bounds work done during shape computation.
+//! `Reshape`/`Transpose` use the much larger
 //! [`MAX_WEIGHT_FOLD_ELEMS`] instead, since folding them is just a bounded
 //! memcpy/permute with no combinatorial cost. Dispatch is purely on op type —
 //! no model-specific names. The invariant is: **never produce a wrong
@@ -116,16 +119,7 @@ impl OptimizationPass for ConstantFolding {
                 }
                 let (out, folded) = {
                     let node = graph.node(nid);
-                    let folded = match node.op_type.as_str() {
-                        "Constant" => eval_constant(node),
-                        "Shape" => fold_shape(graph, node),
-                        "Add" | "Sub" | "Mul" => fold_binary_int(graph, node),
-                        "Concat" => fold_concat(graph, node),
-                        "Reshape" => fold_reshape(graph, node),
-                        "Transpose" => fold_transpose(graph, node),
-                        _ => None,
-                    };
-                    (node.outputs[0], folded)
+                    (node.outputs[0], fold_node(graph, node))
                 };
                 let Some(tensor) = folded else { continue };
                 let Some(out) = out else { continue };
@@ -178,7 +172,17 @@ fn is_candidate(node: &onnx_runtime_ir::Node) -> bool {
         && node.outputs.len() == 1
         && matches!(
             node.op_type.as_str(),
-            "Constant" | "Shape" | "Add" | "Sub" | "Mul" | "Concat" | "Reshape" | "Transpose"
+            "Constant"
+                | "Shape"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Concat"
+                | "Reshape"
+                | "Transpose"
+                | "Gather"
+                | "Unsqueeze"
+                | "Range"
         )
 }
 
@@ -206,7 +210,7 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
                     .collect(),
             )
         }
-        "Concat" => {
+        "Concat" | "Gather" | "Unsqueeze" | "Range" => {
             if node.inputs.is_empty() {
                 return None;
             }
@@ -240,6 +244,21 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
                     .collect(),
             )
         }
+        _ => None,
+    }
+}
+
+fn fold_node(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    match node.op_type.as_str() {
+        "Constant" => eval_constant(node),
+        "Shape" => fold_shape(graph, node),
+        "Add" | "Sub" | "Mul" => fold_binary_int(graph, node),
+        "Concat" => fold_concat(graph, node),
+        "Reshape" => fold_reshape(graph, node),
+        "Transpose" => fold_transpose(graph, node),
+        "Gather" => fold_gather(graph, node),
+        "Unsqueeze" => fold_unsqueeze(graph, node),
+        "Range" => fold_range(graph, node),
         _ => None,
     }
 }
@@ -431,6 +450,153 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
     (0..r).contains(&a).then_some(a as usize)
 }
 
+/// Bound work before reading bytes, including zero-element and scalar cases.
+fn bounded_int_numel(tensor: &TensorData) -> Option<usize> {
+    if !matches!(tensor.dtype, DataType::Int32 | DataType::Int64)
+        || tensor.dims.len() > MAX_FOLD_ELEMS
+    {
+        return None;
+    }
+    let count = tensor.checked_numel()?;
+    (count <= MAX_FOLD_ELEMS && tensor.checked_expected_bytes()? == tensor.data.len())
+        .then_some(count)
+}
+
+fn read_bounded_int(tensor: &TensorData) -> Option<Vec<i64>> {
+    bounded_int_numel(tensor)?;
+    match tensor.dtype {
+        DataType::Int32 => Some(read_i32(tensor)?.into_iter().map(i64::from).collect()),
+        DataType::Int64 => read_i64(tensor),
+        _ => None,
+    }
+}
+
+/// Gather from an integer shape vector. With one data axis, the index shape
+/// is also the output shape, including scalar or empty index tensors.
+fn fold_gather(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    let opset = graph.effective_opset(node)?;
+    let [Some(data), Some(indices)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let data = inline_const(graph, *data)?;
+    let indices = inline_const(graph, *indices)?;
+    let [extent] = data.dims.as_slice() else {
+        return None;
+    };
+    if node.attributes.keys().any(|name| name != "axis") {
+        return None;
+    }
+    let axis = match node.attr("axis") {
+        Some(axis) => axis.as_int()?,
+        None => 0,
+    };
+    normalize_axis(axis, 1)?;
+    bounded_int_numel(data)?;
+    let indices_values = read_bounded_int(indices)?;
+    let element_bytes = data.dtype.byte_size();
+    let mut bytes = Vec::with_capacity(indices_values.len() * element_bytes);
+    for index in indices_values {
+        if opset < 11 && index < 0 {
+            return None;
+        }
+        let offset = normalize_axis(index, *extent)? * element_bytes;
+        bytes.extend_from_slice(&data.data[offset..offset + element_bytes]);
+    }
+    Some(TensorData::from_raw(
+        data.dtype,
+        indices.dims.clone(),
+        bytes,
+    ))
+}
+
+/// Insert dimensions using ONNX's output-rank axes and preserve the bytes.
+fn fold_unsqueeze(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    let opset = graph.effective_opset(node)?;
+    let data = inline_const(graph, node.inputs.first().copied().flatten()?)?;
+    bounded_int_numel(data)?;
+    let axes = match node.inputs.as_slice() {
+        [Some(_)] if opset < 13 && node.attributes.len() == 1 => {
+            let axes = node.attr("axes")?.as_ints()?;
+            if axes.len() > MAX_FOLD_ELEMS || (opset < 11 && axes.iter().any(|&axis| axis < 0)) {
+                return None;
+            }
+            axes.to_vec()
+        }
+        [Some(_), Some(axes)] if opset >= 13 && node.attributes.is_empty() => {
+            let axes = inline_const(graph, *axes)?;
+            if axes.dtype != DataType::Int64 || axes.dims.len() != 1 {
+                return None;
+            }
+            read_bounded_int(axes)?
+        }
+        _ => return None,
+    };
+    let rank = data.dims.len().checked_add(axes.len())?;
+    if rank > MAX_FOLD_ELEMS {
+        return None;
+    }
+    let axes = onnx_runtime_ir::squeeze::normalize_axes(&axes, rank).ok()?;
+    let mut remaining = data.dims.iter().copied();
+    let dims = (0..rank)
+        .map(|index| {
+            if axes.contains(&index) {
+                Some(1)
+            } else {
+                remaining.next()
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut result = data.clone();
+    result.name = None;
+    result.dims = dims;
+    Some(result)
+}
+
+/// Emit a bounded integer Range, computing lengths and values without signed
+/// overflow at either boundary of the input dtype.
+fn fold_range(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    if graph.effective_opset(node)? < 11 || !node.attributes.is_empty() {
+        return None;
+    }
+    let [Some(start), Some(limit), Some(delta)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let start = inline_const(graph, *start)?;
+    let limit = inline_const(graph, *limit)?;
+    let delta = inline_const(graph, *delta)?;
+    let dtype = start.dtype;
+    let scalar = |tensor: &TensorData| {
+        if tensor.dtype != dtype || !tensor.dims.is_empty() {
+            return None;
+        }
+        read_bounded_int(tensor)?.first().copied().map(i128::from)
+    };
+    let (start, limit, delta) = (scalar(start)?, scalar(limit)?, scalar(delta)?);
+    if delta == 0 {
+        return None;
+    }
+    let distance = (limit - start) * delta.signum();
+    let count = if distance <= 0 {
+        0
+    } else {
+        1 + (distance - 1) / delta.abs()
+    };
+    if count > MAX_FOLD_ELEMS as i128 {
+        return None;
+    }
+    let count = count as usize;
+    let mut bytes = Vec::with_capacity(count * dtype.byte_size());
+    for i in 0..count {
+        let value = start + i as i128 * delta;
+        match dtype {
+            DataType::Int32 => bytes.extend_from_slice(&i32::try_from(value).ok()?.to_le_bytes()),
+            DataType::Int64 => bytes.extend_from_slice(&i64::try_from(value).ok()?.to_le_bytes()),
+            _ => return None,
+        }
+    }
+    Some(TensorData::from_raw(dtype, vec![count], bytes))
+}
+
 /// Fold `Reshape` of a constant tensor. A pure metadata change: the raw
 /// bytes are shared without element reordering, so this is safe
 /// for any dtype (including sub-byte packed ones) and any size up to
@@ -608,6 +774,161 @@ mod tests {
         v
     }
 
+    #[test]
+    fn folds_static_shape_gather_unsqueeze_chain() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3, 7]));
+        graph.add_input(x);
+        let shape = graph.create_named_value("shape", DataType::Int64, static_shape([3]));
+        let index = const_init(&mut graph, "last", vec![], &[-1]);
+        let axes = const_init(&mut graph, "axes", vec![1], &[-1]);
+        let one = const_init(&mut graph, "one", vec![1], &[1]);
+        let dim = graph.create_named_value("dim", DataType::Int64, vec![]);
+        let vector = graph.create_named_value("vector", DataType::Int64, static_shape([1]));
+        let output = graph.create_named_value("output", DataType::Int64, static_shape([2]));
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(shape), Some(index)],
+            vec![dim],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(dim), Some(axes)],
+            vec![vector],
+        ));
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(one), Some(vector)],
+            vec![output],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(0));
+        graph.insert_node(concat);
+        graph.add_output(output);
+
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 0);
+        let result = inline_const(&graph, output).expect("shape chain folded");
+        assert_eq!(result.dims, [2]);
+        assert_eq!(read_i64(result), Some(vec![1, 7]));
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn gather_preserves_int32_data_and_index_shape() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let make_i32 = |graph: &mut Graph, name: &str, shape: Vec<usize>, values: &[i32]| {
+            let id = graph.create_named_value(name, DataType::Int32, static_shape(shape.clone()));
+            let data = values
+                .iter()
+                .flat_map(|&value| value.to_le_bytes())
+                .collect();
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(TensorData::from_raw(DataType::Int32, shape, data).into()),
+            );
+            id
+        };
+        let data = make_i32(&mut graph, "data", vec![3], &[5, -20, 30]);
+        let indices = make_i32(&mut graph, "indices", vec![2, 1], &[-3, -1]);
+        let bad_indices = const_init(&mut graph, "bad_indices", vec![1], &[-4]);
+        let out = graph.create_named_value("out", DataType::Int32, static_shape([2, 1]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(data), Some(indices)],
+            vec![out],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        let result = fold_gather(&graph, &node).expect("Gather should fold");
+        assert_eq!(result.dtype, DataType::Int32);
+        assert_eq!(result.dims, [2, 1]);
+        assert_eq!(read_i32(&result), Some(vec![5, 30]));
+
+        node.inputs[1] = Some(bad_indices);
+        assert!(
+            fold_gather(&graph, &node).is_none(),
+            "invalid signed index must remain a runtime error"
+        );
+    }
+
+    #[test]
+    fn unsqueeze_validates_output_axes_and_opset_signature() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let data = const_init(&mut graph, "data", vec![2], &[50, -12]);
+        let axes = const_init(&mut graph, "axes", vec![2], &[-1, 0]);
+        let repeated = const_init(&mut graph, "repeated", vec![2], &[0, -3]);
+        let out = graph.create_named_value("out", DataType::Int64, static_shape([1, 2, 1]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(data), Some(axes)],
+            vec![out],
+        );
+        let result = fold_unsqueeze(&graph, &node).expect("Unsqueeze should fold");
+        assert_eq!(result.dims, [1, 2, 1]);
+        assert_eq!(read_i64(&result), Some(vec![50, -12]));
+
+        node.inputs[1] = Some(repeated);
+        assert!(fold_unsqueeze(&graph, &node).is_none());
+        node.inputs.pop();
+        node.attributes
+            .insert("axes".into(), Attribute::Ints(vec![-1, 0]));
+        assert!(
+            fold_unsqueeze(&graph, &node).is_none(),
+            "opset 17 requires axes input"
+        );
+        graph.opset_imports.insert(String::new(), 12);
+        assert_eq!(fold_unsqueeze(&graph, &node).unwrap().dims, [1, 2, 1]);
+        graph.opset_imports.insert(String::new(), 10);
+        assert!(
+            fold_unsqueeze(&graph, &node).is_none(),
+            "opset 10 axes must be nonnegative"
+        );
+    }
+
+    #[test]
+    fn range_folds_signed_values_and_respects_work_bound() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let high = const_init(&mut graph, "high", vec![], &[i64::MAX]);
+        let low = const_init(&mut graph, "low", vec![], &[i64::MIN]);
+        let step = const_init(&mut graph, "step", vec![], &[i64::MIN]);
+        let positive = const_init(&mut graph, "positive", vec![], &[1]);
+        let zero = const_init(&mut graph, "zero", vec![], &[0]);
+        let out = graph.create_named_value("out", DataType::Int64, static_shape([2]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Range",
+            vec![Some(high), Some(low), Some(step)],
+            vec![out],
+        );
+        let result = fold_range(&graph, &node).expect("bounded decreasing range");
+        assert_eq!(result.dims, [2]);
+        assert_eq!(read_i64(&result), Some(vec![i64::MAX, -1]));
+
+        node.inputs[2] = Some(positive);
+        assert_eq!(fold_range(&graph, &node).unwrap().dims, [0]);
+        node.inputs.swap(0, 1);
+        assert!(
+            fold_range(&graph, &node).is_none(),
+            "oversize range must not allocate"
+        );
+        node.inputs[2] = Some(zero);
+        assert!(
+            fold_range(&graph, &node).is_none(),
+            "zero delta must remain an error"
+        );
+    }
+
     fn run_reference_ascending_fixpoint(graph: &mut Graph) {
         loop {
             let mut changed = false;
@@ -621,15 +942,7 @@ mod tests {
                     continue;
                 }
                 let Some(out) = node.outputs[0] else { continue };
-                let folded = match node.op_type.as_str() {
-                    "Constant" => eval_constant(&node),
-                    "Shape" => fold_shape(graph, &node),
-                    "Add" | "Sub" | "Mul" => fold_binary_int(graph, &node),
-                    "Concat" => fold_concat(graph, &node),
-                    "Reshape" => fold_reshape(graph, &node),
-                    "Transpose" => fold_transpose(graph, &node),
-                    _ => None,
-                };
+                let folded = fold_node(graph, &node);
                 let Some(tensor) = folded else { continue };
                 let needed = graph.outputs.contains(&out)
                     || graph.try_value(out).is_some_and(|_| graph.has_uses(out));
