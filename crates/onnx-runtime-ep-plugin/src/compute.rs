@@ -131,6 +131,8 @@ pub enum ShapeInference {
     GatherBlockQuantized,
     /// Shape op — emits [len(dims[start:end])] as a 1-D int64 tensor.
     ShapeOp { start: i64, end: Option<i64> },
+    /// NCHW space/depth permutation.
+    SpaceDepth(onnx_runtime_ir::space_depth::SpaceDepth),
     /// Flatten the dimensions before and after a split axis.
     Flatten { axis: i64 },
     /// Squeeze: remove dimensions listed in an explicitly provided axes list.
@@ -145,6 +147,8 @@ pub enum ShapeInference {
     ReshapeData { allowzero: bool },
     /// Slice — output shape derived from inputs[1..=4] at Compute time.
     SliceData,
+    /// Two-dimensional pooling with explicit padding.
+    WindowPool(onnx_runtime_ir::pooling::Window2d),
     /// Global pooling preserves N and C and reduces every spatial axis.
     GlobalPool,
     /// Reduction ops with keepdims / axes.
@@ -685,6 +689,7 @@ impl ShapeInference {
                 let batch_dims = int_attr("batch_dims").unwrap_or(0) as usize;
                 Self::GatherND { batch_dims }
             }
+            "GatherElements" => Self::SameAsInput(1),
             "GatherBlockQuantized" => Self::GatherBlockQuantized,
 
             // ── Shape ─────────────────────────────────────────────────────
@@ -694,6 +699,15 @@ impl ShapeInference {
                 Self::ShapeOp { start, end }
             }
 
+            "SpaceToDepth" | "DepthToSpace" => {
+                match onnx_runtime_ir::space_depth::SpaceDepth::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::SpaceDepth(spec),
+                    Err(_) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable("space/depth permutation needs valid blocksize and mode attributes"),
+                    },
+                }
+            }
             "Flatten" => Self::Flatten { axis: int_attr("axis").unwrap_or(1) },
 
             // ── Squeeze ───────────────────────────────────────────────────
@@ -733,6 +747,15 @@ impl ShapeInference {
             // ── Slice ─────────────────────────────────────────────────────
             "Slice" => Self::SliceData,
 
+            "AveragePool" | "MaxPool" if num_outputs == 1 => {
+                match onnx_runtime_ir::pooling::Window2d::parse(node) {
+                    Ok(spec) => Self::WindowPool(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
             "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
@@ -5728,18 +5751,22 @@ fn infer_shapes(
             if indices.is_empty() {
                 return Err("GatherND: indices must have rank ≥1".into());
             }
-            let k = *indices.last().unwrap();
-            if b + k > data.len() {
+            let (&k, index_prefix) = indices.split_last().unwrap();
+            let end = b
+                .checked_add(k)
+                .ok_or("GatherND: batch_dims and tuple width overflow")?;
+            if b > index_prefix.len() || end > data.len() {
                 return Err(format!(
-                    "GatherND: batch_dims+k ({}) > data rank ({})",
-                    b + k,
-                    data.len()
+                    "GatherND: batch_dims {b} and tuple width {k} are incompatible with data shape {data:?} and indices shape {indices:?}"
                 ));
             }
-            // output = data[:b] ++ indices[:-1] ++ data[b+k:]
-            let mut out: Vec<usize> = data[..b].to_vec();
-            out.extend_from_slice(&indices[..indices.len() - 1]);
-            out.extend_from_slice(&data[b + k..]);
+            if data[..b] != index_prefix[..b] {
+                return Err(
+                    "GatherND: data and indices leading batch dimensions must match".into(),
+                );
+            }
+            let mut out = index_prefix.to_vec();
+            out.extend_from_slice(&data[end..]);
             Ok(vec![out])
         }
 
@@ -5785,6 +5812,13 @@ fn infer_shapes(
             };
             let len = e.saturating_sub(s);
             Ok(vec![vec![len]])
+        }
+
+        ShapeInference::SpaceDepth(spec) => {
+            let [input] = inputs else {
+                return Err("space/depth permutation requires one input".into());
+            };
+            Ok(vec![spec.output_shape(input.shape)?.to_vec()])
         }
 
         ShapeInference::Flatten { axis } => {
@@ -5960,6 +5994,13 @@ fn infer_shapes(
                 onnx_runtime_ep_api::slice::slice_plan(data.shape, &starts, &ends, &axes, &steps)
                     .map_err(|error| error.to_string())?;
             Ok(vec![plan.into_iter().map(|axis| axis.count).collect()])
+        }
+
+        ShapeInference::WindowPool(spec) => {
+            let [input] = inputs else {
+                return Err("Pool requires one input".into());
+            };
+            Ok(vec![spec.output_shape(input.shape)?.to_vec()])
         }
 
         ShapeInference::GlobalPool => {
@@ -8714,6 +8755,16 @@ fn after() {}
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn gather_nd_shape_does_not_duplicate_shared_batch_dimensions() {
+        let data = view(&[2, 2, 3, 2], &[12, 6, 2, 1]);
+        let indices = view(&[2, 2, 2], &[4, 2, 1]);
+        let rule = ShapeInference::GatherND { batch_dims: 1 };
+        assert_eq!(infer(&rule, &[data, indices]).unwrap(), vec![vec![2, 2, 2]]);
+        let wrong_batch = view(&[1, 2, 2], &[4, 2, 1]);
+        assert!(infer(&rule, &[data, wrong_batch]).is_err());
     }
 
     // ── Squeeze / Unsqueeze ───────────────────────────────────────────────────

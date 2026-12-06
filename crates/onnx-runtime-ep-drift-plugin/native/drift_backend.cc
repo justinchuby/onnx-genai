@@ -121,7 +121,9 @@ bool IsUnary(uint32_t op) {
 
 bool IsBinary(uint32_t op) {
   return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_SUB ||
-         op == NXRT_DRIFT_MAXIMUM || op == NXRT_DRIFT_MINIMUM;
+         op == NXRT_DRIFT_MAXIMUM || op == NXRT_DRIFT_MINIMUM ||
+         (op >= NXRT_DRIFT_REGION_LEAKY_RELU &&
+          op <= NXRT_DRIFT_REGION_THRESHOLD_RELU);
 }
 
 ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
@@ -202,12 +204,14 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
   return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
 }
 
-enum class ExtremaAction { kMax, kMin, kApplyMask, kShiftedExp };
+enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp,
+  kLeakyRelu, kElu, kCelu, kThresholdRelu
+};
 
-ml_drift::TensorHandle Extrema(ml_drift::GpuModelBuilder &builder,
+ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
                              const ml_drift::TensorHandle &left,
                              const ml_drift::TensorHandle &right,
-                             ExtremaAction action) {
+                             FloatBinaryAction action) {
   using namespace ml_drift;
   const auto shape = left.tensor_desc.GetBHWCShape();
   const auto expanded = right.tensor_desc.GetBHWCShape() == shape
@@ -239,19 +243,37 @@ MAIN_FUNCTION($0) {
     const auto magnitude = [](const std::string &value) {
       return "(ucl::Reinterpret<float, uint>(" + value + ") & 0x7fffffffu)";
     };
-    if (action == ExtremaAction::kApplyMask) {
+    if (action == FloatBinaryAction::kApplyMask) {
       // A runtime NaN is valid in WGSL, but a nonfinite constant is rejected.
       op->code_ += "  " + result_lane + " = " + a + ";\n";
       op->code_ += "  if (" + b + " > 0.0f) {\n    " + result_lane +
                    " = ucl::Reinterpret<uint, float>(0x7f800000u | "
                    "(ucl::Convert<uint>(" + b + ") << 22u));\n  }\n";
-    } else if (action == ExtremaAction::kShiftedExp) {
+    } else if (action == FloatBinaryAction::kShiftedExp) {
       // If the maximum is infinite, avoid subtracting infinities.
       op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
                    result_lane + " = " + a + " == " + b + " ? 1.0f : 0.0f;\n";
       op->code_ += "  } else {\n    " + result_lane + " = exp(" + a + " - " + b + ");\n  }\n";
+    } else if (action == FloatBinaryAction::kThresholdRelu) {
+      op->code_ += "  " + result_lane + " = " + a + " > " + b +
+                   " ? " + a + " : 0.0f;\n";
+    } else if (action == FloatBinaryAction::kLeakyRelu ||
+               action == FloatBinaryAction::kElu || action == FloatBinaryAction::kCelu) {
+      op->code_ += "  " + result_lane + " = " + a + ";\n";
+      op->code_ += "  if (" + a + " < 0.0f) {\n";
+      if (action == FloatBinaryAction::kLeakyRelu) {
+        op->code_ += "    " + result_lane + " = " + b + " * " + a + ";\n";
+      } else {
+        const std::string exponent = action == FloatBinaryAction::kCelu
+            ? a + " / " + b : a;
+        op->code_ += "    float exponent = " + exponent + ";\n";
+        op->code_ += "    float delta = exponent > -0.0001f ? "
+                     "exponent * (1.0f + 0.5f * exponent) : exp(exponent) - 1.0f;\n";
+        op->code_ += "    " + result_lane + " = " + b + " * delta;\n";
+      }
+      op->code_ += "  }\n";
     } else {
-      const auto kernel = action == ExtremaAction::kMax ? "max(" : "min(";
+      const auto kernel = action == FloatBinaryAction::kMax ? "max(" : "min(";
       op->code_ += "  if (" + magnitude(a) + " > 0x7f800000u) {\n    " + result_lane + " = " + a +
                    ";\n  } else if (" + magnitude(b) + " > 0x7f800000u) {\n    " + result_lane + " = " + b +
                    ";\n  } else {\n    " + result_lane + " = " + kernel + a + ", " + b + ");\n  }\n";
@@ -259,7 +281,61 @@ MAIN_FUNCTION($0) {
   }
   op->code_ += "  args.output.Write(result, x, y, s, b);\n}\n";
   builder.AddGpuOperation({left, expanded}, output, std::move(op),
-                          "onnx_extrema");
+                          "onnx_float_binary");
+  return output;
+}
+
+ml_drift::TensorHandle SpaceDepth(ml_drift::GpuModelBuilder &builder,
+                                const ml_drift::TensorHandle &source,
+                                ml_drift::BHWC output_shape, int block,
+                                bool inverse, bool crd) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("src", source.tensor_desc);
+  operation->AddDstTensor("dst", output.tensor_desc);
+  operation->args_.AddInt("block", block);
+  operation->args_.AddInt("inverse", inverse);
+  operation->args_.AddInt("crd", crd);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int batch = linear % args.dst.Batch();
+  int h = linear / args.dst.Batch();
+  int channel = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (h >= args.dst.Width() || channel >= args.dst.Height() ||
+      slice >= args.dst.Slices()) return;
+  int block = args.block;
+  int area = block * block;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int w = 4 * slice + lane;
+    if (w < args.dst.Channels()) {
+      int input_channel;
+      int input_h;
+      int input_w;
+      if (args.inverse != 0) {
+        int offset = (h % block) * block + w % block;
+        input_channel = args.crd != 0 ? channel * area + offset : offset * args.dst.Height() + channel;
+        input_h = h / block;
+        input_w = w / block;
+      } else {
+        int offset = args.crd != 0 ? channel % area : channel / args.src.Height();
+        input_channel = args.crd != 0 ? channel / area : channel % args.src.Height();
+        input_h = h * block + offset / block;
+        input_w = w * block + offset % block;
+      }
+      float4 packed = args.src.Read(input_h, input_channel, input_w / 4, batch);
+      result[lane] = packed[input_w % 4];
+    }
+  }
+  args.dst.Write(result, h, channel, slice, batch);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(operation),
+                          "onnx_space_depth");
   return output;
 }
 
@@ -605,7 +681,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
     std::vector<NxrtDriftRegionNode> program(nodes, nodes + node_count);
     const auto has_right = [](uint32_t op) {
       return IsBinary(op) || op == NXRT_DRIFT_REGION_MATMUL ||
-             op == NXRT_DRIFT_REGION_CONCAT ||
+             op == NXRT_DRIFT_REGION_CONCAT || op == NXRT_DRIFT_REGION_CONV2D ||
              op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
              op == NXRT_DRIFT_REGION_COMPARE_SELECT;
     };
@@ -626,7 +702,9 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       }
       if (node.op >= NXRT_DRIFT_REGION_RMS &&
           node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op) &&
-          !IsBinary(node.op)) {
+          !IsBinary(node.op) && node.op != NXRT_DRIFT_REGION_CONV2D &&
+          (node.op < NXRT_DRIFT_REGION_MAX_POOL ||
+           node.op > NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD)) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -831,6 +909,97 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             operand = builder.Tile(operand, output_shape);
         }
         values.push_back(CompareSelect(builder, operands, output_shape));
+      } else if (node.op >= NXRT_DRIFT_REGION_MAX_POOL &&
+                 node.op <= NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) {
+        const auto input_shape = left.tensor_desc.GetBHWCShape();
+        const auto *params = instruction.geometry;
+        if (std::any_of(params, params + 4, [](int v) { return v <= 0; }) ||
+            std::any_of(params + 4, params + 8, [](int v) { return v < 0; })) {
+          throw std::invalid_argument("ML Drift pooling requires positive kernel and stride and nonnegative padding");
+        }
+        const auto padded_height = int64_t(input_shape.w) + params[4] + params[6];
+        const auto padded_width = int64_t(input_shape.c) + params[5] + params[7];
+        if (padded_height > INT32_MAX || padded_width > INT32_MAX ||
+            padded_height < params[0] || padded_width < params[1]) {
+          throw std::invalid_argument("ML Drift pooling window has invalid padded geometry");
+        }
+        const int32_t padded[] = {input_shape.b, int32_t(padded_height),
+                                  int32_t(padded_width), input_shape.h};
+        Channels(padded, 4);
+        const BHWC expected(input_shape.b, input_shape.h,
+                            (padded[1] - params[0]) / params[2] + 1,
+                            (padded[2] - params[1]) / params[3] + 1);
+        if (output_shape != expected) {
+          throw std::invalid_argument("ML Drift pooling result shape disagrees with the window");
+        }
+        auto sample = builder.Transpose(left, BHWC(0, 2, 3, 1));
+        Pooling2DAttributes attr;
+        attr.type = node.op == NXRT_DRIFT_REGION_MAX_POOL
+                        ? PoolingType::kMax : PoolingType::kAverage;
+        attr.kernel = HW(params[0], params[1]);
+        attr.strides = HW(params[2], params[3]);
+        if (node.op == NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) {
+          PadAttributes padding;
+          padding.prepended = BHWC(0, params[4], params[5], 0);
+          padding.appended = BHWC(0, params[6], params[7], 0);
+          sample = builder.Padding(sample, padding);
+          attr.padding.prepended = HW(0, 0);
+          attr.padding.appended = HW(0, 0);
+        } else {
+          attr.padding.prepended = HW(params[4], params[5]);
+          attr.padding.appended = HW(params[6], params[7]);
+        }
+        values.push_back(builder.Transpose(builder.Pooling(sample, attr),
+                                           BHWC(0, 3, 1, 2)));
+      } else if (node.op == NXRT_DRIFT_REGION_CONV2D) {
+        const auto &right = values[node.right];
+        const auto input = left.tensor_desc.GetBHWCShape();
+        const auto weight = right.tensor_desc.GetBHWCShape();
+        const auto *params = instruction.geometry;
+        const int groups = input.h / weight.h;
+        if (input.h % weight.h || groups < 1 || weight.b % groups ||
+            params[0] <= 0 || params[1] <= 0 || params[2] <= 0 || params[3] <= 0 ||
+            std::any_of(params + 4, params + 8, [](int value) { return value < 0; })) {
+          throw std::invalid_argument("ML Drift Conv has invalid grouping or spatial parameters");
+        }
+        const auto spatial = [](int in, int kernel, int stride, int dilation,
+                                int pad_before, int pad_after) {
+          const auto padded = int64_t(in) + pad_before + pad_after;
+          const auto effective = int64_t(dilation) * (kernel - 1) + 1;
+          if (padded > INT32_MAX || effective > padded)
+            throw std::invalid_argument("ML Drift Conv padded input or kernel exceeds backend capacity");
+          return int((padded - effective) / stride + 1);
+        };
+        const int height = spatial(input.w, weight.w, params[0], params[2], params[4], params[6]);
+        const int width = spatial(input.c, weight.c, params[1], params[3], params[5], params[7]);
+        if (output_shape != BHWC(input.b, weight.b, height, width)) {
+          throw std::invalid_argument("ML Drift Conv declared output shape differs from convolution geometry");
+        }
+        Convolution2DAttributes attr;
+        Tensor<OHWI, DataType::kFloat32> converted;
+        converted.shape = OHWI(weight.b / groups, weight.w, weight.c, weight.h);
+        attr.weights = std::move(converted);
+        attr.groups = 1;
+        attr.strides = HW(params[0], params[1]);
+        attr.dilations = HW(params[2], params[3]);
+        attr.padding.prepended = HW(params[4], params[5]);
+        attr.padding.appended = HW(params[6], params[7]);
+        const BHWC to_nhwc(0, 2, 3, 1);
+        const auto samples = builder.Split(builder.Transpose(left, to_nhwc),
+            Axis::kChannels, std::vector<int>(groups, weight.h));
+        const auto kernels = builder.Split(builder.Transpose(right, to_nhwc),
+            Axis::kBatch, std::vector<int>(groups, weight.b / groups));
+        std::vector<TensorHandle> outputs;
+        outputs.reserve(groups);
+        for (int group = 0; group < groups; ++group) {
+          const auto convolution = builder.Convolution(
+              samples[group], kernels[group], nullptr, attr);
+          nxrt_drift::Check("Lower ML Drift Conv", convolution.status());
+          outputs.push_back(*convolution);
+        }
+        const auto convolution = groups == 1 ? outputs[0]
+            : builder.Concat(outputs, Axis::kChannels);
+        values.push_back(builder.Transpose(convolution, BHWC(0, 3, 1, 2)));
       } else if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION) {
         values.push_back(DirectSmallAttention(
             builder, left, values[instruction.geometry[0]], values[node.right],
@@ -982,9 +1151,16 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
                                   ? left
                                   : builder.Tile(left, output_shape);
         if (node.op == NXRT_DRIFT_MAXIMUM || node.op == NXRT_DRIFT_MINIMUM) {
-          values.push_back(Extrema(builder, expanded, right,
+          values.push_back(FloatBinary(builder, expanded, right,
                                   node.op == NXRT_DRIFT_MAXIMUM
-                                      ? ExtremaAction::kMax : ExtremaAction::kMin));
+                                      ? FloatBinaryAction::kMax : FloatBinaryAction::kMin));
+        } else if (node.op >= NXRT_DRIFT_REGION_LEAKY_RELU &&
+                   node.op <= NXRT_DRIFT_REGION_THRESHOLD_RELU) {
+          const FloatBinaryAction actions[] = {FloatBinaryAction::kLeakyRelu,
+              FloatBinaryAction::kElu, FloatBinaryAction::kCelu,
+              FloatBinaryAction::kThresholdRelu};
+          values.push_back(FloatBinary(builder, expanded, right,
+              actions[node.op - NXRT_DRIFT_REGION_LEAKY_RELU]));
         } else {
           values.push_back(
               builder.Elementwise(expanded, right, BinaryOperation(node.op)));
@@ -1153,7 +1329,7 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
             result = builder.Elementwise(result, OperationType::kSquare);
           if (!reduced.empty() && op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP) {
             auto maximum = builder.Reduce(value, Reduce::Type::kMaximum, reduced);
-            auto shifted = Extrema(builder, value, maximum, ExtremaAction::kShiftedExp);
+            auto shifted = FloatBinary(builder, value, maximum, FloatBinaryAction::kShiftedExp);
             auto sum = builder.Reduce(shifted, Reduce::Type::kSum, reduced);
             auto log_sum = LowerUnary(builder, sum, NXRT_DRIFT_LOG, graph->backend->Info());
             result = builder.Elementwise(log_sum, maximum, OperationType::kAdd);
@@ -1169,7 +1345,7 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
               (op == NXRT_DRIFT_REDUCE_MAX || op == NXRT_DRIFT_REDUCE_MIN ||
                op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP)) {
             auto mask = builder.Reduce(NanMask(builder, value), Reduce::Type::kMaximum, reduced);
-            result = Extrema(builder, result, mask, ExtremaAction::kApplyMask);
+            result = FloatBinary(builder, result, mask, FloatBinaryAction::kApplyMask);
           }
           if (op == NXRT_DRIFT_REDUCE_LOG_SUM)
             result = LowerUnary(builder, result, NXRT_DRIFT_LOG, graph->backend->Info());
@@ -1247,6 +1423,35 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         } else {
           result = builder.Tile(value, tiled);
         }
+        break;
+      }
+      case NXRT_DRIFT_SPACE_DEPTH: {
+        if (!permutation || permutation[0] <= 0 ||
+            (permutation[1] != 0 && permutation[1] != 1) ||
+            (permutation[2] != 0 && permutation[2] != 1)) {
+          throw std::invalid_argument("ML Drift space/depth permutation has invalid parameters");
+        }
+        const int block = permutation[0];
+        const int64_t area = int64_t(block) * block;
+        const bool inverse = permutation[1];
+        if (area > INT32_MAX || (inverse && shape.h % area) ||
+            (!inverse && (shape.w % block || shape.c % block))) {
+          throw std::invalid_argument("ML Drift space/depth input is incompatible with blocksize");
+        }
+        const int64_t extents[] = {
+            shape.b, inverse ? shape.h / area : shape.h * area,
+            inverse ? int64_t(shape.w) * block : shape.w / block,
+            inverse ? int64_t(shape.c) * block : shape.c / block};
+        int32_t output[4];
+        for (int axis = 0; axis < 4; ++axis) {
+          if (extents[axis] <= 0 || extents[axis] > INT32_MAX)
+            throw std::invalid_argument("ML Drift space/depth output dimension exceeds backend capacity");
+          output[axis] = int32_t(extents[axis]);
+        }
+        Channels(output, 4);
+        result = SpaceDepth(builder, value,
+                            BHWC(output[0], output[1], output[2], output[3]),
+                            block, inverse, permutation[2]);
         break;
       }
       default:
@@ -1346,6 +1551,80 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
     graph->output_ports = {{BHWC(1, 1, count, columns)}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Gather",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
+                                  const int32_t *indices, char *error,
+                                  size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!data || !indices || axis < 0 || axis >= 4) {
+      throw std::invalid_argument("ML Drift GatherElements requires two BHWC shapes and a valid axis");
+    }
+    Channels(data, 4);
+    Channels(indices, 4);
+    for (int dimension = 0; dimension < 4; ++dimension) {
+      if (dimension != axis && indices[dimension] > data[dimension])
+        throw std::invalid_argument("ML Drift GatherElements indices exceed an unselected input dimension");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const BHWC data_shape(data[0], data[1], data[2], data[3]);
+    const BHWC index_shape(indices[0], indices[1], indices[2], indices[3]);
+    const auto source = builder.AddTensor(data_shape, DataType::kFloat32);
+    const auto index = builder.AddTensor(index_shape, DataType::kInt32);
+    const auto result = builder.AddTensor(index_shape, DataType::kFloat32);
+    auto operation = std::make_unique<GPUOperation>();
+    operation->AddSrcTensor("data", source.tensor_desc);
+    operation->AddSrcTensor("indices", index.tensor_desc);
+    operation->AddDstTensor("output", result.tensor_desc);
+    operation->args_.AddInt("axis", axis);
+    operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int batch = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int4 selected = args.indices.Read(x, y, slice, batch);
+  float4 result_values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = slice * 4 + lane;
+    if (channel < args.output.Channels()) {
+      int source_batch = args.axis == 0 ? selected[lane] : batch;
+      int source_y = args.axis == 1 ? selected[lane] : y;
+      int source_x = args.axis == 2 ? selected[lane] : x;
+      int source_channel = args.axis == 3 ? selected[lane] : channel;
+      float4 packed = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
+      result_values[lane] = packed[source_channel % 4];
+    }
+  }
+  args.output.Write(result_values, x, y, slice, batch);
+}
+)";
+    builder.AddGpuOperation({source, index}, result, std::move(operation),
+                            "onnx_gather_elements");
+    graph->inputs = {source.id, index.id};
+    graph->outputs = {result.id};
+    graph->input_ports = {{data_shape}, {index_shape, DataType::kInt32}};
+    graph->output_ports = {{index_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift GatherElements",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

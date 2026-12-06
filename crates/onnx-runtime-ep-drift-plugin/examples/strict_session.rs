@@ -637,7 +637,16 @@ fn check_attr_activations(
     let data = Tensor::from_f32(&[5], &values)?;
     let factors = [1., 2., 3., 4., 5.];
     let factor = Tensor::from_f32(&[5], &factors)?;
-    for (op, opset) in [("HardSigmoid", 18), ("Swish", 24), ("SwiGLU", 28)] {
+    for (op, opset) in [
+        ("HardSigmoid", 18),
+        ("Swish", 24),
+        ("SwiGLU", 28),
+        ("LeakyRelu", 18),
+        ("Elu", 18),
+        ("Celu", 18),
+        ("ThresholdedRelu", 18),
+        ("Selu", 18),
+    ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([5]));
@@ -658,14 +667,24 @@ fn check_attr_activations(
         if op == "HardSigmoid" {
             node.attributes.insert("beta".into(), Attribute::Float(0.2));
         }
+        if op == "Selu" {
+            node.attributes
+                .insert("gamma".into(), Attribute::Float(0.8));
+        }
         graph.insert_node(node);
         let actual = build(graph)?.run(&feeds)?;
         for (index, (&value, produced)) in values.iter().zip(actual[0].to_vec_f32()).enumerate() {
-            let expected = if op == "HardSigmoid" {
-                (0.5 * value + 0.2).clamp(0., 1.)
-            } else {
-                value / (1. + (-0.5 * value).exp())
-                    * if op == "SwiGLU" { factors[index] } else { 1. }
+            let expected = match op {
+                "HardSigmoid" => (0.5 * value + 0.2).clamp(0., 1.),
+                "LeakyRelu" if value < 0. => 0.5 * value,
+                "Elu" if value < 0. => 0.5 * value.exp_m1(),
+                "Celu" if value < 0. => 0.5 * (value / 0.5).exp_m1(),
+                "Selu" if value < 0. => 0.8 * 0.5 * value.exp_m1(),
+                "Selu" => 0.8 * value,
+                "ThresholdedRelu" if value <= 0.5 => 0.,
+                "Swish" => value / (1. + (-0.5 * value).exp()),
+                "SwiGLU" => value / (1. + (-0.5 * value).exp()) * factors[index],
+                _ => value,
             };
             anyhow::ensure!(
                 (produced - expected).abs() < 1e-5,
@@ -673,6 +692,234 @@ fn check_attr_activations(
             );
         }
         println!("PASS: strict FP32 {op} with runtime tensors and explicit attributes");
+    }
+    Ok(())
+}
+
+fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let input_shape = [1, 2, 3, 3];
+    let data = Tensor::from_f32(
+        &input_shape,
+        &[
+            1., 2., 3., 4., 5., 6., 7., 8., 9., 11., 12., 13., 14., 15., 16., 17., 18., 19.,
+        ],
+    )?;
+    let bias = Tensor::from_f32(&[2], &[1., -2.])?;
+    for (group, values) in [
+        (
+            1,
+            vec![
+                1., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 1., 0.,
+            ],
+        ),
+        (2, vec![1., 0., 0., 1., 0., 1., 1., 0.]),
+    ] {
+        let weight_shape = [2, 2 / group, 2, 2];
+        let weight = Tensor::from_f32(&weight_shape, &values)?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
+        let w = graph.create_named_value("weight", DataType::Float32, static_shape(weight_shape));
+        let b = graph.create_named_value("bias", DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 2, 2]));
+        for id in [x, w, b] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+        node.attributes
+            .insert("group".into(), Attribute::Int(group as i64));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &data), ("weight", &weight), ("bias", &bias)])?;
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            values == [7., 9., 13., 15., 24., 26., 30., 32.],
+            "strict Conv group={group} differs: {values:?}"
+        );
+        println!("PASS: strict FP32 Conv2d group={group} with runtime weights and bias");
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 4]));
+    let w = graph.create_named_value("weight", DataType::Float32, static_shape([1, 1, 2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 2, 2]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![1, 2]));
+    node.attributes
+        .insert("dilations".into(), Attribute::Ints(vec![2, 1]));
+    node.attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 0, 0, 1]));
+    graph.insert_node(node);
+    let data = Tensor::from_f32(
+        &[1, 1, 3, 4],
+        &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
+    let kernel = Tensor::from_f32(&[1, 1, 2, 2], &[1.; 4])?;
+    let actual = build(graph)?.run(&[("x", &data), ("weight", &kernel)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [11., 15., 22., 30.],
+        "strict Conv with dilation, strides, and asymmetric padding differs"
+    );
+    println!("PASS: strict FP32 Conv2d with dilation, strides, and asymmetric padding");
+
+    Ok(())
+}
+
+fn check_space_depth(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let input_values: Vec<_> = (0..32).map(|i| i as f32).collect();
+    let input_shape = [1, 2, 4, 4];
+    let output_shape = [1, 8, 2, 2];
+    let data = Tensor::from_f32(&input_shape, &input_values)?;
+    for mode in ["DCR", "CRD"] {
+        let mut expected = Vec::new();
+        for i in 0..8 {
+            let (channel, offset) = if mode == "DCR" {
+                (i % 2, i / 2)
+            } else {
+                (i / 4, i % 4)
+            };
+            let base = 16 * channel + (offset / 2) * 4 + offset % 2;
+            expected.extend([base, base + 2, base + 8, base + 10].map(|value| value as f32));
+        }
+        let run = |op, input_shape, output_shape, input: &Tensor| -> anyhow::Result<Tensor> {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 28);
+            let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            node.attributes
+                .insert("blocksize".into(), Attribute::Int(2));
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            graph.insert_node(node);
+            Ok(build(graph)?.run(&[("x", input)])?.remove(0))
+        };
+        let packed = run("SpaceToDepth", input_shape, output_shape, &data)?;
+        anyhow::ensure!(
+            packed.to_vec_f32() == expected,
+            "strict SpaceToDepth {mode} differs"
+        );
+        let unpacked = run("DepthToSpace", output_shape, input_shape, &packed)?;
+        anyhow::ensure!(
+            unpacked.to_vec_f32() == input_values,
+            "strict DepthToSpace {mode} differs"
+        );
+        println!("PASS: strict FP32 space/depth permutation in {mode} order");
+    }
+    Ok(())
+}
+
+fn check_gather_elements(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let data = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    for (axis, shape, dtype, indices, expected) in [
+        (
+            -1,
+            [2, 2],
+            DataType::Int64,
+            vec![2, -3, -1, 0],
+            vec![3., 1., 6., 4.],
+        ),
+        (
+            0,
+            [1, 3],
+            DataType::Int32,
+            vec![-1, 0, -1],
+            vec![4., 2., 6.],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+        let ids = graph.create_named_value("indices", dtype, static_shape(shape));
+        let y = graph.create_named_value("output", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_input(ids);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "GatherElements",
+            vec![Some(x), Some(ids)],
+            vec![y],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        graph.insert_node(node);
+        let index_data = |values: &[i64]| -> anyhow::Result<Tensor> {
+            if dtype == DataType::Int64 {
+                Ok(Tensor::from_i64(&shape, values)?)
+            } else {
+                let bytes: Vec<_> = values
+                    .iter()
+                    .flat_map(|&index| (index as i32).to_le_bytes())
+                    .collect();
+                Ok(Tensor::from_raw(DataType::Int32, shape.to_vec(), &bytes)?)
+            }
+        };
+        let mut session = build(graph)?;
+        let index = index_data(&indices)?;
+        let actual = session.run(&[("data", &data), ("indices", &index)])?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "strict GatherElements axis={axis} differs"
+        );
+        let mut invalid = indices;
+        invalid[0] = 99;
+        let index = index_data(&invalid)?;
+        let error = session.run(&[("data", &data), ("indices", &index)]).err();
+        anyhow::ensure!(
+            error.is_some_and(|error| error.to_string().contains("outside")),
+            "strict GatherElements did not reject an out-of-bounds index"
+        );
+        println!("PASS: strict FP32 GatherElements with {dtype:?} indices along axis {axis}");
+    }
+    Ok(())
+}
+
+fn check_window_pool(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let data = Tensor::from_f32(&[1, 1, 3, 3], &[1., 2., 3., 4., 5., 6., 7., 8., 9.])?;
+    for (op, include_pad, expected) in [
+        ("MaxPool", false, [1., 3., 7., 9.]),
+        ("AveragePool", false, [1., 2.5, 5.5, 7.]),
+        ("AveragePool", true, [0.25, 1.25, 2.75, 7.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 3]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 2, 2]));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![2, 2]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 1, 0, 0]));
+        if op == "AveragePool" {
+            node.attributes.insert(
+                "count_include_pad".into(),
+                Attribute::Int(i64::from(include_pad)),
+            );
+        }
+        graph.insert_node(node);
+        let result = build(graph)?.run(&[("x", &data)])?;
+        let actual = result[0].to_vec_f32();
+        anyhow::ensure!(
+            actual == expected,
+            "strict {op} include_pad={include_pad}: expected {expected:?}, got {actual:?}"
+        );
+        println!("PASS: strict FP32 {op} with asymmetric padding and include_pad={include_pad}");
     }
     Ok(())
 }
@@ -1446,6 +1693,32 @@ fn main() -> anyhow::Result<()> {
         "strict Tile did not repeat both dimensions"
     );
     println!("PASS: strict FP32 Tile repeats two nonsingleton axes");
+
+    check_conv2d(build)?;
+    check_space_depth(build)?;
+    check_gather_elements(build)?;
+    check_window_pool(build)?;
+    let mut gather_nd = Graph::new();
+    gather_nd.opset_imports.insert(String::new(), 18);
+    let x = gather_nd.create_named_value("data", DataType::Float32, static_shape([2, 2, 3, 2]));
+    let ids = gather_nd.create_named_value("indices", DataType::Int64, static_shape([2, 2, 2]));
+    let y = gather_nd.create_named_value("output", DataType::Float32, static_shape([2, 2, 2]));
+    gather_nd.add_input(x);
+    gather_nd.add_input(ids);
+    gather_nd.add_output(y);
+    let mut node = Node::new(NodeId(0), "GatherND", vec![Some(x), Some(ids)], vec![y]);
+    node.attributes
+        .insert("batch_dims".into(), Attribute::Int(1));
+    gather_nd.insert_node(node);
+    let values: Vec<_> = (1..=24).map(|value| value as f32).collect();
+    let data = Tensor::from_f32(&[2, 2, 3, 2], &values)?;
+    let indices = Tensor::from_i64(&[2, 2, 2], &[0, 1, -1, -1, 1, 0, 0, -1])?;
+    let result = build(gather_nd)?.run(&[("data", &data), ("indices", &indices)])?;
+    anyhow::ensure!(
+        result[0].to_vec_f32() == [3., 4., 11., 12., 19., 20., 17., 18.],
+        "strict GatherND changed batch, tuple or slice order"
+    );
+    println!("PASS: strict FP32 GatherND with batch dimensions and negative tuple indices");
 
     check_trilu(build)?;
 

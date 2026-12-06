@@ -1365,6 +1365,8 @@ pub(super) struct Activation {
     output: Vec<usize>,
     alpha: f32,
     beta: Option<f32>,
+    piecewise: Option<u32>,
+    gamma: Option<f32>,
 }
 
 impl Activation {
@@ -1378,6 +1380,8 @@ impl Activation {
         }
         let mut alpha = 1.0;
         let mut beta = None;
+        let mut piecewise = None;
+        let mut gamma = None;
         match (node.op_type.as_str(), shapes) {
             ("Swish", [_]) if opset >= 24 => {}
             ("SwiGLU", [x, y]) if opset >= 28 && x == y => {}
@@ -1385,14 +1389,36 @@ impl Activation {
                 alpha = 0.2;
                 beta = Some(0.5);
             }
+            ("LeakyRelu", [_]) if opset >= 6 => {
+                piecewise = Some(46);
+                alpha = 0.01;
+            }
+            ("Elu", [_]) if opset >= 6 => {
+                piecewise = Some(47);
+            }
+            ("Celu", [_]) if opset >= 12 => {
+                piecewise = Some(48);
+            }
+            ("ThresholdedRelu", [_]) if opset >= 10 => {
+                piecewise = Some(49);
+            }
+            ("Selu", [_]) if opset >= 6 => {
+                piecewise = Some(47);
+                alpha = 1.6732632;
+                gamma = Some(1.050701);
+            }
             _ => return None,
         }
         for (key, value) in &node.attributes {
             match key.as_str() {
                 "alpha" => alpha = value.as_float()?,
                 "beta" if beta.is_some() => beta = Some(value.as_float()?),
+                "gamma" if gamma.is_some() => gamma = Some(value.as_float()?),
                 _ => return None,
             }
+        }
+        if piecewise == Some(48) && !(alpha > 0. && alpha.is_finite()) {
+            return None;
         }
         Some(Self {
             inputs: shapes
@@ -1402,6 +1428,8 @@ impl Activation {
             output: shapes[0].clone(),
             alpha,
             beta,
+            piecewise,
+            gamma,
         })
     }
 
@@ -1412,6 +1440,21 @@ impl Activation {
     ) -> Result<Box<dyn Kernel>> {
         let output = self.inputs[0];
         let mut program = RegionProgram::new(self.inputs);
+        if let Some(op) = self.piecewise {
+            let alpha = program.constant(self.alpha);
+            let gamma = self.gamma.map(|value| program.constant(value));
+            let activation = program.pointwise(op, 0, alpha, output);
+            let result = gamma.map_or(activation, |gamma| {
+                program.pointwise(1, activation, gamma, output)
+            });
+            return program.compile(
+                backend,
+                shapes,
+                self.output,
+                result,
+                "compile piecewise activation",
+            );
+        }
         let alpha = (self.alpha != 1.).then(|| program.constant(self.alpha));
         let range = self.beta.map(|beta| {
             (
@@ -1435,5 +1478,169 @@ impl Activation {
             }
         };
         program.compile(backend, shapes, self.output, result, "compile activation")
+    }
+}
+
+pub(super) struct Conv2d {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    geometry: [i32; 8],
+}
+
+impl Conv2d {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Conv"
+            || !node.is_default_domain()
+            || opset == 0
+            || node.outputs.len() != 1
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let [input, weights, bias @ ..] = shapes else {
+            return None;
+        };
+        let [batch, channels, height, width] = input.as_slice() else {
+            return None;
+        };
+        let [filters, filter_channels, kernel_h, kernel_w] = weights.as_slice() else {
+            return None;
+        };
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[*filters]) {
+            return None;
+        }
+        let mut strides = [1, 1];
+        let mut dilations = [1, 1];
+        let mut pads = [0, 0, 0, 0];
+        let mut groups = 1;
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "group" => groups = usize::try_from(value.as_int()?).ok()?,
+                "kernel_shape" if value.as_ints()? == [*kernel_h as i64, *kernel_w as i64] => {}
+                "strides" => strides = conv_attr(value, 1)?,
+                "dilations" => dilations = conv_attr(value, 1)?,
+                "pads" => pads = conv_attr(value, 0)?,
+                _ => return None,
+            }
+        }
+        if groups == 0 || filter_channels.checked_mul(groups)? != *channels || filters % groups != 0
+        {
+            return None;
+        }
+        let inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<_>>()?;
+        let mut output = vec![*batch, *filters];
+        for (axis, (&extent, &kernel)) in [height, width]
+            .into_iter()
+            .zip([kernel_h, kernel_w])
+            .enumerate()
+        {
+            let stride = strides[axis] as usize;
+            let dilation = dilations[axis] as usize;
+            let padded = extent
+                .checked_add(pads[axis] as usize)?
+                .checked_add(pads[axis + 2] as usize)?;
+            let effective = kernel
+                .checked_sub(1)?
+                .checked_mul(dilation)?
+                .checked_add(1)?;
+            i32::try_from(padded).ok()?;
+            i32::try_from(effective).ok()?;
+            output.push(padded.checked_sub(effective)? / stride + 1);
+        }
+        bhwc(&output)?;
+        let [sh, sw] = strides;
+        let [dh, dw] = dilations;
+        let [pt, pl, pb, pr] = pads;
+        Some(Self {
+            inputs,
+            output,
+            geometry: [sh, sw, dh, dw, pt, pl, pb, pr],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Conv output exceeds backend capacity".into())
+        })?;
+        let mut program = RegionProgram::new(self.inputs);
+        let conv = program.emit(42, 0, 1, output, self.geometry);
+        let result = if shapes.len() == 3 {
+            let channels = program.pointwise(RESHAPE, 2, 0, [1, output[1], 1, 1]);
+            program.pointwise(0, conv, channels, output)
+        } else {
+            conv
+        };
+        program.compile(backend, shapes, self.output, result, "compile Conv")
+    }
+}
+
+fn conv_attr<const N: usize>(value: &Attribute, minimum: i32) -> Option<[i32; N]> {
+    let values: &[i64; N] = value.as_ints()?.try_into().ok()?;
+    let mut output = [0; N];
+    for (result, &value) in output.iter_mut().zip(values) {
+        let value = i32::try_from(value).ok()?;
+        if value < minimum {
+            return None;
+        }
+        *result = value;
+    }
+    Some(output)
+}
+
+pub(super) struct WindowPool {
+    spec: onnx_runtime_ir::pooling::Window2d,
+    input: [i32; 4],
+    output: Vec<usize>,
+}
+
+impl WindowPool {
+    pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || !matches!(node.inputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [shape] = shapes else { return None };
+        let spec = onnx_runtime_ir::pooling::Window2d::parse(node).ok()?;
+        let output = spec.output_shape(shape).ok()?;
+        bhwc(&output)?;
+        Some(Self {
+            spec,
+            input: bhwc(shape)?,
+            output: output.to_vec(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut program = RegionProgram::new(vec![self.input]);
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Pool output exceeds backend capacity".into())
+        })?;
+        let [kh, kw] = self.spec.kernel;
+        let [sh, sw] = self.spec.strides;
+        let [pt, pl, pb, pr] = self.spec.pads;
+        let op = if self.spec.max {
+            43
+        } else if self.spec.include_pad {
+            45
+        } else {
+            44
+        };
+        let result = program.emit(op, 0, 0, output, [kh, kw, sh, sw, pt, pl, pb, pr]);
+        program.compile(backend, shapes, self.output, result, "compile Pool")
     }
 }

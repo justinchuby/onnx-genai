@@ -97,6 +97,14 @@ enum {
   NXRT_DRIFT_REGION_RMS = 17,
   NXRT_DRIFT_REGION_SMALL_ATTENTION = 18,
   NXRT_DRIFT_REGION_COMPARE_SELECT = 19,
+  NXRT_DRIFT_REGION_CONV2D = 42,
+  NXRT_DRIFT_REGION_MAX_POOL = 43,
+  NXRT_DRIFT_REGION_AVG_POOL = 44,
+  NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD = 45,
+  NXRT_DRIFT_REGION_LEAKY_RELU = 46,
+  NXRT_DRIFT_REGION_ELU = 47,
+  NXRT_DRIFT_REGION_CELU = 48,
+  NXRT_DRIFT_REGION_THRESHOLD_RELU = 49,
 };
 typedef struct NxrtDriftRegionNode {
   NxrtDriftNode node;
@@ -133,6 +141,7 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_REDUCE_LOG_SUM_EXP = 12,
   NXRT_DRIFT_CUMSUM = 13,
   NXRT_DRIFT_TILE = 14,
+  NXRT_DRIFT_SPACE_DEPTH = 15,
 };
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -154,6 +163,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size);
+
+// GatherElements indices are normalized INT32 values in the given BHWC shape.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
+                                  const int32_t *indices, char *error,
+                                  size_t error_size);
 
 // Comparisons take two FP32 inputs. Logical operators take INT32 predicate
 // lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.

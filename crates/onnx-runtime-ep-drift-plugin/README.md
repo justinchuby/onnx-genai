@@ -44,6 +44,16 @@ runtime INT32 or INT64 axes and supports the reverse and exclusive flags.
 Tile accepts positive runtime repeats. HardSigmoid, Swish and SwiGLU
 support their scalar attributes and run inside a single Drift graph.
 
+The FP32 spatial kernels include NCHW Conv with explicit padding, grouped
+runtime weights, stride, dilation and optional bias. Windowed AveragePool
+and MaxPool support floor-mode two-dimensional kernels with explicit
+padding and unit dilation. The FP32 space/depth permutations support
+DCR and CRD order. GatherElements accepts INT32 and INT64 indices, and
+GatherND accepts INT64 tuples with batch dimensions.
+
+Rebuild the native backend together with the Rust plugin after updating
+the internal backend ABI.
+
 Within an nxrt partition, the plugin groups eligible static FP32 operations
 into Drift graphs. A region submits once and keeps its intermediate tensors
 within the native backend. ONNX initializers embedded during the first
