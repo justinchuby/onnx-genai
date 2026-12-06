@@ -36,8 +36,8 @@ the RFC 2119 sense.
    execution providers, paging, tiering, quality of service, and deadlines are
    not metadata. Static artifact footprint bounds are metadata; measured
    resource availability is not. See [§5](#5-ownership-layers-in-the-schema).
-2. **Backward compatibility.** There is no export path to `genai_config.json`
-   and no reverse synthesizer. See [§17](#17-legacy-import).
+2. **Foreign GenAI configuration.** There is no loading, import, or export path
+   for `genai_config.json`. Re-export native metadata; see [§17](#17-legacy-import).
 3. **Integrity and trust.** Signing, provenance, and artifact attestation belong
    to the distribution layer. Metadata carries a semantic *identity* hash, which
    is not an integrity claim. See [§4.4](#44-semantic-identity).
@@ -1613,8 +1613,8 @@ newer; parser and typed validation enforce this version gate. It must also be pr
 `eos_token_id` stop set; it selects the preferred forced ending for infill without
 creating another stop authority. A producer
 derives them from the package's authoritative source configuration. When more
-than one source is present, package-authored `genai_config.json` wins over the
-pinned `generation_config.json`, which wins over pinned model `config.json`;
+than one producer-side source is present, the pinned `generation_config.json`
+wins over pinned model `config.json`;
 `tokenizer_config.json` is only a fallback, and a string there is resolved
 through the pinned tokenizer asset. The producer records provenance rather than
 leaving the runtime to repeat this precedence.
@@ -1877,21 +1877,16 @@ checkpoint ([§12.6](#126-private-state-and-checkpoints)).
 
 ## 17. Legacy import
 
-Import is **one-way and fail-closed**:
+`genai_config.json` support has been removed entirely. It is not detected or
+parsed by directory/package discovery, has no in-memory conversion fallback,
+and is not a package executor field. Models published only in that foreign
+format must be re-exported with native `inference_metadata.{yaml,json}` and
+explicit workflow contracts before loading. Historical conversion reports do
+not establish current loading support.
 
-```
-genai_config.json  ──►  InferenceMetadata
-```
-
-There is no export path and no reverse synthesizer. A reverse synthesizer would
-have to approximate facts the new contract states precisely, and an approximation
-that looks like a package is worse than no package.
-
-An importer **MUST** inspect the complete source document and classify each
-source field as consumed, deliberately dropped with a reason, or unrecognized.
-Dropped or unrecognized information is an error by default. An explicitly
-lossy conversion **MUST** report every discarded field; it must never silently
-approximate missing semantics.
+Other offline producers may emit native inference metadata directly. Their
+output must satisfy the same validation and explicit port/state contracts as
+any authored native package; runtime loading does not retain producer schemas.
 
 ---
 

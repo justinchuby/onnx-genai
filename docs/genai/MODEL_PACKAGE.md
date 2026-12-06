@@ -9,8 +9,8 @@
 ## 1. Motivation and goals
 
 Today a deployable generative model is a loose set of files: one or more ONNX
-graphs, external weights, tokenizer assets, inference metadata or
-`genai_config.json`, optional adapters, and potentially compiled execution
+graphs, external weights, tokenizer assets, native inference metadata,
+optional adapters, and potentially compiled execution
 provider (EP) contexts. The files have implicit relative-path relationships but
 no common identity, compatibility declaration, integrity inventory, or
 deterministic variant-selection rule.
@@ -29,8 +29,7 @@ A model package should provide:
 5. **Zero-copy weights.** Preserve the current external-weight `mmap` path after
    package resolution; packaging must not force weights through an archive
    decompressor on every load.
-6. **GenAI completeness.** Carry `genai_config.json`, native
-   `inference_metadata.{yaml,json}`, tokenizer/processor files, adapters, draft
+6. **GenAI completeness.** Carry native `inference_metadata.{yaml,json}`, tokenizer/processor files, adapters, draft
    models, and pipeline components.
 7. **Offline operation.** Loading and generation must not require a network,
    model hub, compiler SDK, or mutable global state.
@@ -183,6 +182,10 @@ second compiled-graph format.
 
 ### 2.3 onnxruntime-genai package documentation
 
+This section records the external producer's convention, not nxrt loading
+support. nxrt does not parse or import `genai_config.json`; publish native
+inference metadata when exporting a package for nxrt.
+
 [`docs/model_package.md`](https://github.com/microsoft/onnxruntime-genai/blob/main/docs/model_package.md)
 describes loading and consuming model packages using a GenAI convention over
 the ORT schema [GENAI-DOC]:
@@ -252,7 +255,7 @@ surface added earlier.
 | Canonical installed form | **Adopt ORT directory layout** for interoperability and `mmap`. |
 | Shared assets | **Adopt `sha256:` URIs and canonical directory hashing.** |
 | Consumer extension | Add `executor_info["nxrt"]`; also read compatible fields from `"ort"` where safe. |
-| GenAI convention | Adopt complete per-variant `genai_config.json` and shared tokenizer assets, but prefer native `inference_metadata` when both exist. |
+| GenAI convention | Native per-variant `inference_metadata` and shared tokenizer assets; no foreign configuration fallback. |
 | Single-file distribution | **Diverge additively:** define an optional `.nxpkg` transport archive which extracts to the canonical directory form before loading. |
 | Variant policy | Start ORT-compatible, but rank across the user's full ordered EP preference list rather than only its first entry. |
 | Compiled artifacts | **nxrt decision:** Preserve `EPContext` as the executable interchange, motivated by the existing ORT ecosystem and our existing EPContext support; package metadata inventories and validates it but does not invent a second compiled-graph format. |
@@ -285,12 +288,10 @@ phi4-mini.ortpackage/
 ├── manifest.json
 ├── generic-cpu/
 │   ├── nxrt_info.json
-│   ├── genai_config.json
 │   ├── inference_metadata.yaml
 │   └── decoder.onnx
 ├── cuda-sm90/
 │   ├── nxrt_info.json
-│   ├── genai_config.json
 │   ├── inference_metadata.yaml
 │   ├── decoder_ctx.onnx
 │   └── artifacts/
@@ -299,7 +300,7 @@ phi4-mini.ortpackage/
 │               └── sha256-8b6e….bin
 ├── openvino-npu/
 │   ├── nxrt_info.json
-│   ├── genai_config.json
+│   ├── inference_metadata.yaml
 │   ├── decoder_ctx.onnx
 │   └── model.onnx.data
 └── shared_assets/
@@ -378,7 +379,6 @@ illustrative CUDA syntax is not imposed on third-party EPs.
 {
   "schema_version": "1.0",
   "model_file": "decoder_ctx.onnx",
-  "genai_config": "genai_config.json",
   "inference_metadata": "inference_metadata.yaml",
   "tokenizer": "sha256:a14d…",
   "session_options": {
@@ -409,9 +409,8 @@ Rules:
 - `model_file` is required for an executable nxrt variant.
 - All path-shaped values are resolved by the package resolver against the
   variant directory. They may be confined relative paths or `sha256:` URIs.
-- Native `inference_metadata` is authoritative. `genai_config.json` remains a
-  compatibility fallback, matching current
-  `onnx-genai-genai-config` behavior.
+- Native `inference_metadata` is the execution contract. Foreign GenAI
+  configuration is not detected, parsed, converted, or used as a fallback.
 - `artifacts` is an integrity/diagnostic inventory. The ONNX EPContext nodes
   remain the executable source of partition boundaries, source keys, and
   payload references.
@@ -436,7 +435,7 @@ components:
 The simple onnxruntime-genai convention remains one component named `model`.
 Our engine accepts both:
 
-- a single `model` component containing a complete `genai_config.json`; or
+- a single `model` component declaring native inference metadata; or
 - multiple named components connected by native `inference_metadata.pipeline`.
 
 Tokenizer and processor assets may be component-local or shared by digest.
@@ -482,12 +481,10 @@ The repository already has important pieces:
   awaits a compiled EP.
 - `onnx-std::load_model`/`save_model` share the runtime IR and retain the live
   `WeightStore`.
-- `onnx-genai-engine::Engine::from_dir` currently resolves a flat
-  `ModelDirectory`, loads an ORT-backed session, prefers native inference
-  metadata, falls back to converted `genai_config.json`, and loads
-  `tokenizer.json`.
-- `onnx-genai-genai-config` intentionally models only the GenAI fields needed
-  for the metadata compatibility path.
+- `onnx-genai-model-io` resolves model/package paths, native inference metadata,
+  and tokenizer assets. `Engine::from_dir` selects the requested execution
+  backend; ORT remains an explicit reference adapter. No foreign configuration
+  importer participates in model loading.
 
 One design/code mismatch must be explicit: `docs/architecture/ONNX_RS.md` specifies
 `ModelFormat` and `FormatRegistry`, but the current `onnx-std` crate does not yet
@@ -506,7 +503,7 @@ Proposed ownership:
 | `onnx-runtime-loader` | Load the selected model path, external weights, and EPContext blobs through already-resolved package paths; preserve `mmap`. |
 | `onnx-runtime-ep-api` | EP compatibility validation contract and compiled-context save/load. |
 | `onnx-runtime-session` | Device intent, variant ranking, EPContext validation/reuse, generic fallback selection, and session lifetime ownership of the package handle/cache lease. |
-| `onnx-genai-genai-config` | Parse a resolved `genai_config.json`; add APIs accepting an explicit resolved path/base rather than assuming a flat directory. |
+| `onnx-genai-model-io` | Resolve native model metadata, declared ports, workflow assets, and tokenizer sources without a backend dependency. |
 | `onnx-genai-engine` | Resolve package component(s), native metadata, tokenizer, adapters, and draft/pipeline models before constructing sessions. |
 | Python/CLI (`nxrt`) | `pack`, `unpack`, `inspect`, `validate`, and package-aware `load`. |
 
@@ -647,19 +644,16 @@ impl Engine {
 pub struct ModelAssets {
     pub model: PathBuf,
     pub inference_metadata: Option<PathBuf>,
-    pub genai_config: Option<PathBuf>,
     pub tokenizer_dir: PathBuf,
     pub adapters: Vec<PathBuf>,
     pub component_models: BTreeMap<String, PathBuf>,
 }
 ```
 
-Metadata precedence stays unchanged:
-
-1. resolved native `inference_metadata`;
-2. resolved `genai_config.json` converted by
-   `onnx-genai-genai-config`;
-3. defaults with a warning.
+Only resolved native `inference_metadata` supplies authored execution facts.
+Missing required workflow contracts fail clearly; a loader must not manufacture
+contracts from a foreign configuration or replace missing semantic facts with
+guessed defaults. Optional graph-derived port facts come from the actual graph.
 
 Tokenizer discovery must use the resolved tokenizer directory, including
 `sha256:` shared assets, rather than requiring
@@ -961,7 +955,7 @@ not publisher authenticity.
 | MP-5 | nxrt uses EPContext as its only compiled-graph interchange. | Existing ORT ecosystem and existing repository implementation; no duplicate compiled format. |
 | MP-6 | Generic fallback is a separate variant. | Deterministic selection, inspection, minimal-build analysis, and no hidden graph switch. |
 | MP-7 | `sha256:` resolution is owned by one package resolver kept alive with the session. | Follows ORT and PR #2255; prevents inconsistent ad hoc joins/lifetime bugs. |
-| MP-8 | Native inference metadata wins over `genai_config.json`. | Preserves current engine semantics while supporting OGA packages. |
+| MP-8 | Native inference metadata is the authored execution contract. | Foreign GenAI configuration has no loading or conversion path. |
 | MP-9 | Raw CUDA graph captures are not portable package artifacts in MVP. | Their handles/addresses are process/device specific; package recipes and local cache instead. |
 | MP-10 | Package support lands through `ModelFormat`/`FormatRegistry`, after that planned seam is implemented. | Avoids a package-only format dispatcher and follows ONNX_RS §3. |
 
@@ -982,7 +976,7 @@ not publisher authenticity.
   `ModelPackageFormat`.
 - Select one component/variant for CPU and explicit named variants.
 - Load external weights with existing `WeightStore` mmap.
-- Package-aware native metadata, `genai_config.json`, and tokenizer resolution.
+- Package-aware native metadata and tokenizer resolution.
 - `nxrt package inspect|validate|pack|unpack-directory`.
 - Consume existing EPContext packages; generic fallback variant.
 
