@@ -71,11 +71,12 @@ ctx_http.get("/real", handler); // end
             for method, path in sorted(audit.EXTERNAL_HARNESS)
         ]}
         rows = audit.contracts(fixture, 'router.route("/health", get(health))')
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 7)
         self.assertNotIn(("GET", "/tools"), audit.EXTERNAL_HARNESS)
         self.assertTrue(all(row["status"] == "external harness" for row in rows))
-        with self.assertRaisesRegex(ValueError, "must not execute"):
-            audit.contracts(fixture, 'router.route("/tools", post(exec_tools))')
+        for method, path in sorted(audit.EXTERNAL_HARNESS):
+            with self.subTest(method=method, path=path), self.assertRaisesRegex(ValueError, "must not execute"):
+                audit.contracts(fixture, f'router.route("{path}", {method.lower()}(exec_tools))')
 
     def test_explicit_websocket_registration_is_distinct_from_plain_get(self):
         fixture = {"registrations": [{"method": "WS", "path": "/v1/realtime", "source_line": 1}]}

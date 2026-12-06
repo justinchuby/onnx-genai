@@ -1,15 +1,20 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
 mod companion;
+mod source_values;
 pub use companion::CompanionModelConfig;
 mod dense;
+mod exaone;
 mod gemma2;
 mod gemma2_companion;
 mod gpt2;
 mod gptneox;
 mod internlm2;
 mod linear_rope;
+mod orion;
 mod phi2;
+mod phi3;
+mod qwen;
 mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
@@ -22,7 +27,7 @@ mod starcoder2;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue};
+use onnx_runtime_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
 
 /// Coarse construction guards. No per-node credit or mutable budget owner.
 #[derive(Clone, Copy, Debug)]
@@ -35,20 +40,93 @@ pub struct BuildOptions {
     pub max_nodes: usize,
     pub max_inline_bytes: usize,
 }
-/// Build the architecture actually declared by this admitted GGUF index.
-/// Current direct production coverage is explicit dense causal LLAMA/Qwen2/Qwen3/Gemma and explicit-window StarCoder2 profiles. Other
-/// Mobius architecture routes remain explicit work, not a generic fallback.
-/// This convenience task entry has no companion. For caller-selected original
-/// model config facts, use `resolve(index, options, Some(&config))` followed by
-/// the resolved module's existing `build` method.
-pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel> {
-    resolve(index, options, None)?.build(
+/// Build the actual architecture from one canonically admitted complete source group.
+/// Original payload owners, shared split encoding and scalar-role checks stay
+/// coupled to this group. For no-payload graph tooling use inspect_headers.
+pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    resolve(group, options, None)?.build(
         options.sequence_source,
         crate::builder::Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         },
     )
+}
+/// Structural graph inspection only, not executable source-value admission.
+/// The graph remains editable IR; canonical Engine execution uses resolve(group).
+pub struct HeaderInspection {
+    graph: onnx_runtime_ir::Graph,
+    decoder: onnx_genai_metadata::DecoderAbi,
+    source_bindings: Vec<crate::component::TensorBinding>,
+    input_vocab: usize,
+    output_vocab: usize,
+    max_sequence_length: usize,
+    source_context: usize,
+    unvalidated_source_values: Vec<UnvalidatedSourceValue>,
+}
+#[derive(Clone, Debug)]
+pub struct UnvalidatedSourceValue {
+    pub original_key: String,
+    /// The original plain F32 vector must be finite and strictly positive.
+    pub elements: usize,
+}
+impl HeaderInspection {
+    pub fn graph(&self) -> &onnx_runtime_ir::Graph {
+        &self.graph
+    }
+    /// Explicit header-only IR rewriting; this does not admit source values.
+    pub fn graph_mut(&mut self) -> &mut onnx_runtime_ir::Graph {
+        &mut self.graph
+    }
+    pub fn decoder_abi(&self) -> &onnx_genai_metadata::DecoderAbi {
+        &self.decoder
+    }
+    pub fn source_bindings(&self) -> &[crate::component::TensorBinding] {
+        &self.source_bindings
+    }
+    pub fn input_vocab(&self) -> usize {
+        self.input_vocab
+    }
+    pub fn output_vocab(&self) -> usize {
+        self.output_vocab
+    }
+    pub fn max_sequence_length(&self) -> usize {
+        self.max_sequence_length
+    }
+    pub fn source_context(&self) -> usize {
+        self.source_context
+    }
+    pub fn unvalidated_source_values(&self) -> &[UnvalidatedSourceValue] {
+        &self.unvalidated_source_values
+    }
+}
+/// Build only a structural graph from complete original header facts. Numeric
+/// source obligations are explicitly reported, never certified from offsets.
+pub fn inspect_headers(
+    index: &GgufIndex<'_>,
+    options: BuildOptions,
+    companion: Option<&CompanionModelConfig>,
+) -> Result<HeaderInspection> {
+    let topology = resolve_header_topology(index, options, companion)?;
+    let source_context = topology.source_context();
+    let unvalidated_source_values = topology.source_value_requirements()?;
+    let built = topology.build(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+    )?;
+    Ok(HeaderInspection {
+        graph: built.graph,
+        decoder: built.decoder,
+        source_bindings: built.source_bindings,
+        input_vocab: built.input_vocab,
+        output_vocab: built.output_vocab,
+        max_sequence_length: built.max_sequence_length,
+        source_context,
+        unvalidated_source_values,
+    })
 }
 /// A fully constructed topology, not a metadata-only architecture admission.
 pub struct ResolvedDecoder {
@@ -64,6 +142,51 @@ enum ResolvedKind {
     },
 }
 impl ResolvedDecoder {
+    fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
+        let bindings = match &self.model {
+            ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
+            ResolvedKind::Sequential(_) | ResolvedKind::Hybrid { .. } => Vec::new(),
+        };
+        let mut requirements = std::collections::BTreeMap::new();
+        for binding in bindings {
+            let [elements] = binding.logical_shape.as_slice() else {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "GGUF rotary factor {:?} must preserve its one-dimensional original role, got {:?}; correct the source shape",
+                    binding.name, binding.logical_shape
+                )));
+            };
+            if *elements == 0
+                || binding.storage_dtype != DataType::Float32
+                || binding.packed_format.is_some()
+                || binding.storage_shape != binding.logical_shape
+            {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "GGUF rotary factor {:?} requires original plain F32 [{elements}], got storage {:?} {:?}, logical {:?}, packed {:?}; re-export a plain F32 factor vector",
+                    binding.name,
+                    binding.storage_dtype,
+                    binding.storage_shape,
+                    binding.logical_shape,
+                    binding.packed_format
+                )));
+            }
+            match requirements.insert(binding.name.clone(), *elements) {
+                Some(previous) if previous != *elements => {
+                    return Err(MobiusError::InvalidArgument(format!(
+                        "GGUF rotary factor {:?} has conflicting consuming extents {previous} and {elements}; provide consistent original positional geometry",
+                        binding.name
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(requirements
+            .into_iter()
+            .map(|(original_key, elements)| UnvalidatedSourceValue {
+                original_key,
+                elements,
+            })
+            .collect())
+    }
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
@@ -94,7 +217,19 @@ impl ResolvedDecoder {
         }
     }
 }
+/// Resolve and admit original semantic roles from the same complete source
+/// group that will back the actual graph. No independent editable header index
+/// or pathname is accepted as source-value authority.
 pub fn resolve(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    companion: Option<&CompanionModelConfig>,
+) -> Result<ResolvedDecoder> {
+    let topology = resolve_header_topology(&group.index().index, options, companion)?;
+    source_values::admit(group, &topology.source_value_requirements()?)?;
+    Ok(topology)
+}
+fn resolve_header_topology(
     index: &GgufIndex<'_>,
     options: BuildOptions,
     companion: Option<&CompanionModelConfig>,
@@ -169,6 +304,9 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("exaone")) => model::DenseDecoder::new(exaone::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
@@ -183,6 +321,9 @@ fn resolve_dense(
         }
         Some(GgufMetadataValue::String("phi2")) => {
             model::DenseDecoder::new(phi2::resolve(index, options)?, options.max_inline_bytes)
+        }
+        Some(GgufMetadataValue::String("phi3")) => {
+            model::DenseDecoder::new(phi3::resolve(index, options)?, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("starcoder2")) => {
             model::DenseDecoder::new(starcoder2::resolve(index, options)?, options.max_inline_bytes)
@@ -223,9 +364,11 @@ fn resolve_dense(
 pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
+        ("gguf/source_values.rs", include_bytes!("source_values.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
         ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
+        ("gguf/orion.rs", include_bytes!("orion.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
@@ -242,6 +385,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/learned_position.rs"),
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/exaone.rs", include_bytes!("exaone.rs")),
         ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
         ("gguf/companion.rs", include_bytes!("companion.rs")),
         (
@@ -259,6 +403,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/head_layer_norm.rs"),
         ),
         ("gguf/phi2.rs", include_bytes!("phi2.rs")),
+        ("gguf/phi3.rs", include_bytes!("phi3.rs")),
+        ("gguf/qwen.rs", include_bytes!("qwen.rs")),
         ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
         (
             "nn/attention_window.rs",

@@ -239,9 +239,15 @@ fn assert_fixture(
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let model = gguf::build(
-        &index,
+        &admitted_group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -345,7 +351,7 @@ fn assert_fixture(
         // Execute the wrong full-causal graph, rather than only evaluating a
         // scalar control. The same original mappings and RoPE positions remain.
         let mut wrong_graph = gguf::build(
-            &index,
+            &admitted_group,
             BuildOptions {
                 sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
                 context_limit: None,
@@ -414,7 +420,7 @@ fn assert_fixture(
         .initializer_store()
         .named_initializer("token_embd.weight")
         .unwrap();
-    drop(index);
+    drop(admitted_group);
     drop(source);
     drop(session);
     drop(full);

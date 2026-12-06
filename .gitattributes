@@ -116,3 +116,7 @@ scripts/test_compare_checkpoint_logits.py text eol=lf
 
 # Keep the independent Phi-2 driver on LF.
 crates/onnx-genai-mobius/tests/fixtures/phi2_reference.py text eol=lf
+
+# Preserve the pinned upstream Phi3 configs, including their original CRLF.
+docs/validation/2026-12-06-phi3-window/Phi-3-mini-4k-instruct-config.json whitespace=cr-at-eol
+docs/validation/2026-12-06-phi3-window/Phi-3-mini-128k-instruct-config.json whitespace=cr-at-eol

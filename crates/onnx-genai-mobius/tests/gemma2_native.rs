@@ -1,5 +1,8 @@
 //! Original Gemma2 folded norms, postnorm residuals, softcaps and local/global attention.
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
+// HeaderInspection graphs below are used only for explicit counterfactual IR
+// controls. Canonical positive Native graphs use the original admitted group.
+
 use onnx_genai_mobius::gguf::{self, BuildOptions};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
@@ -22,6 +25,20 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/support/gemma2_source.rs"
     ));
+    impl Fixture {
+        pub fn source_with_window_pattern(&self, pattern: Option<u32>) -> Vec<u8> {
+            let mut facts = self.gemma2_facts(false);
+            facts.retain(|fact| fact.0 != "gemma2.attention.sliding_window_pattern");
+            if let Some(pattern) = pattern {
+                facts.push((
+                    "gemma2.attention.sliding_window_pattern".into(),
+                    4,
+                    pattern.to_le_bytes().to_vec(),
+                ));
+            }
+            wire::container(&facts, &self.wire)
+        }
+    }
 }
 use oracle::Fixture;
 #[derive(Debug, Default)]
@@ -201,12 +218,22 @@ fn execute_fixture_layout(
             .unwrap();
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let graph = gguf::build(&index, options(dtype)).unwrap().graph;
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let graph = gguf::build(&admitted_group, options(dtype)).unwrap().graph;
     index.metadata.insert(
         "gemma2.attention.sliding_window_pattern",
         onnx_runtime_loader::GgufMetadataValue::Uint32(1),
     );
-    let full_attention_graph = gguf::build(&index, options(dtype)).unwrap().graph;
+    let full_attention_graph = gguf::inspect_headers(&index, options(dtype), None)
+        .unwrap()
+        .graph()
+        .clone();
     let make_session = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -255,11 +282,7 @@ fn execute_fixture_layout(
             .filter(|(name, _)| name.starts_with("present."))
             .collect();
     }
-    let mut whole = make_session(
-        gguf::build(&source.gguf_index().unwrap(), options(dtype))
-            .unwrap()
-            .graph,
-    );
+    let mut whole = make_session(gguf::build(&admitted_group, options(dtype)).unwrap().graph);
     let whole_outputs = execute(&mut whole, &ids, 0, &BTreeMap::new(), &fixture, dtype);
     assert_outputs(
         &whole_outputs,
@@ -345,6 +368,7 @@ fn execute_fixture_layout(
     drop(session);
     drop(whole);
     drop(wrong_full);
+    drop(admitted_group);
     drop(source);
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
@@ -383,7 +407,10 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         .metadata
         .remove("gemma2.attention.query_pre_attn_scalar")
         .unwrap();
-    let error = gguf::build(&index, config).err().unwrap().to_string();
+    let error = gguf::inspect_headers(&index, config, None)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
         error.contains("attention.scale") && error.contains("re-export"),
         "{error}"
@@ -396,7 +423,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         onnx_runtime_loader::GgufMetadataValue::Float32(6.0f32.sqrt().recip()),
     );
     assert!(
-        gguf::build(&index, config)
+        gguf::inspect_headers(&index, config, None)
             .err()
             .unwrap()
             .to_string()
@@ -411,7 +438,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
                 onnx_runtime_loader::GgufMetadataValue::Float32(cap),
             )
             .unwrap();
-        assert!(gguf::build(&index, config).is_err());
+        assert!(gguf::inspect_headers(&index, config, None).is_err());
         index.metadata.insert("gemma2.attn_logit_softcapping", old);
     }
     for name in [
@@ -419,7 +446,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         "blk.0.post_ffw_norm.weight",
     ] {
         let original = index.tensors.remove(name).unwrap();
-        assert!(gguf::build(&index, config).is_err());
+        assert!(gguf::inspect_headers(&index, config, None).is_err());
         index.tensors.insert(name.into(), original);
     }
     index.metadata.insert(
@@ -427,7 +454,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         onnx_runtime_loader::GgufMetadataValue::Bool(true),
     );
     assert!(
-        gguf::build(&index, config)
+        gguf::inspect_headers(&index, config, None)
             .err()
             .unwrap()
             .to_string()
@@ -439,7 +466,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         onnx_runtime_loader::GgufMetadataValue::Float32(20000.0),
     );
     assert!(
-        gguf::build(&index, config)
+        gguf::inspect_headers(&index, config, None)
             .err()
             .unwrap()
             .to_string()
@@ -451,7 +478,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         onnx_runtime_loader::GgufMetadataValue::String("local"),
     );
     assert!(
-        gguf::build(&index, config)
+        gguf::inspect_headers(&index, config, None)
             .err()
             .unwrap()
             .to_string()
@@ -467,7 +494,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     index
         .tensors
         .insert("blk.0.attn_output.weight".into(), wrong_shape);
-    assert!(gguf::build(&index, config).is_err());
+    assert!(gguf::inspect_headers(&index, config, None).is_err());
     let wrong_shape = index.tensors.remove("blk.0.attn_output.weight").unwrap();
     index
         .tensors
@@ -475,7 +502,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     index
         .tensors
         .insert("blk.0.attn_output.weight".into(), original_output);
-    assert!(gguf::build(&index, config).is_ok());
+    assert!(gguf::inspect_headers(&index, config, None).is_ok());
     // An actual source header with too few schedule entries, no invented array view.
     let mut malformed = Fixture::gemma2(64);
     malformed.layer_windows = Some(vec![Some(2)]);
@@ -483,7 +510,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     let malformed_index =
         onnx_runtime_loader::gguf_index(&malformed, malformed.len() as u64).unwrap();
     assert!(
-        gguf::build(&malformed_index, config)
+        gguf::inspect_headers(&malformed_index, config, None)
             .err()
             .unwrap()
             .to_string()
@@ -499,30 +526,25 @@ fn gemma2_original_explicit_attention_multiplier_executes_same_declared_math() {
 #[test]
 fn gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks() {
     let fixture = Fixture::gemma2(64);
-    let bytes = fixture.gguf_bytes();
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("original.gguf"), &bytes).unwrap();
-    let source = OpenedWeightSource::open_confined(root.path(), "original.gguf", "original.gguf")
-        .unwrap()
-        .admit_and_map(Arc::new(MappingPolicy::default()), || Ok(()))
-        .unwrap();
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     for pattern in [None, Some(0u32), Some(1), Some(2)] {
-        match pattern {
-            None => {
-                index
-                    .metadata
-                    .remove("gemma2.attention.sliding_window_pattern");
-            }
-            Some(pattern) => {
-                index.metadata.insert(
-                    "gemma2.attention.sliding_window_pattern",
-                    onnx_runtime_loader::GgufMetadataValue::Uint32(pattern),
-                );
-            }
-        }
-        let graph = gguf::build(&index, options(DataType::Float32))
+        // Each positive semantic variant is an actual immutable source container,
+        // not edited headers blessed with a foreign mapping.
+        let bytes = fixture.source_with_window_pattern(pattern);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("original.gguf"), &bytes).unwrap();
+        let source =
+            OpenedWeightSource::open_confined(root.path(), "original.gguf", "original.gguf")
+                .unwrap()
+                .admit_and_map(Arc::new(MappingPolicy::default()), || Ok(()))
+                .unwrap();
+        let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+            std::slice::from_ref(&source),
+            1,
+            source.bytes().len(),
+            || Ok(()),
+        )
+        .unwrap();
+        let graph = gguf::build(&admitted_group, options(DataType::Float32))
             .unwrap()
             .graph;
         let mut session = InferenceSession::builder()
@@ -625,10 +647,17 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
             .admit_and_map(policy.clone(), || Ok(()))
             .unwrap();
     let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let mut opts = options(DataType::Float32);
     opts.context_limit = std::num::NonZeroUsize::new(7);
     assert!(
-        gguf::resolve(&index, opts, None)
+        gguf::inspect_headers(&index, opts, None)
             .err()
             .unwrap()
             .to_string()
@@ -644,7 +673,7 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
         .unwrap()
     };
     let config = parse(&config_value);
-    let module = gguf::resolve(&index, opts, Some(&config)).unwrap();
+    let module = gguf::resolve(&admitted_group, opts, Some(&config)).unwrap();
     assert_eq!(
         module.source_context(),
         64,
@@ -735,13 +764,15 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
         let mut wrong = config_value.clone();
         wrong[field] = value;
         let wrong = parse(&wrong);
-        let error = gguf::resolve(&index, opts, Some(&wrong)).err().unwrap();
+        let error = gguf::inspect_headers(&index, opts, Some(&wrong))
+            .err()
+            .unwrap();
         assert!(
             error.to_string().contains("derived-original-config.json"),
             "{field}: {error}"
         );
         assert!(
-            gguf::resolve(&index, opts, Some(&config)).is_ok(),
+            gguf::inspect_headers(&index, opts, Some(&config)).is_ok(),
             "healthy original config must retry after {field}"
         );
     }
@@ -757,7 +788,7 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
         onnx_runtime_loader::GgufMetadataValue::Float32(9.),
     );
     assert!(
-        gguf::resolve(&index, opts, Some(&config))
+        gguf::inspect_headers(&index, opts, Some(&config))
             .err()
             .unwrap()
             .to_string()
@@ -766,6 +797,6 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
     index
         .metadata
         .remove("gemma2.attention.query_pre_attn_scalar");
-    assert!(gguf::resolve(&index, opts, Some(&config)).is_ok());
+    assert!(gguf::inspect_headers(&index, opts, Some(&config)).is_ok());
     source.verify_unchanged().unwrap();
 }

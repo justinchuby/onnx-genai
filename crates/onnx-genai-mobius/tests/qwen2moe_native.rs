@@ -58,9 +58,16 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let make = |embeds| {
         let opts = options(embeds);
-        let module = gguf::resolve(&index, opts, None).unwrap();
+        let module = gguf::resolve(&admitted_group, opts, None).unwrap();
         assert_eq!(module.source_context(), 19);
         let built = module
             .build(
@@ -232,7 +239,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         gguf::CompanionModelConfig::parse(br#"{"model_type":"qwen2_moe"}"#, "original.json", 4096)
             .unwrap();
     assert!(
-        gguf::resolve(&index, options(false), Some(&config))
+        gguf::inspect_headers(&index, options(false), Some(&config))
             .err()
             .unwrap()
             .to_string()
@@ -249,7 +256,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
     };
     let original = index.tensors.remove(missing).unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "incomplete original QKV cannot be synthesized"
     );
     index.tensors.insert(missing.to_owned(), original);
@@ -260,7 +267,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
     };
     let original = index.tensors.remove(expert_name).unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "missing expert bank cannot be zero-filled"
     );
     index.tensors.insert(expert_name.to_owned(), original);
@@ -269,7 +276,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .tensors
         .insert("blk.0.attn_q_norm.weight".to_owned(), original);
     assert!(
-        gguf::build(&index, options(false))
+        gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap()
             .to_string()
@@ -285,7 +292,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .unwrap();
     let original_shape = std::mem::replace(&mut gate.storage.shape, vec![1, H]);
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "original scalar shared gate is a vector; no payload reshape may be invented"
     );
     index
@@ -297,14 +304,14 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
     let mut half = options(false);
     half.cache_dtype = DataType::Float16;
     assert!(
-        gguf::build(&index, half)
+        gguf::inspect_headers(&index, half, None)
             .err()
             .unwrap()
             .to_string()
             .contains("Float32")
     );
     assert!(
-        gguf::build(&index, options(false)).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy source retries after every rejection"
     );
     let old = index
@@ -314,7 +321,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
             onnx_runtime_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.metadata.insert("qwen2moe.expert_count", old);
     let ordinary = index
         .metadata
@@ -323,7 +330,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
             onnx_runtime_loader::GgufMetadataValue::String("12"),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index
         .metadata
         .insert("qwen2moe.feed_forward_length", ordinary);
@@ -332,7 +339,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .remove("qwen2moe.expert_feed_forward_length")
         .unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_ok(),
+        gguf::inspect_headers(&index, options(false), None).is_ok(),
         "primary ordinary12/selected2 fallback is actual bank6"
     );
     index
@@ -343,7 +350,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .remove("qwen2moe.expert_shared_feed_forward_length")
         .unwrap();
     assert!(
-        gguf::build(&index, options(false)).is_err(),
+        gguf::inspect_headers(&index, options(false), None).is_err(),
         "ordinary12 cannot pretend original shared10"
     );
     index
@@ -356,9 +363,9 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
             onnx_runtime_loader::GgufMetadataValue::Uint32((E + 1) as u32),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(false)).is_err());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     index.metadata.insert("qwen2moe.expert_used_count", used);
-    assert!(gguf::build(&index, options(false)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     source.verify_unchanged().unwrap();
 }
 #[test]

@@ -7,7 +7,7 @@ use onnx_genai_mobius::{
     metadata,
 };
 use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, gguf_index};
+use onnx_runtime_loader::KeyedWeightFile;
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn options() -> BuildOptions {
@@ -62,9 +62,17 @@ pub fn run(
     chunks: &[usize],
     tokens: &[i64],
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
-    let bytes = std::fs::read(path).unwrap();
-    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
-    let built = gguf::build(&index, options()).unwrap();
+    let source = admitted_source::open(path);
+    let bytes = source.bytes();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        bytes.len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let index = &admitted_group.index().index;
+    let built = gguf::build(&admitted_group, options()).unwrap();
     let hidden_width = built.input_embedding.logical_shape[1];
     let output_vocab = built.output_vocab;
     assert!(hidden_width > 0 && output_vocab > 0);
@@ -172,7 +180,10 @@ pub fn run(
         expected_names
     );
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf(path)])
+        .model_graph_with_keyed_weights(
+            built.graph,
+            vec![KeyedWeightFile::gguf_source(source.clone())],
+        )
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()
@@ -293,4 +304,11 @@ pub fn run(
     assert_eq!(logits.len(), tokens.len() * output_vocab);
     assert!(!hidden.is_empty() && !logits.is_empty());
     (hidden, logits, steps)
+}
+
+mod admitted_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/admitted_gguf_source.rs"
+    ));
 }

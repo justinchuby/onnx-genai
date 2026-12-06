@@ -5,13 +5,49 @@ The crate builds the existing `onnx-runtime-ir::Graph` and canonical inference
 contracts in memory. The caller owns source admission, weight mappings and
 execution-provider selection.
 
-`gguf::build` resolves container facts and tensor names into semantic roles.
-`models::dense::resolve` validates structural geometry once and returns a sealed
-resolved model; `DenseDecoder` implements the reusable module and
-`CausalLMTask` binds its public IO. Shared
-builders accept arbitrary initializer keys and have no GGUF field or filename
-conventions. The canonical runtime loader binds original keyed weight sources;
-conversion does not copy model weights or emit an ONNX file.
+Executable GGUF construction starts from `AdmittedGgufGroup`, the canonical
+complete group of retained original source mappings. `gguf::resolve(&group,
+options, companion)` resolves structural roles and checks declared cold numeric
+source requirements against those same mappings. Its `build` method binds the
+actual task graph; `gguf::build(&group, options)` is the no-companion convenience.
+No path is reopened and no ONNX file or copied coefficient tensor is generated.
+
+`gguf::inspect_headers(&index, options, companion)` is explicitly separate: it
+returns `HeaderInspection`, not an executable resolved decoder or `BuiltModel`.
+Its graph/facts accessors support structural tooling, and
+`unvalidated_source_values()` reports original factor roles whose finite-positive
+F32 values cannot be certified from offsets/header facts. `graph_mut()` permits
+explicit inspection-only IR rewriting; it does not grant payload admission.
+
+```rust,ignore
+use onnx_genai_mobius::{builder::Limits, gguf::{self, BuildOptions, BuiltModel}};
+use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
+
+fn original_graph(
+    sources: &[AdmittedWeightSource], options: BuildOptions,
+    max_members: usize, max_header_bytes: usize,
+) -> Result<(BuiltModel, Vec<KeyedWeightFile>), Box<dyn std::error::Error>> {
+    // sources are existing read-only admitted grants, not header prefixes.
+    let group = AdmittedGgufGroup::from_sources(
+        sources, max_members, max_header_bytes, || Ok(()),
+    )?;
+    let module = gguf::resolve(&group, options, None)?;
+    let graph = module.build(options.sequence_source, Limits {
+        max_nodes: options.max_nodes, max_inline_bytes: options.max_inline_bytes,
+    })?;
+    // Bind this graph with these same retained original grants at session build.
+    Ok((graph, group.keyed_files()))
+}
+```
+
+`models::dense::resolve` validates shared structural geometry. `DenseDecoder`
+retains positional specifications; `lower(effective_context)` produces a borrowed
+`DenseForward` module with any context-selected rotary bank fixed once before
+nodes are emitted. `CausalLMTask` computes that capacity from its source context
+and options and binds public IO. Shared builders accept arbitrary initializer
+keys and have no GGUF field or filename conventions. Original factor banks and
+whole concatenated gate/up matrices retain their source bindings; only selected
+factor roles and actual coefficient consumers become graph initializers.
 
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
@@ -19,14 +55,10 @@ methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
 activations, non-residual MLPs and routed expert-bank composition; repeated
 calls and cross-graph realization reuse descriptors without stale SSA values.
 
-The current GGUF routes are bounded full-causal profiles: LLAMA uses full
-adjacent-pair RoPE; Qwen2 uses full split-half RoPE and actual optional Q/K/V
-bias tensors. Qwen3 adds actual per-head Q/K RMS normalization before full
-split-half RoPE. LLAMA/Qwen2/Qwen3 use SwiGLU. Gemma uses tanh GeGLU,
-converter-effective GGUF RMS scales directly (no second +1), exact sqrt(hidden)
-only on embedding lookup and the original unscaled embedding for tied logits.
-The profiles share explicit norm/gated-activation topology, split projections,
-GQA, per-layer geometry and declared F32/F16/BF16 KV storage.
+GGUF routing uses explicit typed architecture frontends, declared per-layer
+geometry, normalization and activation topology, source-preserving projection
+layouts and state contracts. Detailed family evidence and limitations appear
+below; an unrecognized architecture is never treated as another family by name.
 Packed weights retain their physical encoding for Native operators. Unsupported
 architecture, source fields and tensor semantics fail explicitly. Other GGUF architectures,
 additional input frontends and full companion-component coverage remain work.

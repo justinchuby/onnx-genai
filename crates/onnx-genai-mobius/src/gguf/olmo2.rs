@@ -188,8 +188,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 qkv: super::projection::qkv(&tensors, &stem, [hidden, kw, kw])?,
                 attention_output: projection(&tensors, &format!("{stem}.attn_output")),
                 feed_forward: FeedForwardWeights::Gated {
-                    gate: projection(&tensors, &format!("{stem}.ffn_gate")),
-                    up: projection(&tensors, &format!("{stem}.ffn_up")),
+                    gate_up: crate::models::dense::GateUpWeights::Separate {
+                        gate: projection(&tensors, &format!("{stem}.ffn_gate")),
+                        up: projection(&tensors, &format!("{stem}.ffn_up")),
+                    },
                     down: projection(&tensors, &format!("{stem}.ffn_down")),
                 },
             },
@@ -214,7 +216,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 base: number(index, "olmo2.rope.freq_base", Some(10000.))?,
                 scale: super::linear_rope::scale(index, "olmo2")? as f32,
                 layout: RotaryLayout::SplitHalves,
-                factors: None,
+                factors: crate::models::dense::RotaryFactors::None,
+                cos_sin_scale: 1.,
             },
             attention_scale: None,
             cache_dtype: options.cache_dtype,

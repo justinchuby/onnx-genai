@@ -231,9 +231,15 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let model = gguf::build(
-        &index,
+        &admitted_group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -312,7 +318,7 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
             .collect();
     }
     let ids = [1i64, 3, 2, 5, 4, 6];
-    let mut full = make_session(session_graph(&index, dtype));
+    let mut full = make_session(session_graph(&admitted_group, dtype));
     let outputs = execute(
         &mut full,
         &ids,
@@ -374,19 +380,19 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         1,
         "only original GGUF, no on-disk ONNX/metadata"
     );
-    drop(index);
     drop(session);
     drop(full);
     drop(wrong);
+    drop(admitted_group);
     drop(source);
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
 fn session_graph(
-    index: &onnx_runtime_loader::GgufIndex<'_>,
+    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
     dtype: DataType,
 ) -> onnx_runtime_ir::Graph {
     gguf::build(
-        index,
+        group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
@@ -441,7 +447,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         .remove("starcoder2.attention.sliding_window")
         .unwrap();
     assert!(
-        gguf::build(&index, options)
+        gguf::inspect_headers(&index, options, None)
             .err()
             .unwrap()
             .to_string()
@@ -454,7 +460,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         "starcoder2.undeclared_attention",
         onnx_runtime_loader::GgufMetadataValue::Uint32(0),
     );
-    assert!(gguf::build(&index, options).is_err());
+    assert!(gguf::inspect_headers(&index, options, None).is_err());
     index.metadata.remove("starcoder2.undeclared_attention");
     let shape = index.tensors["blk.0.attn_norm.bias"].storage.shape.clone();
     index
@@ -464,7 +470,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         .storage
         .shape = vec![31];
     assert!(
-        gguf::build(&index, options)
+        gguf::inspect_headers(&index, options, None)
             .err()
             .unwrap()
             .to_string()
@@ -476,7 +482,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         .unwrap()
         .storage
         .shape = shape;
-    assert!(gguf::build(&index, options).is_ok());
+    assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }
 
 fn observation(outputs: &BTreeMap<String, Tensor>) -> serde_json::Value {

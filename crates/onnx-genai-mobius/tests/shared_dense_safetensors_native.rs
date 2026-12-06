@@ -111,8 +111,10 @@ fn definition(
                 },
                 attention_output: projection(roles, &key("attn_output")),
                 feed_forward: dense::FeedForwardWeights::Gated {
-                    gate: projection(roles, &key("ffn_gate")),
-                    up: projection(roles, &key("ffn_up")),
+                    gate_up: onnx_genai_mobius::models::dense::GateUpWeights::Separate {
+                        gate: projection(roles, &key("ffn_gate")),
+                        up: projection(roles, &key("ffn_up")),
+                    },
                     down: projection(roles, &key("ffn_down")),
                 },
             },
@@ -132,7 +134,8 @@ fn definition(
             base: 10000.,
             scale: 1.,
             layout: dense::RotaryLayout::AdjacentPairs,
-            factors: None,
+            factors: onnx_genai_mobius::models::dense::RotaryFactors::None,
+            cos_sin_scale: 1.,
         },
         attention_scale: None,
         cache_dtype: DataType::Float32,

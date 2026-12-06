@@ -1,10 +1,7 @@
 //! Real original public headers only; never truncate/synthesize model weights.
 //! Config fixtures are explicitly DERIVED from pinned Google source facts and
 //! matching original header geometry, not claimed downloaded HF config files.
-use onnx_genai_mobius::{
-    builder::Limits,
-    gguf::{self, BuildOptions, CompanionModelConfig},
-};
+use onnx_genai_mobius::gguf::{self, BuildOptions, CompanionModelConfig};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{AdmittedWeightSource, OpenedWeightSource};
 use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -81,7 +78,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
             max_nodes: 100000,
             max_inline_bytes: 16 * 1024 * 1024,
         };
-        let error = gguf::resolve(&index, options, None).err().unwrap();
+        let error = gguf::inspect_headers(&index, options, None).err().unwrap();
         assert!(
             error
                 .to_string()
@@ -110,20 +107,12 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
             1024 * 1024,
         )
         .unwrap();
-        let resolved = gguf::resolve(&index, options, Some(&config)).unwrap();
+        let resolved = gguf::inspect_headers(&index, options, Some(&config)).unwrap();
         assert_eq!(resolved.source_context(), 8192);
-        let product = resolved
-            .build(
-                options.sequence_source,
-                Limits {
-                    max_nodes: options.max_nodes,
-                    max_inline_bytes: options.max_inline_bytes,
-                },
-            )
-            .unwrap();
-        assert_eq!(product.max_sequence_length, 16);
+        let product = resolved;
+        assert_eq!(product.max_sequence_length(), 16);
         assert!(
-            !product.graph.initializers.is_empty(),
+            !product.graph().initializers.is_empty(),
             "actual original tensor roles must resolve, not only metadata architecture admission"
         );
         let mut wrong = value.clone();
@@ -135,7 +124,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         )
         .unwrap();
         assert!(
-            gguf::resolve(&index, options, Some(&wrong))
+            gguf::inspect_headers(&index, options, Some(&wrong))
                 .err()
                 .unwrap()
                 .to_string()
@@ -146,7 +135,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
             onnx_runtime_loader::GgufMetadataValue::Float32(0.5),
         );
         assert!(
-            gguf::resolve(&index, options, Some(&config))
+            gguf::inspect_headers(&index, options, Some(&config))
                 .err()
                 .unwrap()
                 .to_string()
@@ -154,7 +143,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         );
         index.metadata.remove("gemma2.attention.scale");
         assert!(
-            gguf::resolve(&index, options, Some(&config)).is_ok(),
+            gguf::inspect_headers(&index, options, Some(&config)).is_ok(),
             "healthy original source retries after both negative controls"
         );
         source.verify_unchanged().unwrap();

@@ -469,6 +469,7 @@ impl SequentialHybrid {
                             a.rotary_scale,
                             a.rotary_layout,
                             None,
+                            1.,
                         )?,
                         heads: a.query_heads,
                         kv_heads: a.kv_heads,
@@ -569,8 +570,10 @@ impl SequentialHybrid {
                     let (shared, _) = dense::feed_forward(
                         &def.tensors,
                         &FeedForwardWeights::Gated {
-                            gate: shared_gate.clone(),
-                            up: shared_up.clone(),
+                            gate_up: crate::models::dense::GateUpWeights::Separate {
+                                gate: shared_gate.clone(),
+                                up: shared_up.clone(),
+                            },
                             down: shared_down.clone(),
                         },
                         def.activation,

@@ -1,0 +1,20 @@
+[
+  {
+    "url": "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct/resolve/4f818b18e097c9ae8f93a29a57027cad54b75304/config.json",
+    "revision": "4f818b18e097c9ae8f93a29a57027cad54b75304",
+    "path": "Phi-3-mini-4k-instruct-config.json",
+    "sha256": "072d4df63228ef806a6b2b2f02a93f1d048ebd31584d0f61d1180aef36e5bcea",
+    "bytes": 967,
+    "context": 4096,
+    "window": 2047
+  },
+  {
+    "url": "https://huggingface.co/microsoft/Phi-3-mini-128k-instruct/resolve/10d25dfa1593265daf4a3bac573ab76ccf61d60f/config.json",
+    "revision": "10d25dfa1593265daf4a3bac573ab76ccf61d60f",
+    "path": "Phi-3-mini-128k-instruct-config.json",
+    "sha256": "af70441b867458d18788c564ea69894adddaa4de47ab6534391604fc4893f03b",
+    "bytes": 3484,
+    "context": 131072,
+    "window": 262144
+  }
+]
