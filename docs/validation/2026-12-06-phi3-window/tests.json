@@ -1,0 +1,19 @@
+{
+  "fresh_Phi3_Native_names": [
+    "phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid_source_retries",
+    "phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap",
+    "phi3_original_context_selected_and_ordinary_sources_native_complete_arrays_and_owners"
+  ],
+  "fresh_Phi3_Engine_names": [
+    "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry"
+  ],
+  "inherited_R138_not_rerun": {
+    "receipt": "/private/tmp/nxrt-phi3-native-r138/receipt.json",
+    "sha256": "6a8d81892f671df2f498c1749f49c5e0c8d16bc000baf5eb8e2ae677d9c4dd88",
+    "steps_verified": 33,
+    "Native": 161,
+    "Loader": 9,
+    "Engine_cases": 34,
+    "scope": "passed R138 full 33-step execution is verified but not rerun; no claim of fresh other 159 pre-existing Mobius tests (161 baseline minus two original Phi3 wrappers), Loader9, old13 references, other29 Engine cases or LoRA3"
+  }
+}

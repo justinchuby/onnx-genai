@@ -90,16 +90,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             ),
         ));
     }
-    if let Some(value) = index.metadata.get("phi3.attention.sliding_window")
-        && integer(*value, "phi3.attention.sliding_window")? != 0
-    {
-        return Err(bad(
-            "phi3.attention.sliding_window",
-            &format!(
-                "actual value {value:?}: nonzero Phi sliding-window semantics are unresolved in the pinned conversion/loader and cannot be silently disabled"
-            ),
-        ));
-    }
     let count = scalar(index, "phi3.block_count")?;
     if count == 0 || count > options.max_layers {
         return Err(bad(
@@ -117,6 +107,22 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             "phi3.context_length",
             &format!("actual source_context={context}; source capacity must be positive"),
         ));
+    }
+    // A causal query can see at most the original source capacity. A window
+    // at least that capacity excludes no legal key, irrespective of the load
+    // cap or LongRoPE's original training-context threshold. Preserve full
+    // causal modeling and the original declared fact; smaller windows require
+    // actual local-attention semantics rather than silently disabling a mask.
+    if let Some(value) = index.metadata.get("phi3.attention.sliding_window") {
+        let window = integer(*value, "phi3.attention.sliding_window")?;
+        if window != 0 && window < context {
+            return Err(bad(
+                "phi3.attention.sliding_window",
+                &format!(
+                    "actual window={window}, source_context={context}: only zero or a nonbinding window >= original source capacity is supported; smaller windows cannot be silently disabled and require local attention even when the load cap is smaller"
+                ),
+            ));
+        }
     }
     let original_training_context=index.metadata.get("phi3.rope.scaling.original_context_length").map(|value| {
         let original=integer(*value,"phi3.rope.scaling.original_context_length")?;

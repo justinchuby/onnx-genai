@@ -634,3 +634,152 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
         bytes
     );
 }
+
+#[test]
+fn phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap() {
+    let authored = Phi3Source::full();
+    let original = authored.bytes();
+    let ids = (0..19)
+        .map(|i| [1usize, 3, 2, 5, 4, 2][i % 6])
+        .collect::<Vec<_>>();
+    let positions = (0..19).map(|v| v as i64).collect::<Vec<_>>();
+    let expected = authored.expected(&ids, &positions, 19, Phi3Wrong::None);
+    let run = |bytes: &[u8]| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("original.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        let admission = Arc::new(Mapping);
+        let source =
+            OpenedWeightSource::open_confined(root.path(), "original.gguf", "original.gguf")
+                .unwrap()
+                .admit_and_map(admission.clone(), || Ok(()))
+                .unwrap();
+        let sources = [source.clone()];
+        let group = AdmittedGgufGroup::from_sources(&sources, 1, 65536, || Ok(())).unwrap();
+        let built = gguf::build(&group, options(false, 19)).unwrap();
+        assert_eq!(built.max_sequence_length, 19);
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(built.graph, group.keyed_files())
+            .external_weight_mapping_admission(admission.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let inactive = authored.inactive_sources(19, false);
+        for (name, tensor) in &group.index().index.tensors {
+            if inactive.contains(name) {
+                assert!(
+                    session
+                        .initializer_store()
+                        .named_initializer(name)
+                        .is_none()
+                );
+            } else {
+                let store = session.initializer_store();
+                let value = store.named_initializer(name).unwrap();
+                assert_eq!(
+                    store.external_mmap_provenance(value.weight()).unwrap(),
+                    (
+                        source.mapping().identity(),
+                        tensor.storage.offset,
+                        tensor.storage.bytes
+                    )
+                );
+            }
+        }
+        let token =
+            Tensor::from_i64(&[1, 19], &ids.iter().map(|v| *v as i64).collect::<Vec<_>>()).unwrap();
+        let pos = Tensor::from_i64(&[1, 19], &positions).unwrap();
+        let mut past = BTreeMap::new();
+        for l in 0..authored.scalar.head_dims.len() {
+            for kind in ["key", "value"] {
+                past.insert(
+                    format!("past_key_values.{l}.{kind}"),
+                    Tensor::zeros(
+                        DataType::Float32,
+                        vec![1, authored.kv, 0, authored.scalar.head_dims[l]],
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        let mut inputs = vec![("input_ids", &token), ("position_ids", &pos)];
+        inputs.extend(past.iter().map(|(name, value)| (name.as_str(), value)));
+        let names = session
+            .outputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
+        let actual = names
+            .into_iter()
+            .zip(session.run(&inputs).unwrap())
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(actual.len(), 6);
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        let observed = actual
+            .into_iter()
+            .map(|(name, value)| {
+                assert_eq!(value.dtype, DataType::Float32);
+                let shape = if name == "logits" {
+                    vec![1, 19, authored.scalar.vocab]
+                } else if name == "last_hidden_state" {
+                    vec![1, 19, authored.scalar.hidden]
+                } else {
+                    vec![1, authored.kv, 19, authored.scalar.head_dims[0]]
+                };
+                assert_eq!(value.shape, shape);
+                let values = value.to_vec_f32();
+                near(&values, &expected[&name], &name);
+                (name, values)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        observed
+    };
+    let baseline = run(&original);
+    for window in [0u32, 19, 38] {
+        let mut facts = authored.facts();
+        facts.push((
+            "phi3.attention.sliding_window".into(),
+            4,
+            window.to_le_bytes().to_vec(),
+        ));
+        let bytes = oracle::phi3_container(&facts, &authored.tensors());
+        let actual = run(&bytes);
+        for (name, values) in actual {
+            near(
+                &values,
+                &baseline[&name],
+                &format!("window{window} original full causal {name}"),
+            );
+        }
+    }
+    for window in [1u32, 18] {
+        let mut facts = authored.facts();
+        facts.push((
+            "phi3.attention.sliding_window".into(),
+            4,
+            window.to_le_bytes().to_vec(),
+        ));
+        let bytes = oracle::phi3_container(&facts, &authored.tensors());
+        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        for cap in [6, 19] {
+            let error = gguf::inspect_headers(&index, options(false, cap), None)
+                .err()
+                .unwrap();
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("window={window}")) && text.contains("source_context=19"),
+                "{text}"
+            );
+        }
+    }
+    // Source-intrinsic refusal cannot poison a later complete mapped load.
+    let healthy = run(&original);
+    for (name, values) in healthy {
+        near(&values, &baseline[&name], &name);
+    }
+}
