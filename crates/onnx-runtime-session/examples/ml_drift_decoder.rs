@@ -174,13 +174,19 @@ fn run_stage(
     let host = Arc::new(CpuExecutionProvider::new()?);
     let mut builder = InferenceSession::builder().model_graph(graph, weights);
     builder = if let Some((path, device_label)) = plugin {
-        builder.execution_provider(Arc::new(PluginExecutionProvider::new(
+        let registration = (device_label != "mlx").then(|| format!("ml_drift:{device_label}"));
+        let provider = PluginExecutionProvider::new(
             path.to_path_buf(),
-            Some(format!("ml_drift:{device_label}")),
-            "ml_drift",
+            registration,
+            device_label,
             device_label,
             host,
-        )?))
+        )?;
+        if std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() == Ok("1") {
+            builder.execution_provider(Arc::new(provider.without_cpu_fallback()))
+        } else {
+            builder.execution_provider(Arc::new(provider))
+        }
     } else {
         builder.execution_provider(host)
     };
@@ -325,12 +331,12 @@ fn report(phase: &str, reference: &Run, actual: &Run) -> Result<()> {
     let plugin_token = next_token(&actual.outputs)?;
     if cpu_token != plugin_token {
         return Err(invalid(format!(
-            "{phase} greedy token differs: CPU {cpu_token}, Drift {plugin_token}"
+            "{phase} greedy token differs: CPU {cpu_token}, plugin {plugin_token}"
         ))
         .into());
     }
     println!(
-        "{phase}: cpu_build_ms={:.3} drift_build_ms={:.3} cpu_median_ms={:.3} drift_median_ms={:.3} drift_partitions={} observed_partition_calls={} host_nodes={} max_absolute_error={error:.6} next_token={cpu_token}",
+        "{phase}: cpu_build_ms={:.3} ep_build_ms={:.3} cpu_median_ms={:.3} ep_median_ms={:.3} ep_partitions={} observed_partition_calls={} host_nodes={} max_absolute_error={error:.6} next_token={cpu_token}",
         reference.build.as_secs_f64() * 1e3,
         actual.build.as_secs_f64() * 1e3,
         reference.median.as_secs_f64() * 1e3,
@@ -341,7 +347,7 @@ fn report(phase: &str, reference: &Run, actual: &Run) -> Result<()> {
     );
     if actual.partitions == 0 || actual.partitions != actual.observed_partitions {
         return Err(invalid(format!(
-            "{phase}: expected every compiled ML Drift partition to execute exactly once, compiled {}, observed {}",
+            "{phase}: expected every compiled plugin partition to execute exactly once, compiled {}, observed {}",
             actual.partitions, actual.observed_partitions
         )).into());
     }

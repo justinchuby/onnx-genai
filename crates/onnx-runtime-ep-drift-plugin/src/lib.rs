@@ -32,6 +32,8 @@ type Compile = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
+type CompileMatMul =
+    unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
     *const *const f32,
@@ -44,6 +46,7 @@ type Release = unsafe extern "C" fn(*mut c_void);
 struct Backend {
     name: String,
     compile: Compile,
+    compile_matmul: CompileMatMul,
     run: Run,
     release: Release,
     _library: libloading::Library,
@@ -80,6 +83,9 @@ impl Backend {
             Ok(Self {
                 name,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
+                compile_matmul: *library
+                    .get(b"nxrt_drift_compile_matmul")
+                    .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
                 _library: library,
@@ -94,35 +100,107 @@ fn diagnostic(action: &str, error: &[c_char]) -> EpError {
     EpError::KernelFailed(format!("ML Drift {action}: {detail}"))
 }
 
-fn opcode(node: &Node, opset: u64) -> Option<u32> {
+#[derive(Clone, Copy)]
+enum Lowering {
+    Elementwise { code: u32, inputs: usize },
+    MatMul,
+}
+
+#[cfg(test)]
+impl Lowering {
+    fn code(self) -> Option<u32> {
+        match self {
+            Self::Elementwise { code, .. } => Some(code),
+            Self::MatMul => None,
+        }
+    }
+}
+
+fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
+    let (code, inputs, minimum) = match node.op_type.as_str() {
+        "Add" => (0, 2, 7),
+        "Mul" => (1, 2, 7),
+        "Div" => (2, 2, 7),
+        "Pow" => (3, 2, 7),
+        "Cos" => (4, 1, 7),
+        "Sin" => (5, 1, 7),
+        "Neg" => (6, 1, 6),
+        "Sigmoid" => (7, 1, 6),
+        "Sqrt" => (8, 1, 6),
+        "MatMul" => (9, 2, 1),
+        _ => return None,
+    };
     if !matches!(node.domain.as_str(), "" | "ai.onnx")
-        || opset < 7
-        || node.inputs.len() != 2
+        || opset < minimum
+        || node.inputs.len() != inputs
         || node.inputs.iter().any(Option::is_none)
         || node.outputs.len() != 1
         || !node.attributes.is_empty()
     {
         return None;
     }
-    match node.op_type.as_str() {
-        "Add" => Some(0),
-        "Mul" => Some(1),
-        _ => None,
-    }
+    Some(if node.op_type == "MatMul" {
+        Lowering::MatMul
+    } else {
+        Lowering::Elementwise { code, inputs }
+    })
 }
 
 fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
-    let [left, right] = shapes else { return None };
-    if left != right {
+    let (first, rest) = shapes.split_first()?;
+    if rest.iter().any(|shape| shape != first) {
         return None;
     }
+    checked_dims(first)
+}
+
+fn checked_dims(shape: &[usize]) -> Option<Vec<i32>> {
     let mut elements = 1usize;
-    left.iter()
+    shape
+        .iter()
         .map(|&dim| {
             elements = elements.checked_mul(dim)?;
             (dim > 0 && elements <= (i32::MAX - 3) as usize).then_some(dim as i32)
         })
         .collect()
+}
+
+struct MatMulShape {
+    batch: i32,
+    right_batch: i32,
+    rows: i32,
+    inner: i32,
+    columns: i32,
+    output: Vec<usize>,
+}
+
+fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
+    let [left, right] = shapes else { return None };
+    let [prefix @ .., rows, inner] = left.as_slice() else {
+        return None;
+    };
+    let [right_prefix @ .., right_inner, columns] = right.as_slice() else {
+        return None;
+    };
+    let right_is_shared =
+        right_prefix.len() <= prefix.len() && right_prefix.iter().all(|dim| *dim == 1);
+    if inner != right_inner || (!right_is_shared && prefix != right_prefix) {
+        return None;
+    }
+    checked_dims(left)?;
+    checked_dims(right)?;
+    let mut output = prefix.to_vec();
+    output.extend([*rows, *columns]);
+    checked_dims(&output)?;
+    let batch = i32::try_from(prefix.iter().product::<usize>()).ok()?;
+    Some(MatMulShape {
+        batch,
+        right_batch: if right_is_shared { 1 } else { batch },
+        rows: *rows as i32,
+        inner: *inner as i32,
+        columns: *columns as i32,
+        output,
+    })
 }
 
 /// Adapter tensors at the plugin ABI are host allocations. GPU computation and
@@ -161,18 +239,25 @@ impl ExecutionProvider for DriftProvider {
             .iter()
             .map(|shape| as_static_shape(shape))
             .collect::<Option<Vec<_>>>();
-        if opcode(node, opset).is_none()
-            || dtypes != [DataType::Float32; 2]
-            || shapes.as_deref().and_then(drift_shape).is_none()
+        let supported_shape = shapes
+            .as_deref()
+            .is_some_and(|shapes| match opcode(node, opset) {
+                Some(Lowering::MatMul) => matmul_shape(shapes).is_some(),
+                Some(Lowering::Elementwise { .. }) => drift_shape(shapes).is_some(),
+                None => false,
+            });
+        if dtypes.len() != node.inputs.len()
+            || dtypes.iter().any(|dtype| *dtype != DataType::Float32)
+            || !supported_shape
         {
             return KernelMatch::unsupported(
-                "ML Drift currently requires standard Add or Mul with equal, static, nonempty FP32 input shapes (opset >= 7)",
+                "ML Drift currently requires static nonempty FP32 inputs: same-shape elementwise or MatMul with matching batches or a shared right matrix",
             );
         }
         KernelMatch::Supported {
             workspace_planning: WorkspacePlanning::Metadata,
             cost: onnx_runtime_ep_api::Cost::ZERO,
-            required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+            required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
             output_layouts: vec![TensorLayout::contiguous()],
         }
     }
@@ -183,12 +268,38 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        let op = opcode(node, opset).ok_or_else(|| {
+        let lowering = opcode(node, opset).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift cannot compile {} at opset {opset}",
                 node.op_type
             ))
         })?;
+        let Lowering::Elementwise { code, inputs } = lowering else {
+            let shape = matmul_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift does not support MatMul input shapes {shapes:?}"
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: all dimensions are positive and products fit Drift's index type.
+            let handle = unsafe {
+                (self.backend.compile_matmul)(
+                    shape.batch,
+                    shape.right_batch,
+                    shape.rows,
+                    shape.inner,
+                    shape.columns,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile MatMul", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                backend: Arc::clone(&self.backend),
+            }));
+        };
         let shape = drift_shape(shapes).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
@@ -196,18 +307,18 @@ impl ExecutionProvider for DriftProvider {
             ))
         })?;
         let program = DriftNode {
-            op,
+            op: code,
             left: 0,
             right: 1,
         };
-        let output = 2;
+        let output = inputs as u32;
         let mut error = [0; 1024];
         // SAFETY: this call borrows the descriptors only during compilation.
         let handle = unsafe {
             (self.backend.compile)(
                 shape.as_ptr(),
                 shape.len(),
-                2,
+                inputs as u32,
                 &program,
                 1,
                 &output,
@@ -218,7 +329,8 @@ impl ExecutionProvider for DriftProvider {
         };
         Ok(Box::new(DriftKernel {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
-            shape: shapes[0].clone(),
+            output_shape: shapes[0].clone(),
+            input_shapes: shapes.to_vec(),
             backend: Arc::clone(&self.backend),
         }))
     }
@@ -242,7 +354,8 @@ impl ExecutionProvider for DriftProvider {
 
 struct DriftKernel {
     handle: NonNull<c_void>,
-    shape: Vec<usize>,
+    output_shape: Vec<usize>,
+    input_shapes: Vec<Vec<usize>>,
     backend: Arc<Backend>,
 }
 
@@ -261,30 +374,34 @@ impl Drop for DriftKernel {
 
 impl Kernel for DriftKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let [left, right] = inputs else {
-            return Err(EpError::KernelFailed("ML Drift expected two inputs".into()));
-        };
+        if inputs.len() != self.input_shapes.len() {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift expected {} inputs, got {}",
+                self.input_shapes.len(),
+                inputs.len()
+            )));
+        }
         let [output] = outputs else {
             return Err(EpError::KernelFailed("ML Drift expected one output".into()));
         };
-        if [left, right].iter().any(|input| {
+        if inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
             input.dtype != DataType::Float32
-                || input.shape != self.shape
+                || input.shape != shape
                 || !input.device.device_type.is_host_accessible()
                 || !input.is_contiguous()
                 || input.is_absent()
         }) || output.dtype != DataType::Float32
-            || output.shape != self.shape
+            || output.shape != self.output_shape
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift expected dense host FP32 views of shape {:?} for both inputs and the output",
-                self.shape
+                "ML Drift expected dense host FP32 views with input shapes {:?} and output shape {:?}",
+                self.input_shapes, self.output_shape
             )));
         }
-        let source = [left.data_ptr::<f32>(), right.data_ptr::<f32>()];
+        let source: Vec<_> = inputs.iter().map(|input| input.data_ptr::<f32>()).collect();
         let destination = [output.data_ptr_mut::<f32>()];
         if source.iter().any(|p| p.is_null() || !p.is_aligned())
             || destination.iter().any(|p| p.is_null() || !p.is_aligned())
@@ -420,6 +537,18 @@ mod tests {
     }
 
     #[test]
+    fn matmul_admits_matching_batches_or_shared_right_matrices() {
+        let shape = matmul_shape(&[vec![2, 5, 3], vec![3, 7]]).unwrap();
+        assert_eq!(shape.output, [2, 5, 7]);
+        assert_eq!(shape.right_batch, 1);
+        let shape = matmul_shape(&[vec![1, 2, 5, 3], vec![1, 2, 3, 7]]).unwrap();
+        assert_eq!(shape.output, [1, 2, 5, 7]);
+        assert_eq!(shape.right_batch, 2);
+        assert!(matmul_shape(&[vec![2, 5, 3], vec![3, 3, 7]]).is_none());
+        assert!(matmul_shape(&[vec![2, 5, 3], vec![2, 4, 7]]).is_none());
+    }
+
+    #[test]
     fn lowering_requires_the_matching_standard_schema() {
         let mut node = Node::new(
             NodeId(0),
@@ -427,15 +556,15 @@ mod tests {
             vec![Some(ValueId(0)), Some(ValueId(1))],
             vec![ValueId(2)],
         );
-        assert_eq!(opcode(&node, 7), Some(0));
-        assert_eq!(opcode(&node, 6), None);
+        assert_eq!(opcode(&node, 7).and_then(Lowering::code), Some(0));
+        assert!(opcode(&node, 6).is_none());
         node.domain = "private".into();
-        assert_eq!(opcode(&node, 18), None);
+        assert!(opcode(&node, 18).is_none());
         node.domain.clear();
         node.op_type = "Mul".into();
-        assert_eq!(opcode(&node, 18), Some(1));
+        assert_eq!(opcode(&node, 18).and_then(Lowering::code), Some(1));
         node.attributes
             .insert("legacy_axis".into(), Attribute::Int(0));
-        assert_eq!(opcode(&node, 18), None);
+        assert!(opcode(&node, 18).is_none());
     }
 }

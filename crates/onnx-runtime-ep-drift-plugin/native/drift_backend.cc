@@ -13,12 +13,13 @@
 struct NxrtDriftGraph {
   std::mutex run_lock;
   std::unique_ptr<nxrt_drift::Backend> backend;
-  ml_drift::BHWC shape;
+  std::vector<ml_drift::BHWC> input_shapes;
+  std::vector<ml_drift::BHWC> output_shapes;
   std::vector<ml_drift::ValueId> inputs;
   std::vector<ml_drift::ValueId> outputs;
 
-  NxrtDriftGraph(std::unique_ptr<nxrt_drift::Backend> backend, int channels)
-      : backend(std::move(backend)), shape(1, 1, 1, channels) {}
+  explicit NxrtDriftGraph(std::unique_ptr<nxrt_drift::Backend> backend)
+      : backend(std::move(backend)) {}
 };
 
 namespace nxrt_drift {
@@ -32,13 +33,13 @@ ml_drift::TensorFloat32 InputTensor(const ml_drift::BHWC &shape,
                                     const float *input) {
   ml_drift::TensorFloat32 tensor;
   tensor.shape = shape;
-  tensor.data.assign(input, input + shape.c);
+  tensor.data.assign(input, input + shape.DimensionsProduct());
   return tensor;
 }
 
 void CopyOutput(const ml_drift::BHWC &shape,
                 const ml_drift::TensorFloat32 &tensor, float *output) {
-  if (tensor.data.size() != static_cast<size_t>(shape.c)) {
+  if (tensor.data.size() != static_cast<size_t>(shape.DimensionsProduct())) {
     throw std::runtime_error("ML Drift output has an unexpected element count");
   }
   std::copy(tensor.data.begin(), tensor.data.end(), output);
@@ -77,25 +78,22 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
         node_count > std::numeric_limits<uint32_t>::max() - input_count) {
       throw std::invalid_argument("Invalid ML Drift graph arguments");
     }
-    const int channels = Channels(shape, rank);
+    const BHWC geometry(1, 1, 1, Channels(shape, rank));
     auto graph =
-        std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend(), channels);
+        std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32,
                             TensorStorageType::kBuffer);
     std::vector<TensorHandle> values;
     values.reserve(input_count + node_count);
     for (uint32_t i = 0; i < input_count; ++i) {
-      values.push_back(builder.AddTensor(graph->shape, DataType::kFloat32));
+      values.push_back(builder.AddTensor(geometry, DataType::kFloat32));
       graph->inputs.push_back(values.back().id);
     }
     for (size_t i = 0; i < node_count; ++i) {
       const auto &node = nodes[i];
-      if (node.left >= values.size() || node.right >= values.size()) {
-        throw std::invalid_argument(
-            "ML Drift node input must refer to an earlier value");
-      }
       OperationType op;
+      bool unary = false;
       switch (node.op) {
       case NXRT_DRIFT_ADD:
         op = OperationType::kAdd;
@@ -103,11 +101,42 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
       case NXRT_DRIFT_MUL:
         op = OperationType::kMul;
         break;
+      case NXRT_DRIFT_DIV:
+        op = OperationType::kDiv;
+        break;
+      case NXRT_DRIFT_POW:
+        op = OperationType::kPow;
+        break;
+      case NXRT_DRIFT_COS:
+        op = OperationType::kCos;
+        unary = true;
+        break;
+      case NXRT_DRIFT_SIN:
+        op = OperationType::kSin;
+        unary = true;
+        break;
+      case NXRT_DRIFT_NEG:
+        op = OperationType::kNeg;
+        unary = true;
+        break;
+      case NXRT_DRIFT_SIGMOID:
+        op = OperationType::kSigmoid;
+        unary = true;
+        break;
+      case NXRT_DRIFT_SQRT:
+        op = OperationType::kSqrt;
+        unary = true;
+        break;
       default:
         throw std::invalid_argument("ML Drift node operation is unsupported");
       }
-      values.push_back(
-          builder.Elementwise(values[node.left], values[node.right], op));
+      if (node.left >= values.size() || (!unary && node.right >= values.size())) {
+        throw std::invalid_argument(
+            "ML Drift node input must refer to an earlier value");
+      }
+      values.push_back(unary
+          ? builder.Elementwise(values[node.left], op)
+          : builder.Elementwise(values[node.left], values[node.right], op));
     }
     for (size_t i = 0; i < output_count; ++i) {
       if (outputs[i] < input_count || outputs[i] >= values.size()) {
@@ -117,10 +146,55 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
       graph->outputs.push_back(values[outputs[i]].id);
     }
 
+    graph->input_shapes.assign(input_count, geometry);
+    graph->output_shapes.assign(output_count, geometry);
     GpuModel model;
     nxrt_drift::Check(
         "Lower ML Drift graph",
         builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
+                         int32_t inner, int32_t columns, char *error,
+                         size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (right_batch != 1 && right_batch != batch) {
+      throw std::invalid_argument("ML Drift MatMul requires equal batches or a shared right matrix");
+    }
+    const int32_t left_dims[] = {batch, rows, inner};
+    const int32_t right_dims[] = {right_batch, inner, columns};
+    const int32_t output_dims[] = {batch, rows, columns};
+    Channels(left_dims, 3);
+    Channels(right_dims, 3);
+    Channels(output_dims, 3);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const BHWC left_shape(1, batch, rows, inner);
+    const BHWC right_shape(1, right_batch, inner, columns);
+    const BHWC output_shape(1, batch, rows, columns);
+    const auto left = builder.AddTensor(left_shape, DataType::kFloat32);
+    const auto right = builder.AddTensor(right_shape, DataType::kFloat32);
+    const auto output = builder.BatchedMatMul(left, right);
+    nxrt_drift::Check("Lower ML Drift MatMul", output.status());
+    graph->inputs = {left.id, right.id};
+    graph->outputs = {output->id};
+    graph->input_shapes = {left_shape, right_shape};
+    graph->output_shapes = {output_shape};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MatMul",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
@@ -148,8 +222,8 @@ extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const float *const *inputs,
         throw std::invalid_argument("Null ML Drift output");
     }
     std::lock_guard<std::mutex> guard(graph->run_lock);
-    graph->backend->Run(graph->shape, graph->inputs, graph->outputs, inputs,
-                        outputs);
+    graph->backend->Run(graph->input_shapes, graph->output_shapes,
+                        graph->inputs, graph->outputs, inputs, outputs);
     return 0;
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());

@@ -73,3 +73,35 @@ host-staged mixed path was slower than CPU for both measured stages. The
 timings exclude Session construction and host preparation of the feeds,
 include Session execution and output allocation, and do not establish
 release-build throughput.
+
+### MLX comparison with expanded Drift lowering
+
+On the same M1 Max and pinned FP32 ONNX model, the nxrt development-build
+harness ran the two plugin configurations serially with token IDs
+`1,42,314` and three timed repeats per phase. Each configuration carried
+its own prefill KV to the cached single-token decode. Session build and
+first traced inference were excluded from the medians. The installed MLX EP
+binary had SHA-256
+`36e220a902da83fc6cc3bfd538c4a5c81b5f4c6b07e22f0a3e1442993946880f`.
+
+| Plugin | Prefill median | Cached decode median | Executed partitions per stage | Host nodes per stage |
+| --- | ---: | ---: | ---: | ---: |
+| ML Drift Metal | 2,991.110 ms | 2,742.953 ms | 395 | 2,239 |
+| MLX | 76.932 ms | 14.886 ms | 4 | 7 |
+
+The maximum absolute logits/KV errors against nxrt CPU were 6.7e-5
+(prefill) and 2.6e-5 (decode) for Drift, and 6.9e-5 and 3.4e-5 for MLX.
+Both configurations returned the same greedy tokens as CPU. These are
+mixed-plan latency measurements with different operator coverage and
+partitioning. They do not measure equivalent full-GPU plans.
+
+Pass device label `mlx` to the existing decoder harness to load an MLX
+plugin instead of Drift. Set `NXRT_DECODER_REQUIRE_FULL_EP=1` to reject all
+host execution. The Drift strict model check still rejects the embedding
+`Gather`. The export contains 2,844 nodes across 28 operator families.
+The current Drift lowerings cover supported FP32 variants of Add, Mul,
+Div, Pow, Cos, Sin, Neg, Sigmoid, Sqrt, and MatMul. It still needs typed
+index/control tensors, broadcast coverage, and the remaining operator
+families: Cast, Concat, ConstantOfShape, Equal, Expand, Gather, Greater,
+Range, ReduceMean, Reshape, ScatterND, Shape, Slice, Softmax, Transpose,
+Trilu, Unsqueeze, and Where.

@@ -4,6 +4,7 @@
 
 #import <Metal/Metal.h>
 
+#include <mutex>
 #include <stdexcept>
 
 #include "ml_drift/metal/environment.h"
@@ -12,13 +13,33 @@
 namespace nxrt_drift {
 namespace {
 
-class MetalBackend final : public Backend {
-public:
-  explicit MetalBackend(id<MTLDevice> device)
-      : queue_([device newCommandQueue]), environment_(device) {
-    if (!queue_)
+struct MetalDevice {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+
+  MetalDevice() {
+    if (!device)
+      throw std::runtime_error("ML Drift needs a Metal-capable GPU");
+    if (!queue)
       throw std::runtime_error("Metal could not create a command queue");
   }
+};
+
+std::shared_ptr<MetalDevice> SharedMetalDevice() {
+  static std::mutex mutex;
+  static std::weak_ptr<MetalDevice> previous;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto device = previous.lock();
+  if (!device) {
+    device = std::make_shared<MetalDevice>();
+    previous = device;
+  }
+  return device;
+}
+
+class MetalBackend final : public Backend {
+public:
+  MetalBackend() : device_(SharedMetalDevice()), environment_(device_->device) {}
 
   const ml_drift::GpuInfo &Info() const override {
     return environment_.GetInfo();
@@ -32,7 +53,8 @@ public:
     }
   }
 
-  void Run(const ml_drift::BHWC &shape,
+  void Run(const std::vector<ml_drift::BHWC>& input_shapes,
+           const std::vector<ml_drift::BHWC>& output_shapes,
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
            const float *const *inputs, float *const *outputs) override {
@@ -40,9 +62,9 @@ public:
       for (size_t i = 0; i < input_ids.size(); ++i) {
         Check("Upload ML Drift Metal input",
               inference_.SetInputTensor(input_ids[i],
-                                        InputTensor(shape, inputs[i])));
+                                        InputTensor(input_shapes[i], inputs[i])));
       }
-      id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+      id<MTLCommandBuffer> commands = [device_->queue commandBuffer];
       if (!commands)
         throw std::runtime_error("Metal could not create a command buffer");
       inference_.EncodeWithCommandBuffer(commands);
@@ -55,17 +77,17 @@ public:
             (detail ? detail : "command did not complete"));
       }
       ml_drift::TensorFloat32 tensor;
-      tensor.shape = shape;
       for (size_t i = 0; i < output_ids.size(); ++i) {
+        tensor.shape = output_shapes[i];
         Check("Read ML Drift Metal output",
               inference_.GetOutputTensor(output_ids[i], &tensor));
-        CopyOutput(shape, tensor, outputs[i]);
+        CopyOutput(output_shapes[i], tensor, outputs[i]);
       }
     }
   }
 
 private:
-  id<MTLCommandQueue> queue_;
+  std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
 };
@@ -74,10 +96,7 @@ private:
 
 std::unique_ptr<Backend> CreateBackend() {
   @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (!device)
-      throw std::runtime_error("ML Drift needs a Metal-capable GPU");
-    return std::make_unique<MetalBackend>(device);
+    return std::make_unique<MetalBackend>();
   }
 }
 

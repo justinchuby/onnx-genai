@@ -20,8 +20,8 @@ package on exit.
 
 `drift_backend.h` defines the C boundary used by the probe. A compiled graph
 owns its backend context and can be reused across requests. The shared graph layer
-serializes calls on each compiled graph. Its lowering covers same-shape dense
-FP32 Add and Mul. Host staging is explicit.
+serializes calls on each compiled graph. Its lowering covers same-shape dense FP32 elementwise operations and FP32
+MatMul with matching batches or a shared right matrix. Host staging is explicit.
 
 | Probe argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |
@@ -49,8 +49,8 @@ environment.
 The strict Session example checks partition coverage with CPU fallback
 disabled. The [decoder validation](decoder-validation.md) measures a mixed
 execution plan and compares prefill and cached decode logits and KV outputs
-against nxrt CPU. The current plugin compiles static equal-shape FP32 Add and
-Mul. The remaining decoder operators and KV state are on the host.
+against nxrt CPU. The plugin compiles static FP32 elementwise operations and MatMul for
+supported shapes. The remaining decoder operators and KV state are on the host.
 
 ## Platform evidence
 

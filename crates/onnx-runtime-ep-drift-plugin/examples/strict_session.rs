@@ -84,6 +84,34 @@ fn main() -> anyhow::Result<()> {
         println!("PASS: {channels} channels, 3 strict nxrt Session runs");
     }
 
+    let mut matmul = Graph::new();
+    matmul.opset_imports.insert(String::new(), 18);
+    let left = matmul.create_named_value("left", DataType::Float32, static_shape([2, 2, 3]));
+    let right = matmul.create_named_value("right", DataType::Float32, static_shape([3, 2]));
+    let result = matmul.create_named_value("result", DataType::Float32, static_shape([2, 2, 2]));
+    matmul.add_input(left);
+    matmul.add_input(right);
+    matmul.add_output(result);
+    matmul.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(left), Some(right)],
+        vec![result],
+    ));
+    let reference = [22., 28., 49., 64., 76., 100., 103., 136.];
+    let left = Tensor::from_f32(
+        &[2, 2, 3],
+        &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
+    let right = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let actual = build(matmul)?.run(&[("left", &left), ("right", &right)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == reference,
+        "incorrect ML Drift batched MatMul output: {:?}",
+        actual[0].to_vec_f32()
+    );
+    println!("PASS: strict batched MatMul with shared right matrix");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(

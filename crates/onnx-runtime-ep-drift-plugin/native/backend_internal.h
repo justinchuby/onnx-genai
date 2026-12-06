@@ -18,7 +18,8 @@ public:
   virtual const ml_drift::GpuInfo &Info() const = 0;
   virtual void Compile(const ml_drift::CreateGpuModelInfo &,
                        ml_drift::GpuModel &) = 0;
-  virtual void Run(const ml_drift::BHWC &,
+  virtual void Run(const std::vector<ml_drift::BHWC> &input_shapes,
+                   const std::vector<ml_drift::BHWC> &output_shapes,
                    const std::vector<ml_drift::ValueId> &input_ids,
                    const std::vector<ml_drift::ValueId> &output_ids,
                    const float *const *inputs, float *const *outputs) = 0;

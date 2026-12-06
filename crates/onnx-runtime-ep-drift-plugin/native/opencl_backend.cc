@@ -28,7 +28,8 @@ public:
           inference_.InitFromGpuModel(options, &model, &environment_));
   }
 
-  void Run(const ml_drift::BHWC &shape,
+  void Run(const std::vector<ml_drift::BHWC>& input_shapes,
+           const std::vector<ml_drift::BHWC>& output_shapes,
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
            const float *const *inputs, float *const *outputs) override {
@@ -36,16 +37,16 @@ public:
     for (size_t i = 0; i < input_ids.size(); ++i) {
       Check("Upload ML Drift OpenCL input",
             inference_.SetInputTensor(input_ids[i],
-                                      InputTensor(shape, inputs[i]), queue));
+                                      InputTensor(input_shapes[i], inputs[i]), queue));
     }
     Check("Enqueue ML Drift OpenCL graph", inference_.AddToQueue(queue));
     Check("Wait for ML Drift OpenCL graph", queue->WaitForCompletion());
     ml_drift::TensorFloat32 tensor;
-    tensor.shape = shape;
     for (size_t i = 0; i < output_ids.size(); ++i) {
+      tensor.shape = output_shapes[i];
       Check("Read ML Drift OpenCL output",
             inference_.GetOutputTensor(output_ids[i], queue, &tensor));
-      CopyOutput(shape, tensor, outputs[i]);
+      CopyOutput(output_shapes[i], tensor, outputs[i]);
     }
   }
 

@@ -22,6 +22,13 @@ NXRT_DRIFT_EXPORT const char *nxrt_drift_backend_name(void);
 enum NxrtDriftOp {
   NXRT_DRIFT_ADD = 0,
   NXRT_DRIFT_MUL = 1,
+  NXRT_DRIFT_DIV = 2,
+  NXRT_DRIFT_POW = 3,
+  NXRT_DRIFT_COS = 4,
+  NXRT_DRIFT_SIN = 5,
+  NXRT_DRIFT_NEG = 6,
+  NXRT_DRIFT_SIGMOID = 7,
+  NXRT_DRIFT_SQRT = 8,
 };
 
 typedef struct NxrtDriftNode {
@@ -38,6 +45,12 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
                    const NxrtDriftNode *nodes, size_t node_count,
                    const uint32_t *outputs, size_t output_count, char *error,
                    size_t error_size);
+
+// Dense FP32 matrices use row-major [batch, rows, columns] storage.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
+                         int32_t inner, int32_t columns, char *error,
+                         size_t error_size);
 
 // Input and output pointers must each address a full dense FP32 tensor.
 // Input and output arrays have the counts supplied to compile.
