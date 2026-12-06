@@ -1,7 +1,7 @@
 //! End-to-end execution of a natively exported Whisper package whose audio
 //! preprocessing, encoder, and decode loop are all declared in workflow metadata.
 //!
-//! Unlike the imported-`genai_config` harness, this package carries a declared
+//! This package carries a declared
 //! `preprocessing.audio` program, so the workflow input is *encoded audio bytes*
 //! rather than a precomputed feature tensor. A passing run therefore proves the
 //! whole chain is expressible and executable as metadata:

@@ -2442,7 +2442,7 @@ impl GenerateOptions {
     /// 1. an explicit caller override in `overrides`;
     /// 2. the author's declared default in `declared` — the `do_sample`,
     ///    `temperature`, `top_p`, and `top_k` values a model publishes in
-    ///    inference metadata (or a compatible `genai_config.json` `search` block);
+    ///    native inference metadata;
     /// 3. the runtime fallback already stored in `self` (greedy).
     ///
     /// The runtime's hardcoded `greedy: true` is therefore used only when the

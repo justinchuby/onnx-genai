@@ -17,7 +17,7 @@
 //!   `QWEN35_0_8B_TEXT_DIR=/home/justinchu/qwen35-0.8b-text-cuda`
 //!
 //! Foundry ships qwen3.5-0.8b as a multimodal **split** package
-//! (`embedding.onnx` + `text.onnx` + `vision.onnx` + `genai_config.json`) that
+//! (`embedding.onnx` + `text.onnx` + `vision.onnx`) that
 //! the native single-model loader rejects (and that segfaults `onnxruntime-genai`
 //! on load). This export is a **standalone, text-only** single graph
 //! (`input_ids` + `attention_mask` + `position_ids` + per-layer past KV /
@@ -55,7 +55,7 @@ const PROMPT: &str = "The capital of France is";
 // Golden = the native-CUDA (whole-graph capture) greedy stream for the composed
 // qwen3.5-0.8b text export. Byte-identical (all 16 tokens) to the independently
 // validated ORT-driven reference stream for this model — the split-package
-// `qwen35_0_8b_hybrid_text_decode_e2e` lock (ORT places the standard-attention
+// historical split-package reference lock (ORT places the standard-attention
 // layers on its EP and CPU-falls-back the com.microsoft hybrid ops) decodes the
 // exact same `" Paris, and the capital of Germany is Berlin.\nThe capital of
 // France is"`. Every step drives all 24 hybrid layers, including the 6

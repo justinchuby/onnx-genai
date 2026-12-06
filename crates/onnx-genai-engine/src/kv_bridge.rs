@@ -165,8 +165,8 @@ fn native_kv_tensor_spec(info: &TensorInfo) -> anyhow::Result<KvTensorSpec> {
 ///
 /// Canonical state groups supply role/layer identity and may include growing
 /// records that are not paged K/V. Without those groups, the explicit flat ABI
-/// uses consecutive `[key_i, value_i]` pairs (the exporter contract matching
-/// `genai-config` `expand_kv`). Neither form infers roles from port names.
+/// uses consecutive `[key_i, value_i]` pairs declared by the exporter.
+/// Neither form infers roles from port names.
 ///
 /// Returns `Ok(None)` when the graph carries no explicitly declared paged KV
 /// pairs: either the I/O metadata declares none (a static-cache or non-KV

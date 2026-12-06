@@ -580,7 +580,6 @@ impl PreparedImport {
             model_path: source.source().path().to_path_buf(),
             tokenizer_asset: asset,
             metadata_path: None,
-            genai_config_path: None,
         };
 
         let (graph, paired_product) = if config.mmproj.is_some() {

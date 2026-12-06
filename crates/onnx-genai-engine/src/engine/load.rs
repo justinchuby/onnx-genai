@@ -503,12 +503,9 @@ impl Engine {
         }
         let selected = ModelDirectory::package_metadata(model_dir, selection)
             .context("resolve selected package metadata before workflow admission")?;
-        // An authored package answers from its own metadata. Only a package
-        // that ships none needs the `genai_config.json` importer, which converts
-        // that foreign format into this project's one representation — and which
-        // needs a resolvable model directory, something a composite workflow
-        // package (components in subdirectories) deliberately does not present.
-        let metadata = if selected
+        // Package workflow metadata is authoritative; loading never synthesizes
+        // a workflow or imports a foreign configuration.
+        if selected
             .as_ref()
             .is_some_and(|directory| directory.metadata_path.is_some())
             || onnx_genai_metadata::find_metadata_path(model_dir).is_some()
@@ -543,43 +540,11 @@ impl Engine {
                     .and_then(|metadata| metadata.speculative.as_ref()),
             );
             return Ok(decode_core_covers);
-        } else if selected.is_some() {
-            let selected = ModelDirectory::load_with_package_selection(model_dir, selection)
-                .context("resolve selected compatibility package")?;
-            Some(
-                load_inference_metadata(&selected, limits)
-                    .context("read selected package inference contract")?,
-            )
-        } else {
-            onnx_genai_model_io::ModelDirectory::load(model_dir)
-                .ok()
-                .map(|directory| load_inference_metadata(&directory, limits))
-                .transpose()?
-        };
-
-        let workflow = metadata
-            .as_ref()
-            .and_then(|metadata| metadata.pipeline.as_ref())
-            .map(|pipeline| pipeline.workflow.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{}: this package declares no pipeline.workflow.\n\n\
-                     A single decoder is declared exactly like every other pipeline: a workflow \
-                     with one ONNX component whose ports carry roles, a state_service group \
-                     owning its KV cache, and a generation loop. Packages carrying the retired \
-                     `model.io` block are no longer loadable.\n\n\
-                     Convert the package once, offline:\n    \
-                     migrate_model_io {}\n",
-                    model_dir.display(),
-                    model_dir.display()
-                )
-            })?;
-        Ok(Self::decode_core_covers(
-            &workflow,
-            metadata
-                .as_ref()
-                .and_then(|metadata| metadata.speculative.as_ref()),
-        ))
+        }
+        anyhow::bail!(
+            "model package '{}' has no native inference metadata; provide inference_metadata.yaml, .yml or .json declaring the actual pipeline.workflow before loading the Engine",
+            model_dir.display()
+        )
     }
 
     /// Adopt the package's declared workflow as the one this runtime executes.
@@ -966,11 +931,11 @@ impl Engine {
             if let Some(imported) = prepared.import() {
                 imported.metadata.clone()
             } else {
-                load_inference_metadata(&model_directory, &config.onnx_load_limits)?
+                load_inference_metadata(&model_directory)?
             }
             #[cfg(not(feature = "native-backend"))]
             {
-                load_inference_metadata(&model_directory, &config.onnx_load_limits)?
+                load_inference_metadata(&model_directory)?
             }
         };
         let decode_backend = {
@@ -2411,7 +2376,7 @@ impl Engine {
 /// unknown`. The graph itself already encodes the exact topology, so this
 /// derives the sparse dense `kv_inputs`/`kv_outputs` and the fixed recurrent
 /// `state_pairs` directly from the port inventory via
-/// [`GenAiConfig::derive_decoder_io_from_graph`].
+/// `onnx_genai_model_io::derive_decoder_abi_from_graph`.
 ///
 /// This is deliberately attribute/shape-driven, never model-name-gated, and
 /// engages only for the recurrent-hybrid case (the safety gate is a non-empty
@@ -2434,8 +2399,7 @@ pub(super) fn maybe_fill_hybrid_io_from_graph(
     else {
         return Ok(());
     };
-    let Some(io) = onnx_genai_genai_config::GenAiConfig::derive_decoder_abi_from_graph(&graph_info)
-    else {
+    let Some(io) = onnx_genai_model_io::derive_decoder_abi_from_graph(&graph_info) else {
         return Ok(());
     };
     metadata.set_derived_decoder_io(io);
@@ -2512,7 +2476,6 @@ struct MetadataResolution {
 
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<InferenceMetadata> {
     let _span = onnx_genai_ort::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
@@ -2533,18 +2496,10 @@ pub(super) fn load_inference_metadata(
             legacy.proposal_type,
         );
     }
-    if let Some(compat) = genai_config_compat_metadata_from_model_path(
-        model_directory.genai_config_path.as_deref(),
-        &model_directory.model_path,
-        limits,
-    )? {
-        tracing::info!(
-            "No inference_metadata.yaml found; derived inference metadata from genai_config.json (onnxruntime-genai compatibility)"
-        );
-        return Ok(compat);
-    }
-    tracing::warn!("No inference metadata found, using defaults");
-    Ok(default_inference_metadata())
+    anyhow::bail!(
+        "model package '{}' has no native inference metadata; provide inference_metadata.yaml, .yml or .json declaring the actual pipeline.workflow before loading the Engine",
+        model_directory.root.display()
+    )
 }
 
 /// Admit metadata for the bare-decoder decode path.
@@ -4147,6 +4102,59 @@ mod metadata_admission_tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "native-backend")]
+    fn native_package_requires_metadata_and_can_reload_after_declaration_is_repaired()
+    -> anyhow::Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let directory = tempfile::tempdir()?;
+        for name in ["model.onnx.textproto", "tokenizer.json"] {
+            std::fs::copy(fixture.join(name), directory.path().join(name))?;
+        }
+        // A foreign configuration is never an executable metadata authority.
+        std::fs::write(
+            directory.path().join("genai_config.json"),
+            r#"{"model":{"type":"gpt2"}}"#,
+        )?;
+        let config = EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(crate::native_decode_device::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        };
+        let Err(error) = Engine::from_dir(directory.path(), config.clone()) else {
+            panic!("a directory without native inference metadata must be refused");
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("inference_metadata"),
+            "missing declaration must name the repair: {message}"
+        );
+        assert!(
+            message.contains(&directory.path().display().to_string()),
+            "refusal must identify the package: {message}"
+        );
+        std::fs::copy(
+            fixture.join("inference_metadata.yaml"),
+            directory.path().join("inference_metadata.yaml"),
+        )?;
+        let mut engine = Engine::from_dir(directory.path(), config)
+            .context("same package becomes loadable after its native declaration is supplied")?;
+        assert!(!engine.tokenize("hello")?.is_empty());
+        let result = engine.generate(crate::GenerateRequest {
+            prompt: "hi".into(),
+            options: crate::GenerateOptions {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        })?;
+        assert_eq!(
+            result.token_ids.len(),
+            2,
+            "the repaired package executes real native generation"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn candidate_tree_contract_is_refused_before_model_or_session_loading() {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unsupported-candidate-tree");
@@ -4435,9 +4443,8 @@ mod decode_core_coverage_tests {
 
     /// The loader never routes a package the metadata layer calls composite.
     ///
-    /// The corpus sweep is the regression net over real packages; the two
-    /// adversarial shapes beneath it are what make this test load-bearing,
-    /// because no fixture has either shape.
+    /// The two adversarial shapes beneath it distinguish graph declarations
+    /// that superficially resemble a supported single-decoder workflow.
     ///
     /// * *a decode contract with no roles* is the shape on which the loader's
     ///   own previous scan disagreed with the metadata layer, so restoring that

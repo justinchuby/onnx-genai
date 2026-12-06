@@ -616,7 +616,6 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_model_io::ModelDirect
         model_path,
         tokenizer_asset: onnx_genai_model_io::TokenizerAsset::json_file(tokenizer),
         metadata_path: Some(metadata_path),
-        genai_config_path: None,
     })
 }
 fn engine(
