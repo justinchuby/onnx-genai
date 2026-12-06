@@ -11,8 +11,8 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
 
 use super::{
-    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SelectOp, WordLayout, bhwc, concat_shape,
-    diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
+    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SUB_CODE, SelectOp, WordLayout, bhwc,
+    concat_shape, diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
 };
 
 static COMPILED_REGIONS: AtomicUsize = AtomicUsize::new(0);
@@ -71,7 +71,7 @@ impl Instruction {
     fn arity(&self) -> usize {
         if self.op == COMPARE_SELECT_CODE {
             4
-        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT) {
+        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT | SUB_CODE) {
             2
         } else {
             1

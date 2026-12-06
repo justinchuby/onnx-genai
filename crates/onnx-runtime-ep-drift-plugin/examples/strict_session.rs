@@ -39,6 +39,9 @@ fn check_unary_math(
         ("Tanh", f32::tanh),
         ("Ceil", f32::ceil),
         ("Floor", f32::floor),
+        ("Relu", |x| x.max(0.0)),
+        ("HardSwish", |x| x * (x / 6.0 + 0.5).clamp(0.0, 1.0)),
+        ("Sign", |x| if x == 0.0 { 0.0 } else { x.signum() }),
     ];
     for (op, reference) in ops {
         let values = if op == "Log" {
@@ -849,13 +852,22 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 ConstantOfShape fills a runtime shape");
 
-    match build(graph(5, "Sub")) {
-        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
+    let left = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
+    let right = Tensor::from_f32(&[1, 5], &[-3., 2., 7., -1., 8.])?;
+    let actual = build(graph(5, "Sub"))?.run(&[("left", &left), ("right", &right)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == left.to_vec_f32(),
+        "strict Sub produced an incorrect value"
+    );
+    println!("PASS: strict FP32 subtraction inside a region");
+
+    match build(graph(5, "Max")) {
+        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Max"),
         Err(error) => anyhow::ensure!(
             error.to_string().contains("CPU fallback is disabled"),
-            "unsupported Sub produced an unexpected error: {error:#}"
+            "unsupported Max produced an unexpected error: {error:#}"
         ),
     }
-    println!("PASS: unsupported Sub was rejected with CPU fallback disabled");
+    println!("PASS: unsupported Max was rejected with CPU fallback disabled");
     Ok(())
 }

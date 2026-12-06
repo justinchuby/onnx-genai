@@ -63,6 +63,7 @@ ml_drift::OperationType BinaryOperation(uint32_t op) {
   using ml_drift::OperationType;
   switch (op) {
     case NXRT_DRIFT_ADD: return OperationType::kAdd;
+    case NXRT_DRIFT_SUB: return OperationType::kSub;
     case NXRT_DRIFT_MUL: return OperationType::kMul;
     case NXRT_DRIFT_DIV: return OperationType::kDiv;
     case NXRT_DRIFT_POW: return OperationType::kPow;
@@ -95,6 +96,10 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
     return OperationType::kCeil;
   case NXRT_DRIFT_FLOOR:
     return OperationType::kFloor;
+  case NXRT_DRIFT_HARD_SWISH:
+    return OperationType::kHardSwish;
+  case NXRT_DRIFT_SIGN:
+    return OperationType::kSign;
   default:
     throw std::invalid_argument("ML Drift unary operation is unsupported");
   }
@@ -102,7 +107,11 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
 
 bool IsUnary(uint32_t op) {
   return (op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT) ||
-         (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_FLOOR);
+         (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN);
+}
+
+bool IsBinary(uint32_t op) {
+  return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_SUB;
 }
 
 ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
@@ -110,6 +119,9 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
                                  uint32_t opcode,
                                  const ml_drift::GpuInfo &gpu) {
   using namespace ml_drift;
+  if (opcode == NXRT_DRIFT_RELU) {
+    return builder.ReLU(source, ReLUAttributes{});
+  }
   if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
     return builder.Elementwise(source, UnaryOperation(opcode));
   }
@@ -498,7 +510,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
     // then retain any original intermediates still exposed or used elsewhere.
     std::vector<NxrtDriftRegionNode> program(nodes, nodes + node_count);
     const auto has_right = [](uint32_t op) {
-      return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_REGION_MATMUL ||
+      return IsBinary(op) || op == NXRT_DRIFT_REGION_MATMUL ||
              op == NXRT_DRIFT_REGION_CONCAT ||
              op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
              op == NXRT_DRIFT_REGION_COMPARE_SELECT;
@@ -519,7 +531,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             "ML Drift region CompareSelect values must name earlier operands");
       }
       if (node.op >= NXRT_DRIFT_REGION_RMS &&
-          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op)) {
+          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op) &&
+          !IsBinary(node.op)) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -695,7 +708,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       const auto &instruction = program[i];
       const auto &node = instruction.node;
       const auto output_shape = shape_of(instruction.output);
-      const bool binary = node.op <= NXRT_DRIFT_POW ||
+      const bool binary = IsBinary(node.op) ||
                           node.op == NXRT_DRIFT_REGION_MATMUL ||
                           node.op == NXRT_DRIFT_REGION_CONCAT;
       if (node.left >= values.size() ||

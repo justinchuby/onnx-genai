@@ -50,6 +50,10 @@ enum NxrtDriftOp {
   NXRT_DRIFT_TANH = 23,
   NXRT_DRIFT_CEIL = 24,
   NXRT_DRIFT_FLOOR = 25,
+  NXRT_DRIFT_RELU = 26,
+  NXRT_DRIFT_HARD_SWISH = 27,
+  NXRT_DRIFT_SIGN = 28,
+  NXRT_DRIFT_SUB = 29,
 };
 
 typedef struct NxrtDriftNode {

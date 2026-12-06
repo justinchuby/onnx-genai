@@ -21,12 +21,12 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
 
 The example requires `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
-compares six runs to a host calculation, and checks that an unsupported Sub causes Session construction to fail.
+compares six runs to a host calculation, and checks that an unsupported Max causes Session construction to fail.
 The strict example also checks that multiple operations compile together,
 that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
 
-The FP32 unary kernels include Abs, Ceil, Exp, Floor, Log and Tanh.
+The FP32 unary kernels include Abs, Ceil, Exp, Floor, HardSwish, Log, Relu, Sign and Tanh.
 Each can run as a standalone Drift kernel or inside a compiled region.
 
 Within an nxrt partition, the plugin groups eligible static FP32 operations
