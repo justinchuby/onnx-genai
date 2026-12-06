@@ -86,11 +86,11 @@ binary had SHA-256
 
 | Plugin | Prefill median | Cached decode median | Executed partitions per stage | Host nodes per stage |
 | --- | ---: | ---: | ---: | ---: |
-| ML Drift Metal | 3,240.205 ms | 3,149.031 ms | 396 | 2,238 |
+| ML Drift Metal | 5,706.539 ms | 5,118.127 ms | 274 | 1,510 |
 | MLX | 76.932 ms | 14.886 ms | 4 | 7 |
 
-The maximum absolute logits/KV errors against nxrt CPU were 6.7e-5
-(prefill) and 2.6e-5 (decode) for Drift, and 6.9e-5 and 3.4e-5 for MLX.
+The maximum absolute logits/KV errors against nxrt CPU were 7.3e-5
+(prefill) and 3.4e-5 (decode) for Drift, and 6.9e-5 and 3.4e-5 for MLX.
 Both configurations returned the same greedy tokens as CPU. These are
 mixed-plan latency measurements with different operator coverage and
 partitioning. They do not measure equivalent full-GPU plans.
@@ -104,9 +104,14 @@ which operates on the runtime INT64 position IDs.
 
 The export contains 2,844 nodes across 28 operator families. Drift admits
 supported variants of Add, Mul, Div, Pow, Cos, Sin, Neg, Sigmoid, Sqrt,
-MatMul, and row-wise FP32 table Gather. Full coverage still needs shape
-and index transformations, additional broadcast and dtype combinations,
-and lowerings for Cast, Concat, ConstantOfShape, Equal, Expand, Greater,
-Range, ReduceMean, Reshape, ScatterND, Shape, Slice, Softmax, Transpose,
-Trilu, Unsqueeze, and Where. The Gather implementation covers FP32 tables
+MatMul, row-wise FP32 table Gather, Transpose, Softmax, and ReduceMean.
+Full coverage still needs shape/index transformations, additional dtype
+and shape combinations, and lowerings for Cast, Concat, ConstantOfShape,
+Equal, Expand, Greater, Range, Reshape, ScatterND, Shape, Slice, Trilu,
+Unsqueeze, and Where. The Gather implementation covers FP32 tables
 and does not cover Gather from an integer shape tensor.
+
+The prior build before adding broadcast/layout/reductions took 3,240.205 ms
+prefill and 3,149.031 ms decode, with 396 Drift partitions and 2,238 host
+nodes per stage. Offloading more of this graph increased end-to-end
+latency with the current host-staged kernel routing.

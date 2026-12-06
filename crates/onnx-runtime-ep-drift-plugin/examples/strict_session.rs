@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(channels: usize, second_op: &str) -> Graph {
@@ -140,6 +140,79 @@ fn main() -> anyhow::Result<()> {
         Err(error) => anyhow::ensure!(error.to_string().contains("Gather index"), "{error}"),
     }
     println!("PASS: strict Gather with signed indices and bounds checking");
+
+    let mut broadcast = Graph::new();
+    broadcast.opset_imports.insert(String::new(), 18);
+    let numerator = broadcast.create_named_value("numerator", DataType::Float32, static_shape([3]));
+    let denominator =
+        broadcast.create_named_value("denominator", DataType::Float32, static_shape([2, 1]));
+    let result = broadcast.create_named_value("result", DataType::Float32, static_shape([2, 3]));
+    broadcast.add_input(numerator);
+    broadcast.add_input(denominator);
+    broadcast.add_output(result);
+    broadcast.insert_node(Node::new(
+        NodeId(0),
+        "Div",
+        vec![Some(numerator), Some(denominator)],
+        vec![result],
+    ));
+    let numerator = Tensor::from_f32(&[3], &[4., 8., 12.])?;
+    let denominator = Tensor::from_f32(&[2, 1], &[2., 4.])?;
+    let actual =
+        build(broadcast)?.run(&[("numerator", &numerator), ("denominator", &denominator)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [2., 4., 6., 1., 2., 3.],
+        "incorrect ML Drift non-commutative broadcast output: {:?}",
+        actual[0].to_vec_f32()
+    );
+    println!("PASS: strict Div with two-sided broadcasting");
+
+    for (op, shape, attribute, values, expected) in [
+        (
+            "Transpose",
+            [3, 2],
+            None,
+            [1., 2., 3., 4., 5., 6.],
+            vec![1., 4., 2., 5., 3., 6.],
+        ),
+        (
+            "Softmax",
+            [2, 3],
+            None,
+            [1., 1., 1., 3., 3., 3.],
+            vec![1. / 3.; 6],
+        ),
+        (
+            "ReduceMean",
+            [2, 1],
+            Some(("axes", Attribute::Ints(vec![-1]))),
+            [1., 2., 3., 4., 5., 6.],
+            vec![2., 5.],
+        ),
+    ] {
+        let mut layout = Graph::new();
+        layout.opset_imports.insert(String::new(), 14);
+        let source = layout.create_named_value("input", DataType::Float32, static_shape([2, 3]));
+        let result = layout.create_named_value("result", DataType::Float32, static_shape(shape));
+        layout.add_input(source);
+        layout.add_output(result);
+        let mut node = Node::new(NodeId(0), op, vec![Some(source)], vec![result]);
+        if let Some((name, value)) = attribute {
+            node.attributes.insert(name.into(), value);
+        }
+        layout.insert_node(node);
+        let input = Tensor::from_f32(&[2, 3], &values)?;
+        let actual = build(layout)?.run(&[("input", &input)])?[0].to_vec_f32();
+        anyhow::ensure!(
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+            "incorrect ML Drift {op} result: got {actual:?}, expected {expected:?}"
+        );
+        println!("PASS: strict {op}");
+    }
 
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),

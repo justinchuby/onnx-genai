@@ -46,6 +46,23 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
                    const uint32_t *outputs, size_t output_count, char *error,
                    size_t error_size);
 
+// Shapes are four positive BHWC dimensions. Singleton dimensions broadcast.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
+                            const int32_t right[4], char *error,
+                            size_t error_size);
+
+enum NxrtDriftLayoutOp {
+  NXRT_DRIFT_TRANSPOSE = 0,
+  NXRT_DRIFT_SOFTMAX_LAST = 1,
+  NXRT_DRIFT_MEAN_LAST = 2,
+};
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
+                         const int32_t permutation[4], char *error,
+                         size_t error_size);
+
 // Dense FP32 matrices use row-major [batch, rows, columns] storage.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,

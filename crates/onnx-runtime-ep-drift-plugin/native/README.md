@@ -20,8 +20,8 @@ package on exit.
 
 `drift_backend.h` defines the C boundary used by the probe. A compiled graph
 owns its backend context and can be reused across requests. The shared graph layer
-serializes calls on each compiled graph. Its lowering covers same-shape dense FP32 elementwise operations and FP32
-MatMul with matching batches or a shared right matrix, and row-wise FP32
+serializes calls on each compiled graph. Its lowering covers dense FP32 elementwise operations, FP32 Transpose, last-axis
+Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right matrix, and row-wise FP32
 matrix Gather with integer indices. Host staging is explicit.
 
 | Probe argument | Shared library Bazel target | Backend dependency |

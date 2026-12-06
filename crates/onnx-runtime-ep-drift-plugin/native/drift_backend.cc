@@ -2,6 +2,7 @@
 #include "backend_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -62,6 +63,17 @@ void SetError(char *buffer, size_t size, const char *message) {
     std::snprintf(buffer, size, "%s", message);
 }
 
+ml_drift::OperationType BinaryOperation(uint32_t op) {
+  using ml_drift::OperationType;
+  switch (op) {
+    case NXRT_DRIFT_ADD: return OperationType::kAdd;
+    case NXRT_DRIFT_MUL: return OperationType::kMul;
+    case NXRT_DRIFT_DIV: return OperationType::kDiv;
+    case NXRT_DRIFT_POW: return OperationType::kPow;
+    default: throw std::invalid_argument("ML Drift binary operation is unsupported");
+  }
+}
+
 int Channels(const int32_t *shape, size_t rank) {
   int channels = 1;
   for (size_t i = 0; i < rank; ++i) {
@@ -106,16 +118,10 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
       bool unary = false;
       switch (node.op) {
       case NXRT_DRIFT_ADD:
-        op = OperationType::kAdd;
-        break;
       case NXRT_DRIFT_MUL:
-        op = OperationType::kMul;
-        break;
       case NXRT_DRIFT_DIV:
-        op = OperationType::kDiv;
-        break;
       case NXRT_DRIFT_POW:
-        op = OperationType::kPow;
+        op = BinaryOperation(node.op);
         break;
       case NXRT_DRIFT_COS:
         op = OperationType::kCos;
@@ -162,6 +168,103 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
     nxrt_drift::Check(
         "Lower ML Drift graph",
         builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
+                            const int32_t right[4], char *error,
+                            size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!left || !right) throw std::invalid_argument("ML Drift broadcast shapes are required");
+    Channels(left, 4);
+    Channels(right, 4);
+    int32_t output[4];
+    for (size_t i = 0; i < 4; ++i) {
+      if (left[i] != right[i] && left[i] != 1 && right[i] != 1) {
+        throw std::invalid_argument("ML Drift inputs have incompatible broadcast dimensions");
+      }
+      output[i] = std::max(left[i], right[i]);
+    }
+    Channels(output, 4);
+    const auto operation = BinaryOperation(op);
+    const BHWC left_shape(left[0], left[1], left[2], left[3]);
+    const BHWC right_shape(right[0], right[1], right[2], right[3]);
+    const BHWC output_shape(output[0], output[1], output[2], output[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto a = builder.AddTensor(left_shape, DataType::kFloat32);
+    const auto b = builder.AddTensor(right_shape, DataType::kFloat32);
+    const auto expanded = left_shape == output_shape ? a : builder.Tile(a, output_shape);
+    const auto result = builder.Elementwise(expanded, b, operation);
+    graph->inputs = {a.id, b.id};
+    graph->outputs = {result.id};
+    graph->input_ports = {{left_shape}, {right_shape}};
+    graph->output_shapes = {output_shape};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift broadcast",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
+                         const int32_t permutation[4], char *error,
+                         size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!input) throw std::invalid_argument("ML Drift layout input shape is required");
+    Channels(input, 4);
+    if (op == NXRT_DRIFT_TRANSPOSE &&
+        (!permutation || !std::is_permutation(permutation, permutation + 4,
+                                               std::array<int32_t, 4>{0, 1, 2, 3}.begin()))) {
+      throw std::invalid_argument("ML Drift Transpose requires a four-axis permutation");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const BHWC shape(input[0], input[1], input[2], input[3]);
+    const auto value = builder.AddTensor(shape, DataType::kFloat32);
+    auto result = value;
+    switch (op) {
+      case NXRT_DRIFT_TRANSPOSE:
+        result = builder.Transpose(value, BHWC(permutation[0], permutation[1],
+                                               permutation[2], permutation[3]));
+        break;
+      case NXRT_DRIFT_SOFTMAX_LAST:
+        result = builder.Softmax(value);
+        break;
+      case NXRT_DRIFT_MEAN_LAST:
+        result = builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels});
+        break;
+      default:
+        throw std::invalid_argument("ML Drift layout operation is unsupported");
+    }
+    graph->inputs = {value.id};
+    graph->outputs = {result.id};
+    graph->input_ports = {{shape}};
+    graph->output_shapes = {result.tensor_desc.GetBHWCShape()};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift layout graph",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;

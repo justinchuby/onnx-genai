@@ -34,6 +34,10 @@ type Compile = unsafe extern "C" fn(
 ) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+type CompileBroadcast =
+    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileLayout =
+    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileGather = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
@@ -49,6 +53,8 @@ struct Backend {
     compile: Compile,
     compile_matmul: CompileMatMul,
     compile_gather: CompileGather,
+    compile_broadcast: CompileBroadcast,
+    compile_layout: CompileLayout,
     run: Run,
     release: Release,
     _library: libloading::Library,
@@ -91,6 +97,12 @@ impl Backend {
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather")
                     .map_err(symbol_error)?,
+                compile_broadcast: *library
+                    .get(b"nxrt_drift_compile_broadcast")
+                    .map_err(symbol_error)?,
+                compile_layout: *library
+                    .get(b"nxrt_drift_compile_layout")
+                    .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
                 _library: library,
@@ -110,6 +122,15 @@ enum Lowering {
     Elementwise { code: u32, inputs: usize },
     MatMul,
     Gather,
+    Layout(LayoutOp),
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum LayoutOp {
+    Transpose = 0,
+    Softmax = 1,
+    Mean = 2,
 }
 
 #[cfg(test)]
@@ -117,7 +138,7 @@ impl Lowering {
     fn code(self) -> Option<u32> {
         match self {
             Self::Elementwise { code, .. } => Some(code),
-            Self::MatMul | Self::Gather => None,
+            Self::MatMul | Self::Gather | Self::Layout(_) => None,
         }
     }
 }
@@ -133,6 +154,34 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
         "Sigmoid" => (Lowering::Elementwise { code: 7, inputs: 1 }, 6),
         "Sqrt" => (Lowering::Elementwise { code: 8, inputs: 1 }, 6),
+        "Transpose"
+            if node.attributes.iter().all(|(name, value)| {
+                name == "perm" && matches!(value, onnx_runtime_ir::Attribute::Ints(_))
+            }) =>
+        {
+            (Lowering::Layout(LayoutOp::Transpose), 1)
+        }
+        "Softmax"
+            if node
+                .attributes
+                .iter()
+                .all(|(name, value)| name == "axis" && value.as_int().is_some()) =>
+        {
+            (Lowering::Layout(LayoutOp::Softmax), 13)
+        }
+        "ReduceMean"
+            if opset <= 17
+                && node
+                    .attributes
+                    .iter()
+                    .all(|(name, value)| match name.as_str() {
+                        "axes" => matches!(value, onnx_runtime_ir::Attribute::Ints(_)),
+                        "keepdims" => matches!(value.as_int(), Some(0 | 1)),
+                        _ => false,
+                    }) =>
+        {
+            (Lowering::Layout(LayoutOp::Mean), 1)
+        }
         "MatMul" => (Lowering::MatMul, 1),
         "Gather"
             if node.attributes.iter().all(|(name, value)| {
@@ -146,13 +195,15 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
     let inputs = match lowering {
         Lowering::Elementwise { inputs, .. } => inputs,
         Lowering::MatMul | Lowering::Gather => 2,
+        Lowering::Layout(_) => 1,
     };
     if !matches!(node.domain.as_str(), "" | "ai.onnx")
         || opset < minimum
         || node.inputs.len() != inputs
         || node.inputs.iter().any(Option::is_none)
         || node.outputs.len() != 1
-        || (!matches!(lowering, Lowering::Gather) && !node.attributes.is_empty())
+        || (!matches!(lowering, Lowering::Gather | Lowering::Layout(_))
+            && !node.attributes.is_empty())
     {
         return None;
     }
@@ -176,6 +227,108 @@ fn checked_dims(shape: &[usize]) -> Option<Vec<i32>> {
             (dim > 0 && elements <= (i32::MAX - 3) as usize).then_some(dim as i32)
         })
         .collect()
+}
+
+fn bhwc(shape: &[usize]) -> Option<[i32; 4]> {
+    let mut padded = [1; 4];
+    padded
+        .get_mut(4usize.checked_sub(shape.len())?..)?
+        .copy_from_slice(&checked_dims(shape)?);
+    Some(padded)
+}
+
+struct LayoutShape {
+    input: [i32; 4],
+    permutation: [i32; 4],
+    output: Vec<usize>,
+}
+
+fn layout_shape(op: LayoutOp, node: &Node, shapes: &[Vec<usize>]) -> Option<LayoutShape> {
+    use onnx_runtime_ir::Attribute;
+    let [shape] = shapes else { return None };
+    let input = bhwc(shape)?;
+    let rank = shape.len();
+    let mut permutation = [0, 1, 2, 3];
+    let mut output = shape.clone();
+    let is_last = |axis: i64| rank != 0 && (axis == -1 || axis == rank as i64 - 1);
+    match op {
+        LayoutOp::Transpose => {
+            let axes = match node.attr("perm") {
+                Some(Attribute::Ints(axes)) => axes.clone(),
+                None => (0..rank as i64).rev().collect(),
+                _ => return None,
+            };
+            if axes.len() != rank {
+                return None;
+            }
+            let mut seen = [false; 4];
+            for (output_axis, axis) in axes.into_iter().enumerate() {
+                let axis = usize::try_from(axis).ok()?;
+                let dim = *shape.get(axis)?;
+                if seen[axis] {
+                    return None;
+                }
+                seen[axis] = true;
+                output[output_axis] = dim;
+                permutation[4 - rank + output_axis] = (4 - rank + axis) as i32;
+            }
+        }
+        LayoutOp::Softmax => {
+            if !is_last(node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1)) {
+                return None;
+            }
+        }
+        LayoutOp::Mean => {
+            match node.attr("axes") {
+                Some(Attribute::Ints(axes)) if axes.len() == 1 && is_last(axes[0]) => {}
+                Some(Attribute::Ints(axes)) if axes.is_empty() && rank == 1 => {}
+                None if rank == 1 => {}
+                _ => return None,
+            }
+            output.pop()?;
+            if node
+                .attr("keepdims")
+                .and_then(Attribute::as_int)
+                .unwrap_or(1)
+                == 1
+            {
+                output.push(1);
+            }
+        }
+    }
+    Some(LayoutShape {
+        input,
+        permutation,
+        output,
+    })
+}
+
+struct BroadcastShape {
+    left: [i32; 4],
+    right: [i32; 4],
+    output: Vec<usize>,
+}
+
+fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
+    let [lhs, rhs] = shapes else { return None };
+    let rank = lhs.len().max(rhs.len());
+    if rank > 4 {
+        return None;
+    }
+    let left = bhwc(lhs)?;
+    let right = bhwc(rhs)?;
+    let output = left
+        .into_iter()
+        .zip(right)
+        .skip(4 - rank)
+        .map(|(a, b)| (a == b || a == 1 || b == 1).then_some(a.max(b) as usize))
+        .collect::<Option<Vec<_>>>()?;
+    checked_dims(&output)?;
+    Some(BroadcastShape {
+        left,
+        right,
+        output,
+    })
 }
 
 struct MatMulShape {
@@ -282,7 +435,14 @@ impl ExecutionProvider for DriftProvider {
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
             match opcode(node, opset) {
                 Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
-                Some(Lowering::Elementwise { .. }) => float_inputs && drift_shape(shapes).is_some(),
+                Some(Lowering::Layout(op)) => {
+                    float_inputs && layout_shape(op, node, shapes).is_some()
+                }
+                Some(Lowering::Elementwise { inputs, .. }) => {
+                    float_inputs
+                        && (drift_shape(shapes).is_some()
+                            || (inputs == 2 && broadcast_shape(shapes).is_some()))
+                }
                 Some(Lowering::Gather) => {
                     matches!(
                         dtypes,
@@ -294,7 +454,7 @@ impl ExecutionProvider for DriftProvider {
         });
         if !supported {
             return KernelMatch::unsupported(
-                "ML Drift requires static nonempty inputs: same-shape FP32 elementwise, FP32 MatMul with matching or shared right batches, or axis-0 FP32 matrix Gather with integer indices",
+                "ML Drift requires static nonempty inputs: FP32 elementwise with matching or broadcastable shapes, FP32 MatMul with matching or shared right batches, axis-0 FP32 matrix Gather with integer indices, or a supported FP32 layout/reduction",
             );
         }
         KernelMatch::Supported {
@@ -317,6 +477,33 @@ impl ExecutionProvider for DriftProvider {
                 node.op_type
             ))
         })?;
+        if let Lowering::Layout(op) = lowering {
+            let shape = layout_shape(op, node, shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift cannot lower {} with these attributes and input shapes {shapes:?}",
+                    node.op_type
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the backend borrows two four-element layout descriptors.
+            let handle = unsafe {
+                (self.backend.compile_layout)(
+                    op as u32,
+                    shape.input.as_ptr(),
+                    shape.permutation.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile layout operation", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                index_bound: None,
+                backend: Arc::clone(&self.backend),
+            }));
+        }
         if matches!(lowering, Lowering::Gather) {
             let shape = gather_shape(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
@@ -369,6 +556,33 @@ impl ExecutionProvider for DriftProvider {
                 backend: Arc::clone(&self.backend),
             }));
         };
+        if inputs == 2 && shapes.len() == 2 && shapes[0] != shapes[1] {
+            let shape = broadcast_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift cannot broadcast {} inputs {shapes:?}",
+                    node.op_type
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the backend borrows two positive four-element shapes.
+            let handle = unsafe {
+                (self.backend.compile_broadcast)(
+                    code,
+                    shape.left.as_ptr(),
+                    shape.right.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile broadcast", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                index_bound: None,
+                backend: Arc::clone(&self.backend),
+            }));
+        }
         let shape = drift_shape(shapes).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
