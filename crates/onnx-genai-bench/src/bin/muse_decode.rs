@@ -10,7 +10,7 @@
 //! Usage:
 //!   CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 \
 //!     cargo run --release -p onnx-genai-bench --features cuda,bench-native \
-//!     --bin muse_decode -- --model <dir-with-genai_config.json> \
+//!     --bin muse_decode -- --model <native-metadata-model-dir> \
 //!     --tokens 128 --warmups 2 --runs 3 --decode-skip 8 --prompt "..."
 
 use std::path::PathBuf;
@@ -237,7 +237,7 @@ fn generate(
     vocab: usize,
     prompt_ids: &[i64],
     max_new: usize,
-    eos: Option<u32>,
+    eos: &[u32],
 ) -> Result<RunResult> {
     let start = Instant::now();
     let mut token_times = Vec::with_capacity(max_new);
@@ -281,7 +281,7 @@ fn generate(
         past_k = new_k;
         past_v = new_v;
 
-        if eos == Some(next) {
+        if eos.contains(&next) {
             break;
         }
         // Prepare next-step embedding + mask.
@@ -302,17 +302,33 @@ fn generate(
     })
 }
 
+fn decode_token_contract(
+    facts: &onnx_genai_metadata::TokenizerFacts,
+) -> Result<(usize, &[u32], Option<i64>)> {
+    let vocab = facts.vocab_size.filter(|size| *size > 0)
+        .context("muse_decode requires a nonzero package.tokenizer.vocab_size; author the package vocabulary contract")?;
+    let special_tokens = facts.special_tokens.as_ref();
+    let eos = special_tokens
+        .map(|tokens| tokens.eos_token_id.as_slice())
+        .unwrap_or_default();
+    let bos = special_tokens
+        .and_then(|tokens| tokens.bos_token_id)
+        .map(i64::from);
+    Ok((vocab, eos, bos))
+}
+
 fn main() -> Result<()> {
     let args = parse_args();
     let model_dir = &args.model;
 
-    // genai_config for vocab / eos / bos.
-    let genai: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(model_dir.join("genai_config.json"))?)
-            .context("parse genai_config.json")?;
-    let vocab = genai["model"]["vocab_size"].as_u64().unwrap_or(202048) as usize;
-    let eos = genai["model"]["eos_token_id"].as_u64().map(|v| v as u32);
-    let bos = genai["model"]["bos_token_id"].as_u64().map(|v| v as i64);
+    let metadata = onnx_genai_metadata::load_metadata_from_dir(model_dir)?
+        .context("muse_decode requires native inference_metadata.yaml/yml/json; export explicit package tokenizer facts")?;
+    let tokenizer_facts = metadata
+        .package
+        .as_ref()
+        .and_then(|package| package.tokenizer.as_ref())
+        .context("muse_decode requires package.tokenizer in native inference metadata")?;
+    let (vocab, eos, bos) = decode_token_contract(tokenizer_facts)?;
 
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
@@ -383,7 +399,7 @@ fn main() -> Result<()> {
     }
     println!("muse_decode: prompt_tokens={}", prompt_ids.len());
 
-    let eos_stop = if args.stop_on_eos { eos } else { None };
+    let eos_stop = if args.stop_on_eos { eos } else { &[] };
 
     // Warmups.
     for w in 0..args.warmups {
@@ -476,4 +492,32 @@ fn main() -> Result<()> {
         args.decode_skip
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_token_contract;
+
+    #[test]
+    fn native_token_contract_keeps_all_authored_stop_ids_and_has_no_vocab_guess() {
+        let facts = serde_json::from_value(serde_json::json!({
+            "vocab_size": 37,
+            "special_tokens": {"bos_token_id": 3, "eos_token_id": [7, 11]}
+        }))
+        .unwrap();
+        let (vocab, eos, bos) = decode_token_contract(&facts).unwrap();
+        assert_eq!(vocab, 37);
+        assert_eq!(eos, &[7, 11]);
+        assert_eq!(bos, Some(3));
+        for value in [serde_json::json!({}), serde_json::json!({"vocab_size": 0})] {
+            let missing = serde_json::from_value(value).unwrap();
+            assert!(
+                decode_token_contract(&missing)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("package.tokenizer.vocab_size")
+            );
+        }
+        assert_eq!(decode_token_contract(&facts).unwrap().0, 37);
+    }
 }

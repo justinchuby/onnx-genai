@@ -14,7 +14,7 @@ where a value of the form `[src_id, slot]` links to another node's output.
 whole design: what the importer produces, what it refuses, and why the direction
 only goes one way.
 
-## ComfyUI is an import source, exactly like `genai_config.json`
+## ComfyUI is an offline import source
 
 The runtime has one source of execution truth: `pipeline.workflow`. A ComfyUI
 document is *input to a conversion*, never an input to execution.
@@ -27,8 +27,11 @@ document is *input to a conversion*, never an input to execution.
 * There is **no export direction**. A reverse synthesizer would have to
   approximate facts the canonical contract states precisely — port contracts,
   batch layouts, solver bindings — and the approximation would be indis­tinguish­able
-  from truth once written. `onnx-genai-genai-config` declines the same thing for
-  the same reason.
+  from truth once written.
+
+This ComfyUI conversion is separate from model loading. nxrt does not support
+loading or converting `genai_config.json`; those packages must be exported with
+native inference metadata.
 
 ## What the importer emits
 

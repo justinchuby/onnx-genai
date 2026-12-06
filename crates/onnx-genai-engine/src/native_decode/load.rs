@@ -19,10 +19,6 @@ pub enum NativeDecodeMetadataRefusal {
         path: PathBuf,
         errors: Vec<String>,
     },
-    InvalidCompatibilityMetadata {
-        path: PathBuf,
-        source: anyhow::Error,
-    },
 }
 
 impl std::fmt::Display for NativeDecodeMetadataRefusal {
@@ -48,13 +44,6 @@ impl std::fmt::Display for NativeDecodeMetadataRefusal {
                 path.display(),
                 errors.join("; ")
             ),
-            Self::InvalidCompatibilityMetadata { path, source } => write!(
-                formatter,
-                "native decode could not derive inference metadata from compatibility package \
-                 '{}': {source:#}. Fix genai_config.json or provide canonical \
-                 inference_metadata.yaml",
-                path.display()
-            ),
         }
     }
 }
@@ -64,7 +53,6 @@ impl std::error::Error for NativeDecodeMetadataRefusal {
         match self {
             Self::UnsupportedSchema { source, .. } => Some(source),
             Self::InvalidDocument { source, .. } => Some(source),
-            Self::InvalidCompatibilityMetadata { source, .. } => Some(source.as_ref()),
             Self::InvalidContract { .. } => None,
         }
     }
@@ -103,11 +91,10 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) decode_batch: Option<usize>,
 }
 
-/// Resolve a model directory's [`InferenceMetadata`] using the same precedence
-/// as the engine's directory loader: a native `inference_metadata.{yaml,yml,json}`
-/// sidecar first, then onnxruntime-genai `genai_config.json` compatibility
-/// synthesis. `Ok(None)` means neither is present. An existing declaration that
-/// cannot be parsed, version-gated, normalized, or validated is a typed refusal.
+/// Resolve native `inference_metadata.{yaml,yml,json}` adjacent to the graph.
+/// `Ok(None)` means no native sidecar is present; direct graph callers retain
+/// their explicit/graph-derived ABI path. A malformed existing declaration is
+/// a typed refusal, never treated as absent.
 fn resolve_io_metadata_from_model_path(
     path: &Path,
 ) -> anyhow::Result<Option<onnx_genai_metadata::InferenceMetadata>> {
@@ -138,24 +125,6 @@ fn resolve_io_metadata_from_model_path(
             metadata_path.unwrap_or_else(|| root.join("inference_metadata.yaml")),
         )?;
         return Ok(Some(metadata));
-    }
-    let genai_config = root.join("genai_config.json");
-    if genai_config.is_file() {
-        let metadata = crate::engine::genai_config_compat_metadata_from_model_path(
-            Some(genai_config.as_path()),
-            path,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
-        )
-        .map_err(|error| {
-            anyhow::Error::new(NativeDecodeMetadataRefusal::InvalidCompatibilityMetadata {
-                path: genai_config.clone(),
-                source: error,
-            })
-        })?;
-        if let Some(metadata) = metadata {
-            validate_resolved_metadata(&metadata, genai_config)?;
-            return Ok(Some(metadata));
-        }
     }
     Ok(None)
 }
@@ -231,17 +200,9 @@ fn validate_resolved_metadata(
 }
 
 impl NativeDecodeSession {
-    /// Load a decoder-with-past model, resolving its [`DecoderAbi`] from an
-    /// adjacent `inference_metadata.{yaml,yml,json}` sidecar or (for
-    /// onnxruntime-genai packages) `genai_config.json`, so genai_config decoders
-    /// bind their token input from metadata instead of guessing from ambiguous
-    /// tensor shapes. This is the observability entry point used by measurement
-    /// tools so CUDA-graph capture counters and `--trace` reject reasons surface
-    /// for genai_config decoders. Capture semantics are identical to [`load`]:
-    /// `graph_capture` stays auto-decided and no defaults change; only I/O
-    /// resolution is threaded.
-    ///
-    /// [`load`]: NativeDecodeSession::load
+    /// Load a decoder-with-past model using an adjacent native inference metadata
+    /// sidecar for its ABI. Without one, only the existing explicit or structural
+    /// graph ABI paths apply. Capture settings are unchanged.
     pub fn load_with_resolved_io(
         path: impl AsRef<Path>,
         device: NativeDecodeDevice,
@@ -768,28 +729,10 @@ impl NativeDecodeSession {
         Self::from_session_with_cuda_options_and_io(session, cuda_options, None, None)
     }
 
-    /// Best-effort auto-derived [`DecoderAbi`] for a stock export whose sidecar
-    /// declares no `io` block, built purely from the session's graph ports.
-    ///
-    /// Reuses the guarded genai-config derivation
-    /// ([`GenAiConfig::derive_decoder_io_from_graph`]) so recurrent
-    /// `conv_state`/`recurrent_state` ports are classified as loop-carried
-    /// `state_pairs` and never confused with growable KV. Returns `None` (leaving
-    /// the caller's `io = None` shape-inference path untouched) unless the
-    /// derivation yields at least one recurrent state pair — the exact case the
-    /// shape-inference path cannot resolve. Non-KV ports (token/mask/position/
-    /// logits) are bound by conventional-name presence in the graph interface.
-    ///
-    /// The state-pair condition is enforced *here* rather than inside the shared
-    /// derivation. #1012 widened that derivation to fire on KV ports so a
-    /// DeepSeek-V2 MLA package, whose scalar `decoder.head_size` cannot express
-    /// asymmetric KV, gets a port contract instead of failing its load. That is
-    /// right for the genai-config path, whose caller has already established that
-    /// no contract exists — but it is wrong here, where returning `None` still
-    /// leaves a working shape-inference path. Letting it fire on dense graphs
-    /// silently auto-bound roles that this path is supposed to refuse, so a
-    /// decoder with genuinely ambiguous ports loaded against guessed bindings
-    /// instead of demanding a declared port name.
+    /// Derive the recurrent-hybrid ABI from actual session graph ports when no
+    /// explicit ABI exists. Only a nonempty recurrent state-pair result is used;
+    /// dense-only decoders retain their existing shape-inference path rather
+    /// than acquiring guessed token/position bindings.
     fn derive_fallback_io(session: &InferenceSession) -> Option<DecoderAbi> {
         let to_graph_tensor =
             |meta: &onnx_runtime_session::IoMeta| onnx_runtime_ir::graph_io::GraphTensorInfo {
@@ -808,14 +751,12 @@ impl NativeDecodeSession {
             inputs: session.inputs().iter().map(to_graph_tensor).collect(),
             outputs: session.outputs().iter().map(to_graph_tensor).collect(),
         };
-        onnx_genai_genai_config::GenAiConfig::derive_decoder_abi_from_graph(&graph).filter(
-            |derived| {
-                derived
-                    .state_pairs
-                    .as_ref()
-                    .is_some_and(|pairs| !pairs.is_empty())
-            },
-        )
+        onnx_genai_model_io::derive_decoder_abi_from_graph(&graph).filter(|derived| {
+            derived
+                .state_pairs
+                .as_ref()
+                .is_some_and(|pairs| !pairs.is_empty())
+        })
     }
 
     pub(crate) fn from_session_with_cuda_options_and_io(

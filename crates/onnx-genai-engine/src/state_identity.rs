@@ -36,13 +36,7 @@ pub(crate) fn decoder_identity(
     if keyed.prepared_identity().is_none() {
         // Canonical object ordering prevents HashMap-backed tokenizer vocabulary
         // iteration from creating different identities on a server restart.
-        for path in [
-            directory.metadata_path.as_ref(),
-            directory.genai_config_path.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(path) = directory.metadata_path.as_ref() {
             let source = std::fs::read_to_string(path).with_context(|| {
                 format!("read Native state metadata identity '{}'", path.display())
             })?;
@@ -666,7 +660,6 @@ mod tests {
                 fixture.join("tokenizer.json"),
             ),
             metadata_path: Some(fixture.join("inference_metadata.yaml")),
-            genai_config_path: None,
         };
         let metadata =
             onnx_genai_metadata::load_metadata(directory.metadata_path.as_ref().unwrap())?;
@@ -760,7 +753,6 @@ mod prepared_identity_tests {
             model_path: root.join("never-created-model"),
             tokenizer_asset: TokenizerAsset::json_file(fixtures().join("tokenizer.json")),
             metadata_path: Some(root.join("never-created-metadata.json")),
-            genai_config_path: Some(root.join("never-created-genai-config.json")),
         }
     }
     #[test]
@@ -877,7 +869,6 @@ mod prepared_identity_tests {
         );
         assert!(!directory.model_path.exists());
         assert!(!directory.metadata_path.as_ref().unwrap().exists());
-        assert!(!directory.genai_config_path.as_ref().unwrap().exists());
         Ok(())
     }
     #[test]

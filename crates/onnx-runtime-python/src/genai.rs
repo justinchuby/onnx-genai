@@ -253,7 +253,7 @@ impl Engine {
                 SpawnError::Build(err) => PyValueError::new_err(format!(
                     "failed to load genai model from {path:?}: {err}. Verify the directory \
                  contains compatible ONNX graph(s), tokenizer.json, and \
-                 inference_metadata.yaml or genai_config.json."
+                 native inference_metadata.yaml/yml/json."
                 )),
                 SpawnError::BuildPanicked(panic) => PyValueError::new_err(format!(
                     "loading the genai model from {path:?} panicked: {}. This is a bug in \

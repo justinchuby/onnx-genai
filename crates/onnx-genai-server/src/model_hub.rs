@@ -543,9 +543,8 @@ impl DownloadPlan {
                 onnx_genai_metadata::METADATA_FILE_NAMES
                     .iter()
                     .any(|name| names.contains(*name))
-                    || names.contains("genai_config.json")
                     || names.contains("manifest.json"),
-                "Hub model '{}' is not an nxrt model package: no supported inference_metadata.yaml/yml/json, genai_config.json or model-package manifest.json; export an ONNX package with explicit metadata before downloading it for serving",
+                "Hub model '{}' is not an nxrt model package: no supported inference_metadata.yaml/yml/json or model-package manifest.json; export an ONNX package with explicit metadata before downloading it for serving",
                 model.id()
             );
             ensure!(
@@ -732,8 +731,7 @@ impl HubClient {
             return DownloadPlan::from_selected_info(model, info, limits, DownloadPurpose::Preset);
         }
         let executable = info.siblings.iter().any(|file| {
-            file.rfilename == "genai_config.json"
-                || onnx_genai_metadata::METADATA_FILE_NAMES.contains(&file.rfilename.as_str())
+            onnx_genai_metadata::METADATA_FILE_NAMES.contains(&file.rfilename.as_str())
         });
         let has_gguf = info
             .siblings
@@ -1081,6 +1079,21 @@ pub(crate) mod tests {
             "https://huggingface.co/api/models/owner/package/revision/refs%2Fpr%2F1"
         );
     }
+    #[test]
+    fn hub_plan_rejects_legacy_config_without_native_package_metadata() {
+        let legacy = json!({"sha":"a".repeat(40),"siblings":[
+            {"rfilename":"genai_config.json","size":8},
+            {"rfilename":"model.onnx","size":8}
+        ]});
+        let error = parse(legacy, limits()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("not an nxrt model package"), "{message}");
+        assert!(
+            message.contains("inference_metadata.yaml/yml/json"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn hub_plans_require_sized_bounded_immutable_packages() {
         let plan = parse(info(), limits()).unwrap();

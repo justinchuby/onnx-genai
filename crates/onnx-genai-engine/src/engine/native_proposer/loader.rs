@@ -38,13 +38,12 @@ impl NativeDraftExecutor {
             "independent Native Draft currently requires an explicitly selected CPU target/proposer profile; select Native CPU rather than implicitly transferring target state across devices"
         );
         NativeDraftVocabulary::graph_size(target, Some(target_vocabulary), "target")?;
-        let mut metadata = load_inference_metadata(directory, &config.onnx_load_limits)
-            .with_context(|| {
-                format!(
-                    "resolve independent Native Draft metadata at {}",
-                    directory.root.display()
-                )
-            })?;
+        let mut metadata = load_inference_metadata(directory).with_context(|| {
+            format!(
+                "resolve independent Native Draft metadata at {}",
+                directory.root.display()
+            )
+        })?;
         admit_inference_metadata(&metadata)
             .context("admit independent Native Draft package semantics")?;
         let workflow = &metadata.pipeline.as_ref().context(

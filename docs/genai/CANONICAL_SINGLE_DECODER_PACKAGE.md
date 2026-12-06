@@ -217,9 +217,8 @@ validator enforces.
 
 **Which packages need it.** Only those the interpreter drives. A package
 declaring the `binding` token policy of rule 4 is executed by the fused decode
-core, whose paged KV sequence *is* the conversation — `migrate_model_io` and the
-`genai_config.json` importer both emit that shape, so a package they produce
-continues a conversation without declaring one. A package that ships ONNX policy
+core, whose paged KV sequence *is* the conversation. A native package declaring
+that binding policy continues a conversation through the core's state owner. A package that ships ONNX policy
 graphs instead has no such core, and without this declaration every turn of a
 session restarts from its own prompt.
 
@@ -410,16 +409,17 @@ cargo run -p onnx-genai-metadata --bin validate_metadata -- --metadata-only --sh
 | Repo | Revision audited | Metadata | Status |
 |---|---|---|---|
 | `justinchuby/sensenova-u1.5-8b-mot-onnx-canonical` | `541afaea12e85222766b694cccc30153ea6dd3c1` | `inference_metadata.yaml` | **Already canonical.** Declares `pipeline.workflow`, no `model.io`. Validates against this branch. Classified `composite workflow (186 graph components)`. **No action.** |
-| `justinchuby/gemma-4-e2b-it-onnx` | `9bcf2cb1c2878b1c68a5f94db037272dfb278384` | 13 × `genai_config.json` (NF4, Q4_K_M, bf16, f16, openvino × cpu/cuda/webgpu) | **No action.** `genai_config.json` is a *foreign* producer's format, not `model.io`. The importer converts it in memory to a canonical workflow, so these load unchanged. |
+| `justinchuby/gemma-4-e2b-it-onnx` | `9bcf2cb1c2878b1c68a5f94db037272dfb278384` | 13 × `genai_config.json` (NF4, Q4_K_M, bf16, f16, openvino × cpu/cuda/webgpu) | **Re-export required for current nxrt.** This historical revision ships only foreign configuration; current nxrt has no GenAI-config importer or loading fallback. Publish native inference metadata with explicit workflow contracts. |
 
-**No published package requires metadata replacement.** The retired `model.io`
-block was only ever emitted into in-repo fixtures, all 14 of which are converted
-in this branch.
+The table records the inspected historical revisions. Canonical packages remain
+native; foreign-config-only revisions require a new native export. The retired
+`model.io` fixture conversion does not establish support for foreign formats.
 
 Third-party models this repository *consumes* (`Qwen/*`, `deepseek-ai/*`,
 `moonshotai/*`, `zai-org/*`, `Microsoft/*` Foundry packages) are not ours to
-republish. They ship `genai_config.json` or HuggingFace checkpoints, neither of
-which is affected.
+republish. Where they ship only `genai_config.json` or HuggingFace checkpoints,
+they need a native export before nxrt can load them; the old survey is not a
+current compatibility promise.
 
 ### What this audit caught
 

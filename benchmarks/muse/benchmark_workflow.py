@@ -2,7 +2,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Run the paired ONNX GenAI workflow benchmark for Muse Glimmer."""
+"""Run the native-metadata workflow arm of the paired Muse benchmark.
+
+Only inference_metadata.yaml is a runtime package contract for this arm. The
+external ORT GenAI arm owns its separate adapter configuration.
+"""
 
 from __future__ import annotations
 
@@ -185,7 +189,6 @@ def main() -> int:
         "config": config,
         "package": {
             "metadata_sha256": _sha256(args.model / "inference_metadata.yaml"),
-            "genai_config_sha256": _sha256(args.model / "genai_config.json"),
         },
         "runtime": {
             "source_head": runtime_head,

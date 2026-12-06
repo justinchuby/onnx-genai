@@ -106,7 +106,7 @@ materializes one output, so multi-output operators remain deferred.
 ## Generative AI
 
 Load a model directory containing compatible ONNX graph(s), tokenizer files,
-and `inference_metadata.yaml` or `genai_config.json`:
+and `inference_metadata.yaml`:
 
 ```python
 import nxrt

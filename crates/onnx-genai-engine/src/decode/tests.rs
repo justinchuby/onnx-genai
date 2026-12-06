@@ -271,9 +271,8 @@ fn a_single_standard_attention_node_disqualifies_a_mixed_graph() {
 
 #[test]
 fn gqa_graph_is_positive_evidence_for_the_shared_kv_buffer() {
-    // A `genai_config.json` exported for CPU carries
-    // `search.past_present_share_buffer: false`, which is correct for CPU and is
-    // not a fact about the model. Positive graph evidence — an attention op that
+    // CPU allocation policy is not a fact about graph capability.
+    // Positive graph evidence — an attention op that
     // takes an explicit valid KV length — is what actually qualifies the shared
     // buffer, so a GQA graph must count even when nothing advertised it.
     assert!(graph_uses_explicit_kv_length_attention(&gqa_graph(None)));

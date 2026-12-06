@@ -72,7 +72,6 @@ flowchart TB
 | `onnx-genai-kv` | KV page、page table、prefix cache、fork/rewind、分层后备存储与遥测 |
 | `onnx-genai-metadata` | 推理 metadata 标准结构与校验 |
 | `onnx-genai-runtime-config` | 运行时配置模型 |
-| `onnx-genai-genai-config` | GenAI 配置兼容性 |
 | `onnx-genai-preprocess` | 图像/音频及模型声明的预处理 |
 | `onnx-genai-ort` | 生成引擎使用的 ONNX Runtime 集成 |
 

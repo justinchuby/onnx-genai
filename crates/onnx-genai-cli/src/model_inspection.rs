@@ -36,11 +36,7 @@ pub(super) fn show(model: &Path) -> anyhow::Result<()> {
         }
         match &directory.metadata_path {
             Some(path) => println!("metadata:        {}", path.display()),
-            None => println!("metadata:        (compatibility config)"),
-        }
-        let genai_config = model_dir.join("genai_config.json");
-        if genai_config.is_file() {
-            println!("genai config:    {}", genai_config.display());
+            None => println!("metadata:        (none)"),
         }
         if let Some(metadata_path) = &directory.metadata_path {
             show_metadata(metadata_path)?;
@@ -58,10 +54,6 @@ pub(super) fn show(model: &Path) -> anyhow::Result<()> {
     match &directory.metadata_path {
         Some(path) => println!("metadata:        {}", path.display()),
         None => println!("metadata:        (none)"),
-    }
-    let genai_config = model_dir.join("genai_config.json");
-    if genai_config.is_file() {
-        println!("genai config:    {}", genai_config.display());
     }
     if let Some(metadata_path) = &directory.metadata_path {
         show_metadata(metadata_path)?;

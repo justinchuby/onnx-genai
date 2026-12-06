@@ -70,7 +70,7 @@ type TokenId = u32;
 )]
 struct Args {
     /// Model directory (must contain model.onnx + inference_metadata.yaml or
-    /// genai_config.json + tokenizer.json).
+    /// inference_metadata.yaml/yml/json + tokenizer.json).
     #[arg(long)]
     model: PathBuf,
 

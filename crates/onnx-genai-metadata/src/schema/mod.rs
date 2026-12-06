@@ -187,10 +187,7 @@ impl InferenceMetadata {
 
     /// Install a decode ABI a loader recovered from the graph itself.
     ///
-    /// A package imported from the foreign `genai_config.json` format carries no
-    /// workflow of ours, so its importer builds one and resolves the ABI from
-    /// it. That result is derived exactly like a recognized one, so it belongs
-    /// in the resolved slot.
+    /// The loader resolves this from actual graph ports before sharing metadata.
     ///
     /// Replaces any previously resolved ABI, which is why it takes `&mut self`:
     /// a loader derives an ABI before the package is shared.

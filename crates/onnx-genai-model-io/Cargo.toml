@@ -11,7 +11,6 @@ cuda = ["dep:libloading"]
 [dependencies]
 tracing = { workspace = true }
 onnx-model-package = { workspace = true }
-onnx-genai-genai-config = { workspace = true }
 onnx-std = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 libloading = { workspace = true, optional = true }

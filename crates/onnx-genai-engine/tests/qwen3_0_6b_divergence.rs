@@ -80,7 +80,7 @@ fn qwen3_0_6b_int4_native_decode_keeps_high_precision_argmax() -> anyhow::Result
     if !dir.is_dir() {
         eprintln!(
             "skipping qwen3-0.6b divergence lock: model directory absent: {} \
-             (set QWEN3_0_6B_E2E_DIR to a directory containing model.onnx, genai_config.json, \
+             (set QWEN3_0_6B_E2E_DIR to a directory containing model.onnx, inference_metadata.yaml, \
              and tokenizer.json)",
             dir.display()
         );

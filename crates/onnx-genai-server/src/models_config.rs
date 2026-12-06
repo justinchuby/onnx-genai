@@ -26,7 +26,7 @@
 //!
 //! # `--models-dir` scanning
 //! Every immediate subdirectory of the given directory that looks like a model
-//! directory (contains `tokenizer.json`, `model.onnx`, or `genai_config.json`)
+//! directory (declares native `inference_metadata.yaml/yml/json` or a model-package manifest)
 //! is registered as one spec with `id = <directory name>` and `eager = true`.
 
 use std::{

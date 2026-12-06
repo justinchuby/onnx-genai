@@ -274,7 +274,6 @@ pub struct Variant {
 pub struct ExecutorInfo {
     pub schema_version: Option<String>,
     pub model_file: String,
-    pub genai_config: Option<String>,
     pub inference_metadata: Option<String>,
     pub tokenizer: Option<String>,
     #[serde(default)]
@@ -320,7 +319,6 @@ pub struct SelectedVariant {
     pub variant_name: String,
     pub variant_directory: PathBuf,
     pub model_path: PathBuf,
-    pub genai_config_path: Option<PathBuf>,
     pub inference_metadata_path: Option<PathBuf>,
     pub tokenizer_directory: Option<PathBuf>,
 }
@@ -347,14 +345,6 @@ impl SelectedVariantIndex<'_> {
             "inference_metadata",
         )
     }
-    pub fn genai_config_path(&self) -> Result<Option<PathBuf>, PackageError> {
-        self.package.resolve_optional_file(
-            &self.variant_directory,
-            self.executor_info.genai_config.as_deref(),
-            "genai_config",
-        )
-    }
-
     /// Resolve one declared workflow payload beneath the selected package.
     pub fn resolve_artifact(&self, reference: &str) -> Result<PathBuf, PackageError> {
         let path = self
@@ -424,7 +414,6 @@ impl SelectedVariantIndex<'_> {
             true,
         )?;
         ensure_file(&model_path, "model_file")?;
-        let genai_config_path = self.genai_config_path()?;
         let inference_metadata_path = self.inference_metadata_path()?;
         let tokenizer_directory = self.tokenizer_directory()?;
         for (key, reference) in &self.executor_info.session_options {
@@ -441,7 +430,6 @@ impl SelectedVariantIndex<'_> {
             variant_name: self.variant_name.clone(),
             variant_directory: self.variant_directory.clone(),
             model_path,
-            genai_config_path,
             inference_metadata_path,
             tokenizer_directory,
         })

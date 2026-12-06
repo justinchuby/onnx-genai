@@ -15,7 +15,7 @@
 //!   `QWEN35_9B_TEXT_DIR=/home/justinchu/qwen35-9b-text-cuda`
 //!
 //! Foundry ships qwen3.5-9b as a multimodal **split** package
-//! (`embedding.onnx` + `text.onnx` + `vision.onnx` + `genai_config.json`) that
+//! (`embedding.onnx` + `text.onnx` + `vision.onnx`) that
 //! the native single-model loader rejects. This export is a **standalone,
 //! text-only** single graph (`input_ids` + `attention_mask` + `position_ids` +
 //! per-layer past KV / conv+recurrent state -> `logits` + present state)

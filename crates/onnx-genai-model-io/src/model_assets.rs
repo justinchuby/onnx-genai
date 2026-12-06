@@ -36,8 +36,6 @@ pub struct ModelDirectory {
     pub tokenizer_asset: TokenizerAsset,
     /// Optional Phase 1 metadata path. Missing metadata is tolerated.
     pub metadata_path: Option<PathBuf>,
-    /// Resolved compatibility configuration path, including package references.
-    pub genai_config_path: Option<PathBuf>,
 }
 
 impl ModelDirectory {
@@ -105,14 +103,12 @@ impl ModelDirectory {
                 ),
             )));
         }
-        let genai_config_path = onnx_genai_genai_config::find_in_dir(root);
 
         Ok(Self {
             root: root.to_path_buf(),
             model_path,
             tokenizer_asset,
             metadata_path,
-            genai_config_path,
         })
     }
 
@@ -165,13 +161,11 @@ impl ModelDirectory {
             None => TokenizerAsset::json_file(index.tokenizer_artifact("tokenizer.json")
                 .map_err(|error| ModelIoError::InvalidArgument(format!("resolve selected package tokenizer.json: {error}; restore its declared tokenizer assets")))?),
         };
-        let genai_config_path = selected_genai_config(index)?;
         Ok(Self {
             root: selected.variant_directory,
             model_path: selected.model_path,
             tokenizer_asset,
             metadata_path,
-            genai_config_path,
         })
     }
 }
@@ -242,20 +236,6 @@ fn selected_native_metadata(
         }
     }
     Ok(None)
-}
-
-fn selected_genai_config(
-    index: &onnx_model_package::SelectedVariantIndex<'_>,
-) -> Result<Option<PathBuf>> {
-    let declared = index
-        .genai_config_path()
-        .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))?;
-    match declared {
-        Some(path) => Ok(Some(path)),
-        None => index
-            .optional_adjacent_file("genai_config.json")
-            .map_err(|error| ModelIoError::InvalidArgument(error.to_string())),
-    }
 }
 
 fn open_package_for_selection(
@@ -396,9 +376,6 @@ impl PipelineTokenizerAssets {
 pub struct PipelineModelDirectory {
     pub root: PathBuf,
     /// Native inference metadata path, when the package provides one.
-    ///
-    /// Compatibility packages synthesize typed metadata in memory and therefore
-    /// leave this unset rather than mislabeling `genai_config.json` as native metadata.
     pub metadata_path: Option<PathBuf>,
     pub spec: PipelineSpec,
     /// Package-level adapter catalog and request-selection ABI.
@@ -412,7 +389,7 @@ pub struct PipelineModelDirectory {
     /// and a reader that swallowed the parse error would silently see a model
     /// that declares nothing.
     pub metadata: Option<InferenceMetadata>,
-    /// Typed preprocessing synthesized from compatibility config or loaded natively.
+    /// Typed preprocessing declared by native metadata.
     pub preprocessing: Option<PreprocessingSpec>,
     pub model_paths: BTreeMap<String, PathBuf>,
     pub tokenizer_assets: PipelineTokenizerAssets,
@@ -421,11 +398,7 @@ pub struct PipelineModelDirectory {
 impl PipelineModelDirectory {
     /// Resolve a pipeline only when the package structurally declares one.
     ///
-    /// Native metadata is authoritative. Without native metadata, a compatibility
-    /// package is considered a pipeline only when it explicitly declares a
-    /// recognized multi-component shape: a vision-language model (both vision and
-    /// embedding components) or an encoder-decoder model (an `model.encoder`
-    /// section feeding a cross-attention decoder, e.g. Whisper).
+    /// Only native inference metadata declares an executable workflow.
     pub fn load_if_declared(
         root: impl AsRef<Path>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
@@ -472,31 +445,7 @@ impl PipelineModelDirectory {
                 Ok(None)
             };
         }
-        let genai_path = match &index {
-            Some(index) => selected_genai_config(index)?,
-            None => onnx_genai_genai_config::find_in_dir(root),
-        };
-        let Some(genai_path) = genai_path else {
-            return Ok(None);
-        };
-        let config = onnx_genai_genai_config::load(&genai_path)
-            .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))?;
-        let is_vision_language = config.model.vision.is_some() && config.model.embedding.is_some();
-        // A transducer (RNN-T) also declares `model.encoder`, but it is a
-        // distinct, not-yet-executable family — exclude it so it is never
-        // recognized as a loadable encoder-decoder pipeline and silently
-        // mis-bound with Whisper-style cross-attention bindings.
-        let is_encoder_decoder = config.model.encoder.is_some() && !config.is_transducer();
-        if !is_vision_language && !is_encoder_decoder {
-            return Ok(None);
-        }
-        Self::load_with_metadata_preflight_and_selection(
-            original_root,
-            selection,
-            |_| Ok(()),
-            limits,
-        )
-        .map(Some)
+        Ok(None)
     }
 
     /// Resolve the validated pipeline spec and all referenced model/tokenizer files.
@@ -1374,6 +1323,48 @@ mod tests {
     use std::fs;
 
     const TOKENIZER_BYTES: &[u8] = b"{}";
+
+    #[test]
+    fn foreign_config_is_not_detected_or_read_as_native_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("decoder.onnx"), b"model placeholder").unwrap();
+        fs::write(root.path().join("tokenizer.json"), TOKENIZER_BYTES).unwrap();
+        // Deliberately invalid: neither discovery nor native workflow loading
+        // may parse this unrelated file or infer a component topology from it.
+        fs::write(root.path().join("genai_config.json"), b"not JSON").unwrap();
+        let directory = ModelDirectory::load(root.path()).unwrap();
+        assert_eq!(directory.model_path, root.path().join("decoder.onnx"));
+        assert!(directory.metadata_path.is_none());
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        assert!(
+            PipelineModelDirectory::load_if_declared(root.path(), &limits)
+                .unwrap()
+                .is_none()
+        );
+        let error = PipelineModelDirectory::load(root.path(), &limits).unwrap_err();
+        assert!(error.to_string().contains("inference_metadata"), "{error}");
+        assert!(error.to_string().contains("pipeline.workflow"), "{error}");
+    }
+
+    #[test]
+    fn native_workflow_metadata_remains_authoritative_with_unrelated_foreign_file() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        copy_directory(&source, root.path());
+        write_tokenizer(root.path(), "tokenizer.json", TOKENIZER_BYTES);
+        fs::write(root.path().join("genai_config.json"), b"not JSON").unwrap();
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let directory = PipelineModelDirectory::load_if_declared(root.path(), &limits)
+            .unwrap()
+            .expect("native workflow remains declared");
+        assert!(directory.metadata.is_some());
+        assert_eq!(
+            directory.metadata_path.unwrap(),
+            root.path().join("inference_metadata.yaml")
+        );
+        assert!(!directory.spec.workflow.components.is_empty());
+    }
 
     #[test]
     fn graph_inspection_and_weight_estimation_enforce_load_limits() {

@@ -8,8 +8,7 @@
 //! workflow's saved image must be understood, and anything the canonical
 //! contract cannot state is an error naming the node and the remedy.
 //!
-//! There is no export direction. ComfyUI is an import source in exactly the way
-//! `genai_config.json` is: once the metadata exists, it is the sole source of
+//! There is no export direction. Once native metadata exists, it is the sole source of
 //! execution truth, and nothing reads the ComfyUI document again. A reverse
 //! synthesizer would have to approximate facts the canonical contract states
 //! precisely, so this tool does not offer one.

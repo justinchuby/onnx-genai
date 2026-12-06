@@ -213,6 +213,12 @@ def build(*, mobius_root: Path, output_dir: Path, full_attention: bool) -> dict:
         (output / name).unlink(missing_ok=True)
     package.save(output, external_data="onnx", check_weights=False)
     write_onnx_genai_config(package, output, config=config)
+    # The pinned external export API emits native inference metadata. Its
+    # historical function name is not a runtime format contract: retain only
+    # the native document, never an incidental legacy adapter sidecar.
+    if not (output / "inference_metadata.yaml").is_file():
+        raise RuntimeError("pinned Mobius exporter did not produce native inference_metadata.yaml")
+    (output / "genai_config.json").unlink(missing_ok=True)
     _write_tokenizer(output / "tokenizer.json")
 
     textproto_path = _inline_to_textproto(output / "model.onnx")

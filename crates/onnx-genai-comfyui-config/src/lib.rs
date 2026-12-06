@@ -7,8 +7,8 @@
 //! a flat map `{node_id: {"class_type": str, "inputs": {port: value | link}}}`
 //! where a value of the form `[src_id, slot]` links to another node's output.
 //!
-//! This crate is the ComfyUI analogue of [`onnx-genai-genai-config`]: it reads an
-//! external config and produces native [`InferenceMetadata`]. Import is
+//! This crate reads a ComfyUI workflow and produces native
+//! [`InferenceMetadata`]. Import is
 //! **one-way**. There is no export direction and no runtime that consults the
 //! ComfyUI document again: once conversion succeeds, the emitted
 //! `pipeline.workflow` is the sole source of execution truth, exactly as it is

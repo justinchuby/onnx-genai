@@ -1,8 +1,7 @@
 //! End-to-end execution of an encoder-conditioned ASR package expressed purely
 //! as workflow metadata.
 //!
-//! The package under test is produced by importing an existing
-//! `genai_config.json` Whisper export into the native workflow IR: the encoder
+//! The package under test declares a native workflow: the encoder
 //! runs once in the loop prologue, its cross-attention KV outputs become
 //! loop-invariant request-aligned state, and the decoder consumes them on every
 //! autoregressive step alongside its own growing self-attention cache. A
@@ -67,7 +66,7 @@ fn log_mel(path: &str) -> anyhow::Result<Vec<f32>> {
     Ok(features.data)
 }
 
-/// Bind every request-scoped port the imported workflow declares.
+/// Bind every request-scoped port the declared workflow declares.
 ///
 /// Rows are batch positions: the package carries no row identity of its own, so
 /// the caller's row order is the only association between an audio clip, an

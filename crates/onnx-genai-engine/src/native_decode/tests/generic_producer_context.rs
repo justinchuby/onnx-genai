@@ -173,16 +173,39 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
         context_limit: std::num::NonZeroUsize::new(16),
         ..Default::default()
     };
-    let (runtime, _governor) = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
+    let limits = config.onnx_load_limits;
+    let (runtime, governor) = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
         root.path(),
         config,
         onnx_genai_ort::SessionOptions::default(),
     )?;
-    let mut decoder = crate::native_decode::NativeDecodeSession::load_with_io(
-        root.path().join("decoder.onnx.textproto"),
+    let mut decoder = crate::native_decode::NativeDecodeSession::load_with_resources(
+        crate::native_model_source::NativeModelSource::File(
+            root.path().join("decoder.onnx.textproto"),
+        ),
         NativeDecodeDevice::Cpu,
-        Some(&io),
-        Some(32),
+        crate::native_decode::NativeDecodeLoadOptions {
+            onnx_load_limits: &limits,
+            state_scope: crate::ProcessorAllocationScope::external_host(
+                Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?,
+            parameter_overlay_sources: &[],
+            external_mapping_admission: Some(governor.mapping_admission()),
+            keyed_weight_files: &[],
+            cpu_resources: governor.cpu_memory_resources(Default::default()),
+            #[cfg(feature = "native-cuda")]
+            cuda_offload_policy: None,
+            #[cfg(feature = "native-cuda")]
+            cuda_memory_governor: Arc::new(governor.memory().clone()),
+            #[cfg(feature = "native-cuda")]
+            process_memory_manager: governor.process_memory_manager(),
+            io: Some(&io),
+            metadata_max_len: Some(32),
+            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
+            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_batch: None,
+        },
     )?;
     let tokenizer = onnx_genai_model_io::Tokenizer::from_file(root.path().join("tokenizer.json"))?;
     let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(

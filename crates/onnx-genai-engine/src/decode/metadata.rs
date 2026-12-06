@@ -141,11 +141,9 @@ pub(crate) struct SharedKvOffer {
 /// break a model), whereas enabling the shared KV buffer needs *positive*
 /// evidence, so an unrecognised op must not switch it on.
 ///
-/// This exists because a `genai_config.json` exported for CPU carries
-/// `search.past_present_share_buffer: false` — correct for CPU, but not a fact
-/// about the model. Taking that declaration as the last word left CUDA runs of
-/// GQA models on the growing-KV rebind path, where ORT CUDA-graph capture is
-/// unreachable no matter what `enable_cuda_graph` says.
+/// A CPU-specific buffer policy does not establish the graph's capabilities.
+/// Qualify CUDA shared-buffer execution from actual attention inputs rather than
+/// treating a CPU allocation choice as the graph's immutable semantics.
 pub(crate) fn graph_uses_explicit_kv_length_attention(graph: &onnx_runtime_ir::Graph) -> bool {
     fn node_takes_explicit_kv_length(node: &onnx_runtime_ir::Node) -> bool {
         if matches!(

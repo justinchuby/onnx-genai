@@ -23,7 +23,7 @@
 //! commits `ceil(prefix_bytes / granule)` — one granule while the prefix is
 //! small. That is the `kv_heads x` = 8x floor this line has chased since #797.
 //!
-//! qwen14b geometry (from `genai_config.json`, confirmed): 48 layers,
+//! qwen14b recorded fixture geometry: 48 layers,
 //! `kv_heads = 8`, `head_dim = 128`, context 8192, fp16.
 //!
 //! ```text

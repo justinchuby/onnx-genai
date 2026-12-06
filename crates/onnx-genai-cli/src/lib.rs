@@ -677,8 +677,8 @@ mod tests {
         let config = root.path().join("looks-like-a-model.gguf");
         std::fs::write(&config, b"{}").unwrap();
         assert_eq!(super::resolve_model_dir(&config).unwrap(), root.path());
-        let full_config = root.path().join("genai_config.json");
-        std::fs::write(&full_config, b"{\"model\":{}}").unwrap();
+        let full_config = root.path().join("inference_metadata.json");
+        std::fs::write(&full_config, b"{\"schema_version\":\"1.0\"}").unwrap();
         assert_eq!(super::resolve_model_dir(&full_config).unwrap(), root.path());
         assert_eq!(super::resolve_model_dir(root.path()).unwrap(), root.path());
     }

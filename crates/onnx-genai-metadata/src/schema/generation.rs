@@ -2,7 +2,6 @@ use super::*;
 
 /// Author-declared text-generation defaults (sampling and beam search).
 ///
-/// Mirrors the `search` section of an onnxruntime-genai `genai_config.json`.
 /// Every field is optional so only values the author declared are carried over.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct GenerationDefaults {
