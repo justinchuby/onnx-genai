@@ -1,0 +1,33 @@
+{
+  "cpp_model": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/stablelm.cpp",
+    "sha256": "e25c44124dff4a74b85e6fba01857dfcf27297ae2677e4124293f9364cf0f911"
+  },
+  "cpp_converter": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/stablelm.py",
+    "sha256": "5e5794cc63ad169e2bcb7740c6bd9fd723561986d876a0fe30691c0c4967bc46"
+  },
+  "hf_modeling": {
+    "path_at_audit": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/stablelm/modeling_stablelm.py",
+    "sha256": "ccc105340e5c5376eca732aaa0b64b4be98ebc549942d84f1da60a6b3b61762c"
+  },
+  "hf_config": {
+    "path_at_audit": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/stablelm/configuration_stablelm.py",
+    "sha256": "18933b09a5e5edcb2cdf09e586571c289ffaca0785c73a9c9d344ff02ed87f63"
+  },
+  "python_registry": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_arch_registry.py",
+    "sha256": "fa0c897a304b8c1f55819860530d0283f1fccd5e384acf5fef99686943c112bb"
+  },
+  "python_config_mapping": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_config_mapping.py",
+    "sha256": "35e7dd04aff3dbee9b66236ee77fc0eccb214bc8d67c60501dcc5dec890e01e1"
+  },
+  "python_base": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/models/base.py",
+    "sha256": "2c5c08f88a4c66a477c8af2b6d51503f5c0fb1ea089ad5bf13e9b0cafbe53dff"
+  },
+  "scope": "source-only pins; no model/runtime/numeric execution",
+  "cpp_revision": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d",
+  "hf_source_version": "5.16.0.dev0"
+}

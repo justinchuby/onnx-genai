@@ -12,6 +12,7 @@ mod phi2;
 mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
+mod stablelm;
 mod starcoder2;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
@@ -153,6 +154,7 @@ fn resolve_dense(
     companion: Option<&CompanionModelConfig>,
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
         Some(GgufMetadataValue::String("gpt2")) => {
             model::DenseDecoder::new(gpt2::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -229,6 +231,11 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ),
         ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
+        ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
+        (
+            "nn/head_layer_norm.rs",
+            include_bytes!("../nn/head_layer_norm.rs"),
+        ),
         ("gguf/phi2.rs", include_bytes!("phi2.rs")),
         ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
         (

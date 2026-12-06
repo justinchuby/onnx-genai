@@ -401,3 +401,6 @@ pub use softcap::Softcap;
 
 mod learned_position;
 pub use learned_position::LearnedAbsolutePosition;
+
+mod head_layer_norm;
+pub use head_layer_norm::HeadLayerNorm;

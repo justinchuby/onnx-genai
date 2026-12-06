@@ -35,6 +35,7 @@ pub enum NormalizationKind {
 enum NormalizationModule {
     Rms(RmsNorm),
     Layer(LayerNorm),
+    HeadLayer(nn::HeadLayerNorm),
 }
 impl Module for NormalizationModule {
     type Inputs = Value;
@@ -43,6 +44,7 @@ impl Module for NormalizationModule {
         match self {
             Self::Rms(norm) => norm.forward(op, input),
             Self::Layer(norm) => norm.forward(op, input),
+            Self::HeadLayer(norm) => norm.forward(op, input),
         }
     }
 }
@@ -79,6 +81,12 @@ pub enum ResidualKind {
 pub enum QueryKeyNorm {
     None,
     PerHeadRms {
+        query: String,
+        key: String,
+        epsilon: f32,
+    },
+    /// Head-specific [heads,width] scales, centered feature normalization.
+    PerHeadLayer {
         query: String,
         key: String,
         epsilon: f32,
@@ -607,6 +615,26 @@ pub fn resolve(
                 used.insert(role.clone());
             }
         }
+        if let QueryKeyNorm::PerHeadLayer {
+            query,
+            key,
+            epsilon,
+        } = &w.query_key_norm
+        {
+            require(
+                "query/key LayerNorm epsilon",
+                epsilon.is_finite() && *epsilon > 0.,
+                "centered per-head normalization requires finite positive epsilon",
+            )?;
+            for (role, heads) in [(query, qh), (key, kh)] {
+                require(
+                    role,
+                    shape(&def.tensors, role)? == [heads, width],
+                    "original head-specific LayerNorm scale must be [actual heads,head width]",
+                )?;
+                used.insert(role.clone());
+            }
+        }
         let rotary_width = match &def.position {
             PositionEncoding::Rotary { .. } => {
                 let prefix = layer.rotary_width.unwrap_or(width);
@@ -1020,8 +1048,8 @@ where
 }
 #[derive(Clone)]
 struct HeadNorm {
-    query: RmsNorm,
-    key: RmsNorm,
+    query: NormalizationModule,
+    key: NormalizationModule,
 }
 impl HeadNorm {
     fn forward(
@@ -1243,8 +1271,30 @@ impl DenseDecoder {
                     key,
                     epsilon,
                 } => Some(HeadNorm {
-                    query: RmsNorm::new(parameter(&c, query)?, *epsilon, DataType::Float32)?,
-                    key: RmsNorm::new(parameter(&c, key)?, *epsilon, DataType::Float32)?,
+                    query: NormalizationModule::Rms(RmsNorm::new(
+                        parameter(&c, query)?,
+                        *epsilon,
+                        DataType::Float32,
+                    )?),
+                    key: NormalizationModule::Rms(RmsNorm::new(
+                        parameter(&c, key)?,
+                        *epsilon,
+                        DataType::Float32,
+                    )?),
+                }),
+                QueryKeyNorm::PerHeadLayer {
+                    query,
+                    key,
+                    epsilon,
+                } => Some(HeadNorm {
+                    query: NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
+                        parameter(&c, query)?,
+                        *epsilon,
+                    )?),
+                    key: NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
+                        parameter(&c, key)?,
+                        *epsilon,
+                    )?),
                 }),
             };
             blocks.push(DenseBlock {

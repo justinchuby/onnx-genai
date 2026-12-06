@@ -30,6 +30,7 @@ pub struct Fixture {
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
+    pub per_head_qk_layer_norm: bool,
     /// Independent routed FFN oracle: (declared experts, selected experts).
     pub routed_experts: Option<(usize, usize)>,
     pub weights: BTreeMap<String, Vec<f32>>,
@@ -64,6 +65,7 @@ impl Fixture {
             embedding_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
+            per_head_qk_layer_norm: false,
             routed_experts: None,
             weights: BTreeMap::new(),
             wire: vec![],
@@ -255,6 +257,22 @@ impl Fixture {
                                 head.iter_mut().zip(normalized).zip(scales)
                             {
                                 *value = unit * scale;
+                            }
+                        }
+                    }
+                }
+                if self.per_head_qk_layer_norm {
+                    for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
+                        let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
+                        assert_eq!(scales.len(), values.len());
+                        for (head, scale) in values.chunks_exact_mut(d).zip(scales.chunks_exact(d))
+                        {
+                            let mean = head.iter().sum::<f32>() / d as f32;
+                            let variance =
+                                head.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>()
+                                    / d as f32;
+                            for (x, scale) in head.iter_mut().zip(scale) {
+                                *x = (*x - mean) / (variance + 0.00001).sqrt() * scale;
                             }
                         }
                     }
