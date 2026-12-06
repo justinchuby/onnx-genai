@@ -9452,10 +9452,31 @@ grammar=root ::= "\"hello\""
                 assert_eq!(result["choices"][0]["message"]["reasoning_content"], "new");
             }
         }
-        // Unicode word assertions still require a non-DFA byte-prefix resolver.
+        // The prepared prefix matcher supports Unicode word assertions. Place
+        // the boundary before '[': generated "new[/r]" has a word/nonword edge.
+        config["response_template"]["fields"]["reasoning_content"]["close_pattern"] =
+            json!(r"\b\[/r\]");
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let unicode_router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("unicode-reasoning".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        let valid = json!({"messages":[{"role":"assistant","reasoning_content":"old "}],"continue_final_message":"reasoning_content","response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object","properties":{"n":{"const":1}},"required":["n"],"additionalProperties":false}}},"max_tokens":1,"temperature":0,"logit_bias":{"22":1000,"23":2000}});
+        let (status, result) = call(unicode_router, "POST", "/v1/chat/completions", valid).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["choices"][0]["message"]["content"], r#"{"n":1}"#);
+        assert_eq!(result["choices"][0]["message"]["reasoning_content"], "new");
+
+        // Moving the assertion after ']' cannot close before '{': both sides
+        // are nonword. Preserve the real grammar refusal, never fabricate JSON.
         config["response_template"]["fields"]["reasoning_content"]["close_pattern"] =
             json!(r"\[/r\]\b");
-        std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
         let router = app(AppState::load_with_config(
             scratch.path(),
             Some("reasoning-prefill".into()),
@@ -9465,18 +9486,74 @@ grammar=root ::= "\"hello\""
             },
         )
         .unwrap());
-        for stream in [false, true] {
-            let body = json!({"messages":[{"role":"assistant","reasoning_content":"old "}],"continue_final_message":"reasoning_content","response_format":{"type":"json_object"},"stream":stream,"max_tokens":1});
-            let (status, error) = call(router.clone(), "POST", "/v1/chat/completions", body).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-            assert!(
-                error["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("byte-prefix boundary"),
-                "{error}"
-            );
-        }
+        let mut body = json!({"messages":[{"role":"assistant","reasoning_content":"old "}],"continue_final_message":"reasoning_content","response_format":{"type":"json_object"},"max_tokens":1,"temperature":0,"logit_bias":{"22":1000}});
+        let (status, error) =
+            call(router.clone(), "POST", "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("json_constraint leaves no finite selectable token"),
+            "{error}"
+        );
+        assert!(error.get("choices").is_none(), "{error}");
+        body["stream"] = json!(true);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events = sse_json_events(&bytes);
+        assert!(
+            events.iter().any(|event| event["error"]["code"] == 500
+                && event["error"]["message"].as_str().is_some_and(
+                    |text| text.contains("json_constraint leaves no finite selectable token")
+                )),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            events.iter().all(
+                |event| event["choices"]
+                    .as_array()
+                    .is_none_or(
+                        |choices| choices
+                            .iter()
+                            .all(|choice| choice["finish_reason"].is_null()
+                                && choice["delta"]["content"]
+                                    .as_str()
+                                    .is_none_or(str::is_empty))
+                    )
+            ),
+            "grammar refusal must not fabricate a successful completion: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        // The existing single-choice transport uses DONE as its terminal
+        // sentinel after either success or error; the error remains authoritative.
+        let wire = String::from_utf8_lossy(&bytes);
+        assert_eq!(wire.matches("data: [DONE]").count(), 1, "{wire}");
+        assert!(
+            wire.find("event: error").unwrap() < wire.find("data: [DONE]").unwrap(),
+            "single-choice terminal sentinel must follow its real grammar error: {wire}"
+        );
+        body["stream"] = json!(false);
+        // The same model/owner remains usable when no JSON constraint is asked
+        // to force an impossible transition out of the reasoning channel.
+        body.as_object_mut().unwrap().remove("response_format");
+        let (status, retry) = call(router, "POST", "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry["usage"]["completion_tokens"], 1);
+        assert!(retry.get("error").is_none(), "{retry}");
     }
 
     #[tokio::test]

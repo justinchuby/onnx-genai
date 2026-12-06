@@ -17,6 +17,7 @@ pub(crate) async fn responses(
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
+    super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = response_request(body, handle.output_constraint.as_ref())?;
     serve(state, headers, request, handle, Protocol::Responses).await
@@ -26,6 +27,7 @@ pub(crate) async fn messages(
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
+    super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = anthropic_request(body, handle.output_constraint.as_ref())?;
     serve(state, headers, request, handle, Protocol::Anthropic).await
@@ -34,6 +36,7 @@ pub(crate) async fn responses_tokens(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
+    super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = response_request(body, handle.output_constraint.as_ref())?;
     super::llama::validate_extensions(&request)?;
@@ -45,6 +48,7 @@ pub(crate) async fn messages_tokens(
     State(state): State<AppState>,
     ApiJson(mut body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
+    super::completion_samples::reject_multiple(&body)?;
     body.entry("max_tokens").or_insert(json!(1));
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = anthropic_request(body, handle.output_constraint.as_ref())?;
@@ -1392,7 +1396,7 @@ mod transport_tests {
             }
             for protocol in [Protocol::Responses, Protocol::Anthropic] {
                 let mut encoder = StreamEncoder::new(protocol, None);
-                encoder.chunk(json!({"id":"test","created":1,"model":"fixture","choices":[{"delta":{"tool_calls":[{"index":0,"id":"real","type":"function","function":{"name":"lookup","arguments":args}}]}}]})).unwrap();
+                encoder.chunk(json!({"id":"test","created":1,"model":"fixture","nxrt_prompt_tokens":1,"choices":[{"delta":{"tool_calls":[{"index":0,"id":"real","type":"function","function":{"name":"lookup","arguments":args}}]}}]})).unwrap();
                 encoder.chunk(json!({"id":"test","choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})).unwrap();
                 let events = encoder.done().unwrap();
                 assert!(

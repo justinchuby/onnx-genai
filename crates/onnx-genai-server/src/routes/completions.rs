@@ -5,9 +5,23 @@ use onnx_genai_engine::response_template;
 pub(crate) async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
+    ApiJson(body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
-    let handle = resolve_body_model(&state, &body).await?;
+    super::completion_samples::serve(
+        state,
+        headers,
+        body,
+        super::completion_samples::Endpoint::Completion,
+    )
+    .await
+}
+
+pub(super) async fn completions_single(
+    state: AppState,
+    headers: HeaderMap,
+    mut body: serde_json::Map<String, serde_json::Value>,
+    handle: Arc<ModelHandle>,
+) -> Result<Response, ApiError> {
     let selected_default = crate::output_defaults::apply_completion_defaults(
         &mut body,
         handle.output_constraint.as_ref(),
@@ -697,9 +711,23 @@ pub(super) async fn resolve_body_model(
 pub(crate) async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
+    ApiJson(body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
-    let handle = resolve_body_model(&state, &body).await?;
+    super::completion_samples::serve(
+        state,
+        headers,
+        body,
+        super::completion_samples::Endpoint::Chat,
+    )
+    .await
+}
+
+pub(super) async fn chat_completions_single(
+    state: AppState,
+    headers: HeaderMap,
+    mut body: serde_json::Map<String, serde_json::Value>,
+    handle: Arc<ModelHandle>,
+) -> Result<Response, ApiError> {
     let selected_default = handle
         .output_constraint
         .as_ref()
@@ -1554,7 +1582,12 @@ async fn stream_declared_tool_chat_completion(
                     tool_calls,
                     result.timings,
                     timings_per_token,
-                    ToolCallDeltaContext { reasoning, content },
+                    ToolCallDeltaContext {
+                        reasoning,
+                        content,
+                        finish_reason: &result.finish_reason,
+                        stop_sequences: user_stop_sequences,
+                    },
                 )
                 .await?;
             } else if let Some(requested_top_logprobs) = requested_top_logprobs {
@@ -3971,9 +4004,11 @@ mod finish_reason_tests {
     }
 }
 
-struct ToolCallDeltaContext {
+struct ToolCallDeltaContext<'a> {
     reasoning: Option<crate::sse::ChatCompletionChunk>,
     content: Option<onnx_genai_metadata::ToolContentParts>,
+    finish_reason: &'a FinishReason,
+    stop_sequences: &'a [String],
 }
 
 async fn send_tool_call_deltas(
@@ -3982,7 +4017,7 @@ async fn send_tool_call_deltas(
     tool_calls: Vec<ChatMessageToolCall>,
     sample: Option<onnx_genai_engine::GenerationTimings>,
     per_token: bool,
-    context: ToolCallDeltaContext,
+    context: ToolCallDeltaContext<'_>,
 ) -> anyhow::Result<()> {
     let (id, created, model) = response;
     let (prefix, suffix) = context
@@ -4009,7 +4044,14 @@ async fn send_tool_call_deltas(
     .await?;
     send_stream_chunk(
         tx,
-        done_chunk(id, created, model, "tool_calls").with_timings(sample),
+        crate::sse::done_chunk_with_stop(
+            id,
+            created,
+            model,
+            context.finish_reason,
+            context.stop_sequences,
+        )
+        .with_timings(sample),
     )
     .await
 }
@@ -4386,7 +4428,17 @@ mod prompt_rendering_tests {
         ));
         assert_eq!(
             tool_protocol::request_policy(&request, Some(&protocol)).unwrap(),
-            onnx_genai_engine::ToolCallPolicy::Required
+            onnx_genai_engine::ToolCallPolicy::Required.with_parameter_schemas(
+                std::collections::BTreeMap::from([(
+                    "weather".to_string(),
+                    json!({
+                        "type": "object",
+                        "x-guidance": {
+                            "root_object_key_policy": {"min": 1, "max": 256}
+                        }
+                    }),
+                )])
+            )
         );
     }
 
@@ -5255,52 +5307,75 @@ mod measured_tool_delivery_tests {
         };
         for sample in [None, Some(measured)] {
             for per_token in [false, true] {
-                let call: ChatMessageToolCall = serde_json::from_value(serde_json::json!({"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}})).unwrap();
-                let (tx, mut rx) = mpsc::channel(8);
-                send_tool_call_deltas(
-                    &tx,
-                    ("x", 1, "m"),
-                    vec![call],
-                    sample,
-                    per_token,
-                    ToolCallDeltaContext {
-                        reasoning: Some(reasoning_chunk("x", 1, "m", "think".into())),
-                        content: None,
-                    },
-                )
-                .await
-                .unwrap();
-                let mut events = Vec::new();
-                while let Ok(event) = rx.try_recv() {
-                    events.push(event);
+                for (finish_reason, expected_finish, expected_stop) in [
+                    (FinishReason::ToolCalls, "tool_calls", None),
+                    (FinishReason::MaxTokens, "length", None),
+                    (FinishReason::Length, "length", None),
+                    (FinishReason::IndentationLimit, "length", None),
+                    (FinishReason::PredictionTimeLimit, "length", None),
+                    (FinishReason::EosToken, "stop", None),
+                    (
+                        FinishReason::StopSequence { index: 0 },
+                        "stop",
+                        Some("<end>"),
+                    ),
+                ] {
+                    let stops = ["<end>".to_owned()];
+                    let call: ChatMessageToolCall = serde_json::from_value(serde_json::json!({"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}})).unwrap();
+                    let (tx, mut rx) = mpsc::channel(8);
+                    send_tool_call_deltas(
+                        &tx,
+                        ("x", 1, "m"),
+                        vec![call],
+                        sample,
+                        per_token,
+                        ToolCallDeltaContext {
+                            reasoning: Some(reasoning_chunk("x", 1, "m", "think".into())),
+                            content: None,
+                            finish_reason: &finish_reason,
+                            stop_sequences: &stops,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let mut events = Vec::new();
+                    while let Ok(event) = rx.try_recv() {
+                        events.push(event);
+                    }
+                    let response = Sse::new(tokio_stream::iter(events)).into_response();
+                    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                    let values = std::str::from_utf8(&bytes)
+                        .unwrap()
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(values.len(), 4);
+                    assert!(
+                        values[..2]
+                            .iter()
+                            .all(|value| value.get("timings").is_none())
+                    );
+                    assert_eq!(
+                        values[2].get("timings"),
+                        per_token
+                            .then_some(sample)
+                            .flatten()
+                            .map(crate::timings::render)
+                            .as_ref()
+                    );
+                    assert_eq!(values[3]["choices"][0]["finish_reason"], expected_finish);
+                    assert_eq!(
+                        values[3]["choices"][0]
+                            .get("stop_sequence")
+                            .and_then(serde_json::Value::as_str),
+                        expected_stop
+                    );
+                    assert_eq!(
+                        values[3].get("timings"),
+                        sample.map(crate::timings::render).as_ref()
+                    );
                 }
-                let response = Sse::new(tokio_stream::iter(events)).into_response();
-                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-                let values = std::str::from_utf8(&bytes)
-                    .unwrap()
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("data: "))
-                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                    .collect::<Vec<_>>();
-                assert_eq!(values.len(), 4);
-                assert!(
-                    values[..2]
-                        .iter()
-                        .all(|value| value.get("timings").is_none())
-                );
-                assert_eq!(
-                    values[2].get("timings"),
-                    per_token
-                        .then_some(sample)
-                        .flatten()
-                        .map(crate::timings::render)
-                        .as_ref()
-                );
-                assert_eq!(values[3]["choices"][0]["finish_reason"], "tool_calls");
-                assert_eq!(
-                    values[3].get("timings"),
-                    sample.map(crate::timings::render).as_ref()
-                );
             }
         }
     }

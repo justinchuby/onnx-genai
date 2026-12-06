@@ -463,20 +463,8 @@ impl From<DriverEvent> for QueuedDriverEvent {
     }
 }
 #[derive(Clone)]
-pub(crate) struct DriverEventSender(
-    mpsc::Sender<QueuedDriverEvent>,
-    Option<Arc<std::sync::atomic::AtomicBool>>,
-);
+pub(crate) struct DriverEventSender(mpsc::Sender<QueuedDriverEvent>);
 impl DriverEventSender {
-    fn with_stopping(mut self, stopping: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.1 = Some(stopping);
-        self
-    }
-    fn stopping(&self) -> bool {
-        self.1
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-    }
     pub(crate) fn try_send(
         &self,
         event: impl Into<QueuedDriverEvent>,
@@ -563,7 +551,7 @@ impl DriverEventReceiver {
 pub(crate) fn driver_event_channel(capacity: usize) -> (DriverEventSender, DriverEventReceiver) {
     let (sender, receiver) = mpsc::channel(capacity);
     (
-        DriverEventSender(sender, None),
+        DriverEventSender(sender),
         DriverEventReceiver {
             receiver,
             pending: None,
@@ -1848,7 +1836,6 @@ impl EngineDriver {
             .sender_for(worker)
             .map_err(generate_submit_worker_error)?;
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
-        let events = events.with_stopping(self.stopping.clone());
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         // The guard moves into the command, and the command moves into `send`.
@@ -1904,7 +1891,6 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("generation capacity exceeded"))?;
         let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
         let (events, mut receiver) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
-        let events = events.with_stopping(self.stopping.clone());
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
             delivery_mode: GenerationDelivery::Buffered,
@@ -2109,7 +2095,6 @@ impl EngineDriver {
     ) -> Result<SubmittedPrefill, GenerateSubmitError> {
         let (worker, commands, permit) = self.reserve_command_on(selected)?;
         let (events, progress) = driver_event_channel(16);
-        let events = events.with_stopping(self.stopping.clone());
         let control = generation_control_for_events(&events);
         let (reply, result) = oneshot::channel();
         let (admission, admitted) = oneshot::channel();
@@ -2163,7 +2148,6 @@ impl EngineDriver {
             .map_err(generate_submit_worker_error)?;
 
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
-        let events = events.with_stopping(self.stopping.clone());
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         if commands
@@ -3634,14 +3618,9 @@ impl std::error::Error for DriverDeliveryError {}
 fn generation_control_for_events(events: &DriverEventSender) -> GenerationControl {
     let cancellation_events = events.clone();
     let progress_events = events.clone();
-    let stop_events = events.clone();
+    // Shutdown withdraws admission and rejects queued commands. An already
+    // admitted turn drains; its real receiver still governs cancellation.
     GenerationControl::from_cancellation_probe(move || cancellation_events.is_closed())
-        .with_checkpoint(move |_| {
-            if stop_events.stopping() {
-                return Err(crate::shutdown::ServerStopping.into());
-            }
-            Ok(())
-        })
         .with_prompt_progress(move |progress| {
             deliver_event(&progress_events, DriverEvent::PromptProgress(progress))
         })

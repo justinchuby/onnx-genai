@@ -41,14 +41,26 @@ pub(crate) async fn admission(
 }
 fn cancel_body(body: Body, stopping: tokio::sync::watch::Receiver<bool>) -> Body {
     Body::from_stream(futures_util::stream::unfold(
-        (body.into_data_stream(), stopping),
-        |(mut input, mut stopping)| async move {
-            if *stopping.borrow() {
-                return None;
-            }
-            tokio::select! { biased;
-                _ = stopping.changed() => None,
-                bytes = input.next() => bytes.map(|bytes|(bytes,(input,stopping))),
+        (body.into_data_stream(), Some(stopping)),
+        |(mut input, stopping)| async move {
+            let Some(mut stopping) = stopping else {
+                return input.next().await.map(|bytes| (bytes, (input, None)));
+            };
+            loop {
+                if *stopping.borrow() {
+                    return None;
+                }
+                tokio::select! { biased;
+                    changed = stopping.changed() => {
+                        if changed.is_err() {
+                            // Dropping the last router/registry sender without
+                            // a stop signal must not discard queued SSE frames.
+                            if *stopping.borrow() { return None; }
+                            return input.next().await.map(|bytes| (bytes, (input, None)));
+                        }
+                    },
+                    bytes = input.next() => return bytes.map(|bytes|(bytes,(input,Some(stopping)))),
+                }
             }
         },
     ))
@@ -134,6 +146,51 @@ where
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn closed_false_shutdown_watch_preserves_queued_body_until_real_eof() {
+        let (sender, stopping) = tokio::sync::watch::channel(false);
+        let (input_tx, input_rx) =
+            tokio::sync::mpsc::channel::<Result<&'static str, std::convert::Infallible>>(2);
+        input_tx.send(Ok("queued-prefix")).await.unwrap();
+        input_tx.send(Ok("queued-tail")).await.unwrap();
+        drop(input_tx);
+        drop(sender);
+        let input = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(input_rx));
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            axum::body::to_bytes(cancel_body(input, stopping), 128),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes[..], b"queued-prefixqueued-tail");
+    }
+
+    #[tokio::test]
+    async fn true_shutdown_watch_cancels_pending_body_without_queued_tail() {
+        let (sender, stopping) = tokio::sync::watch::channel(false);
+        let (input_tx, input_rx) =
+            tokio::sync::mpsc::channel::<Result<&'static str, std::convert::Infallible>>(2);
+        input_tx.send(Ok("committed-prefix")).await.unwrap();
+        let input = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(input_rx));
+        let mut output = cancel_body(input, stopping).into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), output.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first[..], b"committed-prefix");
+        sender.send_replace(true);
+        input_tx.send(Ok("must-not-publish")).await.unwrap();
+        drop(input_tx);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn pending_http_body_gets_503_and_retired_native_worker_is_joined_before_serve_returns() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -24,6 +24,7 @@ native-cuda = [
     "onnx-genai-engine/native-cuda",
     "dep:onnx-runtime-ep-cuda",
     "onnx-runtime-ep-cuda/cuda",
+    "dep:cudarc",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
 # (CUDA 13) plus the cudarc GPU sampler in `onnx-genai-ort`, WITHOUT the
@@ -33,28 +34,28 @@ ort-cuda = ["onnx-genai-ort/cuda", "onnx-genai-engine/ort-cuda"]
 # CUDA API version passthroughs, forwarded through every CUDA-capable dependency.
 # Use `--no-default-features` and enable exactly one when overriding CUDA 13.0.
 cuda-12060 = [
-    "cudarc/cuda-12060",
+    "cudarc?/cuda-12060",
     "onnx-genai/cuda-12060",
     "onnx-genai-ort/cuda-12060",
     "onnx-genai-engine/cuda-12060",
     "onnx-runtime-ep-cuda?/cuda-12060",
 ]
 cuda-12080 = [
-    "cudarc/cuda-12080",
+    "cudarc?/cuda-12080",
     "onnx-genai/cuda-12080",
     "onnx-genai-ort/cuda-12080",
     "onnx-genai-engine/cuda-12080",
     "onnx-runtime-ep-cuda?/cuda-12080",
 ]
 cuda-12090 = [
-    "cudarc/cuda-12090",
+    "cudarc?/cuda-12090",
     "onnx-genai/cuda-12090",
     "onnx-genai-ort/cuda-12090",
     "onnx-genai-engine/cuda-12090",
     "onnx-runtime-ep-cuda?/cuda-12090",
 ]
 cuda-13000 = [
-    "cudarc/cuda-13000",
+    "cudarc?/cuda-13000",
     "onnx-genai/cuda-13000",
     "onnx-genai-ort/cuda-13000",
     "onnx-genai-engine/cuda-13000",
@@ -118,8 +119,9 @@ onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", d
 onnx-runtime-virtual-memory = { workspace = true }
 tower = { workspace = true }
 
-[dev-dependencies.cudarc]
+[dependencies.cudarc]
 version = "0.19"
+optional = true
 default-features = false
 features = ["std", "driver", "dynamic-loading"]
 

@@ -2088,3 +2088,236 @@ async fn native_startup_lora_external_file_signed_defaults_deferred_apply_reset_
         server.stop().await;
     }
 }
+
+/// Extend only this authored tiny fixture's learned positions. All original
+/// rows are retained; added rows are explicit zero test data, not loader guesses.
+fn extend_multiple_sample_fixture_context(root: &Path, capacity: usize) {
+    use onnx_runtime_loader::proto::onnx;
+    use prost::Message;
+    let path = root.join("model.onnx");
+    let mut model = onnx::ModelProto::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
+    let graph = model.graph.as_mut().unwrap();
+    let position = graph
+        .initializer
+        .iter_mut()
+        .find(|t| t.name == "transformer.wpe.weight")
+        .unwrap();
+    assert_eq!(position.data_type, 1);
+    assert_eq!(position.dims.len(), 2);
+    let old = usize::try_from(position.dims[0]).unwrap();
+    let width = usize::try_from(position.dims[1]).unwrap();
+    assert!(capacity >= old);
+    let elements = capacity.checked_mul(width).unwrap();
+    if position.raw_data.is_empty() {
+        assert_eq!(position.float_data.len(), old * width);
+        position.float_data.resize(elements, 0.0);
+    } else {
+        assert!(position.float_data.is_empty());
+        assert_eq!(
+            position.raw_data.len(),
+            old * width * std::mem::size_of::<f32>()
+        );
+        position
+            .raw_data
+            .resize(elements.checked_mul(std::mem::size_of::<f32>()).unwrap(), 0);
+    }
+    position.dims[0] = i64::try_from(capacity).unwrap();
+    let info = graph
+        .value_info
+        .iter_mut()
+        .find(|v| v.name == "transformer.wpe.weight")
+        .unwrap();
+    let Some(onnx::type_proto::Value::TensorType(tensor)) =
+        info.r#type.as_mut().unwrap().value.as_mut()
+    else {
+        panic!("authored position table is a tensor")
+    };
+    tensor.shape.as_mut().unwrap().dim[0].value = Some(
+        onnx::tensor_shape_proto::dimension::Value::DimValue(i64::try_from(capacity).unwrap()),
+    );
+    std::fs::write(path, model.encode_to_vec()).unwrap();
+    let path = root.join("inference_metadata.yaml");
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        doc["model"]["max_sequence_length"].as_u64(),
+        Some(old as u64)
+    );
+    doc["model"]["max_sequence_length"] = serde_yaml::to_value(capacity).unwrap();
+    doc["pipeline"]["workflow"]["inputs"]["package.sequence_capacity"]["default"] =
+        serde_yaml::to_value(capacity).unwrap();
+    std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    let path = root.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["max_position_embeddings"] = json!(capacity);
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_multiple_samples_snapshot_defaults_before_backpressured_stream_mutation() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use std::sync::{Arc, Condvar, Mutex};
+    use tokio_stream::StreamExt;
+    use tower::ServiceExt;
+    let root = tempfile::tempdir().unwrap();
+    let tokens = fixture::build(root.path(), &source()).unwrap();
+    extend_multiple_sample_fixture_context(root.path(), 256);
+    let progress = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let observed = progress.clone();
+    let state = AppState::load_with_config(
+        root.path(),
+        Some("automatic-lora".into()),
+        ServerConfig {
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                native_stream_test_gate: Some(onnx_genai_engine::NativeStreamTestGate::new(
+                    move |count, _| {
+                        let mut total = observed.0.lock().unwrap();
+                        *total += count;
+                        observed.1.notify_all();
+                    },
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state);
+    async fn defaults(router: &axum::Router, scale: f32) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/lora-adapters")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!([{"id":0,"scale":scale}]).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+    }
+    defaults(&router, 1.0).await;
+    let mut input = request(0, None);
+    input["n_predict"] = json!(128);
+    input["stream"] = json!(true);
+    input["n"] = json!(2);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/completion")
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // Do not drain the aggregate body: its 16-event channel plus the existing
+    // bounded branch/driver queues backpressure the real first generation.
+    let waiting = progress.clone();
+    tokio::task::spawn_blocking(move || {
+        let count = waiting.0.lock().unwrap();
+        let (count, timeout) = waiting
+            .1
+            .wait_timeout_while(count, Duration::from_secs(10), |count| *count < 32)
+            .unwrap();
+        assert!(
+            !timeout.timed_out(),
+            "actual Native forwards must fill the bounded prefix before mutation"
+        );
+        assert!(
+            *count < 128,
+            "test failed to keep the first sample live behind backpressure"
+        );
+    })
+    .await
+    .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(10), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut bytes = first.to_vec();
+    let first_text = std::str::from_utf8(&bytes).unwrap();
+    let first_value: Value = first_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .unwrap();
+    assert_eq!(first_value["index"], 0);
+    assert_eq!(first_value["tokens"], json!([tokens.positive]));
+    defaults(&router, -1.0).await;
+    assert!(
+        *progress.0.lock().unwrap() < 128,
+        "defaults mutation must precede the first sample's completion"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(chunk) = body.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let mut generated = [Vec::new(), Vec::new()];
+    let mut finals = [0, 0];
+    for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let value: Value = serde_json::from_str(data).unwrap();
+        assert!(value["error"].is_null(), "{value}");
+        if value.get("publication").is_some() {
+            assert!(
+                value["prompt_index"]
+                    .as_u64()
+                    .is_some_and(|index| index < 2)
+            );
+            continue;
+        }
+        let index = usize::try_from(value["index"].as_u64().unwrap()).unwrap();
+        assert!(index < 2);
+        generated[index].extend(
+            value["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap()),
+        );
+        if value["stop"] == true {
+            finals[index] += 1;
+            assert_eq!(value["tokens_predicted"], 128);
+        }
+    }
+    for index in 0..2 {
+        assert_eq!(generated[index], vec![u64::from(tokens.positive); 128]);
+        assert_eq!(finals[index], 1);
+    }
+    assert_eq!(
+        *progress.0.lock().unwrap(),
+        256,
+        "both samples must execute all actual Native token commits"
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/completion")
+                .header("content-type", "application/json")
+                .body(Body::from(request(0, None).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        value["tokens"],
+        json!([tokens.negative, tokens.negative]),
+        "new independent n1 request must observe changed defaults as sensitivity control"
+    );
+}
