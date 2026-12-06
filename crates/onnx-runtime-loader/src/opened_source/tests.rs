@@ -665,3 +665,153 @@ fn admitted_gguf_group_semantic_errors_preserve_original_ordered_source_labels_p
         "ordinal remains original caller order: {source}"
     );
 }
+
+#[test]
+fn admitted_gguf_tensor_view_preserves_nonzero_member_owner_offset_and_shared_encoding() {
+    #[allow(dead_code)]
+    mod encoding_wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/gguf_split_encoding.rs"
+        ));
+    }
+    let directory = Directory::new();
+    let bytes = encoding_wire::group(64);
+    let accounting = policy(4096);
+    let admission: Arc<dyn ExternalMappingAdmission> = accounting.clone();
+    let mut sources = Vec::new();
+    for no in [2usize, 0, 1] {
+        let file = format!("tensor-view-{no}.gguf");
+        std::fs::write(directory.0.join(&file), &bytes[no]).unwrap();
+        let source = OpenedWeightSource::open_confined(&directory.0, &file, &file)
+            .unwrap()
+            .admit_and_map(admission.clone(), || Ok(()))
+            .unwrap();
+        if no > 0 {
+            assert!(
+                source.gguf_index().is_err(),
+                "standalone parsing must retain its missing shared quantization-version refusal"
+            );
+        }
+        sources.push(source);
+    }
+    let group = AdmittedGgufGroup::from_sources(&sources, 3, 4096, || Ok(())).unwrap();
+    assert_eq!(group.index().source_order, [1, 2, 0]);
+    let mapping_calls = accounting.calls.load(Ordering::SeqCst);
+    for no in 0..3 {
+        std::fs::remove_file(directory.0.join(format!("tensor-view-{no}.gguf"))).unwrap();
+    }
+    for (key, source_ordinal, original_split) in [("a", 2usize, 1u16), ("b", 0, 2)] {
+        assert_eq!(group.index().tensor_sources[key], source_ordinal);
+        let tensor = group.tensor_view(key).unwrap();
+        let storage = &group.index().index.tensors[key].storage;
+        assert_eq!(storage.offset, 192);
+        assert_eq!(tensor.dtype, onnx_runtime_ir::DataType::Uint8);
+        assert_eq!(tensor.shape, [34]);
+        assert_eq!(
+            tensor.decoded_shape.as_deref(),
+            Some([1usize, 32].as_slice())
+        );
+        assert_eq!(tensor.packed_format, Some("gguf:q8_0"));
+        assert_eq!(tensor.data, encoding_wire::payload(original_split));
+        let original_window =
+            &sources[source_ordinal].bytes()[storage.offset..storage.offset + storage.bytes];
+        assert_eq!(
+            tensor.data.as_ptr(),
+            original_window.as_ptr(),
+            "view must borrow the exact original retained mapping window, not equal copied bytes"
+        );
+        assert_ne!(
+            tensor.data.as_ptr(),
+            sources[1].bytes().as_ptr(),
+            "split-zero metadata owner is not the payload owner"
+        );
+    }
+    assert_eq!(
+        accounting.calls.load(Ordering::SeqCst),
+        mapping_calls,
+        "tensor reads do not acquire another mapping"
+    );
+    let error = group.tensor_view("missing.original.weight").err().unwrap();
+    assert!(matches!(&error, LoaderError::GraphBuild(_)));
+    let text = error.to_string();
+    assert!(
+        text.contains("missing.original.weight")
+            && text.contains("absent from the original tensor inventory")
+            && text.contains("select an existing original tensor key"),
+        "{text}"
+    );
+    for no in 0..3 {
+        assert!(text.contains(&format!("tensor-view-{no}.gguf")), "{text}");
+    }
+    assert_eq!(
+        group.tensor_view("a").unwrap().data,
+        encoding_wire::payload(1)
+    );
+}
+
+#[test]
+fn admitted_gguf_tensor_view_scalar_bytes_follow_public_range_refusal_and_healthy_retry() {
+    let directory = Directory::new();
+    let raw = wire::container(
+        &[],
+        &[(
+            "factors".into(),
+            0,
+            vec![3],
+            [1f32, 2., 3.5]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        )],
+    );
+    let mut truncated = raw.clone();
+    truncated.truncate(truncated.len() - 4);
+    std::fs::write(directory.0.join("truncated.gguf"), &truncated).unwrap();
+    let invalid =
+        OpenedWeightSource::open_confined(&directory.0, "truncated.gguf", "bad-factor-source.gguf")
+            .unwrap()
+            .admit_and_map(policy(4096), || Ok(()))
+            .unwrap();
+    let invalid_sources = [invalid];
+    let error = AdmittedGgufGroup::from_sources(&invalid_sources, 1, 4096, || Ok(()))
+        .err()
+        .unwrap();
+    match error {
+        LoaderError::OpenedSourceValidation { label, source } => {
+            assert!(
+                label.contains("bad-factor-source.gguf") && label.contains("truncated.gguf"),
+                "{label}"
+            );
+            let cause = source.to_string();
+            assert!(
+                cause.contains("factors") && cause.contains("extends beyond the file"),
+                "{cause}"
+            );
+        }
+        other => {
+            panic!("truncated public source range must fail canonical group admission, got {other}")
+        }
+    }
+    std::fs::write(directory.0.join("valid.gguf"), &raw).unwrap();
+    let valid =
+        OpenedWeightSource::open_confined(&directory.0, "valid.gguf", "valid-factor-source.gguf")
+            .unwrap()
+            .admit_and_map(policy(4096), || Ok(()))
+            .unwrap();
+    let sources = [valid];
+    let group = AdmittedGgufGroup::from_sources(&sources, 1, 4096, || Ok(())).unwrap();
+    let view = group.tensor_view("factors").unwrap();
+    assert_eq!(view.dtype, onnx_runtime_ir::DataType::Float32);
+    assert_eq!(view.shape, [3]);
+    assert!(view.packed_format.is_none() && view.decoded_shape.is_none());
+    let offset = group.index().index.tensors["factors"].storage.offset;
+    assert_eq!(view.data.as_ptr(), sources[0].bytes()[offset..].as_ptr());
+    assert_eq!(view.data, &raw[offset..offset + 12]);
+    let actual = view
+        .data
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, [1., 2., 3.5]);
+}

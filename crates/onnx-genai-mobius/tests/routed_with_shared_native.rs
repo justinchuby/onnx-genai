@@ -81,8 +81,8 @@ impl Fixture {
     }
     fn shared(&self) -> GatedMlp {
         GatedMlp::new(
-            self.linear("sg"),
-            self.linear("su"),
+            onnx_genai_mobius::nn::ProjectionPair::separate(self.linear("sg"), self.linear("su"))
+                .unwrap(),
             self.linear("sd"),
             Activation::Silu,
         )
@@ -239,6 +239,32 @@ fn case_with_vector(storage: DataType, vector: bool) {
             DataType::Float16
         )
         .is_err()
+    );
+    // Constructor must inspect both real affine compute dtypes, even when
+    // one branch differs from its F32 sibling. No graph/initializer was emitted.
+    let mixed_pair = onnx_genai_mobius::nn::ProjectionPair::separate(
+        fixture.linear("sg"),
+        Linear::new(fixture.p("su"), None, DataType::Float16).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_pair.output_dtypes(),
+        [DataType::Float32, DataType::Float16]
+    );
+    let mixed_shared = GatedMlp::new(mixed_pair, fixture.linear("sd"), Activation::Silu).unwrap();
+    let error = RoutedWithShared::new(
+        fixture.routed(),
+        mixed_shared,
+        fixture.linear("scalar"),
+        DataType::Float32,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        error.contains("routed-with-shared requires explicitly F32")
+            && error.contains("shared pair output dtypes [Float32, Float16]"),
+        "{error}"
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("original.safetensors");

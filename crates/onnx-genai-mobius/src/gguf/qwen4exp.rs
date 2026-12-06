@@ -149,8 +149,7 @@ fn shared(r: &MoeRoles) -> Result<RoutedWithShared> {
         },
     )?;
     let shared = GatedMlp::new(
-        linear(&r.shared_gate)?,
-        linear(&r.shared_up)?,
+        crate::nn::ProjectionPair::separate(linear(&r.shared_gate)?, linear(&r.shared_up)?)?,
         linear(&r.shared_down)?,
         Activation::Silu,
     )?;

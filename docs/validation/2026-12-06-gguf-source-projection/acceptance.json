@@ -1,0 +1,913 @@
+{
+  "status": "verified actual prerequisite runtime evidence; publisher performs no model/reference execution",
+  "actual_receipt_sha256": "3877d6bdd94e009b83ab5076aca0dc13d101ad7fc92a5b5be72b30b98e31ec29",
+  "actual_head": "81ae0bbc97b4ce6a54b9c9dab8f8290b49b89524",
+  "source_fence": {
+    "entries": 9614,
+    "canonical_content_map_sha256": "a5c41667c52d3f5441c9e2c7e6785567a718385133177b6fbb61c13123484162"
+  },
+  "exact_final_source_join": {
+    "crates/onnx-runtime-loader/src/opened_source/gguf_group.rs": "e16ea84a65b5d16dc99db7fdb6609fa5669fe285cd58aecf3fa5bbf7e45cfc54",
+    "crates/onnx-runtime-loader/src/opened_source/tests.rs": "27a86fb374505c23b7e45325c9153ec4e3a0527aaa5ce23d7fbff74cdc20f720",
+    "crates/onnx-genai-mobius/src/gguf/qwen4exp.rs": "d8f2589583d141349374a603d571096976b4041301f6b72ef9233b3f3d0680fc",
+    "crates/onnx-genai-mobius/src/models/dense.rs": "cabd56831622b1871940fb01a63d98fa6ef6d0031e303631f91bf304763cea0d",
+    "crates/onnx-genai-mobius/src/nn/gated_delta_mixer.rs": "721d7d2852d9c1a3094c3450da6f96f000c26fb40d6f31b8c7405c66b7071082",
+    "crates/onnx-genai-mobius/src/nn/projection.rs": "6b6736ba2206f53fcd15cb67c6d28de253dd1d1b3cd27b9248ad4da984728caf",
+    "crates/onnx-genai-mobius/src/nn.rs": "9bde72680a3df06a24980cc64d9accfa4d234453d75d74adcf3a49c11ce27b20",
+    "crates/onnx-genai-mobius/tests/hybrid_backbone_native.rs": "2fa9fb3d491b6c8ba3f00e6c79496038d67976bbee9c368824e955b670cefc43",
+    "crates/onnx-genai-mobius/tests/nn_modules_native.rs": "251999cc0abe18e1a81df88fbe58b0bd8c0800b7f69d096c0738efc5bfefd11b",
+    "crates/onnx-genai-mobius/tests/routed_with_shared_native.rs": "6f0fa4760f9bc55d0d01ae229dedc3041729a76e6cb842dd7ed05b16a2ad397f",
+    "crates/onnx-genai-mobius/src/nn/routed_shared.rs": "c6425555d7b3c47178403e5d29076e09e384ad8a7442bbd441fd17814ea1943c"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/metadata.log",
+      "sha256": "912b58fdbf26d120f1b7dc040f24614f85cb9d911aeb822c5155d2ac979e1560"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-loader-engine-mobius-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-runtime-loader",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/strict-loader-engine-mobius-all-targets.log",
+      "sha256": "e0d143b839961ec80a7c14ccad9766f02f1127332bd3f7258d493dc2c02d8189"
+    },
+    {
+      "name": "loader-opened-source-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-runtime-loader",
+        "--lib",
+        "opened_source::",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/loader-opened-source-discover.log",
+      "sha256": "5eb8383e0bb5b97d4ac244f1186ddac27e73677c1cef80281a85836bccc9fc26"
+    },
+    {
+      "name": "loader-opened-source-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-runtime-loader",
+        "--lib",
+        "opened_source::",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/loader-opened-source-execute.log",
+      "sha256": "15bd814ceb0e17d045eb800e77dd7d36657e0607d25600bfb0c2f8937d464398"
+    },
+    {
+      "name": "native-regressions-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "hybrid_backbone_native",
+        "--test",
+        "routed_with_shared_native",
+        "--test",
+        "internlm2_native",
+        "--test",
+        "olmoe_native",
+        "--test",
+        "olmo2_native",
+        "--test",
+        "qwen2moe_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "qwen3next_native",
+        "--test",
+        "grouped_projection_native",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "gated_delta_core_native",
+        "--test",
+        "gated_delta_mixer_native",
+        "--test",
+        "qwen4exp_causal_native",
+        "--test",
+        "qwen4exp_mixed_native",
+        "--test",
+        "qwen4exp_unequal_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "qwen2_native",
+        "--test",
+        "qwen3_native",
+        "--test",
+        "gemma_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "attention_window_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/native-regressions-discover.log",
+      "sha256": "5c792eaf277429e1be7c403c5616d110962d51170fb90ed76d8f7252e3e53ebe"
+    },
+    {
+      "name": "native-regressions-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "hybrid_backbone_native",
+        "--test",
+        "routed_with_shared_native",
+        "--test",
+        "internlm2_native",
+        "--test",
+        "olmoe_native",
+        "--test",
+        "olmo2_native",
+        "--test",
+        "qwen2moe_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "qwen3next_native",
+        "--test",
+        "grouped_projection_native",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "gated_delta_core_native",
+        "--test",
+        "gated_delta_mixer_native",
+        "--test",
+        "qwen4exp_causal_native",
+        "--test",
+        "qwen4exp_mixed_native",
+        "--test",
+        "qwen4exp_unequal_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "qwen2_native",
+        "--test",
+        "qwen3_native",
+        "--test",
+        "gemma_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "attention_window_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/native-regressions-execute.log",
+      "sha256": "2abef6fa1bd2c82bfb3ed09b7bc3d092b086df4e2245e14666a27e1d33807f21"
+    },
+    {
+      "name": "reference-olmoe-qkv0-bias0",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-olmoe-reference-source-r1/olmoe_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv0-bias0",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv0-bias0.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv0-bias0-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv0-bias0.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-olmoe-qkv1-bias0",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-olmoe-reference-source-r1/olmoe_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv1-bias0",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv1-bias0.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv1-bias0-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv1-bias0.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-olmoe-qkv0-bias1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-olmoe-reference-source-r1/olmoe_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv0-bias1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv0-bias1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv0-bias1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv0-bias1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-olmoe-qkv1-bias1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-olmoe-reference-source-r1/olmoe_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv1-bias1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv1-bias1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/olmoe-qkv1-bias1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-olmoe-qkv1-bias1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h24-q4-kv2-qkv0-bias0-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias0-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias0-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias0-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias0-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h24-q4-kv2-qkv0-bias1-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias1-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias1-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias1-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias1-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h24-q4-kv2-qkv1-bias0-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv1-bias0-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv1-bias0-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv1-bias0-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv1-bias0-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h24-q4-kv2-qkv1-bias1-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv1-bias1-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv1-bias1-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv1-bias1-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv1-bias1-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h32-q4-kv4-qkv0-bias0-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv0-bias0-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv0-bias0-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv0-bias0-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv0-bias0-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h32-q4-kv4-qkv0-bias1-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv0-bias1-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv0-bias1-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv0-bias1-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv0-bias1-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h32-q4-kv4-qkv1-bias0-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv1-bias0-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv1-bias0-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv1-bias0-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv1-bias0-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h32-q4-kv4-qkv1-bias1-scale1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv1-bias1-scale1",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv1-bias1-scale1.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h32-q4-kv4-qkv1-bias1-scale1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h32-q4-kv4-qkv1-bias1-scale1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-internlm2-h24-q4-kv2-qkv0-bias0-scale2",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-internlm2-reference-source-r1/internlm2_reference.py",
+        "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias0-scale2",
+        "--gguf",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias0-scale2.gguf",
+        "--native",
+        "/private/tmp/nxrt-accessor-pair-native-r134/original-gguf/internlm2-h24-q4-kv2-qkv0-bias0-scale2-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/reference-internlm2-h24-q4-kv2-qkv0-bias0-scale2.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "engine-five-required-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "prepared_native_engine_",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/engine-five-required-discover.log",
+      "sha256": "cf1af1921132ad28a3d7702ff70ae92d8544ca07a7b4e95ba4ea1b4b684f16ac"
+    },
+    {
+      "name": "engine-all-current-selected-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "prepared_native_engine_",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-accessor-pair-native-r134/engine-all-current-selected-execute.log",
+      "sha256": "57737bfad626447f0a76f1b457ca191efa6a72590ec005f557999b8c7465cb3a"
+    }
+  ],
+  "required_Native": 138,
+  "actual_Native_total": 143,
+  "extra_Native_not_added_to138": [
+    "hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter_then_retry",
+    "hybrid_backbone_original_merged_sources_native_whole_vs_eos_chunks_all_outputs_and_states",
+    "routed_with_shared_f16_original_storage_explicit_f32_compute_matches_scalar",
+    "routed_with_shared_f32_original_sources_scalar_all_values_reuse_and_foreign_retry",
+    "routed_with_shared_original_vector_gate_f32_and_half_storage_full_scalar_retry"
+  ],
+  "new_Loader_units": [
+    "opened_source::tests::admitted_gguf_tensor_view_preserves_nonzero_member_owner_offset_and_shared_encoding",
+    "opened_source::tests::admitted_gguf_tensor_view_scalar_bytes_follow_public_range_refusal_and_healthy_retry"
+  ],
+  "actual_Loader_total": 9,
+  "unchanged_source_output_pins": {
+    "qwen35-merged-separate-experts-k1-native.json": "78f8ca8f741093467a8762d3ebf0c6ee471ff5c96cccc153392411dff1f1bd2e",
+    "qwen35-merged-separate-experts-k1.gguf": "c5363e24263a02cec304ec86c16a41278b4f949a2398fac0f4942ebb8bf4f46d",
+    "qwen35-merged-separate-experts-k3-native.json": "bd06900d877d7b6643833613e03293eb1baf039c3096518f55fce1b65b21b96a",
+    "qwen35-merged-separate-experts-k3.gguf": "a81de5fbd706411996bbf75efd84e1bba7547e64757d9c09a6822a2a2e9e7a27",
+    "qwen35-separate-separate-experts-k3-native.json": "237e10a091ce12b936fd9e763ffb432ea9c1e7bb037a752220d91fc0859b6dbb",
+    "qwen35-separate-separate-experts-k3.gguf": "1617edc91c7f1d962bb448cd209f24f9bf4f35b4449f80143e581805d73957f4",
+    "qwen35moe-merged-fused-experts-k3-native.json": "adfdc2ef27ddda7803eec0abfaf9e75c585ac594a82652d3db1f8ffd134d1a3a",
+    "qwen35moe-merged-fused-experts-k3.gguf": "7ffd68d54d8af4c98b910b3d2bd0fa101f5a42f955d8477445f7c6c57dc94753",
+    "qwen35moe-separate-separate-experts-k3-native.json": "816a823d9c53fb00ffd323870a77a941e4d8acbe79b6239579d39805ba841e33",
+    "qwen35moe-separate-separate-experts-k3.gguf": "b0e8826f721f5670b6aa91c902ebe045c2f347bf7ada060d571e094715bd2214",
+    "qwen3next-legacy-fused-experts-k1-native.json": "11435c07cb73ceebecea42ed7569d080db337532ec95514d6d7f6e980633d8e9",
+    "qwen3next-legacy-fused-experts-k1.gguf": "5d038f413dc1b56b765db0dbf1ffbd7c54c3de33f48625258bf2891bbcf42453",
+    "qwen3next-legacy-separate-experts-k3-native.json": "a779eafa2fbfbd784a109826e4bfc4b9e08a16f3df7861e8f15b59d02228ce28",
+    "qwen3next-legacy-separate-experts-k3.gguf": "409ba9612ccd2d6c9c95014e049062bef851ad652d84f40253ca0ba0bd4debe4",
+    "qwen3next-optimized-fused-experts-k3-native.json": "6761e4cb66c0fdc42fa7c5359dd9ee805a6ee89033b0b83dcbf32768789bc82f",
+    "qwen3next-optimized-fused-experts-k3.gguf": "af75e2459d2647109bc4a8b67e8241afe39d44417fb9f0212add5c9c6da6fd68",
+    "gptneox-parallel-kv2-r4-cache1.gguf": "291a7cd69cb52e55988aa8649111058bf641c815fa201472abb4a97e4dfddc94",
+    "gptneox-parallel-kv2-r4-cache1-native.json": "71749c30f83b628d3c22d6740e4eb3339d69b480c38b3ebc5e171b141d9fca4c",
+    "gptneox-sequential-kv2-r4-cache1.gguf": "b08b2d6f6432e3ae6b10ac2aae359256fc87c48667b3a100347426c49cdaf128",
+    "gptneox-sequential-kv2-r4-cache1-native.json": "e025cd09ccef4ec13813e81d5eab5ba2cbc7a5f1b0915d877255e10da133aa9d",
+    "gptneox-parallel-kv2-rdefault-cache1.gguf": "679a845e5ada0b3f133388e9a32e7ae9ea0b3fb2ddbe1a32c3c2283300c72f71",
+    "gptneox-parallel-kv2-rdefault-cache1-native.json": "f10699cecd9d5d601576a52c35b47286739249db8ec5a4126690931d3840ddf3",
+    "gptneox-parallel-kv1-r4-cache1.gguf": "4081c1d55c554b2c99e1ac2ec0d1d4b5a89cf48ae900ace42850d6173ae20e54",
+    "gptneox-parallel-kv1-r4-cache1-native.json": "2bacaeaccff479764dfada2a1269998edef6d4ef38992927d32d5e895fef1ebd",
+    "gptneox-parallel-kv2-r4-cache10.gguf": "291a7cd69cb52e55988aa8649111058bf641c815fa201472abb4a97e4dfddc94",
+    "gptneox-parallel-kv2-r4-cache10-native.json": "6c358ef2227fd9a8458b3959211ba642b54ce7681209d84fba54f32578f545fe",
+    "stablelm-sequential-plain-separate.gguf": "59051e0cd2e9ac1c33ac0cb7eddd94334c0c2ed8378d509574ed2a77cf30e137",
+    "stablelm-sequential-plain-separate.native.json": "3e2b1cb84a750dbd43239660a51b1000b1d22bb0877818e5b66f0f6755f49099",
+    "stablelm-sequential-plain-fused.gguf": "4c87e0283625bd1584d99b43de51de7ca98832b38bb3d33e140dca10707052c3",
+    "stablelm-sequential-plain-fused.native.json": "2faf2b873db38c4ec7f17071676c529b833c8f41b61a46ab57460b468cf29a64",
+    "stablelm-sequential-qk-separate.gguf": "2fe15f12b4054a33ef151da2e1cf97c5e08521101ff667c7ffa759cdae71ca49",
+    "stablelm-sequential-qk-separate.native.json": "5a36916005f061beb6f3b710b7cecfc7383d37260176b68df3f33bd191545a6a",
+    "stablelm-sequential-qk-fused.gguf": "4dfeb3c72c20f11ab10723176d70f295ca774231382d7ba2d3ffbc0d1dc1adaf",
+    "stablelm-sequential-qk-fused.native.json": "98989c752345f265fce85a81aaf0896094a9f325c89968991bf07369258cd0ec",
+    "stablelm-parallel-plain-separate.gguf": "f9ae01994141c306873813b30cc5a3efc889ac553fd4b53da5741a7cfec0dcf6",
+    "stablelm-parallel-plain-separate.native.json": "87eac65b24eed0392cf34f30ef6918bd0c81c0a9208fb871c770e0c98f887e6f",
+    "stablelm-parallel-plain-fused.gguf": "4cc2754c54df7ae0e26f2d3b9e7820cebd985af39f8a75f5f11bc28e3f5e2411",
+    "stablelm-parallel-plain-fused.native.json": "c338e55c5ca6fa00e4fc14aad5222c464225a02c9ff2e8cc8206911915c7d5f8",
+    "stablelm-parallel-qk-separate.gguf": "c67d3b39ad9801da7c2d3032d99590474ab529d1e7cef5575fde268011dcdc0b",
+    "stablelm-parallel-qk-separate.native.json": "3648d016ea2e6a523bec2043c3132e4d083e96277cd3d0546237c057a0ce2bd8",
+    "stablelm-parallel-qk-fused.gguf": "c843b381fe24635cb5733f8b6085a40125c8eafc6b186ffb6abad40aaa69fed1",
+    "stablelm-parallel-qk-fused.native.json": "6e4c50d24b80f24f5a2765b22596fe26875c1ef672a99b620da1c8b9ea44cc85",
+    "qwen2moe-qkv0-experts0-bias1-zerogate0.gguf": "2912d98ff42cf6866ccd1da07d90a5a14d456cc41f238e42aa17e3bfa8db237c",
+    "qwen2moe-qkv0-experts0-bias1-zerogate0-native.json": "a34e0cd0f01e4a3f689628613930e84fce1b6e311fe1e5bb856fab62e0087c20",
+    "qwen2moe-qkv1-experts1-bias1-zerogate0.gguf": "53ef82197497cc008d4771d2230a731295820cff1a4ab98616d5373a106ce235",
+    "qwen2moe-qkv1-experts1-bias1-zerogate0-native.json": "a04393d442c5c3290dda408116b3840bcc8175e52b8524e5e33eb36c4c744641",
+    "qwen2moe-qkv1-experts0-bias0-zerogate0.gguf": "4b360987d5afadc5b1bf15560f677678881343c2ea77c4ae69578906bc2ab0ec",
+    "qwen2moe-qkv1-experts0-bias0-zerogate0-native.json": "0c9eaefc2b9faab8e3ccd32fe8d39949daa24995b34400aa6aa761f1baab6cd8",
+    "qwen2moe-qkv0-experts1-bias1-zerogate1.gguf": "3b3683c6f42c361a42bda03143f4eae57f9aedd98651b82537acf004a1ee1650",
+    "qwen2moe-qkv0-experts1-bias1-zerogate1-native.json": "0778ab2954fa3a5af20832e7707c39d0c7cd5fcd9cec95cfe811381dbce501a3",
+    "olmo2-separate.gguf": "2421e35e95f84b276dc46574503102a3f781da2c9f13794e0e175c1287295f8d",
+    "olmo2-separate.native.json": "b1bfc18311de12871c1f61adc60e3b9ede6b9e6d0248261c509513c4201bf645",
+    "olmo2-fused.gguf": "33e337a15ba53b12afcc4de8ef4d0e586ba74bdc611f560f879a308605008670",
+    "olmo2-fused.native.json": "16696c07065c5f6c9048b13e3e9bbf956c34791e374d41bb10abae431a6e6d9d",
+    "olmoe-qkv0-bias0.gguf": "3c570a2abfdbb5a0809e0b3538dcd01e022257d591115421976c49ea716c845a",
+    "olmoe-qkv0-bias0-native.json": "52d1db607d8568f4733aa1c65ddb36fa14a1dd36cc4e99ac5b3a95d50115407e",
+    "olmoe-qkv1-bias0.gguf": "f1582cb7aad155b3a5eba9df1a4333a8287c78a05067389a294d642df9aaab93",
+    "olmoe-qkv1-bias0-native.json": "6161d05149f05702d1e17d418fd7e650b8ea4feaaab35ffdab7b6f75bf7bfb79",
+    "olmoe-qkv0-bias1.gguf": "0c4b796a218c740d18ad8e5c73ab53cc4d285814f00aa7e1a50b023d32c7940a",
+    "olmoe-qkv0-bias1-native.json": "327a31884c3d04e54892150bfb785fcaa207d849a4e12ca03493db1e954881cb",
+    "olmoe-qkv1-bias1.gguf": "a5a15c0fbf15dc011b3d3b961c5a7f811b550262feb3033c8eb9a2ef3be6b1a5",
+    "olmoe-qkv1-bias1-native.json": "97426301ccc756709364477810504ceb4a4c4482e87af5274c9411ce5b5ac712",
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale1.gguf": "32e2ba417f5399c167a8c9283a6fc8868d181b029d1c0d8c6c47dfd87fd4bcca",
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale1-native.json": "37cac4bc34108859747a472c53294ff26ddcae4f76f03f0a0e4fb28e88214ada",
+    "internlm2-h24-q4-kv2-qkv0-bias1-scale1.gguf": "3443c7e8f81d9395ec4627e7526280524e654cb091ae798eff9770c55a3f3a66",
+    "internlm2-h24-q4-kv2-qkv0-bias1-scale1-native.json": "2d9b01277f8af2d48b88cf291edba3c4648149e589a91d14d69289d813e337c0",
+    "internlm2-h24-q4-kv2-qkv1-bias0-scale1.gguf": "00f0680b8f7e44e30bcb5af1210597803345dd04019b055ab1e8721b540a74c9",
+    "internlm2-h24-q4-kv2-qkv1-bias0-scale1-native.json": "390a40462be8c0a67bd39380f34141cfa638b809a55f22da305287c262248500",
+    "internlm2-h24-q4-kv2-qkv1-bias1-scale1.gguf": "cb0467d47b5cbf424c58d62e83dac6615ea77d1d023eec2b91948cb75895b3fe",
+    "internlm2-h24-q4-kv2-qkv1-bias1-scale1-native.json": "5c48dce937607b9cf3c8eba50d8847e7c45048cc7c3ad63cbf054dcb1609c454",
+    "internlm2-h32-q4-kv4-qkv0-bias0-scale1.gguf": "c94da5ebc19ec58039b9b072fb8f3fba05af8ed8e5f86ec0a43c6bbab14aa963",
+    "internlm2-h32-q4-kv4-qkv0-bias0-scale1-native.json": "f373e420e32349d86c96b3a79efb49c47ab59721956205d3aced66d4750821e6",
+    "internlm2-h32-q4-kv4-qkv0-bias1-scale1.gguf": "3481887d3bda05c2a9fe508ec7d1893a0ef11d2605ac60847e6721d524fc1765",
+    "internlm2-h32-q4-kv4-qkv0-bias1-scale1-native.json": "848a1008bf82afc46e7b4e0cfbeedd9e40904f62f21dfff67fe717d676d2bd41",
+    "internlm2-h32-q4-kv4-qkv1-bias0-scale1.gguf": "a48402620db02914ea850b07dfabdf2f5b78e0612240aab127ac58865999121b",
+    "internlm2-h32-q4-kv4-qkv1-bias0-scale1-native.json": "1a0ceab7dcef1b8a75f613dcf1ba0dffe11161fc5c3ee5ec6a8311444b355f71",
+    "internlm2-h32-q4-kv4-qkv1-bias1-scale1.gguf": "17d32ac514b67e6c720b43e24c49dfe4659840c8c1d402475232cbf2a8800701",
+    "internlm2-h32-q4-kv4-qkv1-bias1-scale1-native.json": "87b5b8c4a1c1cc966dcbfbecf96c7f553241b29e43b774ad7f31fcc5d46c3438",
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale2.gguf": "2da856b0bf25bd0bba108f9ecd2ab317a626306d124b20b6150e80f2d2139830",
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale2-native.json": "60dc575881dcd7108af1cc4cd14ad4efa7e78f571f1fe4cb5f4e85fa48596f4c"
+  },
+  "reference_summaries": {
+    "olmoe-qkv0-bias0": {
+      "receipt_sha256": "8cf3df18f1745a01e479629848bb7e41b4aeb354f3736ea396e2557a4154a1d5",
+      "source_sha256": "3c570a2abfdbb5a0809e0b3538dcd01e022257d591115421976c49ea716c845a",
+      "native_sha256": "52d1db607d8568f4733aa1c65ddb36fa14a1dd36cc4e99ac5b3a95d50115407e",
+      "NativeNP_arrays": 102,
+      "max_abs": 2.294778823852539e-06,
+      "wrong_controls": {
+        "renormalize": {
+          "max_abs": 0.11030410975217819,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "per_head_qk": {
+          "max_abs": 0.1230265349149704,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "swapped_experts": {
+          "max_abs": 0.09026527404785156,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        }
+      },
+      "HF_arrays": 102
+    },
+    "olmoe-qkv1-bias0": {
+      "receipt_sha256": "93af0de3c0b362d25aae553490aafd20f45104780b655c395d187643ac431047",
+      "source_sha256": "f1582cb7aad155b3a5eba9df1a4333a8287c78a05067389a294d642df9aaab93",
+      "native_sha256": "6161d05149f05702d1e17d418fd7e650b8ea4feaaab35ffdab7b6f75bf7bfb79",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.430511474609375e-06,
+      "wrong_controls": {
+        "renormalize": {
+          "max_abs": 0.16806519031524658,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "per_head_qk": {
+          "max_abs": 0.2549234628677368,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "swapped_experts": {
+          "max_abs": 0.18537330627441406,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        }
+      },
+      "HF_arrays": 102
+    },
+    "olmoe-qkv0-bias1": {
+      "receipt_sha256": "bbfd661c05e0037d0fc2471493a70f3224ce33d966381f84be5c55124975de1c",
+      "source_sha256": "0c4b796a218c740d18ad8e5c73ab53cc4d285814f00aa7e1a50b023d32c7940a",
+      "native_sha256": "327a31884c3d04e54892150bfb785fcaa207d849a4e12ca03493db1e954881cb",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.1920928955078125e-06,
+      "wrong_controls": {
+        "renormalize": {
+          "max_abs": 0.02209685742855072,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "per_head_qk": {
+          "max_abs": 0.06718260049819946,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "swapped_experts": {
+          "max_abs": 0.007837265729904175,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        }
+      },
+      "HF_arrays": 0
+    },
+    "olmoe-qkv1-bias1": {
+      "receipt_sha256": "bc7890ee361de9aeebe9992f8923b64b07c87c4ecb9fcdc928b52ccd949062a0",
+      "source_sha256": "a5a15c0fbf15dc011b3d3b961c5a7f811b550262feb3033c8eb9a2ef3be6b1a5",
+      "native_sha256": "97426301ccc756709364477810504ceb4a4c4482e87af5274c9411ce5b5ac712",
+      "NativeNP_arrays": 102,
+      "max_abs": 2.6226043701171875e-06,
+      "wrong_controls": {
+        "renormalize": {
+          "max_abs": 0.05538174510002136,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "per_head_qk": {
+          "max_abs": 0.04485738277435303,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        },
+        "swapped_experts": {
+          "max_abs": 0.0216025710105896,
+          "status": "finite-distinguished-at-existing-Native-tolerance"
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale1": {
+      "receipt_sha256": "bb08ad4123b391225fd8e5a67241ecaf6aaff3082f0aa5351b7b804827c11f55",
+      "source_sha256": "32e2ba417f5399c167a8c9283a6fc8868d181b029d1c0d8c6c47dfd87fd4bcca",
+      "native_sha256": "37cac4bc34108859747a472c53294ff26ddcae4f76f03f0a0e4fb28e88214ada",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.3187527656555176e-06,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.5080946683883667
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.7057968378067017
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.42306602001190186
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h24-q4-kv2-qkv0-bias1-scale1": {
+      "receipt_sha256": "0b7ec50416f3fb7e05a3bd964124b0ee77b2d2656ddd7203272fe82f87719163",
+      "source_sha256": "3443c7e8f81d9395ec4627e7526280524e654cb091ae798eff9770c55a3f3a66",
+      "native_sha256": "2d9b01277f8af2d48b88cf291edba3c4648149e589a91d14d69289d813e337c0",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.1324882507324219e-06,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.21588847041130066
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.26236432790756226
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.5541791319847107
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h24-q4-kv2-qkv1-bias0-scale1": {
+      "receipt_sha256": "2fd407993559a36c4dfd23b43817f0bbc8a6fc736dc7b87f204d3b3450abf023",
+      "source_sha256": "00f0680b8f7e44e30bcb5af1210597803345dd04019b055ab1e8721b540a74c9",
+      "native_sha256": "390a40462be8c0a67bd39380f34141cfa638b809a55f22da305287c262248500",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.3187527656555176e-06,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.5080946683883667
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.7057968378067017
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.42306602001190186
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h24-q4-kv2-qkv1-bias1-scale1": {
+      "receipt_sha256": "4df315230b79135634c1bf1b575e89fcaf608acb2cfa1a326fb9589534c977cd",
+      "source_sha256": "cb0467d47b5cbf424c58d62e83dac6615ea77d1d023eec2b91948cb75895b3fe",
+      "native_sha256": "5c48dce937607b9cf3c8eba50d8847e7c45048cc7c3ad63cbf054dcb1609c454",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.1324882507324219e-06,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.21588847041130066
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.26236432790756226
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.5541791319847107
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h32-q4-kv4-qkv0-bias0-scale1": {
+      "receipt_sha256": "e9666003786a65d91093b9006d117b1c5e02cc169067aa1ff7e27324314f9d1b",
+      "source_sha256": "c94da5ebc19ec58039b9b072fb8f3fba05af8ed8e5f86ec0a43c6bbab14aa963",
+      "native_sha256": "f373e420e32349d86c96b3a79efb49c47ab59721956205d3aced66d4750821e6",
+      "NativeNP_arrays": 102,
+      "max_abs": 9.5367431640625e-07,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2753821909427643
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2399008572101593
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 2.1498525142669678
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h32-q4-kv4-qkv0-bias1-scale1": {
+      "receipt_sha256": "15249aace5924e689aa731a41efc667585e48395baa300c97394d0a41cfd1749",
+      "source_sha256": "3481887d3bda05c2a9fe508ec7d1893a0ef11d2605ac60847e6721d524fc1765",
+      "native_sha256": "848a1008bf82afc46e7b4e0cfbeedd9e40904f62f21dfff67fe717d676d2bd41",
+      "NativeNP_arrays": 102,
+      "max_abs": 9.5367431640625e-07,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2530980706214905
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.18465566635131836
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 2.5250747203826904
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h32-q4-kv4-qkv1-bias0-scale1": {
+      "receipt_sha256": "f9ec89b0dce8f60fe1939f97c5961627d6cfc5cc01d98e2999d6f23385e9a884",
+      "source_sha256": "a48402620db02914ea850b07dfabdf2f5b78e0612240aab127ac58865999121b",
+      "native_sha256": "1a0ceab7dcef1b8a75f613dcf1ba0dffe11161fc5c3ee5ec6a8311444b355f71",
+      "NativeNP_arrays": 102,
+      "max_abs": 9.5367431640625e-07,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2753821909427643
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2399008572101593
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 2.1498525142669678
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h32-q4-kv4-qkv1-bias1-scale1": {
+      "receipt_sha256": "a691b5594cb41f7da668bcf50dc5fec094d0eafd4a6790b254237395087495fb",
+      "source_sha256": "17d32ac514b67e6c720b43e24c49dfe4659840c8c1d402475232cbf2a8800701",
+      "native_sha256": "87b5b8c4a1c1cc966dcbfbecf96c7f553241b29e43b774ad7f31fcc5d46c3438",
+      "NativeNP_arrays": 102,
+      "max_abs": 9.5367431640625e-07,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2530980706214905
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.18465566635131836
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 2.5250747203826904
+        }
+      },
+      "HF_arrays": 0
+    },
+    "internlm2-h24-q4-kv2-qkv0-bias0-scale2": {
+      "receipt_sha256": "6d49f79d96f379cdaadff7397f61d4bf74794175b7747a5eb4653fe7fb5afd82",
+      "source_sha256": "2da856b0bf25bd0bba108f9ecd2ab317a626306d124b20b6150e80f2d2139830",
+      "native_sha256": "60dc575881dcd7108af1cc4cd14ad4efa7e78f571f1fe4cb5f4e85fa48596f4c",
+      "NativeNP_arrays": 102,
+      "max_abs": 1.1986121535301208e-06,
+      "wrong_controls": {
+        "wrong_split_halves": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.6164627075195312
+        },
+        "skipped_converter_permutation": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.9086117744445801
+        },
+        "raw_grouped_as_contiguous": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.5885505676269531
+        }
+      },
+      "HF_arrays": 0
+    }
+  },
+  "Engine_required_wrappers": 5,
+  "Engine_actual_total": 5,
+  "Engine_required_cases": 29,
+  "Engine_case_receipt_pins": {
+    "engine-old-eight": "69f9f5713976d52863fb2f408839142074165feab512abedbf536bd4528aef1e",
+    "engine-olmoe-four": "47dc7ab3ff9b0e1a058bee046616bf8eb1cfdc5ea3263afa8c5285b874ac9d6c",
+    "engine-internlm2-nine": "fc855c4f3b598c626fe67416310525b82d2fc8dbd5922f2893c32d47ee91a988"
+  },
+  "scope": [
+    "Original authored F32 tiny sources only; no new architecture, checkpoint, LongRoPE, resolve API, pretrained tokenizer, GPU or performance claim",
+    "Prior actual positives derive R132 + independently verified postrun completion; original failed gate status remains unchanged; all new gate execution is fresh"
+  ],
+  "failed_runs_not_inherited": [
+    "R133 strict failure; no success inherited",
+    "R132 raw failed bookkeeping receipt remains failed; old positives use independently completed archive proof; this run freshly executes all tests/references/Engine"
+  ]
+}
