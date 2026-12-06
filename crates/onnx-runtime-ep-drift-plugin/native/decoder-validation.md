@@ -21,7 +21,7 @@ curl --fail --location --output "$model_dir/model.onnx" \
 printf '%s  %s\n' \
   0e32c88a1ecadbaaf0b2633a6b0b84d8d645b49c86f48e42fb7bdb99f232bebb \
   "$model_dir/model.onnx" | shasum --algorithm 256 --check
-python tools/ml-drift/decoder_prepare.py "$model_dir/model.onnx" "$model_dir/model-inferred.onnx"
+python crates/onnx-runtime-ep-drift-plugin/native/decoder_prepare.py "$model_dir/model.onnx" "$model_dir/model-inferred.onnx"
 cargo build -p onnx-runtime-ep-drift-plugin
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
   cargo run -p onnx-runtime-session --example ml_drift_decoder -- \

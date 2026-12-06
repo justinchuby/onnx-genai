@@ -403,3 +403,39 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
         onnx_runtime_ep_plugin::panic_to_fail_status("ML Drift factory release panicked")
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn checked_shape_rejects_broadcast_empty_and_unrepresentable_channels() {
+        assert_eq!(drift_shape(&[vec![1, 5], vec![1, 5]]), Some(vec![1, 5]));
+        assert_eq!(drift_shape(&[vec![], vec![]]), Some(vec![]));
+        assert_eq!(drift_shape(&[vec![2, 5], vec![1, 5]]), None);
+        assert_eq!(drift_shape(&[vec![0, 5], vec![0, 5]]), None);
+        let oversized = vec![i32::MAX as usize];
+        assert_eq!(drift_shape(&[oversized.clone(), oversized]), None);
+    }
+
+    #[test]
+    fn lowering_requires_the_matching_standard_schema() {
+        let mut node = Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        assert_eq!(opcode(&node, 7), Some(0));
+        assert_eq!(opcode(&node, 6), None);
+        node.domain = "private".into();
+        assert_eq!(opcode(&node, 18), None);
+        node.domain.clear();
+        node.op_type = "Mul".into();
+        assert_eq!(opcode(&node, 18), Some(1));
+        node.attributes
+            .insert("legacy_axis".into(), Attribute::Int(0));
+        assert_eq!(opcode(&node, 18), None);
+    }
+}

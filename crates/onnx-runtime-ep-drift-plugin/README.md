@@ -2,7 +2,7 @@
 
 The plugin uses the nxrt Session plugin bridge. Set
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` to a backend library exposing the ABI in
-[`drift_backend.h`](../../tools/ml-drift/drift_backend.h). The bridge uses host
+[`drift_backend.h`](native/drift_backend.h). The bridge uses host
 allocations at the boundary. The backend manages GPU allocations, dispatch,
 and completion. Current operator coverage is static, same-shape FP32 Add and
 Mul under the standard ONNX domain, starting at opset 7.
@@ -12,7 +12,7 @@ Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
 and strict example.
 
 ```sh
-tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
+crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
 cargo build -p onnx-runtime-ep-drift-plugin --lib --example strict_session
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
   target/debug/examples/strict_session \

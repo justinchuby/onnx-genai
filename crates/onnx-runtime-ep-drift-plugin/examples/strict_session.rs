@@ -54,6 +54,7 @@ fn main() -> anyhow::Result<()> {
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()
+            .map_err(anyhow::Error::from)
     };
 
     for channels in [5, 16] {

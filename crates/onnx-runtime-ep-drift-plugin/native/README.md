@@ -5,7 +5,7 @@ The backend adapters build against ML Drift commit
 launcher that honors the upstream version pin.
 
 ```sh
-BAZEL=/path/to/bazel-8.0.0 tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal
+BAZEL=/path/to/bazel-8.0.0 crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal
 ```
 
 The probe compiles an FP32 Add → Mul graph with ML Drift and executes the
@@ -39,7 +39,7 @@ nxrt build.
 
 ## Session integration
 
-The [nxrt plugin](../../crates/onnx-runtime-ep-drift-plugin/README.md) loads the
+The [nxrt plugin](../README.md) loads the
 selected backend library. To package a backend, pass an output-library path
 as the third argument. Additional Bazel flags may follow `--`, for example
 `-- --config=android_arm64` with the upstream Android toolchain configured.
@@ -73,7 +73,7 @@ staging. An nxrt partition may currently contain multiple Drift submissions.
 With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
 
 ```sh
-tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
+crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
   --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
   --apple_platform_type=ios --ios_minimum_os=17.0
 BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
