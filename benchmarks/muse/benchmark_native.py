@@ -2,7 +2,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Benchmark the native ORT GenAI path for the paired Muse workflow test."""
+"""Benchmark the external ORT GenAI reference arm of the paired Muse test.
+
+The historical filename does not select nxrt's Native backend: this script
+imports onnxruntime_genai and requires that external runtime's genai_config.json.
+Its format is not an nxrt loading contract.
+"""
 
 from __future__ import annotations
 
@@ -134,7 +139,7 @@ def main() -> int:
     encoded_prompt = tokenizer.encode(prompt)
     prompt_ids = json.loads(Path(workload["prompt_ids_file"]).read_text())
     if encoded_prompt != prompt_ids:
-        raise RuntimeError("native tokenizer output differs from the canonical prompt IDs")
+        raise RuntimeError("external ORT GenAI tokenizer output differs from the canonical prompt IDs")
     prompt_tokens = len(encoded_prompt)
     if prompt_tokens != int(workload["prompt_tokens"]):
         raise RuntimeError(
@@ -174,10 +179,10 @@ def main() -> int:
     ]
     reference = runs[0]["token_ids"]
     if any(run["token_ids"] != reference for run in runs[1:]):
-        raise RuntimeError("native greedy token output changed across measured runs")
+        raise RuntimeError("external ORT GenAI greedy token output changed across measured runs")
 
     record = {
-        "kind": "native",
+        "kind": "external_ort_genai",
         "config": config,
         "environment": {
             "onnxruntime": ort.__version__,
@@ -186,7 +191,7 @@ def main() -> int:
         },
         "package": {
             "metadata_sha256": _sha256(args.model / "inference_metadata.yaml"),
-            "genai_config_sha256": _sha256(args.model / "genai_config.json"),
+            "external_ort_genai_config_sha256": _sha256(args.model / "genai_config.json"),
         },
         "prompt_tokens": prompt_tokens,
         "metrics": {

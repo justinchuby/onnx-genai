@@ -9,8 +9,9 @@
     (us-first / oga-first) with cooldowns to reduce thermal bias on laptop GPUs.
 
 .PARAMETER ModelDirs
-    One or more directories each containing a genai_config.json (the exported
-    model). Example: -ModelDirs (Get-ChildItem -Directory .\models\*).FullName
+    One or more paired export directories. Each must contain native
+    inference_metadata.yaml/yml/json for nxrt and a separate genai_config.json
+    for external ORT GenAI. nxrt does not read the latter. Example: -ModelDirs (Get-ChildItem -Directory .\models\*).FullName
 
 .PARAMETER Tokens
     New tokens to decode per run (default 200).
@@ -59,8 +60,13 @@ $i = 0
 $rows = @()
 foreach ($dir in $ModelDirs) {
     $label = Split-Path -Leaf $dir
-    if (-not (Test-Path (Join-Path $dir "genai_config.json"))) {
-        Write-Output ("{0,-24} SKIP (no genai_config.json)" -f $label); $i++; continue
+    $nativeMetadata = @("inference_metadata.yaml", "inference_metadata.yml", "inference_metadata.json") |
+        Where-Object { Test-Path (Join-Path $dir $_) -PathType Leaf }
+    if (-not $nativeMetadata) {
+        throw "nxrt comparison arm requires native inference_metadata.yaml/yml/json in '$dir'; export native package metadata before running either arm."
+    }
+    if (-not (Test-Path (Join-Path $dir "genai_config.json") -PathType Leaf)) {
+        throw "External ORT GenAI comparison arm requires its own genai_config.json in '$dir'; provide the external export alongside native metadata. nxrt does not load this file."
     }
     $usFirst = ($i % 2 -eq 0)
     Cool
