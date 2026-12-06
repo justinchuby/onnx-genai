@@ -6,6 +6,105 @@ use crate::{
 };
 use onnx_runtime_ir::Attribute;
 
+/// Original affine rows are [group,field0,field1,...], with potentially
+/// unequal positive field widths. Each output is [prefix,group*field_width],
+/// preserving group order. Only activations are viewed; original weights and
+/// optional bias retain one registered source descriptor each.
+#[derive(Clone)]
+pub struct GroupedProjection {
+    affine: Linear,
+    groups: usize,
+    widths: Vec<usize>,
+    per_group: usize,
+}
+impl GroupedProjection {
+    pub fn new(affine: Linear, groups: usize, widths: Vec<usize>) -> Result<Self> {
+        let per_group = widths
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))
+            .ok_or_else(|| invalid("grouped projection field sum exceeds host indices"))?;
+        let total = groups.checked_mul(per_group);
+        if groups == 0
+            || widths.is_empty()
+            || widths.contains(&0)
+            || total != Some(affine.output_width())
+            || total.is_none_or(|n| i64::try_from(n).is_err())
+            || i64::try_from(affine.input_width()).is_err()
+        {
+            return Err(invalid(format!(
+                "grouped projection requires positive groups/field widths with original output rows = groups*sum(fields) and INT64-representable matrix extents; got groups={groups}, fields={widths:?}, original shape=[{},{}]; supply the actual stored affine layout",
+                affine.output_width(),
+                affine.input_width()
+            )));
+        }
+        Ok(Self {
+            affine,
+            groups,
+            widths,
+            per_group,
+        })
+    }
+}
+impl Module for GroupedProjection {
+    type Inputs = Value;
+    type Outputs = Vec<Value>;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Vec<Value>> {
+        let info = op.type_info(&input)?.ok_or_else(|| {
+            invalid("grouped projection input requires known rank and actual final affine width")
+        })?;
+        if info.rank() == 0
+            || info.shape.last().and_then(|d| d.as_const())
+                != Some(self.affine.input_width() as i64)
+        {
+            return Err(invalid(
+                "grouped projection input final width differs from its original matrix; supply matching hidden geometry before realizing parameters",
+            ));
+        }
+        let combined = self.affine.forward(op, input)?;
+        let shape = op.shape(&combined)?;
+        let prefix = op.onnx(
+            "Slice",
+            &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[-1])],
+            &[],
+        )?;
+        let grouped_shape = op.onnx(
+            "Concat",
+            &[
+                (&prefix).into(),
+                Input::Ints(&[self.groups as i64, self.per_group as i64]),
+            ],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let grouped = op.onnx(
+            "Reshape",
+            &[(&combined).into(), (&grouped_shape).into()],
+            &[("allowzero", Attribute::Int(1))],
+        )?;
+        let parts = slice_last_known(op, &grouped, &self.widths)?;
+        parts
+            .into_iter()
+            .zip(&self.widths)
+            .map(|(part, &width)| {
+                let extent = self
+                    .groups
+                    .checked_mul(width)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(|| invalid("validated grouped field extent exceeds INT64"))?;
+                let flat_shape = op.onnx(
+                    "Concat",
+                    &[(&prefix).into(), Input::Ints(&[extent])],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                op.onnx(
+                    "Reshape",
+                    &[(&part).into(), (&flat_shape).into()],
+                    &[("allowzero", Attribute::Int(1))],
+                )
+            })
+            .collect()
+    }
+}
+
 /// Split a known final activation extent; all leading dimensions are retained.
 /// Checks the input's graph ownership before emitting any graph operations.
 pub fn split_last(op: &mut OpBuilder<'_>, value: &Value, widths: &[usize]) -> Result<Vec<Value>> {

@@ -26,8 +26,17 @@ fn bad(why: impl std::fmt::Display) -> MobiusError {
 }
 #[derive(Clone, Debug)]
 pub enum SourcePair {
-    Separate { first: String, second: String },
+    Separate {
+        first: String,
+        second: String,
+    },
     Concatenated(String),
+    GroupedFields {
+        projection: String,
+        groups: usize,
+        first: Vec<usize>,
+        second: Vec<usize>,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct DeltaWeights {
@@ -281,6 +290,17 @@ impl SequentialHybrid {
                 SourcePair::Concatenated(name) => {
                     ProjectionPairWeights::Concatenated(parameter(name, used)?)
                 }
+                SourcePair::GroupedFields {
+                    projection,
+                    groups,
+                    first,
+                    second,
+                } => ProjectionPairWeights::GroupedFields {
+                    projection: parameter(projection, used)?,
+                    groups: *groups,
+                    first: first.clone(),
+                    second: second.clone(),
+                },
             })
         };
         let embedding = parameter(&def.embedding, &mut used)?;

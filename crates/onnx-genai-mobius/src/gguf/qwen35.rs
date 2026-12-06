@@ -1,5 +1,7 @@
-//! Canonical Qwen3.5 text GGUF -> ordinary sequential mixed-state modules.
-//! Original effective gammas/decay and tiled V rows are consumed as exported.
+//! Canonical sequential hybrid text GGUF source profiles.
+//! Qwen3.5 tiled fields and Qwen3Next per-key grouped fields are distinct
+//! declared source encodings; they share model math, never an architecture alias.
+//! Original effective gammas/decay and declared V rows are consumed as exported.
 use super::{
     BuildOptions,
     dense::{bindings, integer, layer_integer, number, projection, scalar},
@@ -22,7 +24,7 @@ use crate::{
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, why: impl std::fmt::Display) -> MobiusError {
-    MobiusError::InvalidArgument(format!("Qwen3.5 GGUF {field:?}: {why}"))
+    MobiusError::InvalidArgument(format!("sequential hybrid GGUF {field:?}: {why}"))
 }
 const FACTS: &[&str] = &[
     "block_count",
@@ -109,18 +111,90 @@ fn pair(index: &GgufIndex<'_>, merged: &str, first: &str, second: &str) -> Resul
         )),
     }
 }
-pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<SequentialHybrid> {
-    let prefix = match index.metadata.get("general.architecture") {
-        Some(M::String("qwen35")) => "qwen35",
-        Some(M::String("qwen35moe")) => "qwen35moe",
+/// The two actual GGUF projection encodings, not a runtime model switch.
+#[derive(Clone, Copy)]
+enum DeltaEncoding {
+    TiledContiguousPairs,
+    PerKeyGroupedFields,
+}
+fn next_projection_pairs(
+    index: &GgufIndex<'_>,
+    stem: &str,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+) -> Result<(SourcePair, SourcePair)> {
+    let has = |suffix: &str| {
+        index
+            .tensors
+            .contains_key(format!("{stem}.{suffix}.weight").as_str())
+    };
+    let repeat = hv.checked_div(hk).filter(|&r| r > 0).ok_or_else(|| {
+        bad(
+            "ssm geometry",
+            "grouped fields require a positive integral value/key head ratio",
+        )
+    })?;
+    let value = repeat.checked_mul(dv).ok_or_else(|| {
+        bad(
+            "ssm geometry",
+            "per-key value field extent overflows host indices",
+        )
+    })?;
+    let qkv = match (
+        has("ssm_in"),
+        has("attn_qkv"),
+        has("attn_gate"),
+        has("attn_qkv_gate"),
+    ) {
+        (true, false, false, false) => SourcePair::GroupedFields {
+            projection: format!("{stem}.ssm_in.weight"),
+            groups: hk,
+            first: vec![dk, dk, value],
+            second: vec![value],
+        },
+        (false, true, true, false) => SourcePair::Separate {
+            first: format!("{stem}.attn_qkv.weight"),
+            second: format!("{stem}.attn_gate.weight"),
+        },
         _ => {
             return Err(bad(
-                "general.architecture",
-                "select canonical qwen35 or qwen35moe text source",
+                stem,
+                "per-key source requires exactly original interleaved ssm_in or both optimized attn_qkv+attn_gate matrices; do not alias a globally concatenated or incomplete/duplicate layout",
             ));
         }
     };
-    let moe = prefix == "qwen35moe";
+    if !has("ssm_ba") || has("ssm_beta_alpha") || has("ssm_beta") || has("ssm_alpha") {
+        return Err(bad(
+            stem,
+            "the per-key beta/alpha contract requires original ssm_ba [K,B_repeat,A_repeat] rows only; do not reinterpret globally contiguous beta/alpha as this layout",
+        ));
+    }
+    let ba = SourcePair::GroupedFields {
+        projection: format!("{stem}.ssm_ba.weight"),
+        groups: hk,
+        first: vec![repeat],
+        second: vec![repeat],
+    };
+    Ok((qkv, ba))
+}
+pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<SequentialHybrid> {
+    let (prefix, moe, delta_encoding, mrope) = match index.metadata.get("general.architecture") {
+        Some(M::String("qwen35")) => ("qwen35", false, DeltaEncoding::TiledContiguousPairs, true),
+        Some(M::String("qwen35moe")) => {
+            ("qwen35moe", true, DeltaEncoding::TiledContiguousPairs, true)
+        }
+        Some(M::String("qwen3next")) => {
+            ("qwen3next", true, DeltaEncoding::PerKeyGroupedFields, false)
+        }
+        _ => {
+            return Err(bad(
+                "general.architecture",
+                "select canonical qwen35, qwen35moe or qwen3next text source",
+            ));
+        }
+    };
     let namespace = format!("{prefix}.");
     for key in index.metadata.keys() {
         if let Some(suffix) = key.strip_prefix(namespace.as_str())
@@ -264,26 +338,39 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         ));
     }
     let rotary = scalar(index, &key("rope.dimension_count"))?;
-    let sections_key = key("rope.dimension_sections");
-    let sections = match index.metadata.get(sections_key.as_str()) {
-        Some(M::Array(a)) if matches!(a.len(), 3 | 4) => a
-            .iter()
-            .map(|v| integer(v?, &sections_key))
-            .collect::<Result<Vec<_>>>()?,
-        _ => {
+    if rotary == 0 || !rotary.is_multiple_of(2) {
+        return Err(bad(
+            "rope.dimension_count",
+            "source rotary prefix must be positive and even",
+        ));
+    }
+    if mrope {
+        let sections_key = key("rope.dimension_sections");
+        let sections = match index.metadata.get(sections_key.as_str()) {
+            Some(M::Array(a)) if matches!(a.len(), 3 | 4) => a
+                .iter()
+                .map(|v| integer(v?, &sections_key))
+                .collect::<Result<Vec<_>>>()?,
+            _ => {
+                return Err(bad(
+                    &sections_key,
+                    "text MRoPE requires actual3/4 integer sections; re-export rope sections",
+                ));
+            }
+        };
+        if sections.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(rotary / 2) {
             return Err(bad(
                 &sections_key,
-                "text MRoPE requires actual3/4 integer sections; re-export rope sections",
+                "declared sections must cover exactly the positive even rotary prefix",
             ));
         }
-    };
-    if sections.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(rotary / 2)
-        || rotary == 0
-        || !rotary.is_multiple_of(2)
+    } else if index
+        .metadata
+        .contains_key(key("rope.dimension_sections").as_str())
     {
         return Err(bad(
-            &sections_key,
-            "declared sections must cover exactly the positive even rotary prefix",
+            "rope.dimension_sections",
+            "this one-dimensional text rotary profile does not consume MRoPE axes; export its actual 1D contract rather than silently dropping sections",
         ));
     }
     if !matches!(
@@ -345,6 +432,29 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                     "actual source convolution kernel differs from ssm.conv_kernel",
                 ));
             }
+            let (qkv_gate, beta_alpha) = match delta_encoding {
+                DeltaEncoding::TiledContiguousPairs => (
+                    pair(
+                        index,
+                        &format!("{stem}.attn_qkv_gate.weight"),
+                        &format!("{stem}.attn_qkv.weight"),
+                        &format!("{stem}.attn_gate.weight"),
+                    )?,
+                    pair(
+                        index,
+                        &format!("{stem}.ssm_beta_alpha.weight"),
+                        &format!("{stem}.ssm_beta.weight"),
+                        &format!("{stem}.ssm_alpha.weight"),
+                    )?,
+                ),
+                DeltaEncoding::PerKeyGroupedFields => {
+                    next_projection_pairs(index, &stem, hk, hv, dk, dk)?
+                }
+            };
+            let layout = match delta_encoding {
+                DeltaEncoding::TiledContiguousPairs => ValueHeadLayout::Tiled,
+                DeltaEncoding::PerKeyGroupedFields => ValueHeadLayout::Grouped,
+            };
             MixerDefinition::GatedDelta {
                 config: GatedDeltaMixerConfig {
                     hidden,
@@ -360,22 +470,12 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                     dtype: DataType::Float32,
                     norm_epsilon: eps,
                     output_gate: GatedDeltaOutputGate::Silu,
-                    stored_value_layout: ValueHeadLayout::Tiled,
-                    output_value_layout: ValueHeadLayout::Tiled,
+                    stored_value_layout: layout,
+                    output_value_layout: layout,
                 },
                 weights: DeltaWeights {
-                    qkv_gate: pair(
-                        index,
-                        &format!("{stem}.attn_qkv_gate.weight"),
-                        &format!("{stem}.attn_qkv.weight"),
-                        &format!("{stem}.attn_gate.weight"),
-                    )?,
-                    beta_alpha: pair(
-                        index,
-                        &format!("{stem}.ssm_beta_alpha.weight"),
-                        &format!("{stem}.ssm_beta.weight"),
-                        &format!("{stem}.ssm_alpha.weight"),
-                    )?,
+                    qkv_gate,
+                    beta_alpha,
                     convolution: conv,
                     decay: format!("{stem}.ssm_a"),
                     dt_bias: format!("{stem}.ssm_dt.bias"),
