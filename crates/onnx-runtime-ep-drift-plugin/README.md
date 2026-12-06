@@ -55,6 +55,8 @@ nonempty outputs. FP32 Pad supports constant, reflect, edge and wrap modes,
 including signed cropping that leaves a nonempty input. FP32 ConvTranspose
 supports NCHW with explicit padding, unit dilation, runtime weights and
 optional bias.
+FP32 LogSoftmax supports both legacy flattened and modern axis semantics.
+FP32 PRelu accepts a runtime slope broadcastable to the input.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

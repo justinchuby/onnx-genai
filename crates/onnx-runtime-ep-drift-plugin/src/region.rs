@@ -43,6 +43,7 @@ const MATMUL: u32 = 9;
 const RESHAPE: u32 = 10;
 const TRANSPOSE: u32 = 11;
 const SOFTMAX: u32 = 12;
+const LOG_SOFTMAX: u32 = 57;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
@@ -266,12 +267,13 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             })
         }
         Lowering::Layout(op) => {
-            let layout = layout_shape(op, node, &inputs)?;
+            let layout = layout_shape(op, node, opset, &inputs)?;
             let mut parameters = [0; 8];
             parameters[..4].copy_from_slice(&layout.permutation);
             let code = match op {
                 LayoutOp::Transpose => TRANSPOSE,
                 LayoutOp::Softmax => SOFTMAX,
+                LayoutOp::LogSoftmax => LOG_SOFTMAX,
                 LayoutOp::Mean => MEAN,
             };
             (output == layout.output).then_some(Instruction {
@@ -1403,6 +1405,18 @@ impl Activation {
                 piecewise = Some(46);
                 alpha = 0.01;
             }
+            ("PRelu", [input, slope])
+                if opset >= 7
+                    && node.attributes.is_empty()
+                    && slope.len() <= input.len()
+                    && slope
+                        .iter()
+                        .rev()
+                        .zip(input.iter().rev())
+                        .all(|(slope, input)| *slope == 1 || slope == input) =>
+            {
+                piecewise = Some(46);
+            }
             ("Elu", [_]) if opset >= 6 => {
                 piecewise = Some(47);
             }
@@ -1451,7 +1465,11 @@ impl Activation {
         let output = self.inputs[0];
         let mut program = RegionProgram::new(self.inputs);
         if let Some(op) = self.piecewise {
-            let alpha = program.constant(self.alpha);
+            let alpha = if shapes.len() == 2 {
+                1
+            } else {
+                program.constant(self.alpha)
+            };
             let gamma = self.gamma.map(|value| program.constant(value));
             let activation = program.pointwise(op, 0, alpha, output);
             let result = gamma.map_or(activation, |gamma| {
@@ -1689,7 +1707,7 @@ impl SplitKernel {
             .is_ok_and(|(_, sizes)| !sizes.contains(&0))
     }
 
-    pub(super) fn new(
+    pub(super) fn prepare(
         backend: Arc<Backend>,
         spec: onnx_runtime_ir::split::Split,
         shapes: &[Vec<usize>],
@@ -1883,7 +1901,7 @@ impl PadKernel {
             && vector_len(1) == Some(2 * axis_count)
     }
 
-    pub(super) fn new(
+    pub(super) fn prepare(
         backend: Arc<Backend>,
         spec: onnx_runtime_ir::pad::Parameters,
         shapes: &[Vec<usize>],

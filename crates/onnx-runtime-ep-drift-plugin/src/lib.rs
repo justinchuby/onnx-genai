@@ -192,6 +192,7 @@ enum LayoutOp {
     Transpose = 0,
     Softmax = 1,
     Mean = 2,
+    LogSoftmax = 16,
 }
 
 #[cfg(test)]
@@ -379,13 +380,19 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         {
             (Lowering::Layout(LayoutOp::Transpose), 1)
         }
-        "Softmax"
+        "Softmax" | "LogSoftmax"
             if node
                 .attributes
                 .iter()
                 .all(|(name, value)| name == "axis" && value.as_int().is_some()) =>
         {
-            (Lowering::Layout(LayoutOp::Softmax), 13)
+            let op = if node.op_type == "LogSoftmax" {
+                LayoutOp::LogSoftmax
+            } else {
+                LayoutOp::Softmax
+            };
+            let minimum = if node.op_type == "LogSoftmax" { 1 } else { 13 };
+            (Lowering::Layout(op), minimum)
         }
         "ReduceMean"
             if opset <= 17
@@ -506,7 +513,12 @@ struct LayoutShape {
     output: Vec<usize>,
 }
 
-fn layout_shape(op: LayoutOp, node: &Node, shapes: &[Vec<usize>]) -> Option<LayoutShape> {
+fn layout_shape(
+    op: LayoutOp,
+    node: &Node,
+    opset: u64,
+    shapes: &[Vec<usize>],
+) -> Option<LayoutShape> {
     use onnx_runtime_ir::Attribute;
     let [shape] = shapes else { return None };
     let input = bhwc(shape)?;
@@ -540,6 +552,26 @@ fn layout_shape(op: LayoutOp, node: &Node, shapes: &[Vec<usize>]) -> Option<Layo
             if !is_last(node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1)) {
                 return None;
             }
+        }
+        LayoutOp::LogSoftmax => {
+            let default_axis = if opset < 13 { 1 } else { -1 };
+            let raw_axis = node
+                .attr("axis")
+                .and_then(Attribute::as_int)
+                .unwrap_or(default_axis);
+            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], rank).ok()?[0];
+            permutation = if opset < 13 {
+                let extent = |dims: &[usize]| {
+                    i32::try_from(
+                        dims.iter()
+                            .try_fold(1_usize, |n, dim| n.checked_mul(*dim))?,
+                    )
+                    .ok()
+                };
+                [3, extent(&shape[..axis])?, extent(&shape[axis..])?, 0]
+            } else {
+                [(4 - rank + axis) as i32, 0, 0, 0]
+            };
         }
         LayoutOp::Mean => {
             match node.attr("axes") {
@@ -829,6 +861,7 @@ impl ExecutionProvider for DriftProvider {
                     | "SwiGLU"
                     | "HardSigmoid"
                     | "LeakyRelu"
+                    | "PRelu"
                     | "Elu"
                     | "Celu"
                     | "ThresholdedRelu"
@@ -872,7 +905,7 @@ impl ExecutionProvider for DriftProvider {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
                 Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
                 Some(Lowering::Layout(op)) => {
-                    float_inputs && layout_shape(op, node, shapes).is_some()
+                    float_inputs && layout_shape(op, node, opset, shapes).is_some()
                 }
                 Some(Lowering::Elementwise { inputs, .. }) => {
                     float_inputs
@@ -1072,12 +1105,12 @@ impl ExecutionProvider for DriftProvider {
         if node.op_type == "Split" {
             let spec = onnx_runtime_ir::split::Split::parse(node, opset)
                 .map_err(|reason| EpError::KernelFailed(reason.into()))?;
-            return region::SplitKernel::new(Arc::clone(&self.backend), spec, shapes);
+            return region::SplitKernel::prepare(Arc::clone(&self.backend), spec, shapes);
         }
         if node.op_type == "Pad" {
             let spec = onnx_runtime_ir::pad::Parameters::parse(node, opset)
                 .map_err(|reason| EpError::KernelFailed(reason.into()))?;
-            return region::PadKernel::new(Arc::clone(&self.backend), spec, shapes);
+            return region::PadKernel::prepare(Arc::clone(&self.backend), spec, shapes);
         }
         if let Some(transposed) = region::Deconvolution::new(node, shapes) {
             return transposed.compile(&self.backend, shapes);
@@ -1111,7 +1144,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Lowering::Layout(op) = lowering {
-            let shape = layout_shape(op, node, shapes).ok_or_else(|| {
+            let shape = layout_shape(op, node, opset, shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "ML Drift cannot lower {} with these attributes and input shapes {shapes:?}",
                     node.op_type

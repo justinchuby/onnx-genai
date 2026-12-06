@@ -1469,9 +1469,33 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict Div with two-sided broadcasting");
 
-    for (op, shape, attribute, values, expected) in [
+    let mut prelu = Graph::new();
+    prelu.opset_imports.insert(String::new(), 14);
+    let x = prelu.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let slope = prelu.create_named_value("slope", DataType::Float32, static_shape([3]));
+    let y = prelu.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    prelu.add_input(x);
+    prelu.add_input(slope);
+    prelu.add_output(y);
+    prelu.insert_node(Node::new(
+        NodeId(0),
+        "PRelu",
+        vec![Some(x), Some(slope)],
+        vec![y],
+    ));
+    let x = Tensor::from_f32(&[2, 3], &[-4., -6., 8., 4., -8., -12.])?;
+    let slope = Tensor::from_f32(&[3], &[0.25, 0.5, 0.125])?;
+    let actual = build(prelu)?.run(&[("x", &x), ("slope", &slope)])?[0].to_vec_f32();
+    anyhow::ensure!(
+        actual == [-1., -3., 8., 4., -4., -1.5],
+        "incorrect ML Drift PRelu result: {actual:?}"
+    );
+    println!("PASS: strict PRelu with runtime broadcast slope");
+
+    for (op, opset, shape, attribute, values, expected) in [
         (
             "Transpose",
+            14,
             [3, 2],
             None,
             [1., 2., 3., 4., 5., 6.],
@@ -1479,13 +1503,39 @@ fn main() -> anyhow::Result<()> {
         ),
         (
             "Softmax",
+            14,
             [2, 3],
             None,
             [1., 1., 1., 3., 3., 3.],
             vec![1. / 3.; 6],
         ),
         (
+            "LogSoftmax",
+            14,
+            [2, 3],
+            None,
+            [1000., 0., -1000., 500., 500., 500.],
+            vec![0., -1000., -2000., -3_f32.ln(), -3_f32.ln(), -3_f32.ln()],
+        ),
+        (
+            "LogSoftmax",
+            14,
+            [2, 3],
+            Some(("axis", Attribute::Int(0))),
+            [1000., 2000., 3000., 1000., 2000., 3000.],
+            vec![-2_f32.ln(); 6],
+        ),
+        (
+            "LogSoftmax",
+            11,
+            [2, 3],
+            Some(("axis", Attribute::Int(0))),
+            [1000.; 6],
+            vec![-6_f32.ln(); 6],
+        ),
+        (
             "ReduceMean",
+            14,
             [2, 1],
             Some(("axes", Attribute::Ints(vec![-1]))),
             [1., 2., 3., 4., 5., 6.],
@@ -1493,7 +1543,7 @@ fn main() -> anyhow::Result<()> {
         ),
     ] {
         let mut layout = Graph::new();
-        layout.opset_imports.insert(String::new(), 14);
+        layout.opset_imports.insert(String::new(), opset);
         let source = layout.create_named_value("input", DataType::Float32, static_shape([2, 3]));
         let result = layout.create_named_value("result", DataType::Float32, static_shape(shape));
         layout.add_input(source);

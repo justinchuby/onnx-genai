@@ -748,6 +748,36 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
   }
 }
 
+static ml_drift::TensorHandle LogSoftmax(
+    ml_drift::GpuModelBuilder &builder,
+    const ml_drift::TensorHandle &input, const int32_t *parameters) {
+  using namespace ml_drift;
+  const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth,
+                       Axis::kChannels};
+  if (!parameters || parameters[0] < 0 || parameters[0] >= 4) {
+    throw std::invalid_argument("ML Drift LogSoftmax axis must be in [0, 4)");
+  }
+  const auto original = input.tensor_desc.GetBHWCShape();
+  const auto shape = parameters[1] == 0
+                         ? original
+                         : BHWC(1, 1, parameters[1], parameters[2]);
+  if (shape.DimensionsProduct() != original.DimensionsProduct() ||
+      shape.w <= 0 || shape.c <= 0) {
+    throw std::invalid_argument("ML Drift LogSoftmax flatten dimensions do not match the input");
+  }
+  const auto axis = axes[parameters[0]];
+  const auto source = shape == original ? input : builder.Reshape(input, shape);
+  const auto maximum = builder.Reduce(source, Reduce::Type::kMaximum, {axis});
+  const auto centered = builder.Elementwise(
+      source, builder.Tile(maximum, shape), OperationType::kSub);
+  const auto exponent = builder.Elementwise(centered, OperationType::kExp);
+  const auto sum = builder.Reduce(exponent, Reduce::Type::kSum, {axis});
+  const auto log_sum = builder.Elementwise(sum, OperationType::kLog);
+  const auto result = builder.Elementwise(centered, builder.Tile(log_sum, shape),
+                                          OperationType::kSub);
+  return shape == original ? result : builder.Reshape(result, original);
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
                           const float *const *constant_data,
@@ -805,7 +835,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
            node.op > NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) &&
           (node.op < NXRT_DRIFT_REGION_PAD_CONSTANT ||
            node.op > NXRT_DRIFT_REGION_PAD_WRAP) &&
-          node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D) {
+          node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D &&
+          node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -1233,6 +1264,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             builder.Transpose(left, BHWC(perm[0], perm[1], perm[2], perm[3])));
       } else if (node.op == NXRT_DRIFT_REGION_SOFTMAX) {
         values.push_back(builder.Softmax(left));
+      } else if (node.op == NXRT_DRIFT_REGION_LOG_SOFTMAX) {
+        values.push_back(LogSoftmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_MEAN) {
         values.push_back(reshape(
             builder.Reduce(left, Reduce::Type::kMean, {Axis::kChannels}),
@@ -1469,6 +1502,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         break;
       case NXRT_DRIFT_SOFTMAX_LAST:
         result = builder.Softmax(value);
+        break;
+      case NXRT_DRIFT_LOG_SOFTMAX:
+        result = LogSoftmax(builder, value, permutation);
         break;
       case NXRT_DRIFT_MEAN_LAST:
         result = builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels});
