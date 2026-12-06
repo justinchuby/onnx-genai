@@ -3,6 +3,16 @@ use std::collections::BTreeMap;
 mod wire {
     include!("build_gguf_lora.rs");
 }
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Shared oracle activation cases are selected by individual integration fixtures."
+)]
+pub enum PlainActivation {
+    ReluSquared,
+    Relu,
+    Silu,
+}
 #[derive(Clone)]
 pub struct Fixture {
     pub query_heads: Option<usize>,
@@ -20,6 +30,8 @@ pub struct Fixture {
     pub shared_norm_sequential_control: bool,
     pub layer_norm: bool,
     pub plain_mlp: bool,
+    /// None preserves the existing independent tanh-GELU plain-MLP oracle.
+    pub plain_activation: Option<PlainActivation>,
     pub attention_window: Option<usize>,
     pub hidden: usize,
     pub vocab: usize,
@@ -64,6 +76,7 @@ impl Fixture {
             shared_norm_sequential_control: false,
             layer_norm: false,
             plain_mlp: false,
+            plain_activation: None,
             attention_window: None,
             hidden,
             vocab,
@@ -434,13 +447,18 @@ impl Fixture {
                     );
                     let activated = up
                         .into_iter()
-                        .map(|x| {
-                            0.5 * x
-                                * (1.
-                                    + (std::f32::consts::FRAC_2_PI.sqrt()
-                                        * x
-                                        * (1. + 0.044715 * x * x))
-                                        .tanh())
+                        .map(|x| match self.plain_activation {
+                            Some(PlainActivation::ReluSquared) => x.max(0.).powi(2),
+                            Some(PlainActivation::Relu) => x.max(0.),
+                            Some(PlainActivation::Silu) => x / (1. + (-x).exp()),
+                            None => {
+                                0.5 * x
+                                    * (1.
+                                        + (std::f32::consts::FRAC_2_PI.sqrt()
+                                            * x
+                                            * (1. + 0.044715 * x * x))
+                                            .tanh())
+                            }
                         })
                         .collect::<Vec<_>>();
                     self.linear(&activated, &format!("{stem}.ffn_down.weight"), h)

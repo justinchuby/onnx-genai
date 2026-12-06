@@ -122,6 +122,7 @@ pub enum Activation {
     GeluErf,
     GeluTanh,
     QuickGelu,
+    ReluSquared,
 }
 impl Module for Activation {
     type Inputs = Value;
@@ -130,6 +131,10 @@ impl Module for Activation {
         op.type_info(&input)?;
         match self {
             Self::Silu => op.unary("Swish", &input),
+            Self::ReluSquared => {
+                let activated = op.unary("Relu", &input)?;
+                op.mul(&activated, &activated)
+            }
             Self::GeluErf | Self::GeluTanh => op.onnx(
                 "Gelu",
                 &[Input::Value(&input)],
