@@ -1,0 +1,9 @@
+# Orion authored GGUF Native validation
+
+The recorded run freshly passed strict checks for Loader, Mobius and Engine, the current Mobius library and shared NN tests, and both Orion Native wrappers. Four independent original-source NumPy cohorts compare 408 complete arrays at the unchanged rule abs(actual - reference) <= 0.00015 * (1 + abs(reference)). The three finite controls distinguish LayerNorm from RMS, establish sensitivity to nonzero normalization biases, and distinguish split-half from adjacent-pair rotation. Actual counts and names are recorded in JSON.
+
+Four authored F32 sources cover MHA and GQA, separate and canonical fused QKV, optional QKV bias, omitted canonical defaults, and explicit linear RoPE factor 2. Original Q/K rows are unchanged. All three normalization sites use affine LayerNorm, and the output head spans the complete original vocabulary. Whole, cached and InputsEmbeds observations include full logits, final hidden states and every layer's KV.
+
+Fresh Engine tests cover four Orion sources and retain the five Phi3 loaded-context cases: original source owners, actual preparation, whole/cache/reset, context refusal before forward and healthy retry. This archive preserves four GGUF files, four Native observations, four reference receipts and one Orion Engine receipt byte-for-byte. The retained Phi3 receipt is summarized and hashed instead of duplicated. Passed R138 and R140 coverage and 88 prior source/observation files are verified as inherited evidence; they were not rerun here.
+
+Actual Orion HF is N/A because custom-class compatibility is unverified. These are tiny authored fixtures with an explicit test tokenizer, not a pretrained checkpoint or tokenizer, quantized-family, GPU or performance claim. The publisher only verifies existing evidence and stages files; it runs no Cargo, model or reference computation.
