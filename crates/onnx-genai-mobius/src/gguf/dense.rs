@@ -390,8 +390,10 @@ pub(super) fn resolve_dense(
                     })
                 } else {
                     FeedForwardWeights::Gated {
-                        gate: projection(&tensors, &format!("{stem}.ffn_gate")),
-                        up: projection(&tensors, &format!("{stem}.ffn_up")),
+                        gate_up: crate::models::dense::GateUpWeights::Separate {
+                            gate: projection(&tensors, &format!("{stem}.ffn_gate")),
+                            up: projection(&tensors, &format!("{stem}.ffn_up")),
+                        },
                         down: projection(&tensors, &format!("{stem}.ffn_down")),
                     }
                 },
@@ -455,9 +457,14 @@ pub(super) fn resolve_dense(
                 Some(number(index, &key("rope.scale_linear"), Some(1.))?),
             )? as f32,
             layout: profile.rotary_layout(),
-            factors: tensors
-                .contains_key("rope_freqs.weight")
-                .then(|| "rope_freqs.weight".into()),
+            factors: if tensors.contains_key("rope_freqs.weight") {
+                dense::RotaryFactors::Static {
+                    source: "rope_freqs.weight".into(),
+                }
+            } else {
+                dense::RotaryFactors::None
+            },
+            cos_sin_scale: 1.,
         },
         attention_scale: index
             .metadata

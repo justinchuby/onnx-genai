@@ -64,9 +64,17 @@ fn tensor_json(t: &Tensor) -> serde_json::Value {
     }
 }
 fn run(path: &std::path::Path, chunks: &[usize]) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
-    let bytes = std::fs::read(path).unwrap();
-    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
-    let built = gguf::build(&index, options()).unwrap();
+    let source = admitted_source::open(path);
+    let bytes = source.bytes();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        bytes.len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let index = &admitted_group.index().index;
+    let built = gguf::build(&admitted_group, options()).unwrap();
     let hidden_width = built.input_embedding.logical_shape[1];
     let output_vocab = built.output_vocab;
     assert!(hidden_width > 0 && output_vocab > 0);
@@ -173,7 +181,10 @@ fn run(path: &std::path::Path, chunks: &[usize]) -> (Vec<f32>, Vec<f32>, Vec<ser
         expected_names
     );
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf(path)])
+        .model_graph_with_keyed_weights(
+            built.graph,
+            vec![KeyedWeightFile::gguf_source(source.clone())],
+        )
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()
@@ -345,14 +356,14 @@ fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();
     options.sequence_source = SequenceInputKind::InputsEmbeds;
-    let error = gguf::build(&index, options).err().unwrap();
+    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
     options.cache_dtype = DataType::Float16;
-    let error = gguf::build(&index, options).err().unwrap();
+    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("F32"), "{error}");
     options.cache_dtype = DataType::Float32;
-    assert!(gguf::build(&index, options).is_ok());
+    assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }
 
 fn check_independent_reference(
@@ -414,4 +425,11 @@ fn check_independent_reference(
             }
         }
     }
+}
+
+mod admitted_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/admitted_gguf_source.rs"
+    ));
 }

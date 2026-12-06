@@ -300,12 +300,19 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
         .unwrap();
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let make = |embeds: bool| {
         let mut opt = options(dtype);
         if embeds {
             opt.sequence_source = onnx_genai_metadata::SequenceInputKind::InputsEmbeds;
         }
-        let built = gguf::build(&index, opt).unwrap();
+        let built = gguf::build(&admitted_group, opt).unwrap();
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 built.graph,
@@ -455,7 +462,10 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
     );
     let mut tensor_bound = options(dtype);
     tensor_bound.max_tensors = index.tensors.len() - 1;
-    let error = gguf::build(&index, tensor_bound).err().unwrap().to_string();
+    let error = gguf::inspect_headers(&index, tensor_bound, None)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
         error.contains("tensor inventory") && error.contains("max_tensors"),
         "{error}"
@@ -465,7 +475,7 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
         "general.type",
         onnx_runtime_loader::GgufMetadataValue::String("adapter"),
     );
-    let error = gguf::build(&index, options(dtype))
+    let error = gguf::inspect_headers(&index, options(dtype), None)
         .err()
         .unwrap()
         .to_string();
@@ -480,21 +490,21 @@ fn check(tied: bool, head_bias: bool, dtype: DataType) {
     }
     // Strict source facts and mandatory bias errors do not poison a retry.
     let norm = index.tensors.remove("blk.0.ffn_norm.bias").unwrap();
-    assert!(gguf::build(&index, options(dtype)).is_err());
+    assert!(gguf::inspect_headers(&index, options(dtype), None).is_err());
     index.tensors.insert("blk.0.ffn_norm.bias".into(), norm);
     index.metadata.insert(
         "gpt2.rope.dimension_count",
         onnx_runtime_loader::GgufMetadataValue::Uint32(8),
     );
     assert!(
-        gguf::build(&index, options(dtype))
+        gguf::inspect_headers(&index, options(dtype), None)
             .err()
             .unwrap()
             .to_string()
             .contains("semantic consumer")
     );
     index.metadata.remove("gpt2.rope.dimension_count");
-    assert!(gguf::build(&index, options(dtype)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(dtype), None).is_ok());
 }
 #[test]
 fn gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads() {

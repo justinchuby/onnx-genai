@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source: Box::new(source),
         }
     })?;
-    let mut model = gguf::build(
+    let mut model = gguf::inspect_headers(
         &group.index,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
@@ -70,20 +70,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_nodes: 100_000,
             max_inline_bytes: 16 * 1024 * 1024,
         },
+        None,
     )?;
+    let unvalidated = model.unvalidated_source_values().iter().map(|requirement| serde_json::json!({"original_key":requirement.original_key,"elements":requirement.elements,"predicate":"plain_F32_finite_positive","validated":false})).collect::<Vec<_>>();
     if cpu_plan {
         // Unresolved original weights remain declarations: no initializer resolver,
         // payload mapping, session compilation, or model execution is involved.
         let mut passes = Vec::new();
         for pass in onnx_runtime_ep_cpu::optimizer::cpu_optimization_passes() {
             let name = pass.name().to_owned();
-            pass.run(&mut model.graph, &Default::default())
+            pass.run(model.graph_mut(), &Default::default())
                 .map_err(|errors| format!("header-only CPU rewrite pass {name:?} failed: {errors:?}; inspect the declared graph and pass diagnostics"))?;
             passes.push(name);
         }
         let mut operators = std::collections::BTreeMap::<String, usize>::new();
         let mut packed = Vec::new();
-        for (_, node) in model.graph.nodes.iter() {
+        for (_, node) in model.graph().nodes.iter() {
             *operators
                 .entry(format!("{}::{}", node.domain, node.op_type))
                 .or_default() += 1;
@@ -96,8 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | "SoftmaxFirstRoutedMoE"
             ) {
                 let describe = |id: onnx_runtime_ir::ValueId| {
-                    let value = model.graph.value(id);
-                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph.initializers.contains_key(&id)})
+                    let value = model.graph().value(id);
+                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers.contains_key(&id)})
                 };
                 // Scalar/list metadata only; never serialize tensor attributes or
                 // initializer payloads in this bounded header diagnostic.
@@ -122,13 +124,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!(
             "{}",
-            serde_json::json!({"scope":"header_only_cpu_graph_rewrite","original_weight_payload_access":false,"compiled":false,"executed":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph.nodes.iter().count(),"input_vocab":model.input_vocab,"output_vocab":model.output_vocab,"passes":passes,"operators":operators,"packed_operators":packed})
+            serde_json::json!({"scope":"header_only_cpu_graph_rewrite","unvalidated_source_values":unvalidated,"source_values_validated":false,"original_weight_payload_access":false,"compiled":false,"executed":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes.iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab(),"passes":passes,"operators":operators,"packed_operators":packed})
         );
         return Ok(());
     }
     println!(
         "{}",
-        serde_json::json!({"scope":"header_only_graph_construction","members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph.nodes.iter().count(),"input_vocab":model.input_vocab,"output_vocab":model.output_vocab})
+        serde_json::json!({"scope":"header_only_graph_construction","unvalidated_source_values":unvalidated,"source_values_validated":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes.iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab()})
     );
     Ok(())
 }

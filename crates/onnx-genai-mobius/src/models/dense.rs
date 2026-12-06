@@ -109,14 +109,23 @@ pub struct RoutedWeights {
     pub routing: Routing,
 }
 #[derive(Clone, Debug)]
+pub enum GateUpWeights {
+    Separate {
+        gate: LinearWeights,
+        up: LinearWeights,
+    },
+    Concatenated {
+        projection: LinearWeights,
+    },
+}
+#[derive(Clone, Debug)]
 pub enum FeedForwardWeights {
     Plain {
         up: LinearWeights,
         down: LinearWeights,
     },
     Gated {
-        gate: LinearWeights,
-        up: LinearWeights,
+        gate_up: GateUpWeights,
         down: LinearWeights,
     },
     Routed(RoutedWeights),
@@ -185,12 +194,34 @@ impl RotaryLayout {
 /// Explicit positional policy. Learned indices are independent of the append
 /// clock; rotary prefix None continues to mean full-width rotation only here.
 #[derive(Clone, Debug)]
+pub enum RotaryFactors {
+    None,
+    Static {
+        source: String,
+    },
+    ContextSelected {
+        short: String,
+        long: String,
+        original_context: std::num::NonZeroUsize,
+    },
+}
+impl RotaryFactors {
+    pub fn source_keys(&self) -> Vec<&str> {
+        match self {
+            Self::None => vec![],
+            Self::Static { source } => vec![source],
+            Self::ContextSelected { short, long, .. } => vec![short, long],
+        }
+    }
+}
+#[derive(Clone, Debug)]
 pub enum PositionEncoding {
     Rotary {
         base: f64,
         scale: f32,
         layout: RotaryLayout,
-        factors: Option<String>,
+        factors: RotaryFactors,
+        cos_sin_scale: f32,
     },
     LearnedAbsolute {
         embedding: String,
@@ -401,22 +432,28 @@ pub(crate) fn feed_forward(
                 width,
             ))
         }
-        FeedForwardWeights::Gated { gate, up, down } => {
-            let gate = source_affine(tensors, gate, used)?;
-            let up = source_affine(tensors, up, used)?;
+        FeedForwardWeights::Gated { gate_up, down } => {
             let down = source_affine(tensors, down, used)?;
+            let width = down.input_width();
+            let pair = match gate_up {
+                GateUpWeights::Separate { gate, up } => crate::nn::ProjectionPair::separate(
+                    source_affine(tensors, gate, used)?,
+                    source_affine(tensors, up, used)?,
+                )?,
+                GateUpWeights::Concatenated { projection } => {
+                    crate::nn::ProjectionPair::concatenated(
+                        source_affine(tensors, projection, used)?,
+                        [width, width],
+                    )?
+                }
+            };
             require(
                 "feed forward residual",
-                gate.input_width() == hidden && down.output_width() == hidden,
+                pair.input_width() == hidden && down.output_width() == hidden,
                 "gated MLP input/output widths must match the residual hidden width",
             )?;
-            let width = gate.output_width();
             Ok((
-                FeedForwardModule::Gated(GatedMlp::new(
-                    crate::nn::ProjectionPair::separate(gate, up)?,
-                    down,
-                    activation,
-                )?),
+                FeedForwardModule::Gated(GatedMlp::new(pair, down, activation)?),
                 width,
             ))
         }
@@ -482,12 +519,25 @@ pub fn resolve(
         def.epsilon.is_finite() && def.epsilon > 0.,
         "normalization epsilon must be finite and positive",
     )?;
-    if let PositionEncoding::Rotary { base, scale, .. } = &def.position {
-        require(
+    if let PositionEncoding::Rotary {
+        base,
+        scale,
+        cos_sin_scale,
+        ..
+    } = &def.position
+        && !(base.is_finite()
+            && *base > 0.
+            && scale.is_finite()
+            && *scale > 0.
+            && cos_sin_scale.is_finite()
+            && *cos_sin_scale > 0.)
+    {
+        return Err(invalid(
             "rotary parameters",
-            base.is_finite() && *base > 0. && scale.is_finite() && *scale > 0.,
-            "rotary base/scale must be finite and positive",
-        )?;
+            format!(
+                "base {base:?}, frequency scale {scale:?}, cos/sin amplitude {cos_sin_scale:?}: all must be finite and positive"
+            ),
+        ));
     }
     require(
         "attention scale",
@@ -751,20 +801,17 @@ pub fn resolve(
             layer.declared_feed_forward.is_none_or(|n| n == ff),
             "declared feed-forward width differs from source projections",
         )?;
-        if let (
-            PositionEncoding::Rotary {
-                factors: Some(factors),
-                ..
-            },
-            Some(rotary_width),
-        ) = (&def.position, rotary_width)
+        if let (PositionEncoding::Rotary { factors, .. }, Some(rotary_width)) =
+            (&def.position, rotary_width)
         {
-            require(
-                factors,
-                shape(&def.tensors, factors)? == [rotary_width / 2],
-                "rotary factors must have one value per consuming pair",
-            )?;
-            used.insert(factors.clone());
+            for factor in factors.source_keys() {
+                require(
+                    factor,
+                    shape(&def.tensors, factor)? == [rotary_width / 2],
+                    "rotary factors must have one value per consuming pair",
+                )?;
+                used.insert(factor.into());
+            }
         }
         layers.push(DenseLayer {
             residual: layer.residual,
@@ -850,6 +897,7 @@ fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
 pub(crate) struct Rotary {
     frequencies: TensorData,
     factors: Option<Parameter>,
+    cos_sin_scale: f32,
     scale: f32,
     width: i64,
     layout: RotaryLayout,
@@ -861,18 +909,25 @@ impl Rotary {
         scale: f32,
         layout: RotaryLayout,
         factors: Option<Parameter>,
+        cos_sin_scale: f32,
     ) -> Result<Self> {
-        require(
-            "rotary geometry",
-            width > 0
-                && width.is_multiple_of(2)
-                && i64::try_from(width).is_ok()
-                && base.is_finite()
-                && base > 0.
-                && scale.is_finite()
-                && scale > 0.,
-            "supply positive even representable rotary geometry and finite base/scale",
-        )?;
+        if !(width > 0
+            && width.is_multiple_of(2)
+            && i64::try_from(width).is_ok()
+            && base.is_finite()
+            && base > 0.
+            && scale.is_finite()
+            && scale > 0.
+            && cos_sin_scale.is_finite()
+            && cos_sin_scale > 0.)
+        {
+            return Err(invalid(
+                "rotary geometry",
+                format!(
+                    "width {width}, base {base:?}, frequency scale {scale:?}, cos/sin amplitude {cos_sin_scale:?}: require a positive even int64 width and finite positive base/scale/amplitude"
+                ),
+            ));
+        }
         if let Some(p) = &factors {
             p.validate_geometry()?;
             require(
@@ -902,6 +957,7 @@ impl Rotary {
         Ok(Self {
             frequencies: TensorData::from_raw(DataType::Float32, vec![width / 2], frequencies),
             factors,
+            cos_sin_scale,
             scale,
             width: width as i64,
             layout,
@@ -929,7 +985,21 @@ impl Rotary {
             frequencies = op.div(&frequencies, &factors)?;
         }
         let angles = op.mul(&column, &frequencies)?;
-        Ok((op.unary("Cos", &angles)?, op.unary("Sin", &angles)?))
+        let mut cos = op.unary("Cos", &angles)?;
+        let mut sin = op.unary("Sin", &angles)?;
+        if self.cos_sin_scale != 1. {
+            cos = op.onnx(
+                "Mul",
+                &[Input::Value(&cos), Input::F32(self.cos_sin_scale)],
+                &[],
+            )?;
+            sin = op.onnx(
+                "Mul",
+                &[Input::Value(&sin), Input::F32(self.cos_sin_scale)],
+                &[],
+            )?;
+        }
+        Ok((cos, sin))
     }
     pub(crate) fn rotate(
         &self,
@@ -1137,6 +1207,53 @@ enum ParallelInput {
     Independent(NormalizationModule),
 }
 #[derive(Clone)]
+struct RotarySpec {
+    width: usize,
+    base: f64,
+    scale: f32,
+    layout: RotaryLayout,
+    cos_sin_scale: f32,
+    factors: RotaryFactorParameters,
+}
+#[derive(Clone)]
+enum RotaryFactorParameters {
+    None,
+    Static(Parameter),
+    ContextSelected {
+        short: Parameter,
+        long: Parameter,
+        original_context: std::num::NonZeroUsize,
+    },
+}
+impl RotarySpec {
+    fn lower(&self, capacity: std::num::NonZeroUsize) -> Result<Rotary> {
+        let selected = match &self.factors {
+            RotaryFactorParameters::None => None,
+            RotaryFactorParameters::Static(source) => Some(source.clone()),
+            RotaryFactorParameters::ContextSelected {
+                short,
+                long,
+                original_context,
+            } => Some(
+                if capacity.get() > original_context.get() {
+                    long
+                } else {
+                    short
+                }
+                .clone(),
+            ),
+        };
+        Rotary::new(
+            self.width,
+            self.base,
+            self.scale,
+            self.layout,
+            selected,
+            self.cos_sin_scale,
+        )
+    }
+}
+#[derive(Clone)]
 struct DenseBlock {
     window: Option<SlidingWindowMask>,
     attention_norm: Option<NormalizationModule>,
@@ -1145,7 +1262,7 @@ struct DenseBlock {
     qkv: Projection3,
     output: Linear,
     query_key_normalizer: Option<QueryKeyNormalizer>,
-    rotary: Option<Rotary>,
+    rotary: Option<RotarySpec>,
     residual: ResidualModule,
     mlp: FeedForwardModule,
     query_heads: usize,
@@ -1154,10 +1271,13 @@ struct DenseBlock {
     cache_dtype: DataType,
     attention_scale: Option<f32>,
 }
-impl Module for DenseBlock {
-    type Inputs = BlockInputs;
-    type Outputs = BlockOutputs;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: BlockInputs) -> Result<BlockOutputs> {
+impl DenseBlock {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: BlockInputs,
+        rotary: Option<&Rotary>,
+    ) -> Result<BlockOutputs> {
         let normalized = match &self.attention_norm {
             Some(norm) => norm.forward(op, input.hidden.clone())?,
             None => input.hidden.clone(),
@@ -1168,7 +1288,7 @@ impl Module for DenseBlock {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
         }
-        if let Some(rotary) = &self.rotary {
+        if let Some(rotary) = rotary {
             let (cos, sin) = rotary.phases(op, &input.positions)?;
             query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
             key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
@@ -1248,6 +1368,25 @@ impl DenseDecoder {
     pub fn source_context(&self) -> usize {
         self.max_sequence_length
     }
+    /// Declared original factor roles; executable GGUF admission scans these
+    /// against its canonical complete source group before graph publication.
+    pub(crate) fn rotary_factor_bindings(&self) -> Vec<&TensorBinding> {
+        let mut bindings = Vec::new();
+        for block in &self.blocks {
+            if let Some(rotary) = &block.rotary {
+                match &rotary.factors {
+                    RotaryFactorParameters::None => {}
+                    RotaryFactorParameters::Static(source) => bindings.push(source.binding()),
+                    RotaryFactorParameters::ContextSelected { short, long, .. } => {
+                        bindings.push(short.binding());
+                        bindings.push(long.binding());
+                    }
+                }
+            }
+        }
+        bindings
+    }
+
     pub fn new(c: ResolvedDenseModel, max_rotary_bytes: usize) -> Result<Self> {
         let bytes = c
             .layers
@@ -1277,18 +1416,34 @@ impl DenseDecoder {
                         scale,
                         layout,
                         factors,
+                        cos_sin_scale,
                     },
                     Some(width),
-                ) => Some(Rotary::new(
-                    width,
-                    *base,
-                    *scale,
-                    *layout,
-                    factors
-                        .as_ref()
-                        .map(|name| parameter(&c, name))
-                        .transpose()?,
-                )?),
+                ) => {
+                    let factors = match factors {
+                        RotaryFactors::None => RotaryFactorParameters::None,
+                        RotaryFactors::Static { source } => {
+                            RotaryFactorParameters::Static(parameter(&c, source)?)
+                        }
+                        RotaryFactors::ContextSelected {
+                            short,
+                            long,
+                            original_context,
+                        } => RotaryFactorParameters::ContextSelected {
+                            short: parameter(&c, short)?,
+                            long: parameter(&c, long)?,
+                            original_context: *original_context,
+                        },
+                    };
+                    Some(RotarySpec {
+                        width,
+                        base: *base,
+                        scale: *scale,
+                        layout: *layout,
+                        cos_sin_scale: *cos_sin_scale,
+                        factors,
+                    })
+                }
                 (PositionEncoding::LearnedAbsolute { .. }, None) => None,
                 _ => {
                     return Err(invalid(
@@ -1422,10 +1577,44 @@ impl DenseDecoder {
         })
     }
 }
-impl Module for DenseDecoder {
+pub struct DenseForward<'a> {
+    decoder: &'a DenseDecoder,
+    rotaries: Vec<Option<Rotary>>,
+}
+impl DenseDecoder {
+    /// Freeze context-dependent positional choices once before graph construction.
+    pub fn lower(&self, effective_context: std::num::NonZeroUsize) -> Result<DenseForward<'_>> {
+        if effective_context.get() > self.max_sequence_length {
+            return Err(invalid(
+                "task context",
+                format!(
+                    "effective capacity {} exceeds original source_context {}; lower the task cap or use the complete source declaration",
+                    effective_context.get(),
+                    self.max_sequence_length
+                ),
+            ));
+        }
+        let rotaries = self
+            .blocks
+            .iter()
+            .map(|b| {
+                b.rotary
+                    .as_ref()
+                    .map(|r| r.lower(effective_context))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DenseForward {
+            decoder: self,
+            rotaries,
+        })
+    }
+}
+impl Module for DenseForward<'_> {
     type Inputs = DenseInputs;
     type Outputs = DenseOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: DenseInputs) -> Result<DenseOutputs> {
+        let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
         if embedding_dtype != DataType::Float32 {
             return Err(invalid(
@@ -1436,7 +1625,7 @@ impl Module for DenseDecoder {
             ));
         }
         op.type_info(&input.positions)?;
-        if let Some(position) = &self.learned_position {
+        if let Some(position) = &decoder.learned_position {
             position.validate_ids(op, &input.positions)?;
         }
         for cache in &input.caches {
@@ -1445,24 +1634,25 @@ impl Module for DenseDecoder {
         }
         require(
             "cache participants",
-            input.caches.len() == self.blocks.len(),
+            input.caches.len() == decoder.blocks.len(),
             "every decoder layer requires its actual key/value pair",
         )?;
-        let mut hidden = if self.gain == 1. {
+        let mut hidden = if decoder.gain == 1. {
             input.embeddings
         } else {
             op.onnx(
                 "Mul",
-                &[Input::Value(&input.embeddings), Input::F32(self.gain)],
+                &[Input::Value(&input.embeddings), Input::F32(decoder.gain)],
                 &[],
             )?
         };
-        if let Some(position) = &self.learned_position {
+        if let Some(position) = &decoder.learned_position {
             let positional = position.forward(op, input.positions.clone())?;
             hidden = op.add(&hidden, &positional)?;
         }
         let mut caches = Vec::new();
-        for (block, cache) in self.blocks.iter().zip(input.caches) {
+        for ((block, cache), rotary) in decoder.blocks.iter().zip(input.caches).zip(&self.rotaries)
+        {
             let result = block.forward(
                 op,
                 BlockInputs {
@@ -1470,13 +1660,14 @@ impl Module for DenseDecoder {
                     positions: input.positions.clone(),
                     cache,
                 },
+                rotary.as_ref(),
             )?;
             hidden = result.hidden;
             caches.push(result.cache);
         }
-        let hidden = self.output_norm.forward(op, hidden)?;
-        let logits = self.output.forward(op, hidden.clone())?;
-        let logits = match &self.final_softcap {
+        let hidden = decoder.output_norm.forward(op, hidden)?;
+        let logits = decoder.output.forward(op, hidden.clone())?;
+        let logits = match &decoder.final_softcap {
             Some(cap) => cap.forward(op, logits)?,
             None => logits,
         };
@@ -1493,6 +1684,10 @@ pub struct CausalLMTask {
 }
 impl CausalLMTask {
     pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
+        let capacity =
+            std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
+                .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
+        let lowered = module.lower(capacity)?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let tokens = graph.symbol("tokens")?;
@@ -1522,7 +1717,7 @@ impl CausalLMTask {
             cache_bindings.push((key_name, format!("present.{i}.key")));
             cache_bindings.push((value_name, format!("present.{i}.value")));
         }
-        let result = module.forward(
+        let result = lowered.forward(
             &mut graph.ops(),
             DenseInputs {
                 embeddings: input,
@@ -1543,7 +1738,7 @@ impl CausalLMTask {
             source_bindings: module.source_bindings.clone(),
             input_vocab: module.input_vocab,
             output_vocab: module.output_vocab,
-            max_sequence_length: self.options.effective_context(module.max_sequence_length),
+            max_sequence_length: capacity.get(),
         })
     }
 }
@@ -1599,8 +1794,10 @@ mod tests {
                 bias: None,
             }),
             feed_forward: FeedForwardWeights::Gated {
-                gate: projection(&mut tensors, "gate matrix", 24, 16),
-                up: projection(&mut tensors, "expand matrix", 24, 16),
+                gate_up: GateUpWeights::Separate {
+                    gate: projection(&mut tensors, "gate matrix", 24, 16),
+                    up: projection(&mut tensors, "expand matrix", 24, 16),
+                },
                 down: projection(&mut tensors, "contract matrix", 16, 24),
             },
         };
@@ -1618,7 +1815,8 @@ mod tests {
                 base: 10000.,
                 scale: 1.,
                 layout: RotaryLayout::AdjacentPairs,
-                factors: None,
+                factors: RotaryFactors::None,
+                cos_sin_scale: 1.,
             },
             attention_scale: None,
             cache_dtype: DataType::Float32,
@@ -1710,6 +1908,7 @@ mod tests {
         )?;
         assert!(
             module
+                .lower(std::num::NonZeroUsize::new(module.source_context()).unwrap())?
                 .forward(
                     &mut probe.ops(),
                     DenseInputs {
@@ -1799,6 +1998,7 @@ mod tests {
         )?;
         let positions = probe.input("positions", DataType::Int64, vec![1.into(), 1.into()])?;
         let error = module
+            .lower(std::num::NonZeroUsize::new(module.source_context()).unwrap())?
             .forward(
                 &mut probe.ops(),
                 DenseInputs {
@@ -1886,6 +2086,74 @@ mod tests {
         assert!(lower(&model, 1024, 1).is_err());
         assert!(lower(&model, 1, 4096).is_err());
         assert!(lower(&model, 1024, 4096).is_ok());
+        Ok(())
+    }
+    #[test]
+    fn context_selected_rotary_is_cold_lowered_from_effective_capacity_and_keeps_original_roles()
+    -> Result<()> {
+        let mut def = definition();
+        def.layers[0].rotary_width = Some(2);
+        let short = tensor(&mut def.tensors, "original short factors", &[1]);
+        let long = tensor(&mut def.tensors, "original long factors", &[1]);
+        def.position = PositionEncoding::Rotary {
+            base: 10000.,
+            scale: 1.,
+            layout: RotaryLayout::SplitHalves,
+            factors: RotaryFactors::ContextSelected {
+                short: short.clone(),
+                long: long.clone(),
+                original_context: std::num::NonZeroUsize::new(8).unwrap(),
+            },
+            cos_sin_scale: 1.7,
+        };
+        let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+        assert_eq!(
+            module
+                .rotary_factor_bindings()
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            [short.as_str(), long.as_str()]
+        );
+        for (cap, expected, unused) in [(6, &short, &long), (8, &short, &long), (12, &long, &short)]
+        {
+            let lowered = module.lower(std::num::NonZeroUsize::new(cap).unwrap())?;
+            let rotary = lowered.rotaries[0].as_ref().unwrap();
+            assert_eq!(rotary.factors.as_ref().unwrap().binding().name, *expected);
+            assert_eq!(rotary.cos_sin_scale, 1.7);
+            let product = CausalLMTask {
+                options: crate::models::decoder::TaskOptions {
+                    context_limit: std::num::NonZeroUsize::new(cap),
+                    ..Default::default()
+                },
+            }
+            .build(
+                &module,
+                Limits {
+                    max_nodes: 1024,
+                    max_inline_bytes: 4096,
+                },
+            )?;
+            assert_eq!(product.max_sequence_length, cap);
+            assert!(product.source_bindings.iter().any(|b| b.name == *unused));
+            let emitted = product
+                .graph
+                .initializers
+                .iter()
+                .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .map(|(id, _)| product.graph.value(*id).name.as_deref().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(emitted.contains(expected.as_str()) && !emitted.contains(unused.as_str()));
+        }
+        let error = module
+            .lower(std::num::NonZeroUsize::new(65).unwrap())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("effective capacity 65") && error.contains("source_context 64"),
+            "{error}"
+        );
         Ok(())
     }
 }

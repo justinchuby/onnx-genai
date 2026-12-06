@@ -26,6 +26,10 @@ pub struct Fixture {
     pub head_dims: Vec<usize>,
     /// Independent scalar pairing; existing callers retain adjacent pairs.
     pub rotary_split_half: bool,
+    /// Independent scalar frequency divisors and rotating-prefix magnitude.
+    /// Existing callers retain no factors and exact unit sine/cosine scale.
+    pub rotary_frequency_factors: Option<Vec<f32>>,
+    pub rotary_cos_sin_scale: f32,
     pub embedding_gain: f32,
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
@@ -65,6 +69,8 @@ impl Fixture {
             vocab,
             head_dims,
             rotary_split_half: false,
+            rotary_frequency_factors: None,
+            rotary_cos_sin_scale: 1.,
             embedding_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
@@ -307,10 +313,22 @@ impl Fixture {
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..rotary / 2 {
-                            let angle = positions[position] as f32
+                            let mut angle = positions[position] as f32
                                 * 10000f32.powf(-2.0 * pair as f32 / rotary as f32)
                                 / factor;
+                            if let Some(factors) = &self.rotary_frequency_factors {
+                                assert_eq!(factors.len(), rotary / 2);
+                                angle /= factors[pair];
+                            }
                             let (sin, cos) = angle.sin_cos();
+                            let (sin, cos) = if self.rotary_cos_sin_scale == 1. {
+                                (sin, cos)
+                            } else {
+                                (
+                                    sin * self.rotary_cos_sin_scale,
+                                    cos * self.rotary_cos_sin_scale,
+                                )
+                            };
                             let (left, right) = if self.rotary_split_half {
                                 (pair, pair + rotary / 2)
                             } else {

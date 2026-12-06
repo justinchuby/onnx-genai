@@ -1,5 +1,8 @@
 //! Phi-2 parallel single-norm, fused/separate projection and partial-RoPE Native execution.
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
+// HeaderInspection graphs below are used only for explicit counterfactual IR
+// controls. Canonical positive Native graphs use the original admitted group.
+
 use onnx_genai_mobius::gguf::{self, BuildOptions};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
@@ -333,7 +336,14 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
     // Counterfactual metadata stays in a raw parsed index; admitted source proof is immutable.
     let mut index =
         onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let model = gguf::build(&index, options(dtype)).unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let model = gguf::build(&admitted_group, options(dtype)).unwrap();
     let original_rotary = index
         .metadata
         .insert(
@@ -343,11 +353,14 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         .unwrap();
     // Counterfactual interpretation of the same original weights: rotate every
     // head channel instead of the actual declared four-channel prefix.
-    let wrong_full_graph = gguf::build(&index, options(dtype)).unwrap().graph;
+    let wrong_full_graph = gguf::inspect_headers(&index, options(dtype), None)
+        .unwrap()
+        .graph()
+        .clone();
     index
         .metadata
         .insert("phi2.rope.dimension_count", original_rotary);
-    let full_graph = gguf::build(&index, options(dtype)).unwrap().graph;
+    let full_graph = gguf::build(&admitted_group, options(dtype)).unwrap().graph;
     let make_session = |graph| {
         InferenceSession::builder()
             .model_graph_with_keyed_weights(
@@ -451,6 +464,7 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
     drop(session);
     drop(full);
     drop(wrong);
+    drop(admitted_group);
     drop(source);
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
@@ -489,17 +503,17 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
             onnx_runtime_loader::GgufMetadataValue::Uint32(3),
         )
         .unwrap();
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.insert("phi2.rope.dimension_count", original);
     let bias = index.tensors.remove("output.bias").unwrap();
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.tensors.insert("output.bias".into(), bias);
     // Rename a real stored weight role to introduce an ambiguous fused layout;
     // no fake tensor descriptor, payload or default parameter is invented.
     let tensor = index.tensors.remove("blk.0.ffn_up.weight").unwrap();
     index.tensors.insert("blk.0.attn_qkv.weight".into(), tensor);
     assert!(
-        gguf::build(&index, options(DataType::Float32))
+        gguf::inspect_headers(&index, options(DataType::Float32), None)
             .err()
             .unwrap()
             .to_string()
@@ -511,9 +525,9 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
         "phi2.unimplemented_fact",
         onnx_runtime_loader::GgufMetadataValue::Bool(true),
     );
-    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("phi2.unimplemented_fact");
-    assert!(gguf::build(&index, options(DataType::Float32)).is_ok());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
 }
 
 #[test]

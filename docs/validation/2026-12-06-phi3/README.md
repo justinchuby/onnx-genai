@@ -1,0 +1,13 @@
+# Phi3 authored GGUF Native validation
+
+This revision admits bias-free canonical fused QKV and absent/zero source sliding-window declarations. Separate QKV, affine biases and nonzero declared windows remain explicitly unsupported.
+
+The actual run passed all 145 required Native tests and every discovered extra, including two new generic units. It also reran the Loader tests, 13 prior reference cohorts, five Phi3 cohorts comparing 510 complete Native/NumPy arrays, 34 required Engine cases, and three named original-GGUF LoRA tests. Exact totals and names are in the JSON evidence. This does not claim the historical 41-test LoRA suite. The Native/NumPy tolerance remains 1.5e-4 * (1 + abs(reference)); existing HF comparisons retain their original scope and tolerances.
+
+Test counts describe executed definitions, including structural/refusal cases and real Gemma2 header inspection; they are not model-forward counts.
+
+Three authored F32 sources cover canonical fused QKV, whole gate/up matrices, partial and full split-half RoPE, GQA and MHA, and tied and untied heads. The same S0 bytes are loaded at capacities 6, 8 and 12; source context 19 and original training context 8 remain separate facts. Both factor banks are checked during admission. The final effective capacity selects one bank, and amplitude scales cos/sin only for the rotating prefix. Comparisons include complete logits, final hidden states and every layer's KV across whole, cached and InputsEmbeds runs. A tied output still reads the original token table under InputsEmbeds. The full-rotation control may preserve logits while producing incorrectly scaled K caches; it is not reported as a required logit difference.
+
+Phi3 HF execution is N/A because the installed implementation uses a different position clock. Engine tests use TokenIds and the real contiguous clock; they do not establish Engine InputsEmbeds or nonconsecutive-position support. They cover preparation, original source owners, whole/cached/reset execution, context refusal before forward, and healthy retry. These are tiny authored fixtures with a test tokenizer, not a pretrained checkpoint, tokenizer, quantized Phi3 family, GPU or performance claim.
+
+This archive preserves three GGUF files, five Native observations, five reference receipts and one Phi3 Engine receipt byte-for-byte. The 80 prior source/observation files and 13 prior reference datasets are linked by verified hashes instead of duplicated. Raw run receipts and logs remain external; compact evidence records their hashes. The baseline is the passed R134 run. Failed runs remain failed. The publisher checks existing evidence and performs no Cargo, model or reference execution.

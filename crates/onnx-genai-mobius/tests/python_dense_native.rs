@@ -90,9 +90,15 @@ fn assert_same_python_source(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     assert_eq!(golden["source_sha256"].as_str().unwrap(), actual_digest);
-    let index = source.gguf_index().unwrap();
+    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
     let product = gguf::build(
-        &index,
+        &admitted_group,
         BuildOptions {
             sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             context_limit: None,
