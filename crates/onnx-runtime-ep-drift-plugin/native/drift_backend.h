@@ -1,0 +1,55 @@
+#ifndef NXRT_ML_DRIFT_BACKEND_H_
+#define NXRT_ML_DRIFT_BACKEND_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32) && defined(NXRT_DRIFT_BUILD_BACKEND)
+#define NXRT_DRIFT_EXPORT __declspec(dllexport)
+#else
+#define NXRT_DRIFT_EXPORT
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct NxrtDriftGraph NxrtDriftGraph;
+
+// Process-lifetime name of the backend implemented by this shared library.
+NXRT_DRIFT_EXPORT const char *nxrt_drift_backend_name(void);
+
+enum NxrtDriftOp {
+  NXRT_DRIFT_ADD = 0,
+  NXRT_DRIFT_MUL = 1,
+};
+
+typedef struct NxrtDriftNode {
+  uint32_t op;
+  uint32_t left;
+  uint32_t right;
+} NxrtDriftNode;
+
+// Values 0 through input_count - 1 are inputs, followed by the output of each
+// node. Every value has the same dense FP32 shape, represented as a flat
+// vector. Returns null on failure and writes a diagnostic if error is non-null.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
+                   const NxrtDriftNode *nodes, size_t node_count,
+                   const uint32_t *outputs, size_t output_count, char *error,
+                   size_t error_size);
+
+// Input and output pointers must each address a full dense FP32 tensor.
+// Input and output arrays have the counts supplied to compile.
+// A single compiled graph can be reused. Runs on that graph are serialized.
+NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
+                                     const float *const *inputs,
+                                     float *const *outputs, char *error,
+                                     size_t error_size);
+NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);
+
+#ifdef __cplusplus
+}
+#endif
+#undef NXRT_DRIFT_EXPORT
+#endif

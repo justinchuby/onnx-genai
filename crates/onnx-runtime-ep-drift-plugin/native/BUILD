@@ -1,0 +1,126 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "objc_library")
+
+exceptions = select({
+    "@platforms//os:windows": ["/EHsc"],
+    "//conditions:default": ["-fexceptions"],
+})
+
+cc_library(
+    name = "drift_backend",
+    srcs = ["drift_backend.cc"],
+    hdrs = ["backend_internal.h", "drift_backend.h"],
+    copts = exceptions,
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
+    alwayslink = True,
+    deps = [
+        "//ml_drift/common:gpu_info",
+        "//ml_drift/common:gpu_model",
+        "//ml_drift/common:gpu_model_builder",
+        "//ml_drift/common:shape",
+        "//ml_drift/common:tensor",
+        "@com_google_absl//absl/status",
+    ],
+)
+
+objc_library(
+    name = "metal_backend",
+    srcs = ["metal_backend.mm"],
+    copts = ["-fobjc-arc", "-fexceptions"],
+    features = ["-layering_check"],
+    deps = [
+        ":drift_backend",
+        "//ml_drift/metal:environment",
+        "//ml_drift/metal:inference_context",
+        "//third_party/apple_frameworks:Metal",
+    ],
+)
+
+cc_library(
+    name = "opencl_backend",
+    srcs = ["opencl_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
+    deps = [
+        ":drift_backend",
+        "//ml_drift/cl:environment",
+        "//ml_drift/cl:inference_context",
+        "//ml_drift/cl:opencl_wrapper",
+    ],
+)
+
+cc_library(
+    name = "opengl_es_backend",
+    srcs = ["gl_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
+    copts = exceptions,
+    deps = [
+        ":drift_backend",
+        "//ml_drift/gl:egl_environment",
+        "//ml_drift/gl:gl_errors",
+        "//ml_drift/gl:gl_inference_context",
+        "//ml_drift/gl:portable",
+    ],
+    linkopts = ["-lEGL", "-lGLESv2"] + select({
+        "@platforms//os:android": ["-lGLESv3"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "webgpu_backend",
+    srcs = ["webgpu_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
+    copts = exceptions,
+    deps = [
+        ":drift_backend",
+        "//ml_drift/webgpu:environment",
+        "//ml_drift/webgpu:inference_context",
+    ],
+)
+
+cc_binary(
+    name = "metal_probe",
+    srcs = ["backend_probe.cc"],
+    deps = [":drift_backend", ":metal_backend"],
+)
+
+cc_binary(
+    name = "opencl_probe",
+    srcs = ["backend_probe.cc"],
+    deps = [":drift_backend", ":opencl_backend"],
+)
+
+cc_binary(
+    name = "opengl_es_probe",
+    srcs = ["backend_probe.cc"],
+    deps = [":drift_backend", ":opengl_es_backend"],
+)
+
+cc_binary(
+    name = "webgpu_probe",
+    srcs = ["backend_probe.cc"],
+    deps = [":drift_backend", ":webgpu_backend"],
+)
+
+cc_binary(
+    name = "libnxrt_drift_metal.dylib",
+    linkshared = True,
+    deps = [":drift_backend", ":metal_backend"],
+)
+
+cc_binary(
+    name = "nxrt_drift_opencl_backend",
+    linkshared = True,
+    deps = [":drift_backend", ":opencl_backend"],
+)
+
+cc_binary(
+    name = "nxrt_drift_webgpu_backend",
+    linkshared = True,
+    deps = [":drift_backend", ":webgpu_backend"],
+)
+
+cc_binary(
+    name = "nxrt_drift_opengl_es_backend",
+    linkshared = True,
+    deps = [":drift_backend", ":opengl_es_backend"],
+)

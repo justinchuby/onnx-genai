@@ -1,0 +1,95 @@
+# ML Drift execution provider
+
+The backend adapters build against ML Drift commit
+`a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a`. Use Bazel 8.0.0 or a Bazel
+launcher that honors the upstream version pin.
+
+```sh
+BAZEL=/path/to/bazel-8.0.0 crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal
+```
+
+The probe compiles an FP32 Add → Mul graph with ML Drift and executes the
+requested backend. It exposes both node outputs and compares their logical
+values with a host calculation. Each shape
+uses three input sets with one compiled context. The five-channel case checks
+the logical boundary of a tensor with channel padding. The runner stages the
+probe in a temporary Bazel package in the upstream checkout and removes that
+package on exit.
+
+## Backend interface
+
+`drift_backend.h` defines the C boundary used by the probe. A compiled graph
+owns its backend context and can be reused across requests. The shared graph layer
+serializes calls on each compiled graph. Its lowering covers same-shape dense
+FP32 Add and Mul. Host staging is explicit.
+
+| Probe argument | Shared library Bazel target | Backend dependency |
+| --- | --- | --- |
+| `metal` | `libnxrt_drift_metal.dylib` | Xcode and a Metal GPU |
+| `opencl` | `nxrt_drift_opencl_backend` | A GPU OpenCL driver discoverable by ML Drift |
+| `opengl_es` | `nxrt_drift_opengl_es_backend` | EGL and OpenGL ES 3.1 libraries |
+| `webgpu` | `nxrt_drift_webgpu_backend` | Native Dawn registered as `@dawn` using the pinned checkout’s WebGPU setup |
+
+The three portable targets receive their library prefix and extension from
+Bazel. The WebGPU adapter uses native Dawn's synchronous readback. Current Dawn
+headers use C++20. For direct Bazel invocations against these headers, pass
+`--cxxopt=-std=c++20` with Clang or GCC and `--cxxopt=/std:c++20` with MSVC.
+Browser WebGPU requires an async host integration and a browser-compatible
+nxrt build.
+
+## Session integration
+
+The [nxrt plugin](../README.md) loads the
+selected backend library. To package a backend, pass an output-library path
+as the third argument. Additional Bazel flags may follow `--`, for example
+`-- --config=android_arm64` with the upstream Android toolchain configured.
+Target-specific GPU SDKs and drivers are supplied by the deployment
+environment.
+
+The strict Session example checks partition coverage with CPU fallback
+disabled. The [decoder validation](decoder-validation.md) measures a mixed
+execution plan and compares prefill and cached decode logits and KV outputs
+against nxrt CPU. The current plugin compiles static equal-shape FP32 Add and
+Mul. The remaining decoder operators and KV state are on the host.
+
+## Platform evidence
+
+| Execution configuration | Evidence |
+| --- | --- |
+| macOS arm64, Metal | Physical M1 Max strict Session and ONNX decoder parity |
+| macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn strict Session on the physical Apple M1 Max GPU. Validated with Dawn release v20261204.172925. |
+| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed strict Session. Signed physical-device execution remains pending. |
+| Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
+| Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. A WASM Session build additionally stops on the memory governor's 64-bit allocation hash, getrandom configuration, and the missing target C sysroot. Browser execution needs a WASM Session host, an externally created WebGPU device and suspendable readback through ML Drift's Emscripten path. |
+
+Metal shared-buffer interop also needs verification of layout, alignment,
+offset, allocator ownership, and command completion before bypassing host
+staging. An nxrt partition may currently contain multiple Drift submissions.
+
+## iOS cross-build
+
+With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
+
+```sh
+crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
+  --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
+  --apple_platform_type=ios --ios_minimum_os=17.0
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+  cargo build --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
+    --lib --example strict_session
+```
+
+For simulator validation, use Apple platform `ios_sim_arm64`, Rust target
+`aarch64-apple-ios-sim`, and `xcrun --sdk iphonesimulator --show-sdk-path`.
+The native Metal shared library and Rust plugin must both use the simulator
+SDK. With an available, booted simulator, run:
+
+```sh
+SIMCTL_CHILD_NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal_sim.dylib \
+  xcrun simctl spawn booted \
+  /absolute/path/target/aarch64-apple-ios-sim/debug/examples/strict_session \
+  /absolute/path/target/aarch64-apple-ios-sim/debug/libonnx_runtime_ep_drift_plugin.dylib metal
+```

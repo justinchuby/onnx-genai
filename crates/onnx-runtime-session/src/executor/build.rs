@@ -1222,6 +1222,12 @@ impl Executor {
                 primary.device_id(),
             )));
         }
+        if primary.requires_exclusive_graph_claim() && !additional.is_empty() {
+            return Err(SessionError::ExecutionProviderUnavailable(format!(
+                "provider '{}' requires exclusive graph ownership; select it as the only execution provider",
+                primary.name()
+            )));
+        }
         if additional.is_empty() || require_cuda {
             return Self::build_with_mode(
                 graph,
@@ -1539,6 +1545,7 @@ impl Executor {
         prepare_execution(&mut graph)?;
         let needs_host_strings = needs_cuda_host_strings(&graph, ep.as_ref());
         if (hetero_enabled || needs_host_strings)
+            && !ep.requires_exclusive_graph_claim()
             && !require_cuda
             && ep.device_type() != DeviceType::Cpu
         {
@@ -2237,10 +2244,18 @@ impl Executor {
         let order = graph.topological_order()?;
         let (mut sequences, _) = Self::classify_special_values(graph, &order);
         optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
-        reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;
+        // Exclusive graph providers cannot run the original leaf nodes.
+        // Validate operator coverage against their compiled claims instead.
+        let exclusive = ep.requires_exclusive_graph_claim();
+        if !exclusive {
+            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;
+        }
         let graph_before_ep_passes = graph.clone();
         let ep_pass_nodes_before = graph.num_nodes();
         run_ep_scoped_passes(graph, weights, ep.as_ref())?;
+        if exclusive {
+            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;
+        }
         let ep_pass_nodes_after = graph.num_nodes();
         rewrite_kv_capacity_appends(graph, ep.as_ref());
         let mut execution_provider_fallback_report = cuda_fallback_report(

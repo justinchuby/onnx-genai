@@ -79,6 +79,7 @@ members = [
     # Test-only: CPU-backed shared-EP plugin used for real-ORT conformance of
     # the shared-EP (CUDA-shaped) ownership path on GPU-less hosts.
     "crates/onnx-runtime-ep-shared-mock-plugin",
+    "crates/onnx-runtime-ep-drift-plugin",
     # Test-only helper crate (publish = false): real-ORT + cdylib discovery.
     "crates/onnx-runtime-ort-testkit",
 
