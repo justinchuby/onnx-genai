@@ -1,0 +1,95 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/arcee-mha-separate-untied-default.gguf",
+      "bytes": 37472,
+      "sha256": "88e1c03d06335185fef354c553e9c1b2fcb7de5ad4e7199459b1a8d5583a2435",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/arcee-mha-separate-untied-default-native.json",
+      "bytes": 288601,
+      "sha256": "993e44877d4b09a237ba130a56fb2a0c285f928ce76b95456b4882f5e93b10d2",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/arcee-mha-separate-untied-default.json",
+      "bytes": 44753,
+      "sha256": "8b746f23fdf80b868e3bff1757cf60bb3ec8bcc0cb792871c526708174312e3a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/arcee-gqa-fused-tied-linear2.gguf",
+      "bytes": 49600,
+      "sha256": "84bdd6b622c89ee09e932ab8a062b92739cfc5ab2a804bddb62de07b35fdcdfe",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/arcee-gqa-fused-tied-linear2-native.json",
+      "bytes": 218725,
+      "sha256": "3377e939c10fa589f6a64a87efe4f357b873d1f14556e9ee1c6014849b79a18e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/arcee-gqa-fused-tied-linear2.json",
+      "bytes": 44727,
+      "sha256": "1a693503c222b9f982a617781549b433b8f9b257af828186e1090c3bec028b17",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/arcee-gqa-fused-separate-bias-nondivisible-hidden.gguf",
+      "bytes": 34976,
+      "sha256": "5b1ff74202fc2ecc7982b47848d6453ec8bab31cfb0d3fb654e4da633a436c9f",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/arcee-gqa-fused-separate-bias-nondivisible-hidden-native.json",
+      "bytes": 172325,
+      "sha256": "8bee7dc78cf3e0968d7c69e73bae9fa1da9e68311c08bb9e747d466a00efff12",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/arcee-gqa-fused-separate-bias-nondivisible-hidden.json",
+      "bytes": 26557,
+      "sha256": "13530a295016e8a50a853364f0c39b4a38eb18f7fcb8e999363788e61d1fb645",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/arcee-gqa-explicit-headwidth-static-factors.gguf",
+      "bytes": 38512,
+      "sha256": "1ee36a957dcd403ca5a6e69ee552052b9bda5541eeecd1e8ae1e4a972ae1002e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/arcee-gqa-explicit-headwidth-static-factors-native.json",
+      "bytes": 210370,
+      "sha256": "a1827e797655693aa05bf0f58d6169696644ed4f1c4c1dbef730d6479c19ac1e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/arcee-gqa-explicit-headwidth-static-factors.json",
+      "bytes": 26611,
+      "sha256": "acea6205576b8c292213e6294c9bf5b651a57d72b70fbb572512f6acb43372b4",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine-arcee-four.json",
+      "bytes": 3528,
+      "sha256": "b7300c03a2db0a0aa5e7ea199c0e2c00b06bca2416acba2318e68dc5ab0d16ff",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 62058,
+      "sha256": "a315a398bf5d35dd404d087c250cbdc685ba49b242c17fb7f2b2f545a0db5039",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3197,
+      "sha256": "08b8b7147a6ca09e90feaa9352f454d052a84504602ca3f93d9a0a5f34ef58ea",
+      "kind": "derived scope description"
+    }
+  ]
+}

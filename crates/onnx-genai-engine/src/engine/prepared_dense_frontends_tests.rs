@@ -37,6 +37,10 @@ mod dense_frontend_engine_source {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/exaone_source.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/arcee_source.rs"
+    ));
 }
 #[allow(dead_code)]
 mod routed_frontend_engine_source {
@@ -852,6 +856,50 @@ fn exaone_original_prepared_native_engine_three_sources_whole_cache_reset_cap_re
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"three authored canonical EXAONE GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained model/tokenizer/HF claim","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn arcee_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (source, fused, factor, label) in dense_frontend_engine_source::ArceeSource::cohorts() {
+        let original = source.bytes(fused, factor);
+        let wrapped = source.bytes_with_tokenizer(fused, factor);
+        let fixture = source.canonical;
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                effective_context: 6,
+                inactive_sources: Vec::new(),
+                vocab: fixture.vocab,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.reference(
+                        &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                        factor,
+                        1,
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 4);
+    if let Some(path) = std::env::var_os("NXRT_ARCEE_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"four authored original Arcee GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained model/tokenizer or executed HF claim","cases":records}),
             )?,
         )?;
     }

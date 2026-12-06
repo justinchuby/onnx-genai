@@ -1,5 +1,6 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
+mod arcee;
 mod companion;
 mod source_values;
 pub use companion::CompanionModelConfig;
@@ -304,6 +305,7 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("arcee")) => model::DenseDecoder::new(arcee::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("exaone")) => model::DenseDecoder::new(exaone::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
@@ -385,6 +387,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/learned_position.rs"),
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/arcee.rs", include_bytes!("arcee.rs")),
         ("gguf/exaone.rs", include_bytes!("exaone.rs")),
         ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
         ("gguf/companion.rs", include_bytes!("companion.rs")),
