@@ -1,0 +1,59 @@
+{
+  "source_head": "fe69c1a9ff85312e287bb1b0b707680a3f1ff33f",
+  "scope": "post-runtime documentation/archive checkout policy only; no model rerun or runtime source change",
+  "existing_source_fence_exception": {
+    "path": ".gitattributes",
+    "before_sha256": "4f6e40a93fccb70a495912ddb6e4f8aca1e4df074174210732881ea0e4c6b9b8",
+    "after_sha256": "6530e76038c7b9f122d3793610172519439511f78ee2aeb50f84c01ef8eb0e1c",
+    "reason": "all validation artifacts carry exact byte hashes; disable checkout newline normalization; SSE final blank frame is required wire data"
+  },
+  "original_nine_publication_manifest_sha256": "60f9b888d5fbc03f81d896c9a3679304ac6ff057d51fe74107c25660cd66c6fe",
+  "original_nine_records_unchanged": [
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/README.md",
+      "bytes": 2380,
+      "sha256": "9095d761d3e729181ed3c950c147ad0a5cc791258542652a39ba235034bd83df"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/acceptance.json",
+      "bytes": 12760,
+      "sha256": "cab2b9d06e68a3c6ea639806b9dfc2f44c69c3489e223c803fc5d0591dff2dfc"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/native-n1.json",
+      "bytes": 1227,
+      "sha256": "6d31e3ac8594acef11275d2b32f47d945baf372496a49fd57073fdf49ab65184"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/native-n2.json",
+      "bytes": 2462,
+      "sha256": "2a6333a421026b42170e928b8c2ea3136054aa27c604a88cca073e75f051b6bd"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/native-n2.sse",
+      "bytes": 2621,
+      "sha256": "1a9febf93315bc08ff379502d41b79be274c50b601fd670d157af947ac03beb5"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/openai-n1.json",
+      "bytes": 641,
+      "sha256": "1fdae3c261aee42bf00b14423cf21a9c57d1675fb305192e6585f75cf3d44b74"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/openai-n2.json",
+      "bytes": 904,
+      "sha256": "a8589456553e364acd0b61319fe08b477f03d52ebc6dc340292445cf1685ddb4"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/openai-n2.sse",
+      "bytes": 2096,
+      "sha256": "93d11651c3f26b70fde8d7a31b1c2cffdeac8bb6bbdf8a51846fcf664266b2aa"
+    },
+    {
+      "path": "files/docs/validation/2026-12-06-gpt2-multiple-completions/tokenize.json",
+      "bytes": 34,
+      "sha256": "5e206e997f4d91f48ae496e81e3a0ce8776f7e76264490c014f60da49891f2d5"
+    }
+  ],
+  "runtime_production_sources_unchanged": true
+}

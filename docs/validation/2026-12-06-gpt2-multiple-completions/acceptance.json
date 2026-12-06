@@ -1,0 +1,375 @@
+{
+  "status": "passed actual real GPT2 current Native CPU one-token multiple-completion smoke",
+  "main_receipt_sha256": "3627dc09dcfdc64faf8cfd679e96c5d70e0ade8b7f3f6248599aba467286624b",
+  "guard_receipt_sha256": "b671aac30860ef2d45feab1921ca3bc0a1c3babcb863bb30ae97fbbe14884717",
+  "source_head": "fe69c1a9ff85312e287bb1b0b707680a3f1ff33f",
+  "source_tree": "8f8ae6d3a9aa4090b13db6f88ee270c20482cbe7",
+  "model_before_after": {
+    "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+    "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+    "bytes": 111285760,
+    "retained_fd_identity": [
+      16777234,
+      358689175,
+      111285760,
+      1796547194725539974,
+      1796547194829098863
+    ],
+    "mode": "0444"
+  },
+  "new_binary": {
+    "path": "/private/tmp/nxrt-real-gpt2-multiple-smoke-actual-r3/onnx-genai",
+    "sha256": "2f5075b90c83ba132dc6f69a53b8ac805674bc1588706280dcf77577ffb86426",
+    "bytes": 300600240,
+    "source_copy_sha256": "2f5075b90c83ba132dc6f69a53b8ac805674bc1588706280dcf77577ffb86426",
+    "provenance": "same actual positive new-CLI build from failed R1; not a new build and not the old pre-feature binary"
+  },
+  "reused_positive_build": {
+    "parent_receipt": "/private/tmp/nxrt-real-gpt2-multiple-smoke-actual-r1/receipt.json",
+    "parent_receipt_sha256": "02e925f94f810f502d4caced1d35955945b912dbd394d4cdcf275d32be0edc32",
+    "parent_status": "failed",
+    "parent_failure": "KeyError('id')",
+    "parent_head": "fe69c1a9ff85312e287bb1b0b707680a3f1ff33f",
+    "parent_tree": "8f8ae6d3a9aa4090b13db6f88ee270c20482cbe7",
+    "parent_runner_sha256": "fd52e60258df41a3252ea1c46524f089373645ae5d768db41a853fcf01119f32",
+    "original_build": {
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "build",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-cli",
+        "--no-default-features",
+        "--features",
+        "native-backend",
+        "--bin",
+        "onnx-genai"
+      ],
+      "exit": 0,
+      "elapsed_seconds": 139.58972679194994,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "7e36758ccd7b22ce4c9fbc12794ae68f7b4874bc5a0010afad3139041447debd"
+    },
+    "parent_binary": {
+      "path": "/private/tmp/nxrt-real-gpt2-multiple-smoke-actual-r1/onnx-genai",
+      "sha256": "2f5075b90c83ba132dc6f69a53b8ac805674bc1588706280dcf77577ffb86426",
+      "bytes": 300600240,
+      "target_sha256": "2f5075b90c83ba132dc6f69a53b8ac805674bc1588706280dcf77577ffb86426"
+    },
+    "parent_fence_entries_verified": 9536,
+    "parent_fence_canonical_sha256": "f939c47c348a619d75639ed092e84cec8a57225b275fb3b9fd1854a43b917f50",
+    "scope": "Reuse only independently source/log/binary-verified successful build; every HTTP/tokenizer request reruns; no inherited overall pass or numerical reference"
+  },
+  "actual_original_build": {
+    "command": [
+      "cargo",
+      "+1.98.0",
+      "build",
+      "--locked",
+      "--offline",
+      "-j1",
+      "-p",
+      "onnx-genai-cli",
+      "--no-default-features",
+      "--features",
+      "native-backend",
+      "--bin",
+      "onnx-genai"
+    ],
+    "exit": 0,
+    "elapsed_seconds": 139.58972679194994,
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "7e36758ccd7b22ce4c9fbc12794ae68f7b4874bc5a0010afad3139041447debd"
+  },
+  "current_Cargo_build_steps": [],
+  "server": {
+    "command": [
+      "/private/tmp/nxrt-real-gpt2-multiple-smoke-actual-r3/onnx-genai",
+      "serve",
+      "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+      "--addr",
+      "127.0.0.1:56170",
+      "--parallel",
+      "1",
+      "--ctx-size",
+      "64",
+      "--backend",
+      "native",
+      "--device",
+      "cpu",
+      "--cpu-cores",
+      "1",
+      "--host-ram-limit",
+      "4GiB",
+      "--spec-type",
+      "none",
+      "--model-cache-dir",
+      "/private/tmp/nxrt-real-gpt2-multiple-smoke-actual-r3/model-cache"
+    ],
+    "pid": 51583,
+    "binary_sha256": "2f5075b90c83ba132dc6f69a53b8ac805674bc1588706280dcf77577ffb86426",
+    "exit": 0
+  },
+  "execution_environment": {
+    "CARGO_TARGET_DIR": "/private/tmp/nxrt-capi-overlay-status-target",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "NXRT_ORT_LIB_DIR": "/nxrt-deliberately-missing-ort",
+    "ONNX_GENAI_ORT_LIB": "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
+    "ONNX_GENAI_EP": "cpu",
+    "ONNX_GENAI_CPU_DECODE_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "SDKROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+  },
+  "runner_sha256": "28662ea30878dc2fc26529ae315a69a31f3d9cead25edb34916e46fe39ded051",
+  "all_source_fence_entries_match": true,
+  "source_fence_entries": 9536,
+  "source_fence_canonical_sha256": "f939c47c348a619d75639ed092e84cec8a57225b275fb3b9fd1854a43b917f50",
+  "restored_source_modes": true,
+  "model_payload_not_copied": true,
+  "measured_prompt": "The capital of France is",
+  "measured_prompt_ids": [
+    464,
+    3139,
+    286,
+    4881,
+    318
+  ],
+  "actual_protocol_assertions": [
+    {
+      "protocol": "native",
+      "samples": 2,
+      "flat_indices": [
+        0,
+        1
+      ],
+      "each_output_tokens": 1,
+      "prompt_tokens": 5,
+      "n1_buffered_sse_equal": true,
+      "each_final_count": [
+        1,
+        1
+      ],
+      "OpenAI_DONE_count": 0,
+      "workflow_publication_counts": [
+        0,
+        0
+      ]
+    },
+    {
+      "protocol": "openai",
+      "samples": 2,
+      "flat_indices": [
+        0,
+        1
+      ],
+      "each_output_tokens": 1,
+      "prompt_tokens": 5,
+      "n1_buffered_sse_equal": true,
+      "each_final_count": [
+        1,
+        1
+      ],
+      "OpenAI_DONE_count": 1,
+      "workflow_publication_counts": [
+        1,
+        1
+      ]
+    }
+  ],
+  "observed_one_token_text": " the",
+  "http": [
+    {
+      "path": "/health",
+      "request": null,
+      "request_body_file": null,
+      "request_body_sha256": null,
+      "request_body_bytes": null,
+      "output": "health.json",
+      "sha256": "312174156fc04f2597a1032bef59445ad4c8ae22ac25b54a3b41d22aa6720b94",
+      "bytes": 42,
+      "elapsed_seconds": 0.003974666818976402,
+      "status": 200
+    },
+    {
+      "path": "/tokenize",
+      "request": {
+        "content": "The capital of France is",
+        "add_special": false,
+        "parse_special": true
+      },
+      "request_body_file": "tokenize.json.request.json",
+      "request_body_sha256": "ccaa74f708d95703498f33824ffeb0b15c72767e70a27180a3762aca11bd45f3",
+      "request_body_bytes": 84,
+      "output": "tokenize.json",
+      "sha256": "5e206e997f4d91f48ae496e81e3a0ce8776f7e76264490c014f60da49891f2d5",
+      "bytes": 34,
+      "elapsed_seconds": 0.011718707857653499,
+      "status": 200
+    },
+    {
+      "path": "/completion",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": false,
+        "n_predict": 1,
+        "return_tokens": true
+      },
+      "request_body_file": "native-n1.json.request.json",
+      "request_body_sha256": "cd8990ca2558254285281b57e591083ce8163e73153706397d7c8c9fb408a096",
+      "request_body_bytes": 135,
+      "output": "native-n1.json",
+      "sha256": "6d31e3ac8594acef11275d2b32f47d945baf372496a49fd57073fdf49ab65184",
+      "bytes": 1227,
+      "elapsed_seconds": 12.524450165918097,
+      "status": 200
+    },
+    {
+      "path": "/completion",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": false,
+        "n_predict": 1,
+        "return_tokens": true,
+        "n": 2
+      },
+      "request_body_file": "native-n2.json.request.json",
+      "request_body_sha256": "736a5cccea97050d2a5587205019249060501683936e6d0629534ad5e713a705",
+      "request_body_bytes": 143,
+      "output": "native-n2.json",
+      "sha256": "2a6333a421026b42170e928b8c2ea3136054aa27c604a88cca073e75f051b6bd",
+      "bytes": 2462,
+      "elapsed_seconds": 25.007324459031224,
+      "status": 200
+    },
+    {
+      "path": "/completion",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": true,
+        "n_predict": 1,
+        "return_tokens": true,
+        "n": 2
+      },
+      "request_body_file": "native-n2.sse.request.json",
+      "request_body_sha256": "cbecc0b7c148c1afcb2e648d82dfe79596c773dc25cbcbdfc3e0e7d9e35dda43",
+      "request_body_bytes": 142,
+      "output": "native-n2.sse",
+      "sha256": "1a9febf93315bc08ff379502d41b79be274c50b601fd670d157af947ac03beb5",
+      "bytes": 2621,
+      "elapsed_seconds": 24.92539283283986,
+      "status": 200
+    },
+    {
+      "path": "/v1/completions",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": false,
+        "max_tokens": 1
+      },
+      "request_body_file": "openai-n1.json.request.json",
+      "request_body_sha256": "88a3b5b4c7b66bceb99efc67a262c42f7b4446289d379b328d71db102d40196d",
+      "request_body_bytes": 113,
+      "output": "openai-n1.json",
+      "sha256": "1fdae3c261aee42bf00b14423cf21a9c57d1675fb305192e6585f75cf3d44b74",
+      "bytes": 641,
+      "elapsed_seconds": 12.46040366590023,
+      "status": 200
+    },
+    {
+      "path": "/v1/completions",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": false,
+        "max_tokens": 1,
+        "n": 2
+      },
+      "request_body_file": "openai-n2.json.request.json",
+      "request_body_sha256": "4995e219e07b09a7462836eab4eed0a06e5e34e0e0d2b32c06369940e867c52d",
+      "request_body_bytes": 121,
+      "output": "openai-n2.json",
+      "sha256": "a8589456553e364acd0b61319fe08b477f03d52ebc6dc340292445cf1685ddb4",
+      "bytes": 904,
+      "elapsed_seconds": 24.737083374988288,
+      "status": 200
+    },
+    {
+      "path": "/v1/completions",
+      "request": {
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "cache_prompt": false,
+        "stream": true,
+        "max_tokens": 1,
+        "n": 2,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "request_body_file": "openai-n2.sse.request.json",
+      "request_body_sha256": "1b09cfe6899b1cf8542562cc25334ffd33b69c60ca37856b5b6b54650b84b375",
+      "request_body_bytes": 163,
+      "output": "openai-n2.sse",
+      "sha256": "93d11651c3f26b70fde8d7a31b1c2cffdeac8bb6bbdf8a51846fcf664266b2aa",
+      "bytes": 2096,
+      "elapsed_seconds": 24.803712208056822,
+      "status": 200
+    }
+  ],
+  "limitations": [
+    "Only one retained real GPT2 mixed-quant checkpoint, Native CPU, one-token greedy samples and one physical owner.",
+    "n=2 uses newly built feature binary; previous pre-feature binary is not reused.",
+    "First token262 links historical same-source independently compared prompt row; no fresh NumPy/HF forward or complete-row comparison occurs in this smoke.",
+    "Buffered/SSE equality does not independently establish RNG/statistical independence; real synthetic provider-counter tests in the feature gate provide separate branch-execution evidence.",
+    "No multi-token trajectory, all-model/backend/GPU/browser/tool-execution or performance claim.",
+    "Source hashes and retained read-only model FD identity are actual-run evidence, not a hard RSS or concurrent hostile-mutation authority."
+  ],
+  "published_artifacts": {
+    "native-n1.json": {
+      "bytes": 1227,
+      "sha256": "6d31e3ac8594acef11275d2b32f47d945baf372496a49fd57073fdf49ab65184"
+    },
+    "native-n2.json": {
+      "bytes": 2462,
+      "sha256": "2a6333a421026b42170e928b8c2ea3136054aa27c604a88cca073e75f051b6bd"
+    },
+    "native-n2.sse": {
+      "bytes": 2621,
+      "sha256": "1a9febf93315bc08ff379502d41b79be274c50b601fd670d157af947ac03beb5"
+    },
+    "openai-n1.json": {
+      "bytes": 641,
+      "sha256": "1fdae3c261aee42bf00b14423cf21a9c57d1675fb305192e6585f75cf3d44b74"
+    },
+    "openai-n2.json": {
+      "bytes": 904,
+      "sha256": "a8589456553e364acd0b61319fe08b477f03d52ebc6dc340292445cf1685ddb4"
+    },
+    "openai-n2.sse": {
+      "bytes": 2096,
+      "sha256": "93d11651c3f26b70fde8d7a31b1c2cffdeac8bb6bbdf8a51846fcf664266b2aa"
+    },
+    "tokenize.json": {
+      "bytes": 34,
+      "sha256": "5e206e997f4d91f48ae496e81e3a0ce8776f7e76264490c014f60da49891f2d5"
+    }
+  }
+}

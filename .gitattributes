@@ -95,7 +95,6 @@ crates/onnx-genai-regex-automata/** -text
 crates/onnx-genai-fancy-regex/** -text
 crates/onnx-genai-tokenizers/** -text
 crates/onnx-genai-toktrie-hf-tokenizers/** -text
-docs/validation/2026-11-29-contextual-regex-foundation/** -text
 
 # Preserve intentional blank dataset endings/original changelog spaces and the
 # exact validated authored manifest; these are provenance data, not code fixes.
@@ -105,13 +104,15 @@ crates/onnx-genai-regex-automata/testdata/fowler/repetition.toml whitespace=-bla
 crates/onnx-genai-tokenizers/CHANGELOG.md whitespace=-blank-at-eol
 crates/onnx-genai-tokenizers/Cargo.toml whitespace=-blank-at-eof
 
-# Preserve published full-checkpoint reference/source byte pins across checkouts.
-docs/validation/2026-12-05-qwen4-full-native/** -text
+# Validation archives are exact-byte evidence, including SSE terminal frames.
+docs/validation/** -text
+docs/validation/**/*.sse whitespace=-blank-at-eof
+
+# Preserve independent reference drivers on LF.
 crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py text eol=lf
 crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py text eol=lf
 scripts/compare_checkpoint_logits.py text eol=lf
 scripts/test_compare_checkpoint_logits.py text eol=lf
 
-# Keep Phi-2 validation receipts and the independent driver byte-stable.
-docs/validation/2026-12-05-phi2/** -text
+# Keep the independent Phi-2 driver on LF.
 crates/onnx-genai-mobius/tests/fixtures/phi2_reference.py text eol=lf
