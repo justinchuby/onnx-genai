@@ -5924,10 +5924,13 @@ fn infer_shapes(
             let axes = read_optional(0)?;
             let steps = read_optional(1)?;
             let (axes, steps) = onnx_runtime_ep_api::slice::slice_axes_steps(
-                starts.len(), axes.as_deref(), steps.as_deref());
-            let plan = onnx_runtime_ep_api::slice::slice_plan(
-                data.shape, &starts, &ends, &axes, &steps,
-            ).map_err(|error| error.to_string())?;
+                starts.len(),
+                axes.as_deref(),
+                steps.as_deref(),
+            );
+            let plan =
+                onnx_runtime_ep_api::slice::slice_plan(data.shape, &starts, &ends, &axes, &steps)
+                    .map_err(|error| error.to_string())?;
             Ok(vec![plan.into_iter().map(|axis| axis.count).collect()])
         }
 
@@ -8963,7 +8966,11 @@ fn after() {}
         let ends = i64_view(&[i64::MIN], &bound_shape, &bound_stride);
         let axes = i64_view(&[0], &bound_shape, &bound_stride);
         let steps = i64_view(&[i64::MIN], &bound_shape, &bound_stride);
-        let res = infer(&ShapeInference::SliceData, &[data, starts, ends, axes, steps]).unwrap();
+        let res = infer(
+            &ShapeInference::SliceData,
+            &[data, starts, ends, axes, steps],
+        )
+        .unwrap();
         assert_eq!(res, vec![vec![1, 4]]);
     }
 
