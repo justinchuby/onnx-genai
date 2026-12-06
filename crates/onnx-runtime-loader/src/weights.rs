@@ -232,6 +232,80 @@ impl WeightStore {
         Some(NamedInitializer { weight, bytes })
     }
 
+    /// Cold compile proof: both descriptors must resolve to the same immutable
+    /// backing owner and exact byte span. Paths alone never grant this proof.
+    /// Aliases resolve through each actual retained store, without reopening.
+    pub fn validate_shared_backing(
+        &self,
+        original: &WeightRef,
+        compiled_store: &Self,
+        compiled: &WeightRef,
+    ) -> Result<(), LoaderError> {
+        let same = match (original, compiled) {
+            (WeightRef::Inline(a), WeightRef::Inline(b)) => {
+                a.dtype == b.dtype && a.data.shares_owner_with(&b.data)
+            }
+            (
+                WeightRef::External {
+                    path: a,
+                    offset: ao,
+                    length: al,
+                    dtype: at,
+                    ..
+                },
+                WeightRef::External {
+                    path: b,
+                    offset: bo,
+                    length: bl,
+                    dtype: bt,
+                    ..
+                },
+            ) => {
+                let ak = self
+                    .mapping_aliases
+                    .get(a)
+                    .map_or(a.as_path(), PathBuf::as_path);
+                let bk = compiled_store
+                    .mapping_aliases
+                    .get(b)
+                    .map_or(b.as_path(), PathBuf::as_path);
+                match (self.mmaps.get(ak), compiled_store.mmaps.get(bk)) {
+                    (Some(am), Some(bm)) => {
+                        Arc::ptr_eq(am, bm)
+                            && ao == bo
+                            && al == bl
+                            && at == bt
+                            && ao.checked_add(*al).is_some_and(|end| end <= am.mmap.len())
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !same {
+            let describe = |weight: &WeightRef| match weight {
+                WeightRef::Inline(t) => format!("inline immutable {} bytes", t.data.len()),
+                WeightRef::External {
+                    path,
+                    offset,
+                    length,
+                    ..
+                } => format!("{} span offset={offset}, bytes={length}", path.display()),
+                WeightRef::Unresolved { .. } => "unresolved/no physical owner".into(),
+            };
+            return Err(LoaderError::GraphBuild(format!(
+                "compiled packed adapter base does not share the original immutable byte owner and exact span: original {} dtype {:?} shape {:?}, compiled {} dtype {:?} shape {:?}; preserve the admitted source mapping/inline owner through compilation instead of reopening, copying or substituting weights",
+                describe(original),
+                original.dtype(),
+                original.dims(),
+                describe(compiled),
+                compiled.dtype(),
+                compiled.dims()
+            )));
+        }
+        Ok(())
+    }
+
     /// Retain immutable initializer bytes and their exact original backing owner.
     /// External windows share the already admitted map; this never opens a file
     /// or retroactively funds inline storage. Missing/out-of-range/unresolved
@@ -1059,6 +1133,65 @@ pub(crate) fn tensor_data_from_proto(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compiled_base_owner_proof_rejects_equal_bytes_replacement_and_mapping_reopen() {
+        use onnx_runtime_ir::{DataType, TensorData, WeightRef};
+        let inline = WeightRef::Inline(
+            TensorData::from_raw(DataType::Uint8, vec![4], vec![1, 2, 3, 4]).into(),
+        );
+        let same = inline.clone();
+        let replacement = WeightRef::Inline(
+            TensorData::from_raw(DataType::Uint8, vec![4], vec![1, 2, 3, 4]).into(),
+        );
+        let store = super::WeightStore::new();
+        assert!(
+            store
+                .validate_shared_backing(&inline, &store, &same)
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_shared_backing(&inline, &store, &replacement)
+                .is_err()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("packed.bin");
+        std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mut original_store = super::WeightStore::new();
+        original_store.mmap_file(&path).unwrap();
+        let original = WeightRef::External {
+            path: path.clone(),
+            offset: 1,
+            length: 4,
+            dtype: DataType::Uint8,
+            dims: vec![4],
+        };
+        assert!(
+            original_store
+                .validate_shared_backing(&original, &original_store, &original)
+                .is_ok()
+        );
+        let mut reopened = super::WeightStore::new();
+        reopened.mmap_file(&path).unwrap();
+        assert!(
+            original_store
+                .validate_shared_backing(&original, &reopened, &original)
+                .is_err(),
+            "same path/span/equal bytes from another mmap must not count as same owner"
+        );
+        let shifted = WeightRef::External {
+            path,
+            offset: 2,
+            length: 4,
+            dtype: DataType::Uint8,
+            dims: vec![4],
+        };
+        assert!(
+            original_store
+                .validate_shared_backing(&original, &original_store, &shifted)
+                .is_err()
+        );
+    }
     #[derive(Debug)]
     struct TestMappingAdmission {
         active: Arc<std::sync::atomic::AtomicUsize>,

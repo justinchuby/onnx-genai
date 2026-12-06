@@ -2484,3 +2484,7 @@ fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_a
     assert!(engine.workflow.native_component_run_count().unwrap() > before.unwrap());
     Ok(())
 }
+
+include!("prepared_gguf_lora_tests.rs");
+
+include!("prepared_gguf_packed_lora_tests.rs");

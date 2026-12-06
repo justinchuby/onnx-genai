@@ -1388,8 +1388,11 @@ impl Engine {
             }
             None => admit_native_adapter_discovery(&metadata, &native_device)?,
         };
+        let scoped_startup = prepared.startup_adapter_product(config.startup_lora.len())?;
         let native_adapter_service = if config.startup_lora.is_empty() {
             native_adapter_service
+        } else if let Some(product) = scoped_startup {
+            Some(Arc::new(product.declaration().clone()))
         } else {
             // Unregistered files are intent, not authored/executable metadata.
             // Keep the package valid while its independent source catalogue is staged.
@@ -1782,6 +1785,16 @@ impl Engine {
             )?;
             Some(sources)
         };
+        if scoped_startup.is_some() {
+            // Package metadata remains a portable, package-relative document.
+            // StartupSources owns canonical external files and their real roots;
+            // its runtime catalogue is published by NativeAdapterRuntime below,
+            // exactly as for ordinary ONNX startup registrations. Never copy
+            // those external locations into the package adapters namespace.
+            onnx_genai_metadata::validate_metadata(&metadata).map_err(|errors| {
+                anyhow::anyhow!("original-source package metadata is invalid before runtime adapter publication: {}",errors.join("; "))
+            })?;
+        }
         let native_adapter_plan = native_adapter_service
             .map(|service| {
                 crate::pipeline::NativeAdapterPlan::inspect(
@@ -1792,6 +1805,12 @@ impl Engine {
                 )
             })
             .transpose()?;
+        if let Some(plan) = &native_adapter_plan
+            && let Some(imported) = prepared.import()
+            && let Some(product) = &imported.adapter_product
+        {
+            product.validate_requested(plan.sources())?;
+        }
         let mut scheduler_config = config.scheduler.clone();
         // The native pool carries no per-layer geometry, so it holds only
         // bookkeeping. Its size is a fixed bound rather than a budget

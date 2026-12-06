@@ -1,0 +1,222 @@
+{
+  "status": "passed",
+  "base_commit": "6f0c2dd70e1b3b2eba0684c622f4719794d5dbf0",
+  "scope": "Native CPU direct original GGUF startup LoRA, F32 rank-two complete coefficients and private Q8_0/Q4_K DQP29 coefficients",
+  "test_count": 41,
+  "test_groups": {
+    "ir-coefficient-overlay": {
+      "passed": [
+        "parameter_overlay::complete::tests::complete_f32_matrix_and_transpose_prove_all_coefficient_uses",
+        "parameter_overlay::complete::tests::complete_source_checks_repeated_gemm_coefficient_and_bias_slots",
+        "parameter_overlay::complete::tests::complete_source_refuses_function_outer_capture_and_primitive_override",
+        "parameter_overlay::complete::tests::complete_source_refuses_gather_while_selective_overlay_keeps_its_semantics",
+        "parameter_overlay::complete::tests::complete_source_refuses_implicit_subgraph_view_capture",
+        "parameter_overlay::complete::tests::complete_source_refuses_transposed_graph_output_escape",
+        "parameter_overlay::decoded::tests::compiled_stream_contract_checks_exact_format_geometry_and_original_byte_references",
+        "parameter_overlay::decoded::tests::complete_dqp_scope_refuses_extra_raw_gather_consumer",
+        "parameter_overlay::decoded::tests::dense_and_decoded_selected_operands_cannot_double_lower_one_application",
+        "parameter_overlay::decoded::tests::dqp_scope_refuses_wrong_revision_narrow_decode_other_encoding_and_output_escape",
+        "parameter_overlay::decoded::tests::private_dqp29_q8_and_q4k_complete_coefficients_are_proven_without_payload_decode",
+        "parameter_overlay::decoded::tests::shared_decoded_dqp_chain_is_refused_even_if_both_consumers_are_matmul"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "ir-immutable-owner": {
+      "passed": [
+        "tensor::tests::immutable_byte_owner_identity_is_shared_by_clone_not_equal_contents"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "loader-actual-owner": {
+      "passed": [
+        "weights::tests::compiled_base_owner_proof_rejects_equal_bytes_replacement_and_mapping_reopen"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "session-overlay-regressions": {
+      "passed": [
+        "fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_source",
+        "inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering",
+        "ordinary_double_matrix_keeps_double_factor_and_activation_precision",
+        "packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_and_masks",
+        "packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding",
+        "generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_sides_and_gemm_attributes",
+        "generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits",
+        "generated_parameter_overlay_preserves_inactive_nan_payloads_and_signed_zero_bits",
+        "loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_provenance",
+        "loaded_session_builder_lowers_before_basic_optimization_and_restores_defaults",
+        "parameter_overlay_discovery_refuses_legacy_mutable_missing_and_duplicated_source_requests",
+        "parameter_overlay_shared_source_updates_both_linear_sides_and_preserves_other_consumers",
+        "parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliases"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "original-gguf-native-lora": {
+      "passed": [
+        "engine::prepared_import::tests::original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry",
+        "engine::prepared_import::tests::original_gguf_adapter_scope_rejects_unprepared_or_gather_target_without_partial_service",
+        "engine::prepared_import::tests::original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fallback",
+        "engine::prepared_import::tests::original_q4_k_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores",
+        "engine::prepared_import::tests::original_q8_0_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "startup-coarse-catalogue": {
+      "passed": [
+        "pipeline::adapters::startup::tests::startup_count_refusal_precedes_catalogue_allocation_and_file_admission",
+        "pipeline::adapters::startup::tests::startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "startup-lora-native-regressions": {
+      "passed": [
+        "startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback",
+        "startup_lora_invalid_source_does_not_publish_and_corrected_registration_retries",
+        "startup_lora_process_budget_refusal_releases_and_same_authority_retries",
+        "startup_lora_real_native_signed_defaults_reset_and_without_apply_keep_base_immutable",
+        "startup_lora_without_apply_loads_beyond_active_composition_capacity_and_enables_later",
+        "startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof"
+      ],
+      "ignored": [],
+      "failed": []
+    },
+    "bare-gguf-lora-actual-http": {
+      "passed": [
+        "tests::bare_gguf_lora_http::original_f32_gguf_startup_external_lora_is_visible_and_executes_http_defaults"
+      ],
+      "ignored": [],
+      "failed": []
+    }
+  },
+  "changed_source_sha256": {
+    "Cargo.lock": "271efe3fe59ad9af9a828b45a2c129bca6c4257d1108037b1fbe47ba5d075606",
+    "crates/onnx-genai-engine/src/engine/gguf_adapters.rs": "a6a32559cd6b72dd48821749773c5f78f4be4e17a9f2c10971c86141a7fef746",
+    "crates/onnx-genai-engine/src/engine/load.rs": "d1469b1a3299a4aeac79c5fc7eedbcbd2d66b99e585fd50fe6502888adb227f1",
+    "crates/onnx-genai-engine/src/engine/mod.rs": "7c09108564d06bd365ffbc44bca7cc50d37d90b214386913d5915ff8176859c9",
+    "crates/onnx-genai-engine/src/engine/prepared_gguf_lora_tests.rs": "695a8a0a72ebcccf9728ddb9d3ba458dd6f00d3ae7afd3e8a383a8b59164b8f4",
+    "crates/onnx-genai-engine/src/engine/prepared_gguf_packed_lora_tests.rs": "ada9232507cf9905ee27a5a64735cf5b35ee79bfc0cf5430640d4b19e641da93",
+    "crates/onnx-genai-engine/src/engine/prepared_import.rs": "2b4258a6c9c2eb8a79eff384ef5e3d6ab4f4957355e23ce7f69da710ba343298",
+    "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs": "818285996c8e8b6e810e54d2ea59bd66201f558eae2edc915f204b789fbfb677",
+    "crates/onnx-genai-engine/src/pipeline/adapters/startup.rs": "3c29ffb4402b2076da54e2daf2b6b40420505363296770441c036da9031ca8e7",
+    "crates/onnx-genai-server/src/tests.rs": "abf6ccb5c3f967aaa9009d259a1434c96180a7a0f4ce724d7e504598ebe19501",
+    "crates/onnx-genai-server/src/tests_bare_gguf_lora_http.rs": "60b4e1b06acdeda9e21ddbe3aa7afcff0cf0c42e267996d0b9bc8ba917d283c6",
+    "crates/onnx-runtime-ir/src/parameter_overlay/complete.rs": "bad60c1e474e5020ab452574f80523a57646b42cbd97f0135f770dccd786a8d2",
+    "crates/onnx-runtime-ir/src/parameter_overlay/decoded.rs": "f3a3708b1ac09cc94c18569e2f14e6d32564106bbdccc85ce3ccaa55c9e35eab",
+    "crates/onnx-runtime-ir/src/parameter_overlay/lower.rs": "556286eb1959c6c7e9811f3bd0958a4d4611af943f8acc74a2858a565a6b6bf8",
+    "crates/onnx-runtime-ir/src/parameter_overlay/mod.rs": "b5dd8d38831ccf6eaa6d17cd7ff85cf602a41e2b7587880b2264496736e32912",
+    "crates/onnx-runtime-ir/src/tensor.rs": "fc517a0906ee3acae1b883ff9475303ac2f0d8ffe3a4d5287fca82f1453dbfba",
+    "crates/onnx-runtime-loader/Cargo.toml": "59b114171b87cfb2772ef29964686cd7355e3575d0fbf89c905d7f9eea6651de",
+    "crates/onnx-runtime-loader/src/weights.rs": "94568159e7dcb16bc2fc6e7359a3374a8facec8a3997e45797eda5682479fe15",
+    "crates/onnx-runtime-session/src/lib.rs": "b59ecbf483f65cd5771927c03e1d042b9686f5a85775ddcc8bbcaaa4a1abb3aa",
+    "tests/fixtures/gguf_decoder_bare_source.rs": "f249ced9c2cb944f252febabc85371d3622ecb64378aea0b3cb9bb23aac69695"
+  },
+  "runtime_gate_receipt_sha256": "a4a93e828151b74a0759e896a3b62caaf09fe6819483c2cc85079984da8270a2",
+  "diagnostic_only_final_gate": {
+    "receipt_sha256": "bfd938cd0ef0de329600aef53a02c6c6842b16ce88c8b813d82c7f24e1080dec",
+    "only_change": {
+      "path": "crates/onnx-genai-engine/src/engine/prepared_import.rs",
+      "before_sha256": "808c36721a7c5ba201d0ac047c592622f3a1203c33393e5d3beefbb5111e906b",
+      "after_sha256": "2b4258a6c9c2eb8a79eff384ef5e3d6ab4f4957355e23ce7f69da710ba343298",
+      "replacement": [
+        "complete F32 adapter",
+        "complete original GGUF linear adapter"
+      ],
+      "count": 3
+    },
+    "steps": [
+      {
+        "name": "format",
+        "exit": 0,
+        "log": "/private/tmp/nxrt-gguf-lora-diagnostic-final-r87/format.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "strict-engine",
+        "exit": 0,
+        "log": "/private/tmp/nxrt-gguf-lora-diagnostic-final-r87/strict-engine.log",
+        "sha256": "89727da53b76af45ed290fbe8be0f6b7a1434f70287dc72a17448ef6458fa64c"
+      }
+    ]
+  },
+  "strict_gate_steps": [
+    {
+      "name": "format",
+      "exit": 0,
+      "log": "/private/tmp/nxrt-gguf-lora-native-r86/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-onnx-genai-engine",
+      "exit": 0,
+      "log": "/private/tmp/nxrt-gguf-lora-native-r86/strict-onnx-genai-engine.log",
+      "sha256": "8c484e8fed72bd2f3426c4a41e31edeb983e9a64806d66e5fa78f063aa53a05d"
+    },
+    {
+      "name": "strict-onnx-genai-server",
+      "exit": 0,
+      "log": "/private/tmp/nxrt-gguf-lora-native-r86/strict-onnx-genai-server.log",
+      "sha256": "6e5765a8761085e9ee36cd98bc2f6747a1495d8723a664b38a522b9851836571"
+    }
+  ],
+  "strict_unchanged_source_join": {
+    "source_receipt": "/private/tmp/nxrt-gguf-lora-native-r83/receipt.json",
+    "source_receipt_sha256": "f0809cff73393e0e30e7f86fc628292f05c002ed6cf388a7f74b8f69eaa49f8d",
+    "unchanged_IR_loader_session_strict_steps": [
+      {
+        "name": "strict-onnx-runtime-ir",
+        "exit": 0,
+        "log": "/private/tmp/nxrt-gguf-lora-native-r83/strict-onnx-runtime-ir.log",
+        "sha256": "8c215679e6094d66f63af6845e526fe8878d15d45207cb2ec61b646b151e331d"
+      },
+      {
+        "name": "strict-onnx-runtime-loader",
+        "exit": 0,
+        "log": "/private/tmp/nxrt-gguf-lora-native-r83/strict-onnx-runtime-loader.log",
+        "sha256": "4d84729c54e9fe2a44eef018780de56d76f3917ddaecb242e8ace53692062411"
+      },
+      {
+        "name": "strict-onnx-runtime-session",
+        "exit": 0,
+        "log": "/private/tmp/nxrt-gguf-lora-native-r83/strict-onnx-runtime-session.log",
+        "sha256": "f85bb3a6ac01b599438380aa6b91592ab65da057825c031ea06b7538b39e513d"
+      }
+    ],
+    "changed_only": [
+      "crates/onnx-genai-engine/src/engine/gguf_adapters.rs",
+      "crates/onnx-genai-engine/src/engine/prepared_gguf_lora_tests.rs",
+      "crates/onnx-genai-engine/src/engine/prepared_gguf_packed_lora_tests.rs"
+    ]
+  },
+  "runtime_executables": {
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_engine-ad7fb855153133fb": {
+      "sha256": "5e6a6997d0500a622ce9889853b2a84a7e17b4a8685c65d4873d210ce70c7b75",
+      "bytes": 249895376,
+      "observed_after": "startup-coarse-catalogue"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/startup_lora-d74cd8e78436eaaf": {
+      "sha256": "f62ef98be11e8b14d201e7f8093fd06b36e4834c4791cf64878064d17ba6f5cf",
+      "bytes": 202606496,
+      "observed_after": "startup-lora-native-regressions"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_server-f0050b495337e395": {
+      "sha256": "d7c4abe446e0b92c2c0e3328e44cc684901bc503892720d3cc2d8226c7b2af86",
+      "bytes": 306004560,
+      "observed_after": "bare-gguf-lora-actual-http"
+    }
+  },
+  "arithmetic": "Independent authored original packed bytes, decoder and scalar coefficient B@A; complete scores, greedy tokens and cached steps. Numeric tolerances were not relaxed. HTTP router test compares 2 complete 7-token vocabularies per request using 1e-4*(1+abs(expected)).",
+  "http_scope": "Axum HTTP router oneshot with actual Native worker, original GGUF and external GGUF factor files; not a TCP or browser test.",
+  "ort": "Runtime tests explicitly use Native with invalid ORT library paths; ORT crates may remain transitive build dependencies.",
+  "limits": [
+    "Tiny authored models, not full checkpoint LoRA acceptance",
+    "No new non-F32 dense, embedding, expert or paired-producer adapter support",
+    "No CI, GPU, performance or whole-project completion claim"
+  ],
+  "historical_receipt_note": "R86 inherited unused scope/disk wording and unused external-oracle bookkeeping from an earlier runner. This summary describes only commands and tests actually executed, as listed above."
+}

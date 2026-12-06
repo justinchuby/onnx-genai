@@ -7,9 +7,12 @@
 use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 use std::collections::{HashMap, HashSet};
 
+mod complete;
+mod decoded;
 mod identity;
 mod lower;
 mod quantized;
+pub use complete::inspect_complete_linear_parameter;
 pub use identity::{ParameterSource, resolve_parameter_sources};
 
 pub use lower::{LoweredParameterGraph, ParameterInputLayout};
@@ -102,6 +105,7 @@ pub struct MatrixParameter {
     columns: usize,
     source_properties: std::sync::Arc<[crate::onnx::StringStringEntryProto]>,
     uses: Vec<LinearParameterUse>,
+    streaming: Option<decoded::PackedSourceContract>,
 }
 impl MatrixParameter {
     pub fn name(&self) -> &str {
@@ -113,6 +117,12 @@ impl MatrixParameter {
     pub fn output_dtype(&self) -> DataType {
         self.output_dtype
     }
+    /// Canonical DQP29 encoding whose private base must compile to a streamed
+    /// operation. This is separate from affine MatMulNBits scale/code storage.
+    pub fn decoded_format(&self) -> Option<crate::dequantize_packed::Format> {
+        self.streaming.as_ref().map(|proof| proof.format)
+    }
+
     /// Some encodings establish coefficient axes independently of the physical
     /// blob dimensions. An adapter source must explicitly agree with this proof.
     pub fn required_axes(&self) -> Option<MatrixAxes> {
@@ -207,17 +217,40 @@ struct MatrixView {
     transposed: bool,
 }
 
+struct CoefficientAnalysis {
+    parameters: Vec<MatrixParameter>,
+    // The exact view classification used to prove coefficient uses. Strict
+    // inspection consumes it rather than implementing another alias recognizer.
+    views: HashMap<ValueId, MatrixView>,
+    decoded_edges: HashMap<(ValueId, NodeId, u32), ValueId>,
+}
+
 /// Resolve requested exact initializer identities to their ordinary linear
 /// uses. Names are source identities supplied by an importer/artifact contract;
 /// no module suffix, model family or dimension-ratio inference is performed.
 ///
 /// Identity and rank-two Transpose preserve a dense source view. MatMulNBits v1
 /// establishes an explicit immutable decoded coefficient view of packed sources.
+/// Private F32 DQP29 Q8_0/Q4_K chains additionally require actual compiled
+/// streaming and original-owner proof before a session publishes their ports.
 /// Other sliced, cast or fused uses need their own application contract.
 pub fn plan_parameter_overlays(
     graph: Graph,
     initializer_names: &[String],
 ) -> Result<ParameterOverlayPlan, ParameterOverlayError> {
+    let analysis = analyze_parameter_overlays(&graph, initializer_names)?;
+    Ok(ParameterOverlayPlan {
+        graph,
+        parameters: analysis.parameters,
+    })
+}
+
+// Borrowed coefficient recognition is shared by selective overlay planning and
+// whole-source inspection. Inspection never clones or mutates a source graph.
+fn analyze_parameter_overlays(
+    graph: &Graph,
+    initializer_names: &[String],
+) -> Result<CoefficientAnalysis, ParameterOverlayError> {
     if !initializer_names.is_empty() && graph.ir_version.is_some_and(|version| version < 4) {
         return Err(refusal(
             "<graph>",
@@ -271,11 +304,24 @@ pub fn plan_parameter_overlays(
         }
         selected.push((name.clone(), source));
     }
-    let mut packed = quantized::analyze(&graph, &selected)?;
+    let mut packed = quantized::analyze(graph, &selected)?;
+    let mut decoded = decoded::analyze(graph, &selected)?;
+    let mut decoded_edges = HashMap::new();
     let mut parameters = Vec::with_capacity(selected.len());
     for (name, source) in selected {
         let weight = &graph.initializers[&source];
-        let (rows, columns, output_dtype, required_axes, uses) = if weight.dtype().is_float() {
+        let decoded = decoded.remove(&source);
+        let streaming = decoded.as_ref().map(|proof| proof.contract.clone());
+        let (rows, columns, output_dtype, required_axes, uses) = if let Some(proof) = decoded {
+            decoded_edges.extend(proof.edges);
+            (
+                proof.contract.n,
+                proof.contract.k,
+                DataType::Float32,
+                Some(MatrixAxes::OutIn),
+                proof.uses,
+            )
+        } else if weight.dtype().is_float() {
             let &[rows, columns] = weight.dims() else {
                 return Err(refusal(
                     &name,
@@ -289,7 +335,7 @@ pub fn plan_parameter_overlays(
             (rows, columns, weight.dtype(), None, Vec::new())
         } else {
             let proof = packed.remove(&source).ok_or_else(|| refusal(&name, "source consumers", format!(
-                "stored dtype {:?} and shape {:?} have no proven immutable decoded coefficient matrix; preserve the MatMulNBits v1 encoding contract or provide the missing packed application contract", weight.dtype(), weight.dims())))?;
+                "stored dtype {:?} and shape {:?} have no proven immutable decoded coefficient matrix; preserve the MatMulNBits v1 encoding contract or a private Q8_0/Q4_K DQP29 F32 coefficient chain; shared decoded, narrow, Gather and unproved packed contracts cannot be adapted", weight.dtype(), weight.dims())))?;
             (
                 proof.rows,
                 proof.columns,
@@ -314,6 +360,7 @@ pub fn plan_parameter_overlays(
                 .collect::<Vec<_>>()
                 .into(),
             uses,
+            streaming,
         });
     }
     let by_source = parameters
@@ -513,7 +560,25 @@ pub fn plan_parameter_overlays(
             ));
         }
     }
-    Ok(ParameterOverlayPlan { graph, parameters })
+    let mut applications = HashMap::new();
+    for parameter in &parameters {
+        for usage in &parameter.uses {
+            if let Some(previous) = applications.insert(usage.node, parameter.name.as_str()) {
+                return Err(refusal(
+                    &parameter.name,
+                    format!("coefficient application #{}", usage.node.0),
+                    format!(
+                        "the same operation also applies selected parameter {previous:?}; crossed/multiple source operands need one explicit composite update contract"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(CoefficientAnalysis {
+        parameters,
+        views,
+        decoded_edges,
+    })
 }
 fn int_attribute(node: &Node, name: &str, parameter: &str) -> Result<i64, ParameterOverlayError> {
     match node.attr(name) {
