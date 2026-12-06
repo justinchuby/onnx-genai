@@ -494,8 +494,9 @@ impl ExecutionProvider for DriftProvider {
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs.len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
-            if is_unsqueeze(node, opset) {
-                return dtypes == [DataType::Int64; 2] && unsqueeze_words(shapes).is_some();
+            if let Some(layout) = WordLayout::for_node(node, opset) {
+                return matches!(dtypes, [data, DataType::Int64] if layout.accepts(*data))
+                    && layout.words(shapes).is_some();
             }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
@@ -536,24 +537,26 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if is_unsqueeze(node, opset) {
-            let words = unsqueeze_words(shapes).ok_or_else(|| {
+        if let Some(layout) = WordLayout::for_node(node, opset) {
+            let words = layout.words(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
-                    "ML Drift cannot copy INT64 Unsqueeze inputs {shapes:?}"
+                    "ML Drift cannot copy {} inputs {shapes:?}",
+                    node.op_type
                 ))
             })?;
             let mut error = [0; 1024];
             // SAFETY: words is positive and within the backend's index range.
             let handle =
                 unsafe { (self.backend.copy_words)(words, error.as_mut_ptr(), error.len()) };
-            return Ok(Box::new(UnsqueezeKernel {
+            return Ok(Box::new(WordLayoutKernel {
+                layout,
                 graph: DeviceGraph {
                     handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile Unsqueeze", &error))?,
+                        .ok_or_else(|| diagnostic("compile layout copy", &error))?,
                     backend: Arc::clone(&self.backend),
                 },
                 input_shape: shapes[0].clone(),
-                axes_count: shapes[1][0],
+                parameter_count: shapes[1][0],
             }));
         }
         let lowering = opcode(node, opset).ok_or_else(|| {
@@ -744,27 +747,105 @@ impl ExecutionProvider for DriftProvider {
     }
 }
 
-fn is_unsqueeze(node: &Node, opset: u64) -> bool {
-    node.is_default_domain()
-        && node.op_type == "Unsqueeze"
-        && opset >= 13
-        && node.inputs.len() == 2
-        && node.inputs.iter().all(Option::is_some)
-        && node.outputs.len() == 1
-        && node.attributes.is_empty()
+#[derive(Clone, Copy)]
+enum WordLayout {
+    Unsqueeze,
+    Reshape { allow_zero: bool },
 }
 
-fn unsqueeze_words(shapes: &[Vec<usize>]) -> Option<i32> {
-    let [data, axes] = shapes else { return None };
-    let [count] = axes.as_slice() else {
-        return None;
-    };
-    if *count == 0 {
-        return None;
+impl WordLayout {
+    fn for_node(node: &Node, opset: u64) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.inputs.len() != 2
+            || node.inputs.iter().any(Option::is_none)
+            || node.outputs.len() != 1
+        {
+            return None;
+        }
+        match node.op_type.as_str() {
+            "Unsqueeze" if opset >= 13 && node.attributes.is_empty() => Some(Self::Unsqueeze),
+            "Reshape" if opset >= 5 && node.attributes.is_empty() => {
+                Some(Self::Reshape { allow_zero: false })
+            }
+            "Reshape" if opset >= 14 && node.attributes.len() == 1 => {
+                let allow_zero = match node.attr("allowzero")?.as_int()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                Some(Self::Reshape { allow_zero })
+            }
+            _ => None,
+        }
     }
-    i64::try_from(data.len().checked_add(*count)?).ok()?;
-    let words = data.iter().try_fold(2usize, |a, &b| a.checked_mul(b))?;
-    (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
+
+    fn accepts(self, data: DataType) -> bool {
+        match self {
+            Self::Unsqueeze => data == DataType::Int64,
+            Self::Reshape { .. } => data == DataType::Float32,
+        }
+    }
+
+    fn words(self, shapes: &[Vec<usize>]) -> Option<i32> {
+        let [data, params] = shapes else { return None };
+        let [count] = params.as_slice() else {
+            return None;
+        };
+        let words_per_value = match self {
+            Self::Unsqueeze if *count > 0 => {
+                i64::try_from(data.len().checked_add(*count)?).ok()?;
+                2usize
+            }
+            Self::Reshape { .. } => 1,
+            Self::Unsqueeze => return None,
+        };
+        let words = data
+            .iter()
+            .try_fold(words_per_value, |a, &b| a.checked_mul(b))?;
+        (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
+    }
+
+    fn output_shape(self, input: &[usize], params: &[i64]) -> Option<Vec<usize>> {
+        match self {
+            Self::Unsqueeze => {
+                let rank = input.len() + params.len();
+                let mut inserted = vec![false; rank];
+                for &axis in params {
+                    let axis = if axis < 0 { axis + rank as i64 } else { axis };
+                    let slot = inserted.get_mut(usize::try_from(axis).ok()?)?;
+                    if std::mem::replace(slot, true) {
+                        return None;
+                    }
+                }
+                let mut dims = input.iter().copied();
+                inserted
+                    .into_iter()
+                    .map(|insert| if insert { Some(1) } else { dims.next() })
+                    .collect()
+            }
+            Self::Reshape { allow_zero } => {
+                let elements = input.iter().product::<usize>();
+                let mut inferred = None;
+                let mut output = Vec::with_capacity(params.len());
+                for (axis, &dim) in params.iter().enumerate() {
+                    let resolved = match dim {
+                        -1 if inferred.is_none() => {
+                            inferred = Some(axis);
+                            1
+                        }
+                        0 if !allow_zero => *input.get(axis)?,
+                        _ => usize::try_from(dim).ok()?,
+                    };
+                    output.push(resolved);
+                }
+                let known = output.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+                if let Some(axis) = inferred {
+                    output[axis] = elements.checked_div(known)?;
+                }
+                (output.iter().product::<usize>() == elements).then_some(output)
+            }
+        }
+    }
 }
 
 struct DeviceGraph {
@@ -784,88 +865,73 @@ impl Drop for DeviceGraph {
     }
 }
 
-struct UnsqueezeKernel {
+struct WordLayoutKernel {
     graph: DeviceGraph,
+    layout: WordLayout,
     input_shape: Vec<usize>,
-    axes_count: usize,
+    parameter_count: usize,
 }
 
-impl Kernel for UnsqueezeKernel {
+impl Kernel for WordLayoutKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let ([data, axes], [output]) = (inputs, outputs) else {
+        let ([data, params], [output]) = (inputs, outputs) else {
             return Err(EpError::KernelFailed(
-                "ML Drift Unsqueeze requires two inputs and one output".into(),
+                "ML Drift layout copy requires two inputs and one output".into(),
             ));
         };
         let valid = |input: &TensorView| {
-            input.dtype == DataType::Int64
-                && input.device.device_type.is_host_accessible()
+            input.device.device_type.is_host_accessible()
                 && input.is_contiguous()
                 && !input.is_absent()
         };
-        let axis_data = axes.data_ptr::<i64>();
-        let source = data.data_ptr::<i64>();
-        let destination = output.data_ptr_mut::<i64>();
+        let parameter_data = params.data_ptr::<i64>();
+        let source = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
         if !valid(data)
-            || !valid(axes)
+            || !valid(params)
+            || !self.layout.accepts(data.dtype)
+            || params.dtype != DataType::Int64
             || data.shape != self.input_shape
-            || axes.shape != [self.axes_count]
-            || output.dtype != DataType::Int64
+            || params.shape != [self.parameter_count]
+            || output.dtype != data.dtype
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
-            || axis_data.is_null()
-            || !axis_data.is_aligned()
+            || (self.parameter_count > 0
+                && (parameter_data.is_null() || !parameter_data.is_aligned()))
             || source.is_null()
             || !source.is_aligned()
             || destination.is_null()
             || !destination.is_aligned()
         {
             return Err(EpError::KernelFailed(
-                "ML Drift Unsqueeze requires dense host INT64 data, axes and output".into(),
+                "ML Drift layout copy requires dense host tensors".into(),
             ));
         }
-        let rank = self.input_shape.len() + self.axes_count;
-        if output.shape.len() != rank {
-            return Err(EpError::KernelFailed(
-                "ML Drift Unsqueeze output rank mismatch".into(),
-            ));
-        }
-        let mut inserted = vec![false; rank];
-        // SAFETY: this host INT64 view was validated against the compiled axes count.
-        for &axis in unsafe { std::slice::from_raw_parts(axis_data, self.axes_count) } {
-            let normalized = if axis < 0 { axis + rank as i64 } else { axis };
-            let Some(slot) = usize::try_from(normalized).ok().filter(|&a| a < rank) else {
-                return Err(EpError::KernelFailed(format!(
-                    "ML Drift Unsqueeze axis {axis} is outside rank {rank}"
-                )));
-            };
-            if std::mem::replace(&mut inserted[slot], true) {
-                return Err(EpError::KernelFailed(format!(
-                    "ML Drift Unsqueeze axis {axis} repeats output axis {slot}"
-                )));
-            }
-        }
-        let mut dims = self.input_shape.iter().copied();
-        let expected = inserted[..rank]
-            .iter()
-            .map(|&insert| if insert { Some(1) } else { dims.next() })
-            .collect::<Option<Vec<_>>>()
+        let values = if self.parameter_count == 0 {
+            &[]
+        } else {
+            // SAFETY: the host parameter view matches the compiled INT64 length.
+            unsafe { std::slice::from_raw_parts(parameter_data, self.parameter_count) }
+        };
+        let expected = self
+            .layout
+            .output_shape(&self.input_shape, values)
             .ok_or_else(|| {
                 EpError::KernelFailed(
-                    "ML Drift Unsqueeze axes do not describe the output rank".into(),
+                    "ML Drift layout copy parameters describe an invalid output shape".into(),
                 )
             })?;
         if output.shape != expected {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift Unsqueeze output shape {:?} differs from {expected:?}",
+                "ML Drift layout copy output shape {:?} differs from {expected:?}",
                 output.shape
             )));
         }
         let source = [source.cast::<c_void>()];
         let destination = [destination.cast::<c_void>()];
         let mut error = [0; 1024];
-        // SAFETY: inserting axes preserves the number and physical order of all
+        // SAFETY: these layouts preserve the number and physical order of all
         // words. The backend copies exactly the compiled number of words.
         let status = unsafe {
             (self.graph.backend.run)(
@@ -877,7 +943,7 @@ impl Kernel for UnsqueezeKernel {
             )
         };
         if status != 0 {
-            return Err(diagnostic("execute Unsqueeze", &error));
+            return Err(diagnostic("execute layout copy", &error));
         }
         Ok(())
     }

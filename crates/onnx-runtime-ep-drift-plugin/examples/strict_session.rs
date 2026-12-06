@@ -291,6 +291,41 @@ fn main() -> anyhow::Result<()> {
     }
     println!("PASS: strict FP32 KV Concat for empty and populated past");
 
+    let mut reshape = Graph::new();
+    reshape.opset_imports.insert(String::new(), 14);
+    let data = reshape.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+    let target = reshape.create_named_value("target", DataType::Int64, static_shape([3]));
+    let output = reshape.create_named_value("output", DataType::Float32, static_shape([2, 1, 3]));
+    reshape.add_input(data);
+    reshape.add_input(target);
+    reshape.add_output(output);
+    reshape.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(data), Some(target)],
+        vec![output],
+    ));
+    let values = [
+        f32::from_bits(0x7fc0_1337),
+        -0.0,
+        3.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        6.0,
+    ];
+    let data = Tensor::from_f32(&[2, 3], &values)?;
+    let target = Tensor::from_i64(&[3], &[0, 1, -1])?;
+    let actual = build(reshape)?.run(&[("data", &data), ("target", &target)])?;
+    anyhow::ensure!(
+        actual[0]
+            .to_vec_f32()
+            .iter()
+            .map(|value| value.to_bits())
+            .eq(values.map(f32::to_bits)),
+        "incorrect strict FP32 Reshape bits"
+    );
+    println!("PASS: strict FP32 Reshape preserves bits with dynamic target shape");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(
