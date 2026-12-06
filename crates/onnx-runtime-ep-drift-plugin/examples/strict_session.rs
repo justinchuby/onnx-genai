@@ -354,6 +354,29 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
 
+    let mut expand = Graph::new();
+    expand.opset_imports.insert(String::new(), 14);
+    let data = expand.create_named_value("data", DataType::Float32, static_shape([2, 1]));
+    let target = expand.create_named_value("target", DataType::Int64, static_shape([3]));
+    let output = expand.create_named_value("output", DataType::Float32, static_shape([3, 2, 2]));
+    expand.add_input(data);
+    expand.add_input(target);
+    expand.add_output(output);
+    expand.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(data), Some(target)],
+        vec![output],
+    ));
+    let data = Tensor::from_f32(&[2, 1], &[1., 2.])?;
+    let target = Tensor::from_i64(&[3], &[3, 1, 2])?;
+    let actual = build(expand)?.run(&[("data", &data), ("target", &target)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [1., 1., 2., 2.].repeat(3),
+        "incorrect strict FP32 Expand with multidirectional broadcasting"
+    );
+    println!("PASS: strict FP32 Expand with multidirectional broadcasting");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(

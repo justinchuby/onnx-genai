@@ -348,6 +348,46 @@ nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
+                         char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!input || !output) {
+      throw std::invalid_argument("ML Drift Expand requires two shapes");
+    }
+    Channels(input, 4);
+    Channels(output, 4);
+    for (int axis = 0; axis < 4; ++axis) {
+      if (input[axis] != 1 && input[axis] != output[axis]) {
+        throw std::invalid_argument("ML Drift Expand cannot broadcast this dimension");
+      }
+    }
+    const BHWC input_shape(input[0], input[1], input[2], input[3]);
+    const BHWC output_shape(output[0], output[1], output[2], output[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto result = builder.Tile(source, output_shape);
+    graph->inputs = {source.id};
+    graph->outputs = {result.id};
+    graph->input_ports = {{input_shape}};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Expand",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size) {
   try {

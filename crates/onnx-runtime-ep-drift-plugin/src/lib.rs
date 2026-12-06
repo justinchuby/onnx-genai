@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch, Result,
@@ -58,6 +58,7 @@ struct Backend {
     compile_concat: CompileConcat,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
+    compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
@@ -107,6 +108,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
+                    .map_err(symbol_error)?,
+                compile_expand: *library
+                    .get(b"nxrt_drift_compile_expand")
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
@@ -498,6 +502,10 @@ impl ExecutionProvider for DriftProvider {
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs.len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            if is_expand(node, opset) {
+                return dtypes == [DataType::Float32, DataType::Int64]
+                    && expand_input_shape(shapes).is_some();
+            }
             if is_f32_cast(node, opset) {
                 return dtypes == [DataType::Int64] && cast_elements(shapes).is_some();
             }
@@ -544,6 +552,18 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if is_expand(node, opset) {
+            let input_dims = expand_input_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot expand inputs {shapes:?}"))
+            })?;
+            return Ok(Box::new(ExpandKernel {
+                backend: Arc::clone(&self.backend),
+                input_shape: shapes[0].clone(),
+                input_dims,
+                rank: shapes[1][0],
+                compiled: Mutex::new(None),
+            }));
+        }
         if is_f32_cast(node, opset) {
             let count = cast_elements(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!("ML Drift cannot cast inputs {shapes:?}"))
@@ -767,6 +787,104 @@ impl ExecutionProvider for DriftProvider {
     }
     fn sync(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+fn is_expand(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Expand"
+        && opset >= 8
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && node.outputs.len() == 1
+        && node.attributes.is_empty()
+}
+
+fn expand_input_shape(shapes: &[Vec<usize>]) -> Option<[i32; 4]> {
+    let [input, target] = shapes else { return None };
+    let [rank] = target.as_slice() else {
+        return None;
+    };
+    if *rank > 4 {
+        return None;
+    }
+    bhwc(input)
+}
+
+struct ExpandKernel {
+    backend: Arc<Backend>,
+    input_shape: Vec<usize>,
+    input_dims: [i32; 4],
+    rank: usize,
+    compiled: Mutex<Option<DriftKernel>>,
+}
+
+impl Kernel for ExpandKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [_, target] = inputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Expand requires data and target shape".into(),
+            ));
+        };
+        let data = target.data_ptr::<i64>();
+        if target.dtype != DataType::Int64
+            || target.shape != [self.rank]
+            || !target.device.device_type.is_host_accessible()
+            || !target.is_contiguous()
+            || target.is_absent()
+            || (self.rank > 0 && (data.is_null() || !data.is_aligned()))
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Expand requires a dense INT64 target shape".into(),
+            ));
+        }
+        let values = if self.rank == 0 {
+            &[]
+        } else {
+            // SAFETY: the validated dense INT64 view provides exactly rank elements.
+            unsafe { std::slice::from_raw_parts(data, self.rank) }
+        };
+        let target_shape = values
+            .iter()
+            .map(|&dim| usize::try_from(dim))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| {
+                EpError::KernelFailed("ML Drift Expand target dimension is out of range".into())
+            })?;
+        let output_shape = onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
+            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+        let output_dims = bhwc(&output_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift Expand cannot produce output {output_shape:?}"
+            ))
+        })?;
+        let mut cache = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Expand graph lock was poisoned".into()))?;
+        if let Some(kernel) = cache
+            .as_ref()
+            .filter(|kernel| kernel.output_shape == output_shape)
+        {
+            return kernel.execute(&inputs[..1], outputs);
+        }
+        let mut error = [0; 1024];
+        // SAFETY: both descriptors hold four positive BHWC dimensions.
+        let handle = unsafe {
+            (self.backend.compile_expand)(
+                self.input_dims.as_ptr(),
+                output_dims.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let kernel = cache.insert(DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Expand", &error))?,
+            output_shape,
+            input_shapes: vec![self.input_shape.clone()],
+            index_bound: None,
+            backend: Arc::clone(&self.backend),
+        });
+        kernel.execute(&inputs[..1], outputs)
     }
 }
 
