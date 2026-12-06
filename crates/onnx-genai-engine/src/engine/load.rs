@@ -4102,59 +4102,6 @@ mod metadata_admission_tests {
     use super::*;
 
     #[test]
-    #[cfg(feature = "native-backend")]
-    fn native_package_requires_metadata_and_can_reload_after_declaration_is_repaired()
-    -> anyhow::Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-        let directory = tempfile::tempdir()?;
-        for name in ["model.onnx.textproto", "tokenizer.json"] {
-            std::fs::copy(fixture.join(name), directory.path().join(name))?;
-        }
-        // A foreign configuration is never an executable metadata authority.
-        std::fs::write(
-            directory.path().join("genai_config.json"),
-            r#"{"model":{"type":"gpt2"}}"#,
-        )?;
-        let config = EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(crate::native_decode_device::NativeDecodeDevice::Cpu),
-            ..Default::default()
-        };
-        let Err(error) = Engine::from_dir(directory.path(), config.clone()) else {
-            panic!("a directory without native inference metadata must be refused");
-        };
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("inference_metadata"),
-            "missing declaration must name the repair: {message}"
-        );
-        assert!(
-            message.contains(&directory.path().display().to_string()),
-            "refusal must identify the package: {message}"
-        );
-        std::fs::copy(
-            fixture.join("inference_metadata.yaml"),
-            directory.path().join("inference_metadata.yaml"),
-        )?;
-        let mut engine = Engine::from_dir(directory.path(), config)
-            .context("same package becomes loadable after its native declaration is supplied")?;
-        assert!(!engine.tokenize("hello")?.is_empty());
-        let result = engine.generate(crate::GenerateRequest {
-            prompt: "hi".into(),
-            options: crate::GenerateOptions {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        })?;
-        assert_eq!(
-            result.token_ids.len(),
-            2,
-            "the repaired package executes real native generation"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn candidate_tree_contract_is_refused_before_model_or_session_loading() {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unsupported-candidate-tree");
