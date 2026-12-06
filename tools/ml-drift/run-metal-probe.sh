@@ -15,7 +15,12 @@ if [[ $(git -C "$drift_dir" rev-parse HEAD) != "$revision" ]]; then
 fi
 
 probe_dir=$(mktemp -d "$drift_dir/nxrt_metal_probe.XXXXXX")
-trap 'rm -f "$probe_dir/BUILD" "$probe_dir/metal_probe.mm"; rmdir "$probe_dir"' EXIT
-cp "$source_dir/BUILD" "$source_dir/metal_probe.mm" "$probe_dir/"
+probe_files=(BUILD drift_backend.h metal_backend.mm metal_probe.mm)
+cleanup() {
+  for file in "${probe_files[@]}"; do rm -f "$probe_dir/$file"; done
+  rmdir "$probe_dir"
+}
+trap cleanup EXIT
+for file in "${probe_files[@]}"; do cp "$source_dir/$file" "$probe_dir/"; done
 cd "$drift_dir"
 "${BAZEL:-bazel}" run -c opt --config=macos "//${probe_dir##*/}:metal_probe"

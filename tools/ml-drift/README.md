@@ -15,6 +15,27 @@ the logical boundary of a tensor with channel padding. The runner stages the
 probe in a temporary Bazel package in the upstream checkout and removes that
 package on exit.
 
+## Backend interface
+
+`drift_backend.h` defines the C boundary used by the probe. A compiled graph
+owns its backend context and can be reused across requests. The Metal adapter
+serializes each graph's runs and checks command completion before reading the
+result. Its current lowering covers same-shape dense FP32 Add and Mul. The
+Bazel target `libnxrt_drift_metal.dylib` exposes the same interface for the EP
+adapter. Host staging in this implementation is explicit.
+
+## Cross-platform acceptance
+
+Keep ONNX validation and lowering semantics shared across the upstream Metal,
+OpenCL, OpenGL ES, and WebGPU backends. Select a backend explicitly, and report
+device discovery and capability failures before claiming a partition. Validate
+each backend on a system that exposes it, including Android for OpenCL and
+OpenGL ES, Apple targets for Metal, and Dawn native and browser configurations
+for WebGPU. A platform-independent C interface still needs an appropriate
+deployment path on each target, including static integration on targets where
+native shared-library loading is unavailable. The probe currently exercises
+macOS Metal.
+
 ## Integration and acceptance
 
 1. Export an ORT-style EP plugin and load it through nxrt's
