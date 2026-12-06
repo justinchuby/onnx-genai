@@ -2244,6 +2244,8 @@ impl Executor {
         let order = graph.topological_order()?;
         let (mut sequences, _) = Self::classify_special_values(graph, &order);
         optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
+        // Exclusive graph providers cannot run the original leaf nodes.
+        // Validate operator coverage against their compiled claims instead.
         let exclusive = ep.requires_exclusive_graph_claim();
         if !exclusive {
             reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;

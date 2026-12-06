@@ -12,6 +12,7 @@ Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
 and strict example.
 
 ```sh
+tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
 cargo build -p onnx-runtime-ep-drift-plugin --lib --example strict_session
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
   target/debug/examples/strict_session \

@@ -742,7 +742,12 @@ impl OptimizationPass for PluginFusionPass {
             groups.push((claim.node_ids.clone(), node));
             accepted.push(ClaimDecisionAudit {
                 estimate,
-                reason: "estimated net benefit meets threshold".to_string(),
+                reason: if self.allow_cpu_fallback {
+                    "estimated net benefit meets threshold"
+                } else {
+                    "exclusive plugin execution requested"
+                }
+                .to_string(),
             });
         }
         annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);

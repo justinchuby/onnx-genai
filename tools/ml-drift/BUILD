@@ -38,6 +38,7 @@ objc_library(
 cc_library(
     name = "opencl_backend",
     srcs = ["opencl_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     deps = [
         ":drift_backend",
         "//ml_drift/cl:environment",
@@ -49,6 +50,7 @@ cc_library(
 cc_library(
     name = "opengl_es_backend",
     srcs = ["gl_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     copts = exceptions,
     deps = [
         ":drift_backend",
@@ -66,6 +68,7 @@ cc_library(
 cc_library(
     name = "webgpu_backend",
     srcs = ["webgpu_backend.cc"],
+    local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     copts = exceptions,
     deps = [
         ":drift_backend",

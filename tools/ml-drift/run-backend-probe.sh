@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-  printf 'Usage: %s /path/to/ml-drift-checkout {metal|opencl|opengl_es|webgpu}\n' "$0" >&2
+if [[ $# != 2 && $# != 3 ]]; then
+  printf 'Usage: %s /path/to/ml-drift-checkout {metal|opencl|opengl_es|webgpu} [output-library]\n' "$0" >&2
   exit 2
 fi
 
 backend=$2
 case "$backend" in
-  metal|opencl|opengl_es|webgpu) ;;
+  metal) library_target=libnxrt_drift_metal.dylib ;;
+  opencl|opengl_es|webgpu) library_target=nxrt_drift_${backend}_backend ;;
   *) printf 'Unsupported ML Drift probe backend: %s\n' "$backend" >&2; exit 2 ;;
 esac
+
+output_library=
+if [[ $# == 3 ]]; then
+  output_library=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+fi
 
 source_dir=$(cd "$(dirname "$0")" && pwd)
 drift_dir=$(cd "$1" && pwd)
@@ -32,4 +38,16 @@ for file in "${probe_files[@]}"; do cp "$source_dir/$file" "$probe_dir/"; done
 cd "$drift_dir"
 bazel_flags=(-c opt)
 if [[ $(uname -s) == Darwin ]]; then bazel_flags+=(--config=macos); fi
-"${BAZEL:-bazel}" run "${bazel_flags[@]}" "//${probe_dir##*/}:${backend}_probe"
+package="//${probe_dir##*/}"
+if [[ -z "$output_library" ]]; then
+  "${BAZEL:-bazel}" run "${bazel_flags[@]}" "$package:${backend}_probe"
+else
+  "${BAZEL:-bazel}" build "${bazel_flags[@]}" "$package:$library_target"
+  library=$("${BAZEL:-bazel}" cquery "${bazel_flags[@]}" --output=files "$package:$library_target")
+  if [[ ! -f "$library" ]]; then
+    printf 'Expected one shared library for %s, got %s\n' "$library_target" "$library" >&2
+    exit 1
+  fi
+  cp "$library" "$output_library"
+  printf '%s\n' "$output_library"
+fi
