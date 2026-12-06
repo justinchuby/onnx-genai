@@ -20,6 +20,11 @@
 //! * **`Gather`**, **`Unsqueeze`**, and **`Range`** on small constant integer
 //!   tensors evaluate shape vectors, preserving signed indices, output-axis
 //!   semantics, and checked arithmetic.
+//! * **Integer `Expand`/`Slice`** and **boolean-to-FP32 `Cast`** evaluate
+//!   bounded index and mask operands. **FP32 `Trilu`** retains the selected
+//!   triangular payload and writes positive zero outside it.
+//! * **`ScatterND`** with verified full row-major overwrite reduces to
+//!   its updates tensor.
 //! * **`Reshape`/`Transpose`** of a constant tensor are pure data relayouts —
 //!   no arithmetic, no precision loss, output size never exceeds input size —
 //!   so they are folded **regardless of tensor size** (see
@@ -40,7 +45,7 @@
 //! constant.** When in doubt, do not fold.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use onnx_runtime_ir::{
     Attribute, DataType, Graph, NodeId, TensorData, ValueId, WeightRef, as_static_shape,
@@ -163,6 +168,7 @@ impl OptimizationPass for ConstantFolding {
             }
             std::mem::swap(&mut current_wave, &mut next_wave);
         }
+        fold_scatter_overwrites(graph);
         Ok(())
     }
 }
@@ -187,6 +193,10 @@ fn is_candidate(node: &onnx_runtime_ir::Node) -> bool {
                 | "Greater"
                 | "Where"
                 | "ConstantOfShape"
+                | "Expand"
+                | "Slice"
+                | "Cast"
+                | "Trilu"
         )
 }
 
@@ -214,7 +224,8 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
                     .collect(),
             )
         }
-        "Concat" | "Gather" | "Unsqueeze" | "Range" | "Where" | "ConstantOfShape" => {
+        "Concat" | "Gather" | "Unsqueeze" | "Range" | "Where" | "ConstantOfShape" | "Expand"
+        | "Cast" => {
             if node.inputs.is_empty() {
                 return None;
             }
@@ -226,6 +237,11 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
                     .collect(),
             )
         }
+        "Slice" | "Trilu" => Some(
+            node.input_values()
+                .filter(|&input| inline_const(graph, input).is_none())
+                .collect(),
+        ),
         "Reshape" => {
             if node.attr("allowzero").and_then(Attribute::as_int) == Some(1) {
                 return None; // rare `allowzero=1` semantics: bail conservatively
@@ -259,6 +275,10 @@ fn fold_node(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> 
         "Add" | "Sub" | "Mul" | "Equal" | "Greater" => fold_binary_int(graph, node),
         "Where" => fold_where(graph, node),
         "ConstantOfShape" => fold_constant_of_shape(graph, node),
+        "Expand" => fold_expand(graph, node),
+        "Slice" => fold_slice(graph, node),
+        "Cast" => fold_bool_to_float(graph, node),
+        "Trilu" => fold_trilu(graph, node),
         "Concat" => fold_concat(graph, node),
         "Reshape" => fold_reshape(graph, node),
         "Transpose" => fold_transpose(graph, node),
@@ -267,6 +287,111 @@ fn fold_node(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> 
         "Range" => fold_range(graph, node),
         _ => None,
     }
+}
+
+/// Perform the proof after the constant worklist has materialized index cones.
+fn fold_scatter_overwrites(graph: &mut Graph) {
+    let candidates: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            (node.op_type == "ScatterND"
+                && matches!(node.domain.as_str(), "" | "ai.onnx")
+                && node.overload.is_empty()
+                && !node.has_runtime_artifact())
+            .then_some(id)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let captures: HashSet<_> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    for id in candidates {
+        let node = graph.node(id);
+        let Some((output, updates)) = full_scatter_overwrite(graph, node) else {
+            continue;
+        };
+        if graph.value(output).is_graph_output || captures.contains(&output) {
+            // Keep public or lexically captured value names and their metadata.
+            let mut identity =
+                onnx_runtime_ir::Node::new(id, "Identity", vec![Some(updates)], vec![output]);
+            identity.name.clone_from(&node.name);
+            identity.domain.clone_from(&node.domain);
+            identity.version = node.version;
+            identity.doc_string.clone_from(&node.doc_string);
+            graph.replace_node(id, identity);
+        } else {
+            graph.replace_all_uses(output, updates);
+            graph.remove_node(id);
+        }
+    }
+}
+
+fn full_scatter_overwrite(
+    graph: &Graph,
+    node: &onnx_runtime_ir::Node,
+) -> Option<(ValueId, ValueId)> {
+    let opset = graph.effective_opset(node)?;
+    if opset < 11 {
+        return None;
+    }
+    if !node.attributes.is_empty()
+        && (opset < 16
+            || node.attributes.len() != 1
+            || node.attr("reduction").and_then(Attribute::as_str) != Some("none"))
+    {
+        return None;
+    }
+    let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = node.outputs.as_slice() else {
+        return None;
+    };
+    let (data, updates_value, output_value) = (
+        graph.try_value(*data)?,
+        graph.try_value(*updates)?,
+        graph.try_value(*output)?,
+    );
+    if data.dtype.byte_size() == 0
+        || data.dtype != updates_value.dtype
+        || data.dtype != output_value.dtype
+        || updates_value.layout != output_value.layout
+        || data.tensor_shape()? != updates_value.tensor_shape()?
+        || data.tensor_shape()? != output_value.tensor_shape()?
+    {
+        return None;
+    }
+    let shape = as_static_shape(data.tensor_shape()?)?;
+    let rank = shape.len();
+    let indices_value = graph.try_value(*indices)?;
+    let indices = inline_const(graph, *indices)?;
+    if indices_value.dtype != indices.dtype
+        || as_static_shape(indices_value.tensor_shape()?)? != indices.dims
+    {
+        return None;
+    }
+    let [index_grid @ .., index_depth] = indices.dims.as_slice() else {
+        return None;
+    };
+    if rank == 0 || *index_depth != rank || index_grid != shape || indices.dtype != DataType::Int64
+    {
+        return None;
+    }
+    let values = read_bounded_int(indices)?;
+    for (mut row, actual) in values.chunks_exact(rank).enumerate() {
+        for (&extent, &coordinate) in shape.iter().rev().zip(actual.iter().rev()) {
+            if coordinate != (row % extent) as i64 {
+                return None;
+            }
+            row /= extent;
+        }
+    }
+    Some((*output, *updates))
 }
 
 /// The inline constant tensor backing `value`, if any (external weights, which
@@ -437,6 +562,178 @@ fn fold_where(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData>
         bytes.extend_from_slice(&selected.data[offset..offset + width]);
     }
     Some(TensorData::from_raw(left.dtype, output, bytes))
+}
+
+fn fold_expand(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    if graph.effective_opset(node)? < 8 || !node.attributes.is_empty() {
+        return None;
+    }
+    let [Some(data), Some(shape)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let data = inline_const(graph, *data)?;
+    bounded_int_numel(data)?;
+    let shape = inline_const(graph, *shape)?;
+    if shape.dtype != DataType::Int64 || shape.dims.len() != 1 {
+        return None;
+    }
+    let requested = read_bounded_int(shape)?
+        .into_iter()
+        .map(|dim| usize::try_from(dim).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let output = broadcast_shapes(&data.dims, &requested).ok()?;
+    let count = bounded_numel(&output)?;
+    let width = data.dtype.byte_size();
+    let mut bytes = Vec::with_capacity(count * width);
+    for i in 0..count {
+        let offset = broadcast_offset(&data.dims, &output, i) * width;
+        bytes.extend_from_slice(&data.data[offset..offset + width]);
+    }
+    Some(TensorData::from_raw(data.dtype, output, bytes))
+}
+
+/// Fold rank-one index vectors with ONNX Slice's step-dependent bounds.
+fn fold_slice(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    if graph.effective_opset(node)? < 10 || !node.attributes.is_empty() {
+        return None;
+    }
+    let [Some(data), Some(starts), Some(ends), rest @ ..] = node.inputs.as_slice() else {
+        return None;
+    };
+    if rest.len() > 2 {
+        return None;
+    }
+    let data = inline_const(graph, *data)?;
+    let [extent] = data.dims.as_slice() else {
+        return None;
+    };
+    bounded_int_numel(data)?;
+    let starts = inline_const(graph, *starts)?;
+    let index = |tensor: &TensorData| {
+        if tensor.dtype != starts.dtype || tensor.dims != [1] {
+            return None;
+        }
+        read_bounded_int(tensor)?.first().copied().map(i128::from)
+    };
+    let start = index(starts)?;
+    let end = index(inline_const(graph, *ends)?)?;
+    let optional = |slot: usize, default| match rest.get(slot).copied().flatten() {
+        Some(id) => index(inline_const(graph, id)?),
+        None => Some(default),
+    };
+    let axis = optional(0, 0)?;
+    let step = optional(1, 1)?;
+    if !matches!(axis, 0 | -1) || step == 0 {
+        return None;
+    }
+    let size = *extent as i128;
+    let width = data.dtype.byte_size();
+    let mut bytes = Vec::new();
+    if size > 0 {
+        let resolve = |value| if value < 0 { value + size } else { value };
+        let (mut index, end) = if step > 0 {
+            (resolve(start).clamp(0, size), resolve(end).clamp(0, size))
+        } else {
+            (
+                resolve(start).clamp(0, size - 1),
+                resolve(end).clamp(-1, size - 1),
+            )
+        };
+        while (step > 0 && index < end) || (step < 0 && index > end) {
+            let offset = index as usize * width;
+            bytes.extend_from_slice(&data.data[offset..offset + width]);
+            index += step;
+        }
+    }
+    Some(TensorData::from_raw(
+        data.dtype,
+        vec![bytes.len() / width],
+        bytes,
+    ))
+}
+
+fn fold_bool_to_float(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    if graph.effective_opset(node)? < 6
+        || node.attributes.len() != 1
+        || node.attr("to").and_then(Attribute::as_int)
+            != Some(i64::from(DataType::Float32.to_onnx()))
+    {
+        return None;
+    }
+    let [Some(data)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let data = inline_const(graph, *data)?;
+    if data.dtype != DataType::Bool
+        || bounded_numel(&data.dims)? != data.data.len()
+        || data.data.iter().any(|&value| value > 1)
+    {
+        return None;
+    }
+    let bytes = data
+        .data
+        .iter()
+        .flat_map(|&value| f32::from(value).to_le_bytes())
+        .collect();
+    Some(TensorData::from_raw(
+        DataType::Float32,
+        data.dims.clone(),
+        bytes,
+    ))
+}
+
+fn fold_trilu(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
+    if graph.effective_opset(node)? < 14 || node.attributes.keys().any(|name| name != "upper") {
+        return None;
+    }
+    let upper = match node.attr("upper") {
+        Some(value) => match value.as_int()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+        None => true,
+    };
+    let [Some(input), rest @ ..] = node.inputs.as_slice() else {
+        return None;
+    };
+    let k = match rest {
+        [] | [None] => 0,
+        [Some(k)] => {
+            let k = inline_const(graph, *k)?;
+            if !k.dims.is_empty() || k.dtype != DataType::Int64 {
+                return None;
+            }
+            *read_bounded_int(k)?.first()?
+        }
+        _ => return None,
+    };
+    let data = inline_const(graph, *input)?;
+    let [.., rows, columns] = data.dims.as_slice() else {
+        return None;
+    };
+    let count = bounded_numel(&data.dims)?;
+    let width = size_of::<f32>();
+    if data.dtype != DataType::Float32 || data.data.len() != count * width {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(data.data.len());
+    for (index, payload) in data.data.chunks_exact(width).enumerate() {
+        let row = (index / columns) % rows;
+        let column = index % columns;
+        let diagonal = column as i128 - row as i128;
+        let retain = if upper {
+            diagonal >= i128::from(k)
+        } else {
+            diagonal <= i128::from(k)
+        };
+        bytes.extend_from_slice(if retain {
+            payload
+        } else {
+            &[0_u8; size_of::<f32>()]
+        });
+    }
+    Some(TensorData::from_raw(data.dtype, data.dims.clone(), bytes))
 }
 
 /// Materialize a small constant shape using the exact scalar fill bytes.
@@ -1164,6 +1461,214 @@ mod tests {
         let folded = fold_constant_of_shape(&graph, &node).unwrap();
         assert!(folded.dims.is_empty());
         assert_eq!(&folded.data[..], fill);
+    }
+
+    #[test]
+    fn folds_integer_slice_and_multidirectional_expand() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let data = const_init(&mut graph, "data", vec![5], &[0, 1, 2, 3, 4]);
+        let starts = const_init(&mut graph, "starts", vec![1], &[-1]);
+        let ends = const_init(&mut graph, "ends", vec![1], &[i64::MIN]);
+        let steps = const_init(&mut graph, "steps", vec![1], &[-2]);
+        let shape = const_init(&mut graph, "shape", vec![2], &[2, 1]);
+        let sliced = graph.create_named_value("sliced", DataType::Int64, static_shape([3]));
+        let output = graph.create_named_value("output", DataType::Int64, static_shape([2, 3]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(data), Some(starts), Some(ends), None, Some(steps)],
+            vec![sliced],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(sliced), Some(shape)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 0);
+        let output = inline_const(&graph, output).unwrap();
+        assert_eq!(output.dims, [2, 3]);
+        assert_eq!(read_i64(output).unwrap(), [4, 2, 0, 4, 2, 0]);
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn declines_invalid_slice_step_and_unbounded_integer_expand() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let data = const_init(&mut graph, "data", vec![1], &[42]);
+        let starts = const_init(&mut graph, "starts", vec![1], &[0]);
+        let ends = const_init(&mut graph, "ends", vec![1], &[1]);
+        let steps = const_init(&mut graph, "steps", vec![1], &[0]);
+        let output = graph.create_named_value("output", DataType::Int64, static_shape([1]));
+        let slice = Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(data), Some(starts), Some(ends), None, Some(steps)],
+            vec![output],
+        );
+        assert!(fold_slice(&graph, &slice).is_none());
+
+        let shape = const_init(&mut graph, "shape", vec![1], &[MAX_FOLD_ELEMS as i64 + 1]);
+        let expand = Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(data), Some(shape)],
+            vec![output],
+        );
+        assert!(fold_expand(&graph, &expand).is_none());
+    }
+
+    #[test]
+    fn folds_bool_cast_to_exact_fp32_zero_and_one() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let condition = raw_const_init(
+            &mut graph,
+            "condition",
+            DataType::Bool,
+            vec![3],
+            vec![0, 1, 0],
+        );
+        let malformed = raw_const_init(&mut graph, "malformed", DataType::Bool, vec![1], vec![2]);
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(condition)], vec![output]);
+        node.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        let folded = fold_bool_to_float(&graph, &node).unwrap();
+        assert_eq!(folded.dtype, DataType::Float32);
+        assert_eq!(folded.dims, [3]);
+        assert_eq!(read_vec_le::<f32>(&folded.data).unwrap(), [0.0, 1.0, 0.0]);
+        node.inputs[0] = Some(malformed);
+        assert!(fold_bool_to_float(&graph, &node).is_none());
+    }
+
+    #[test]
+    fn folds_batched_trilu_without_arithmetic_on_selected_bits() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let payload: [u32; 8] = [0x80000000, 0x7fc00007, 0xff800000, 0x7f800000, 1, 2, 3, 4];
+        let bits = payload.into_iter().flat_map(u32::to_le_bytes).collect();
+        let input = raw_const_init(&mut graph, "input", DataType::Float32, vec![2, 2, 2], bits);
+        let lower = const_init(&mut graph, "k", vec![], &[-1]);
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 2, 2]));
+        let mut trilu = Node::new(NodeId(0), "Trilu", vec![Some(input)], vec![output]);
+        let upper = fold_trilu(&graph, &trilu).unwrap();
+        assert_eq!(upper.dims, [2, 2, 2]);
+        assert_eq!(
+            upper.data,
+            [payload[0], payload[1], 0, payload[3], 1, 2, 0, 4]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+
+        trilu.inputs.push(Some(lower));
+        trilu.attributes.insert("upper".into(), Attribute::Int(0));
+        let lower = fold_trilu(&graph, &trilu).unwrap();
+        assert_eq!(
+            lower.data,
+            [0, 0, payload[2], 0, 0, 0, 3, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn scatter_case(dims: &[usize], coordinates: &[i64]) -> (Graph, ValueId, ValueId, NodeId) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let data = graph.create_named_value(
+            "data",
+            DataType::Float32,
+            static_shape(dims.iter().copied()),
+        );
+        let updates = graph.create_named_value(
+            "updates",
+            DataType::Float32,
+            static_shape(dims.iter().copied()),
+        );
+        let out =
+            graph.create_named_value("out", DataType::Float32, static_shape(dims.iter().copied()));
+        let indices = const_init(
+            &mut graph,
+            "indices",
+            dims.iter().copied().chain([dims.len()]).collect(),
+            coordinates,
+        );
+        graph.add_input(data);
+        graph.add_input(updates);
+        let scatter = graph.insert_node(Node::new(
+            NodeId(0),
+            "ScatterND",
+            vec![Some(data), Some(indices), Some(updates)],
+            vec![out],
+        ));
+        (graph, out, updates, scatter)
+    }
+
+    #[test]
+    fn removes_full_scatter_overwrite_and_preserves_update_value() {
+        let (mut graph, scattered, updates, scatter) =
+            scatter_case(&[2, 2], &[0, 0, 0, 1, 1, 0, 1, 1]);
+        let out = graph.create_named_value("out_abs", DataType::Float32, static_shape([2, 2]));
+        let consumer = graph.insert_node(Node::new(
+            NodeId(0),
+            "Abs",
+            vec![Some(scattered)],
+            vec![out],
+        ));
+        graph.add_output(out);
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(graph.try_node(scatter).is_none());
+        assert_eq!(graph.node(consumer).inputs, [Some(updates)]);
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn full_empty_scatter_preserves_public_output_identity() {
+        let (mut graph, out, updates, scatter) = scatter_case(&[0, 2], &[]);
+        graph.add_output(out);
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.node(scatter).op_type, "Identity");
+        assert_eq!(graph.node(scatter).inputs, [Some(updates)]);
+        assert_eq!(graph.outputs, [out]);
+        assert_eq!(graph.value(out).name.as_deref(), Some("out"));
+        assert_eq!(graph.value(out).shape, static_shape([0, 2]));
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn retains_scatter_without_exact_overwrite_proof() {
+        let (graph, _, _, scatter) = scatter_case(&[2, 2], &[0, 0, 0, 1, 1, 0, 1, 0]);
+        assert!(
+            full_scatter_overwrite(&graph, graph.node(scatter)).is_none(),
+            "duplicated index leaves an uncovered coordinate"
+        );
+
+        let (mut graph, output, updates, scatter) = scatter_case(&[2], &[0, 1]);
+        graph
+            .node_mut(scatter)
+            .attributes
+            .insert("reduction".into(), Attribute::String(b"add".to_vec()));
+        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
+        graph.node_mut(scatter).attributes.clear();
+        graph.value_mut(output).dtype = DataType::Float64;
+        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
+        graph.value_mut(output).dtype = DataType::Float32;
+        graph.value_mut(updates).shape = static_shape([1, 2]);
+        assert!(full_scatter_overwrite(&graph, graph.node(scatter)).is_none());
     }
 
     fn run_reference_ascending_fixpoint(graph: &mut Graph) {
