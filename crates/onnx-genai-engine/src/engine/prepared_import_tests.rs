@@ -2646,11 +2646,100 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
     assert_native(with, policy);
 }
 
-mod qwen35_engine_source {
+mod hybrid_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/qwen35_fixture.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen3next_source.rs"
+    ));
+}
+
+fn check_prepared_hybrid_native_engine(fixture: hybrid_engine_source::Fixture) {
+    let kernel = fixture.kernel;
+    let original = fixture.bytes();
+    let wrapped = fixture.bytes_with_tokenizer();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original.gguf");
+    std::fs::write(&path, &wrapped).unwrap();
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(6);
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    onnx_genai_metadata::validate(prepared.inference_metadata().unwrap()).unwrap();
+    let imported = prepared.import().unwrap();
+    assert_eq!(imported.source_context, 19);
+    assert_eq!(imported.effective_context, 6);
+    assert_eq!(imported.sources[0].mapping().bytes(), wrapped.as_slice());
+    let mut mismatch = policy.clone();
+    mismatch.context_limit = std::num::NonZeroUsize::new(7);
+    let error = match Engine::from_prepared(prepared.clone(), mismatch) {
+        Ok(_) => panic!("changed effective context must refuse stale capability"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("effective context"));
+    let ids = [1u32, 3, 2, 5, 4, 2];
+    let scalar_ids = ids.map(i64::from);
+    let positions = [0i64, 1, 2, 3, 4, 5];
+    for chunks in [vec![6usize], vec![2, 1, 2, 1]] {
+        let mut engine = Engine::from_prepared(prepared.clone(), policy.clone()).unwrap();
+        let mut end = 0;
+        for count in chunks {
+            let start = end;
+            end += count;
+            let native = engine.native_decode_session_mut().unwrap();
+            assert!(native.has_recurrent_state_public());
+            assert_eq!(native.current_len(), start);
+            let actual = native.decode(&ids[start..end], start).unwrap();
+            assert_eq!(native.current_len(), end);
+            let expected = fixture.expected(&scalar_ids[..end], &positions[..end], false);
+            near(
+                &actual.iter().flatten().copied().collect::<Vec<_>>(),
+                &expected["logits"][start * 7..],
+                "real Native Engine whole/cached original hybrid logits",
+            );
+            let memory = engine.governor.memory().clone();
+            let snapshot = engine
+                .native_decode_session_mut()
+                .unwrap()
+                .snapshot_past()
+                .unwrap();
+            let layout = snapshot
+                .portable_layout(crate::NativeStateFileLimits::default(), &memory)
+                .unwrap();
+            let description = serde_json::to_value(&layout).unwrap();
+            let conv = description["past"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["name"].as_str().unwrap().ends_with("gdn_conv"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                conv.len(),
+                3,
+                "every original GDN layer has explicit conv carry even for zero history"
+            );
+            for entry in conv {
+                assert_eq!(entry["shape"], serde_json::json!([1, 40, kernel - 1]));
+                assert_eq!(entry["dtype"], serde_json::json!(1));
+            }
+        }
+        let native = engine.native_decode_session_mut().unwrap();
+        native.reset().unwrap();
+        assert_eq!(native.current_len(), 0);
+        let actual = native.decode(&ids, 0).unwrap();
+        assert_eq!(native.current_len(), 6);
+        near(
+            &actual.iter().flatten().copied().collect::<Vec<_>>(),
+            &fixture.expected(&scalar_ids, &positions, false)["logits"],
+            "Native Engine reset reinitializes empty/fixed mixed carries",
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), wrapped);
+    assert_eq!(fixture.bytes(), original);
 }
 
 #[test]
@@ -2694,7 +2783,7 @@ fn qwen35_prepared_native_engine_zero_conv_and_mixed_state_commit_reset_retry() 
         ),
     ] {
         let fixture =
-            qwen35_engine_source::Fixture::with_kernel(moe, merged, fused_experts, kernel);
+            hybrid_engine_source::Fixture::with_kernel(moe, merged, fused_experts, kernel);
         let original = fixture.bytes();
         let actual_sha = Sha256::digest(&original)
             .iter()
@@ -2704,85 +2793,14 @@ fn qwen35_prepared_native_engine_zero_conv_and_mixed_state_commit_reset_retry() 
             actual_sha, producer_sha,
             "default producer bytes must preserve actual R96 original-source evidence"
         );
-        let wrapped = fixture.bytes_with_tokenizer();
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("original.gguf");
-        std::fs::write(&path, &wrapped).unwrap();
-        let mut policy = config();
-        policy.context_limit = std::num::NonZeroUsize::new(6);
-        let prepared =
-            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
-                .unwrap();
-        onnx_genai_metadata::validate(prepared.inference_metadata().unwrap()).unwrap();
-        let imported = prepared.import().unwrap();
-        assert_eq!(imported.source_context, 19);
-        assert_eq!(imported.effective_context, 6);
-        assert_eq!(imported.sources[0].mapping().bytes(), wrapped.as_slice());
-        let mut mismatch = policy.clone();
-        mismatch.context_limit = std::num::NonZeroUsize::new(7);
-        let error = match Engine::from_prepared(prepared.clone(), mismatch) {
-            Ok(_) => panic!("changed effective context must refuse stale capability"),
-            Err(error) => error,
-        };
-        assert!(format!("{error:#}").contains("effective context"));
-        let ids = [1u32, 3, 2, 5, 4, 2];
-        let scalar_ids = ids.map(i64::from);
-        let positions = [0i64, 1, 2, 3, 4, 5];
-        for chunks in [vec![6usize], vec![2, 1, 2, 1]] {
-            let mut engine = Engine::from_prepared(prepared.clone(), policy.clone()).unwrap();
-            let mut end = 0;
-            for count in chunks {
-                let start = end;
-                end += count;
-                let native = engine.native_decode_session_mut().unwrap();
-                assert!(native.has_recurrent_state_public());
-                assert_eq!(native.current_len(), start);
-                let actual = native.decode(&ids[start..end], start).unwrap();
-                assert_eq!(native.current_len(), end);
-                let expected = fixture.expected(&scalar_ids[..end], &positions[..end], false);
-                near(
-                    &actual.iter().flatten().copied().collect::<Vec<_>>(),
-                    &expected["logits"][start * 7..],
-                    "real Native Engine whole/cached original Qwen35 logits",
-                );
-                let memory = engine.governor.memory().clone();
-                let snapshot = engine
-                    .native_decode_session_mut()
-                    .unwrap()
-                    .snapshot_past()
-                    .unwrap();
-                let layout = snapshot
-                    .portable_layout(crate::NativeStateFileLimits::default(), &memory)
-                    .unwrap();
-                let description = serde_json::to_value(&layout).unwrap();
-                let conv = description["past"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|entry| entry["name"].as_str().unwrap().ends_with("gdn_conv"))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    conv.len(),
-                    3,
-                    "every original GDN layer has explicit conv carry even for zero history"
-                );
-                for entry in conv {
-                    assert_eq!(entry["shape"], serde_json::json!([1, 40, kernel - 1]));
-                    assert_eq!(entry["dtype"], serde_json::json!(1));
-                }
-            }
-            let native = engine.native_decode_session_mut().unwrap();
-            native.reset().unwrap();
-            assert_eq!(native.current_len(), 0);
-            let actual = native.decode(&ids, 0).unwrap();
-            assert_eq!(native.current_len(), 6);
-            near(
-                &actual.iter().flatten().copied().collect::<Vec<_>>(),
-                &fixture.expected(&scalar_ids, &positions, false)["logits"],
-                "Native Engine reset reinitializes empty/fixed mixed carries",
-            );
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), wrapped);
-        assert_eq!(fixture.bytes(), original);
+        check_prepared_hybrid_native_engine(fixture);
+    }
+}
+
+#[test]
+fn qwen3next_prepared_native_engine_grouped_source_zero_conv_commit_reset_retry() {
+    for (legacy, fused_experts, kernel) in [(true, false, 3), (false, true, 3), (true, true, 1)] {
+        let fixture = hybrid_engine_source::Fixture::qwen3next(legacy, fused_experts, kernel);
+        check_prepared_hybrid_native_engine(fixture);
     }
 }

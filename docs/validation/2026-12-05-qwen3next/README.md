@@ -1,0 +1,11 @@
+# Qwen3Next original grouped GGUF acceptance
+
+Original per-key QKVZ/BA matrices and already-converted separate QKV/Z exports are distinct declared layouts. GroupedProjection performs one original affine and splits/views activations, preserving original coefficients and parameter registration. Existing separate/concatenated paths and Qwen3.5 Tiled/Qwen4 behavior remain unchanged.
+
+Strict all-target checks and 114 positively discovered Native definitions pass, including arbitrary grouped widths/bias/leading dimensions, preflight, existing dense/NN, Qwen3.5 and Qwen4 regressions. Three authored F32 sources cover original grouped/separate expert K3, optimized separate/fused expert K3 and original grouped/fused expert K1. Each compares204 complete Native/NumPy and 204 direct actual-HF arrays over whole6,5+1,2+1+2+1,singletons and InputsEmbeds:612 comparisons per path. Maximum absolute error is below 4e-6 with unchanged tolerances. All six gate/layout/L2/rotary/RMS-offset/FFN-placement controls are distinguished. The NumPy final-state partition-invariance assertion is retained.
+
+Real Engine boundary tests cover the three Next profiles and retain all five prior Qwen3.5 profiles: prepare, canonical metadata validation, Native CPU load, whole/cached complete logits, committed length, recurrent-state presence, three actual conv snapshot shapes/dtypes including[1,40,0], reset/reinitialize and context6/requested7 refusal followed by healthy retry. Default original weights and tokenizer wrapper use the same source tensors. Existing Qwen3.5 original sources and complete Native observations remain byte-identical to their earlier gate.
+
+The source contract uses agreeing 1e-6 Q/K L2 epsilon. A Python Mobius default of zero is not treated as positive numerical evidence. Critical primary reader/HF pins and original source/native hashes are checked by the committed driver; Native executes with invalid ORT paths. Raw full-array reports remain local/regenerable; acceptance.json preserves commands, hashes, comparison counts/maxima and controls.
+
+This is authored CPU model/Engine evidence, not full-checkpoint, quantized-Next, production tokenizer/generated-text, multimedia, GPU or performance acceptance. Documentation is the only post-runtime change.

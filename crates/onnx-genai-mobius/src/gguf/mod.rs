@@ -104,7 +104,9 @@ pub fn resolve(
     }
     if matches!(
         index.metadata.get("general.architecture"),
-        Some(GgufMetadataValue::String("qwen35" | "qwen35moe"))
+        Some(GgufMetadataValue::String(
+            "qwen35" | "qwen35moe" | "qwen3next"
+        ))
     ) {
         return Ok(ResolvedDecoder {
             model: ResolvedKind::Sequential(Box::new(qwen35::resolve(index, options)?)),

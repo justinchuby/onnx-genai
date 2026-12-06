@@ -1,7 +1,7 @@
 //! Stateful projected gated-delta mixer built from format-independent operators.
 use super::{
-    CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, Linear,
-    ShortConvActivation, ShortConvInputs, compute_dtype, invalid, read_parameter,
+    CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, GroupedProjection,
+    Linear, ShortConvActivation, ShortConvInputs, compute_dtype, invalid, read_parameter,
 };
 use crate::{
     Result,
@@ -25,13 +25,26 @@ pub enum ValueHeadLayout {
 /// Concatenated weights are read once and their ACTIVATIONS are sliced; packed
 /// source bytes are never divided into invented named weight files.
 pub enum ProjectionPairWeights {
-    Separate { first: Parameter, second: Parameter },
+    Separate {
+        first: Parameter,
+        second: Parameter,
+    },
     Concatenated(Parameter),
+    /// One original matrix interleaves all declared fields inside each group.
+    /// First/second list the field widths contributing to each pair output,
+    /// flattened group-major per field then concatenated, never source repack.
+    GroupedFields {
+        projection: Parameter,
+        groups: usize,
+        first: Vec<usize>,
+        second: Vec<usize>,
+    },
 }
 #[derive(Clone)]
 enum ProjectionPair {
     Separate(Linear, Linear),
     Concatenated(Linear, usize, usize),
+    GroupedFields(GroupedProjection, usize),
 }
 impl ProjectionPair {
     fn new(
@@ -61,6 +74,31 @@ impl ProjectionPair {
             ProjectionPairWeights::Concatenated(p) => {
                 Self::Concatenated(checked(p, width)?, first, second)
             }
+            ProjectionPairWeights::GroupedFields {
+                projection,
+                groups,
+                first: a,
+                second: b,
+            } => {
+                let sum =
+                    |fields: &[usize]| fields.iter().try_fold(0usize, |s, &n| s.checked_add(n));
+                if a.is_empty()
+                    || b.is_empty()
+                    || sum(&a).and_then(|n| n.checked_mul(groups)) != Some(first)
+                    || sum(&b).and_then(|n| n.checked_mul(groups)) != Some(second)
+                {
+                    return Err(invalid(
+                        "grouped projection fields must cover the exact first/second semantic affine extents; supply the original per-group layout",
+                    ));
+                }
+                let first_fields = a.len();
+                let mut fields = a;
+                fields.extend(b);
+                Self::GroupedFields(
+                    GroupedProjection::new(checked(projection, width)?, groups, fields)?,
+                    first_fields,
+                )
+            }
         })
     }
     fn forward(&self, op: &mut OpBuilder<'_>, input: &Value) -> Result<(Value, Value)> {
@@ -74,6 +112,21 @@ impl ProjectionPair {
                     slice_last(op, &value, 0, *a)?,
                     slice_last(op, &value, *a, *a + *b)?,
                 ))
+            }
+            Self::GroupedFields(projection, first_count) => {
+                let mut fields = projection.forward(op, input.clone())?;
+                let second = fields.split_off(*first_count);
+                let concat = |op: &mut OpBuilder<'_>, values: Vec<Value>| -> Result<Value> {
+                    if values.len() == 1 {
+                        return values
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| invalid("validated grouped pair field missing"));
+                    }
+                    let inputs = values.iter().map(Input::Value).collect::<Vec<_>>();
+                    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])
+                };
+                Ok((concat(op, fields)?, concat(op, second)?))
             }
         }
     }

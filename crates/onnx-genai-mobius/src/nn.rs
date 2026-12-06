@@ -331,7 +331,9 @@ pub use routed::{
 };
 
 mod projection_views;
-pub use projection_views::{HeadwiseGateOutputs, HeadwiseGateProjection, split_last};
+pub use projection_views::{
+    GroupedProjection, HeadwiseGateOutputs, HeadwiseGateProjection, split_last,
+};
 
 mod ngram;
 pub use ngram::{NGramConfig, NGramInputs, NGramLookup, NGramOutputs};

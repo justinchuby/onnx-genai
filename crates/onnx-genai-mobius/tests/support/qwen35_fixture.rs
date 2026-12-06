@@ -10,6 +10,8 @@ const HV: usize = 6;
 const D: usize = 4;
 const C: usize = 40;
 pub struct Fixture {
+    pub grouped: bool,
+    pub wrong_grouped_halves: bool,
     pub kernel: usize,
     pub moe: bool,
     pub merged: bool,
@@ -59,6 +61,8 @@ impl Fixture {
     pub fn with_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) -> Self {
         assert!(matches!(kernel, 1 | 3), "authored fixture kernel cohort");
         let mut f = Self {
+            grouped: false,
+            wrong_grouped_halves: false,
             kernel,
             moe,
             merged,
@@ -212,7 +216,13 @@ impl Fixture {
         self.bytes_with_extra_facts(heads, &[])
     }
     fn bytes_with_extra_facts(&self, heads: Option<&[u32]>, extra: &[wire::Fact]) -> Vec<u8> {
-        let arch = if self.moe { "qwen35moe" } else { "qwen35" };
+        let arch = if self.grouped {
+            "qwen3next"
+        } else if self.moe {
+            "qwen35moe"
+        } else {
+            "qwen35"
+        };
         let mut facts = vec![("general.architecture".into(), 8, wire::string(arch))];
         for (name, value) in [
             ("block_count", 5),
@@ -253,7 +263,9 @@ impl Fixture {
         for v in [1u32, 0, 0, 0] {
             a.extend(v.to_le_bytes());
         }
-        facts.push((format!("{arch}.rope.dimension_sections"), 9, a));
+        if !self.grouped {
+            facts.push((format!("{arch}.rope.dimension_sections"), 9, a));
+        }
         if self.moe {
             for (name, value) in [
                 ("expert_count", 3u32),
@@ -307,7 +319,39 @@ impl Fixture {
         widths: [usize; 2],
     ) -> (Vec<f32>, Vec<f32>) {
         let [na, nb] = widths;
-        if self.merged {
+        if self.grouped && self.wrong_grouped_halves && (a == "ssm_beta" || self.merged) {
+            let name = if a == "ssm_beta" { "ssm_ba" } else { "ssm_in" };
+            let v = self.linear(x, &format!("{stem}.{name}.weight"), na + nb);
+            (v[..na].into(), v[na..].into())
+        } else if self.grouped && a == "ssm_beta" {
+            let v = self.linear(x, &format!("{stem}.ssm_ba.weight"), na + nb);
+            let mut beta = vec![];
+            let mut alpha = vec![];
+            for group in 0..HK {
+                let start = group * 2 * (HV / HK);
+                beta.extend_from_slice(&v[start..start + HV / HK]);
+                alpha.extend_from_slice(&v[start + HV / HK..start + 2 * (HV / HK)]);
+            }
+            (beta, alpha)
+        } else if self.grouped && self.merged {
+            let v = self.linear(x, &format!("{stem}.ssm_in.weight"), na + nb);
+            let mut q = vec![];
+            let mut k = vec![];
+            let mut value = vec![];
+            let mut gate = vec![];
+            for group in 0..HK {
+                let start = group * (2 * D + 2 * (HV / HK) * D);
+                q.extend_from_slice(&v[start..start + D]);
+                k.extend_from_slice(&v[start + D..start + 2 * D]);
+                value.extend_from_slice(&v[start + 2 * D..start + 2 * D + (HV / HK) * D]);
+                gate.extend_from_slice(
+                    &v[start + 2 * D + (HV / HK) * D..start + 2 * D + 2 * (HV / HK) * D],
+                );
+            }
+            q.extend(k);
+            q.extend(value);
+            (q, gate)
+        } else if self.merged {
             let v = self.linear(x, &format!("{stem}.{merged}.weight"), na + nb);
             (v[..na].into(), v[na..].into())
         } else {
@@ -376,7 +420,11 @@ impl Fixture {
                     }
                     let mut output = vec![0.; HV * D];
                     for head in 0..HV {
-                        let stored = (head % (HV / HK)) * HK + head / (HV / HK);
+                        let stored = if self.grouped {
+                            head
+                        } else {
+                            (head % (HV / HK)) * HK + head / (HV / HK)
+                        };
                         let key_head = head / (HV / HK);
                         let qs = &filtered[key_head * D..(key_head + 1) * D];
                         let ks = &filtered[HK * D + key_head * D..HK * D + (key_head + 1) * D];
