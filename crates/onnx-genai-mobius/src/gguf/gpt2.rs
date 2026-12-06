@@ -10,8 +10,8 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     models::dense::{
         self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm,
-        ResidualKind, ResolvedDenseModel,
+        FeedForwardWeights, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
+        QueryKeyNorm, ResidualKind, ResolvedDenseModel,
     },
     nn::Activation,
 };
@@ -148,16 +148,20 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 attention_post_norm: None,
                 feed_forward_post_norm: None,
                 query_key_norm: QueryKeyNorm::None,
-                attention_norm: format!("{stem}.attn_norm.weight"),
-                attention_norm_bias: Some(format!("{stem}.attn_norm.bias")),
+                attention_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.attn_norm.weight"),
+                    bias: Some(format!("{stem}.attn_norm.bias")),
+                }),
                 qkv: QkvWeights::Fused {
                     projection: biased(&tensors, &format!("{stem}.attn_qkv"))?,
                     widths: [hidden; 3],
                     output_biases: None,
                 },
                 attention_output: biased(&tensors, &format!("{stem}.attn_output"))?,
-                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
-                feed_forward_norm_bias: Some(format!("{stem}.ffn_norm.bias")),
+                feed_forward_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: Some(format!("{stem}.ffn_norm.bias")),
+                }),
                 feed_forward: FeedForwardWeights::Plain {
                     up: biased(&tensors, &format!("{stem}.ffn_up"))?,
                     down: biased(&tensors, &format!("{stem}.ffn_down"))?,

@@ -1,0 +1,392 @@
+//! OLMo2 Native/original-wire full scalar and source-bound observation tests.
+use onnx_genai_mobius::gguf::{self, BuildOptions};
+use onnx_runtime_ir::DataType;
+use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+mod oracle {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/gguf_decoder_oracle.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/olmo2_source.rs"
+    ));
+}
+use oracle::Fixture;
+#[derive(Debug, Default)]
+struct MappingPolicy {
+    reserves: AtomicUsize,
+    live: Arc<AtomicUsize>,
+}
+#[derive(Debug)]
+struct MappingLease(Arc<AtomicUsize>);
+impl Drop for MappingLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+impl ExternalMappingAdmission for MappingPolicy {
+    fn reserve(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(MappingLease(self.live.clone())))
+    }
+}
+fn values(tensor: &Tensor) -> Vec<f32> {
+    match tensor.dtype {
+        DataType::Float32 => tensor.to_vec_f32(),
+        DataType::Float16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        DataType::BFloat16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        dtype => panic!("unexpected numeric output dtype {dtype:?}"),
+    }
+}
+fn near(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
+            "{label}[{i}] Native={a} scalar={e}"
+        );
+    }
+}
+fn execute(
+    session: &mut InferenceSession,
+    ids: &[i64],
+    offset: usize,
+    cache: &BTreeMap<String, Tensor>,
+    fixture: &Fixture,
+    dtype: DataType,
+) -> BTreeMap<String, Tensor> {
+    let tokens = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+    let positions = Tensor::from_i64(
+        &[1, ids.len()],
+        &(offset..offset + ids.len())
+            .map(|v| v as i64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut cold = BTreeMap::new();
+    if offset == 0 {
+        for (i, &d) in fixture.head_dims.iter().enumerate() {
+            for kind in ["key", "value"] {
+                cold.insert(
+                    format!("past_key_values.{i}.{kind}"),
+                    Tensor::zeros(dtype, vec![1, fixture.kv_heads, 0, d]).unwrap(),
+                );
+            }
+        }
+    }
+    let mut inputs = vec![("input_ids", &tokens), ("position_ids", &positions)];
+    for (name, tensor) in &cold {
+        inputs.push((name.as_str(), tensor));
+    }
+    let renamed = cache
+        .keys()
+        .map(|name| name.replacen("present.", "past_key_values.", 1))
+        .collect::<Vec<_>>();
+    for ((_, tensor), name) in cache.iter().zip(&renamed) {
+        inputs.push((name.as_str(), tensor));
+    }
+    let names = session
+        .outputs()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect::<Vec<_>>();
+    names
+        .into_iter()
+        .zip(session.run(&inputs).unwrap())
+        .collect()
+}
+fn assert_outputs(
+    outputs: &BTreeMap<String, Tensor>,
+    expected: &BTreeMap<String, Vec<f32>>,
+    current_tokens: usize,
+    total_tokens: usize,
+    fixture: &Fixture,
+    dtype: DataType,
+) {
+    assert_eq!(outputs.len(), expected.len());
+    for (name, reference) in expected {
+        let tensor = &outputs[name];
+        let data = values(tensor);
+        if name.starts_with("present.") {
+            let layer = name.split('.').nth(1).unwrap().parse::<usize>().unwrap();
+            assert_eq!(
+                tensor.shape,
+                vec![1, fixture.kv_heads, total_tokens, fixture.head_dims[layer]]
+            );
+            assert_eq!(tensor.dtype, dtype);
+            near(&data, reference, name);
+        } else {
+            assert_eq!(tensor.dtype, DataType::Float32);
+            let width = if name == "logits" {
+                fixture.weights["output.weight"].len() / fixture.hidden
+            } else {
+                fixture.hidden
+            };
+            assert_eq!(tensor.shape, vec![1, current_tokens, width]);
+            near(
+                &data,
+                &reference[reference.len() - current_tokens * width..],
+                name,
+            );
+        }
+    }
+}
+fn options(dtype: DataType) -> BuildOptions {
+    BuildOptions {
+        sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+        cache_dtype: dtype,
+        context_limit: None,
+        max_layers: 16,
+        max_tensors: 1000,
+        max_nodes: 3000,
+        max_inline_bytes: 65536,
+    }
+}
+fn check(fused: bool) {
+    let fixture = Fixture::olmo2();
+    let bytes = fixture.olmo2_bytes(fused);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let policy = Arc::new(MappingPolicy::default());
+    let source = OpenedWeightSource::open_confined(root.path(), "original.gguf", "source.gguf")
+        .unwrap()
+        .admit_and_map(policy.clone(), || Ok(()))
+        .unwrap();
+    let index =
+        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let model = gguf::build(&index, options(DataType::Float32)).unwrap();
+    assert_eq!(model.source_bindings.len(), index.tensors.len());
+    let make = |graph| {
+        InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap()
+    };
+    let mut session = make(model.graph);
+    for name in index.tensors.keys() {
+        let weight = session.initializer_store().named_initializer(name).unwrap();
+        assert_eq!(
+            session
+                .initializer_store()
+                .external_mmap_provenance(weight.weight())
+                .unwrap()
+                .0,
+            source.mapping().identity()
+        );
+    }
+    let capture = |output: &BTreeMap<String, Tensor>| {
+        output
+            .iter()
+            .map(|(name, t)| {
+                (
+                    name.clone(),
+                    serde_json::json!({"shape":t.shape,"dtype":"float32","values":values(t)}),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut history = vec![];
+    let mut cache = BTreeMap::new();
+    let mut observed = vec![];
+    for chunk in [&[1i64, 3][..], &[2i64][..], &[5i64][..]] {
+        let offset = history.len();
+        history.extend(chunk.iter().map(|&v| v as usize));
+        let out = execute(
+            &mut session,
+            chunk,
+            offset,
+            &cache,
+            &fixture,
+            DataType::Float32,
+        );
+        assert_outputs(
+            &out,
+            &fixture.reference(&history, 1., 1),
+            chunk.len(),
+            history.len(),
+            &fixture,
+            DataType::Float32,
+        );
+        observed.push(capture(&out));
+        cache = out
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("present."))
+            .collect();
+    }
+    let ids = [1i64, 3, 2, 5];
+    let mut full = make(
+        gguf::build(&index, options(DataType::Float32))
+            .unwrap()
+            .graph,
+    );
+    let out = execute(
+        &mut full,
+        &ids,
+        0,
+        &BTreeMap::new(),
+        &fixture,
+        DataType::Float32,
+    );
+    assert_outputs(
+        &out,
+        &fixture.reference(&ids.map(|v| v as usize), 1., 1),
+        4,
+        4,
+        &fixture,
+        DataType::Float32,
+    );
+    let mut wrong = Fixture::olmo2();
+    wrong.full_qk_per_head_control = true;
+    let counter = wrong.reference(&ids.map(|v| v as usize), 1., 1);
+    assert!(
+        counter.values().flatten().all(|v| v.is_finite()),
+        "wrong control must remain finite to count as numeric distinction"
+    );
+    assert!(
+        values(&out["logits"])
+            .iter()
+            .zip(&counter["logits"])
+            .any(|(a, b)| (a - b).abs() > 0.00015 * (1. + b.abs())),
+        "full projection RMS must not become per-head RMS"
+    );
+    let mut wrong = Fixture::olmo2();
+    wrong.post_attention_norm = false;
+    wrong.post_ffn_norm = false;
+    let counter = wrong.reference(&ids.map(|v| v as usize), 1., 1);
+    assert!(
+        counter.values().flatten().all(|v| v.is_finite()),
+        "wrong control must remain finite to count as numeric distinction"
+    );
+    assert!(
+        values(&out["logits"])
+            .iter()
+            .zip(&counter["logits"])
+            .any(|(a, b)| (a - b).abs() > 0.00015 * (1. + b.abs())),
+        "real post-branch normalization must affect logits"
+    );
+    if let Ok(directory) = std::env::var("NXRT_OLMO2_EXPORT_DIR") {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let label = if fused { "fused" } else { "separate" };
+        std::fs::write(
+            directory.join(format!("olmo2-{label}.gguf")),
+            source.bytes(),
+        )
+        .unwrap();
+        let sha = source
+            .digest()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let record = serde_json::json!({"source_sha256":sha,"source_bytes":source.bytes().len(),"chunks":[[1,3],[2],[5]],"steps":observed,"whole":capture(&out)});
+        std::fs::write(
+            directory.join(format!("olmo2-{label}.native.json")),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+#[test]
+fn olmo2_native_full_projection_qk_post_norm_and_original_qkv_layouts() {
+    check(false);
+    check(true);
+}
+#[test]
+fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry() {
+    let fixture = Fixture::olmo2();
+    let bytes = fixture.olmo2_bytes(false);
+    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    index.metadata.insert(
+        "olmo2.rope.dimension_count",
+        onnx_runtime_loader::GgufMetadataValue::Uint32(4),
+    );
+    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    index.metadata.remove("olmo2.rope.dimension_count");
+    index.metadata.insert(
+        "olmo2.attention.sliding_window",
+        onnx_runtime_loader::GgufMetadataValue::Uint32(4),
+    );
+    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    index.metadata.remove("olmo2.attention.sliding_window");
+    index.metadata.insert(
+        "olmo2.attention.sliding_window_pattern",
+        onnx_runtime_loader::GgufMetadataValue::Bool(false),
+    );
+    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    index
+        .metadata
+        .remove("olmo2.attention.sliding_window_pattern");
+    let post = index
+        .tensors
+        .remove("blk.0.post_attention_norm.weight")
+        .unwrap();
+    assert!(gguf::build(&index, options(DataType::Float32)).is_err());
+    index
+        .tensors
+        .insert("blk.0.post_attention_norm.weight".into(), post);
+    let mut wrong = Fixture::olmo2();
+    wrong
+        .wire
+        .iter_mut()
+        .find(|t| t.0 == "blk.0.attn_q_norm.weight")
+        .unwrap()
+        .2 = vec![4, 6];
+    let wrong_bytes = wrong.olmo2_bytes(false);
+    let wrong_index =
+        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    assert!(
+        gguf::build(&wrong_index, options(DataType::Float32)).is_err(),
+        "flat Q scale must not be reinterpreted as head-specific rank-two scale"
+    );
+    let mut wrong = Fixture::olmo2();
+    wrong.wire.push((
+        "blk.0.attn_norm.weight".into(),
+        0,
+        vec![24],
+        (0..24).flat_map(|_| 0.75f32.to_le_bytes()).collect(),
+    ));
+    let wrong_bytes = wrong.olmo2_bytes(false);
+    let wrong_index =
+        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    assert!(
+        gguf::build(&wrong_index, options(DataType::Float32)).is_err(),
+        "an unexpected original pre-norm tensor cannot be silently discarded"
+    );
+    let mut limited = options(DataType::Float32);
+    limited.max_tensors = 0;
+    let error = gguf::build(&index, limited).err().unwrap();
+    assert!(error.to_string().contains("max_tensors"));
+    assert!(gguf::build(&index, options(DataType::Float32)).is_ok());
+}

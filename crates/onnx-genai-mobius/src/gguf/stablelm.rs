@@ -5,16 +5,14 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    component::TensorBinding,
     models::dense::{
         self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm,
-        ResidualKind, ResolvedDenseModel, RotaryLayout,
+        FeedForwardWeights, NormalizationKind, NormalizationWeights, PositionEncoding,
+        QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
-use std::collections::BTreeMap;
 fn bad(field: &str, why: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("StableLM GGUF {field:?}: {why}"))
 }
@@ -37,49 +35,6 @@ const FACTS: &[&str] = &[
     "rope.scaling.factor",
     "rope.scale_linear",
 ];
-fn qkv(t: &BTreeMap<String, TensorBinding>, s: &str, widths: [usize; 3]) -> Result<QkvWeights> {
-    let fused = format!("{s}.attn_qkv");
-    let separate = [
-        format!("{s}.attn_q"),
-        format!("{s}.attn_k"),
-        format!("{s}.attn_v"),
-    ];
-    if t.contains_key(&format!("{fused}.weight")) {
-        if separate
-            .iter()
-            .any(|v| t.contains_key(&format!("{v}.weight")))
-        {
-            return Err(bad(
-                s,
-                "fused and separate QKV weights coexist; select one complete original layout",
-            ));
-        }
-        let projection = projection(t, &fused);
-        let biases = separate.each_ref().map(|v| format!("{v}.bias"));
-        let n = biases.iter().filter(|v| t.contains_key(*v)).count();
-        let output_biases = match (projection.bias.is_some(), n) {
-            (false, 0) | (true, 0) => None,
-            (false, 3) => Some(biases),
-            _ => {
-                return Err(bad(
-                    s,
-                    "partial or overlapping fused/separate QKV biases; preserve one complete affine layout",
-                ));
-            }
-        };
-        Ok(QkvWeights::Fused {
-            projection,
-            widths,
-            output_biases,
-        })
-    } else {
-        Ok(QkvWeights::Separate {
-            query: projection(t, &separate[0]),
-            key: projection(t, &separate[1]),
-            value: projection(t, &separate[2]),
-        })
-    }
-}
 pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedDenseModel> {
     if !matches!(
         index.metadata.get("general.type"),
@@ -224,12 +179,16 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 attention_post_norm: None,
                 feed_forward_post_norm: None,
                 query_key_norm,
-                attention_norm: format!("{stem}.attn_norm.weight"),
-                attention_norm_bias: Some(format!("{stem}.attn_norm.bias")),
-                qkv: qkv(&tensors, &stem, [hidden, kh * d, kh * d])?,
+                attention_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.attn_norm.weight"),
+                    bias: Some(format!("{stem}.attn_norm.bias")),
+                }),
+                qkv: super::projection::qkv(&tensors, &stem, [hidden, kh * d, kh * d])?,
                 attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                feed_forward_norm: has_norm.then_some(fnorm),
-                feed_forward_norm_bias: has_bias.then_some(fbias),
+                feed_forward_norm: has_norm.then(|| NormalizationWeights {
+                    scale: fnorm,
+                    bias: has_bias.then_some(fbias),
+                }),
                 feed_forward: FeedForwardWeights::Gated {
                     gate: projection(&tensors, &format!("{stem}.ffn_gate")),
                     up: projection(&tensors, &format!("{stem}.ffn_up")),

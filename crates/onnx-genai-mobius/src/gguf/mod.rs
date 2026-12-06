@@ -13,6 +13,8 @@ mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
+mod olmo2;
+mod projection;
 mod stablelm;
 mod starcoder2;
 use crate::models::dense as model;
@@ -164,6 +166,7 @@ fn resolve_dense(
     companion: Option<&CompanionModelConfig>,
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
         Some(GgufMetadataValue::String("gpt2")) => {
             model::DenseDecoder::new(gpt2::resolve(index, options)?, options.max_inline_bytes)
@@ -243,6 +246,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
         ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
+        ("gguf/olmo2.rs", include_bytes!("olmo2.rs")),
+        ("gguf/projection.rs", include_bytes!("projection.rs")),
         (
             "nn/head_layer_norm.rs",
             include_bytes!("../nn/head_layer_norm.rs"),
