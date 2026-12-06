@@ -42,6 +42,10 @@ The small launcher uses the **unmodified upstream CLI static server**, vendored
 with its source hash and license. It answers `config.json` and serves official
 assets without HTML injection or a fetch override. Its example accepts an API
 origin mounted at `/`; prefix/proxy/TLS deployments require their own acceptance.
+Model loading and unloading in the UI require the backend's explicit
+`--enable-admin-endpoints` management switch (or an enabled model manager).
+The loading browser fixture opts in on its authenticated loopback server.
+
 The browser calls the configured backend directly. Static API requests return
 404 or 405; the host never forwards inference, tools or a CORS proxy. Optional
 request diagnostics belong to the caller and are off by default.

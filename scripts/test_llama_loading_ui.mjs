@@ -152,7 +152,7 @@ async function scenario() {
   } });
   const env = { ...process.env, ONNX_GENAI_EP: 'cpu', ONNX_GENAI_CPU_DECODE_THREADS: '1', ONNX_GENAI_ORT_LIB: '/nxrt-deliberately-missing-ort/libonnxruntime.dylib' };
   for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_ARG_NO_CORS_CREDENTIALS', 'LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE'].includes(name)) delete env[name];
-  child = spawn(binary, ['serve', '--models-config', configuration, '--metrics', '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', '8'], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(binary, ['serve', '--models-config', configuration, '--enable-admin-endpoints', '--metrics', '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', '8'], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   child.on('error', error => { diagnostics += String(error); });
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-24000); });
   await waitForServer(backend, child, () => diagnostics);
@@ -207,6 +207,9 @@ async function scenario() {
   await page.getByRole('menuitem', { name: 'Load', exact: true }).click();
   proof.actualUiLoading = await loadingDom;
   const response = await loadRequest;
+  const loadBody = await response.text();
+  proof.loadHttp = { status: response.status(), url: response.url(), postDataJSON: response.request().postDataJSON(), body: loadBody.slice(0, 65536), bodyCharacters: loadBody.length, bodyTruncated: loadBody.length > 65536 };
+  await save();
   assert.equal(response.status(), 200); assert.equal(response.request().postDataJSON().model, beta);
   await timeout(() => feed.some(x => x.value.model === beta && x.value.event === 'model_status' && x.value.data.status === 'loaded'), 'real Native load must publish loaded status');
   await row.hover();
@@ -256,5 +259,7 @@ finally {
   } catch (error) { failure ??= error; proof.cleanupError = error.message; }
   process.off('SIGINT', sigint); process.off('SIGTERM', sigterm);
 }
+proof.apiRequests = apiRequests.slice(0, 512); proof.statusFeed = feed.slice(0, 512); proof.browserErrors = browserErrors.slice(0, 64);
+proof.observation = observation; proof.observationError = observationFailure?.stack ?? null; proof.feedError = feedError?.stack ?? null; proof.serverDiagnostics = diagnostics;
 proof.status = failure ? 'failed' : 'passed actual Native UI loading operation and real registry loaded state';
 await save(); if (failure) throw failure;
