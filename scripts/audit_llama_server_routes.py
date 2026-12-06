@@ -10,13 +10,17 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM_COMMIT = "e89795bf78b5642f851d208c18e80de01eabbc3a"
+UPSTREAM_COMMIT = "c8abb2d842ab729f9a5fb819f6348fd0d62518ef"
 FIXTURE = ROOT / "tests/fixtures/llama-server-routes.json"
 REPORT = ROOT / "docs/LLAMA_CPP_ENDPOINT_MATRIX.md"
 # Tool execution and MCP transport belong to the external harness. Keep their
 # upstream contracts visible without counting this deliberate boundary as a gap.
 EXTERNAL_HARNESS = {
     ("POST", "/tools"),
+    ("GET", "/tools/tasks/events"),
+    ("GET", "/tools/tasks/output"),
+    ("POST", "/tools/tasks"),
+    ("DELETE", "/tools/tasks"),
     ("GET", "/cors-proxy"),
     ("POST", "/cors-proxy"),
 }
@@ -222,7 +226,7 @@ def main() -> None:
     fixture = json.loads(FIXTURE.read_text())
     if fixture["commit"] != UPSTREAM_COMMIT:
         parser.error(
-            "fixture revision differs from the bundled frontend reference; update the audit deliberately"
+            "fixture revision differs from the declared server route reference; update the audit deliberately"
         )
     if args.upstream:
         revision = subprocess.check_output(
