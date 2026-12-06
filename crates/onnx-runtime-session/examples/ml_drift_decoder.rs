@@ -16,6 +16,10 @@ use onnx_runtime_loader::{OnnxLoadLimits, WeightStore, load_model_with_weights};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use onnx_runtime_tracer::TraceContext;
 
+#[path = "support/drift_shared_cache.rs"]
+mod drift_shared_cache;
+use drift_shared_cache::{Cache, SharedBackend, SharedStep};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Outputs = BTreeMap<String, Tensor>;
 
@@ -110,6 +114,7 @@ fn inputs(
     tokens: &[i64],
     past: usize,
     previous: Option<&Outputs>,
+    shared_input: bool,
 ) -> Result<BTreeMap<String, Tensor>> {
     let allocator = session.host_tensor_allocator()?;
     let mut values = BTreeMap::new();
@@ -119,6 +124,9 @@ fn inputs(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for input in session.inputs() {
         let name = input.name.as_str();
+        if shared_input && name.starts_with("past_key_values.") {
+            continue;
+        }
         let shape = as_static_shape(&input.shape).ok_or_else(|| {
             invalid(format!(
                 "decoder input {name:?} has unspecialized shape {:?}",
@@ -155,11 +163,26 @@ fn inputs(
 
 struct Run {
     outputs: Outputs,
+    shared: Cache,
     build: Duration,
     median: Duration,
     partitions: usize,
     observed_partitions: usize,
     host_nodes: usize,
+}
+
+impl Run {
+    fn materialize_shared(&mut self) -> Result<()> {
+        for (name, cache) in &self.shared {
+            self.outputs.insert(name.clone(), cache.materialize()?);
+        }
+        Ok(())
+    }
+}
+
+enum CacheInput<'a> {
+    Host(Option<&'a Outputs>),
+    Shared(SharedStep<'a>),
 }
 
 fn run_stage(
@@ -168,11 +191,18 @@ fn run_stage(
     plugin: Option<(&Path, &str)>,
     tokens: &[i64],
     past: usize,
-    previous: Option<&Outputs>,
+    cache: CacheInput<'_>,
     repeats: usize,
 ) -> Result<Run> {
+    let (previous, shared) = match cache {
+        CacheInput::Host(previous) => (previous, None),
+        CacheInput::Shared(step) => (None, Some(step)),
+    };
     let require_full_ep =
         plugin.is_some() && std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() == Ok("1");
+    if shared.is_some() && (!require_full_ep || !matches!(plugin, Some((_, "metal")))) {
+        return Err(invalid("shared KV requires strict ML Drift Metal execution").into());
+    }
     let host = Arc::new(CpuExecutionProvider::new()?);
     let mut builder = InferenceSession::builder().model_graph(graph, weights);
     builder = if let Some((path, device_label)) = plugin {
@@ -220,14 +250,33 @@ fn run_stage(
         )).into());
     }
 
-    let values = inputs(&session, tokens, past, previous)?;
+    let values = inputs(
+        &session,
+        tokens,
+        past,
+        previous,
+        shared.as_ref().is_some_and(|step| step.previous.is_some()),
+    )?;
+    let mut shared_outputs = shared
+        .as_ref()
+        .map(|step| step.allocate_outputs(&session))
+        .transpose()?
+        .unwrap_or_default();
+    let mut bound = shared
+        .as_ref()
+        .map(|step| step.bind(&session, &mut shared_outputs))
+        .transpose()?;
     let feeds = values
         .iter()
         .map(|(name, tensor)| (name.as_str(), tensor))
         .collect::<Vec<_>>();
     let (trace, events) = TraceContext::in_memory();
     session.set_trace_context(trace);
-    let first = session.run(&feeds)?;
+    let first = if let Some(bound) = &mut bound {
+        session.run_with_device_bindings(&feeds, bound.bindings())?
+    } else {
+        session.run(&feeds)?.into_iter().map(Some).collect()
+    };
     let mut observed = BTreeMap::new();
     for event in events.events() {
         if event.cat != "op" || event.name != "NativePluginFused" {
@@ -258,8 +307,19 @@ fn run_stage(
     let mut latencies = Vec::with_capacity(repeats);
     for _ in 0..repeats {
         let start = Instant::now();
-        let _ = session.run(&feeds)?;
+        if let Some(bound) = &mut bound {
+            let _ = session.run_with_device_bindings(&feeds, bound.bindings())?;
+        } else {
+            let _ = session.run(&feeds)?;
+        }
         latencies.push(start.elapsed());
+    }
+    if let Some(bound) = bound {
+        bound.verify(
+            (repeats as u64)
+                .checked_add(1)
+                .ok_or_else(|| invalid("shared KV repeat count overflows"))?,
+        )?;
     }
     latencies.sort_unstable();
     let outputs = session
@@ -267,9 +327,11 @@ fn run_stage(
         .iter()
         .map(|output| output.name.clone())
         .zip(first)
+        .filter_map(|(name, tensor)| tensor.map(|tensor| (name, tensor)))
         .collect();
     Ok(Run {
         outputs,
+        shared: shared_outputs,
         build,
         median: latencies[latencies.len() / 2],
         partitions,
@@ -407,48 +469,124 @@ fn main() -> Result<()> {
         .parse::<std::num::NonZeroUsize>()?
         .get();
 
+    let shared_backend = if std::env::var_os("NXRT_DRIFT_SHARED_KV").as_deref()
+        == Some("1".as_ref())
+    {
+        if device_label != "metal"
+            || std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() != Ok("1")
+        {
+            return Err(invalid("NXRT_DRIFT_SHARED_KV=1 needs device label metal and NXRT_DECODER_REQUIRE_FULL_EP=1").into());
+        }
+        let path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .ok_or_else(|| invalid("shared KV requires NXRT_ML_DRIFT_BACKEND_LIBRARY"))?;
+        Some(SharedBackend::load(Path::new(&path))?)
+    } else {
+        None
+    };
+    let steps = match std::env::var("NXRT_DRIFT_DECODE_STEPS") {
+        Ok(value) => value
+            .parse::<std::num::NonZeroUsize>()
+            .map_err(|_| invalid("NXRT_DRIFT_DECODE_STEPS must be a positive integer"))?
+            .get(),
+        Err(std::env::VarError::NotPresent) => {
+            if shared_backend.is_some() {
+                2
+            } else {
+                1
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let (source, weights) = load_model_with_weights(&model, &OnnxLoadLimits::default())?;
     let prefill_graph = specialize(source.clone(), prompt.len(), 0)?;
-    let cpu_prefill = run_stage(
+    let mut cpu_previous = run_stage(
         prefill_graph.clone(),
         weights.clone(),
         None,
         &prompt,
         0,
-        None,
+        CacheInput::Host(None),
         repeats,
     )?;
-    let drift_prefill = run_stage(
+    let mut plugin_previous = run_stage(
         prefill_graph,
         weights.clone(),
         Some((&plugin, device_label)),
         &prompt,
         0,
-        None,
+        shared_backend
+            .as_ref()
+            .map_or(CacheInput::Host(None), |backend| {
+                CacheInput::Shared(SharedStep {
+                    backend,
+                    previous: None,
+                })
+            }),
         repeats,
     )?;
-    report("prefill", &cpu_prefill, &drift_prefill)?;
+    if shared_backend.is_none() {
+        report("prefill", &cpu_previous, &plugin_previous)?;
+    }
 
-    let token = next_token(&cpu_prefill.outputs)?;
-    let decode_graph = specialize(source, 1, prompt.len())?;
-    let cpu_decode = run_stage(
-        decode_graph.clone(),
-        weights.clone(),
-        None,
-        &[token],
-        prompt.len(),
-        Some(&cpu_prefill.outputs),
-        repeats,
-    )?;
-    let drift_decode = run_stage(
-        decode_graph,
-        weights,
-        Some((&plugin, device_label)),
-        &[token],
-        prompt.len(),
-        Some(&drift_prefill.outputs),
-        repeats,
-    )?;
-    report("decode", &cpu_decode, &drift_decode)?;
+    for index in 0..steps {
+        let token = next_token(&cpu_previous.outputs)?;
+        let past = prompt
+            .len()
+            .checked_add(index)
+            .ok_or_else(|| invalid("cache length plus decode steps overflows"))?;
+        let decode_graph = specialize(source.clone(), 1, past)?;
+        let cpu_output = run_stage(
+            decode_graph.clone(),
+            weights.clone(),
+            None,
+            &[token],
+            past,
+            CacheInput::Host(Some(&cpu_previous.outputs)),
+            repeats,
+        )?;
+        let plugin_output = run_stage(
+            decode_graph,
+            weights.clone(),
+            Some((&plugin, device_label)),
+            &[token],
+            past,
+            shared_backend.as_ref().map_or(
+                CacheInput::Host(Some(&plugin_previous.outputs)),
+                |backend| {
+                    CacheInput::Shared(SharedStep {
+                        backend,
+                        previous: Some(&plugin_previous.shared),
+                    })
+                },
+            ),
+            repeats,
+        )?;
+        if shared_backend.is_some() {
+            // Read back the preceding cache only after its GPU consumer finished.
+            plugin_previous.materialize_shared()?;
+            let previous_phase = if index == 0 {
+                "prefill".into()
+            } else {
+                format!("decode_{index}")
+            };
+            report(&previous_phase, &cpu_previous, &plugin_previous)?;
+        }
+        if shared_backend.is_none() && index + 1 < steps {
+            report(
+                &format!("decode_{}", index + 1),
+                &cpu_output,
+                &plugin_output,
+            )?;
+        }
+        cpu_previous = cpu_output;
+        plugin_previous = plugin_output;
+    }
+    plugin_previous.materialize_shared()?;
+    let final_phase = if steps == 1 {
+        "decode".into()
+    } else {
+        format!("decode_{steps}")
+    };
+    report(&final_phase, &cpu_previous, &plugin_previous)?;
     Ok(())
 }

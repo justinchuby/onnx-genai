@@ -41,6 +41,7 @@ half = { workspace = true }
 smallvec = { workspace = true }
 
 [dev-dependencies]
+libloading = { workspace = true }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 sha2 = { workspace = true }
 serde_json = { workspace = true }

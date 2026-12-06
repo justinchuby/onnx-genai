@@ -19,9 +19,21 @@ struct TensorPort {
   ml_drift::DataType dtype = ml_drift::DataType::kFloat32;
 };
 
+class SharedTensor {
+public:
+  virtual ~SharedTensor() = default;
+  virtual void *Data() const = 0;
+  virtual uint64_t DeviceReads() const = 0;
+  virtual uint64_t DeviceWrites() const = 0;
+};
+
 class Backend {
 public:
   virtual ~Backend() = default;
+  virtual std::shared_ptr<SharedTensor> AllocateSharedTensor(size_t) {
+    throw std::runtime_error("The selected ML Drift backend does not expose "
+                             "shared tensor allocations");
+  }
   virtual const ml_drift::GpuInfo &Info() const = 0;
   virtual void Compile(const ml_drift::CreateGpuModelInfo &,
                        ml_drift::GpuModel &) = 0;

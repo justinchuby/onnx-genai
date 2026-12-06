@@ -1062,4 +1062,43 @@ extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
   }
 }
 
+struct NxrtDriftSharedTensor {
+  std::shared_ptr<nxrt_drift::SharedTensor> tensor;
+};
+
+extern "C" NxrtDriftSharedTensor *
+nxrt_drift_allocate_shared_tensor(size_t bytes, void **data, char *error,
+                                  size_t error_size) {
+  if (data)
+    *data = nullptr;
+  try {
+    if (!data || !bytes) {
+      throw std::invalid_argument("ML Drift shared tensor requires nonzero "
+                                  "bytes and an address output");
+    }
+    auto owner = std::make_unique<NxrtDriftSharedTensor>();
+    owner->tensor = nxrt_drift::CreateBackend()->AllocateSharedTensor(bytes);
+    *data = owner->tensor->Data();
+    return owner.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" void
+nxrt_drift_release_shared_tensor(NxrtDriftSharedTensor *tensor) {
+  delete tensor;
+}
+
+extern "C" void
+nxrt_drift_shared_tensor_transfers(const NxrtDriftSharedTensor *tensor,
+                                   uint64_t *device_reads,
+                                   uint64_t *device_writes) {
+  if (device_reads)
+    *device_reads = tensor ? tensor->tensor->DeviceReads() : 0;
+  if (device_writes)
+    *device_writes = tensor ? tensor->tensor->DeviceWrites() : 0;
+}
+
 extern "C" void nxrt_drift_release(NxrtDriftGraph *graph) { delete graph; }

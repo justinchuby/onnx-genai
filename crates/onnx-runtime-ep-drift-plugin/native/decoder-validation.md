@@ -183,7 +183,40 @@ region graphs across both Sessions, covering 3,882 ONNX operations and
 embedding 562 immutable initializer bindings.
 
 Each region keeps intermediates on the device, including a KV result
-consumed by another operation inside the same region. The current nxrt
-plugin bridge requires host-accessible Session inputs and outputs, so
-the cache passed between prefill and decode in this benchmark still
-crosses the host boundary.
+consumed by another operation inside the same region. That benchmark used ordinary host cache tensors at the Session boundary.
+
+### Reusing KV buffers across Metal Session runs
+
+`NXRT_DRIFT_SHARED_KV=1` uses caller-owned, host-accessible Metal shared
+buffers for the `present.*` outputs and passes their addresses to the
+next step's `past_key_values.*` input bindings. The pack and unpack passes
+run on Metal in the same command buffer as the graph. The cache is never
+materialized on the CPU before the next decoder step consumes it. The
+harness reads completed buffers afterward to compare them to nxrt CPU.
+
+On Apple M1 Max, the pinned model wrote 60 bound caches at prefill and
+read all 60 previous caches in each of two subsequent decode steps. Each
+step executed with zero host nodes and zero requested host transfers in
+the cache bindings. The Metal probe also checked a shared-cache handoff
+between two graphs with padded channels and a nontrivial batch/spatial
+layout. A separate three-step decode run and a 32-token prefill followed
+by two decode steps passed the same placement, transfer and output checks.
+
+| Stage | Shared Metal KV | Ordinary host KV |
+| --- | ---: | ---: |
+| Three-token prefill | 408.988 ms | 413.942 ms |
+| First cached decode | 407.919 ms | 407.988 ms |
+| Second cached decode | 408.733 ms | 433.623 ms |
+
+Each figure uses five timed release runs after the traced run. The
+cache transfer change gives no material latency improvement for this
+short workload, where the caches are small. Shared cache allocation is
+currently a capability of the Metal backend.
+
+```sh
+NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_SHARED_KV=1 \
+  NXRT_DRIFT_DECODE_STEPS=2 \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
+  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
+```

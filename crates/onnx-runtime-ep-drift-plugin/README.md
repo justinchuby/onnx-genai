@@ -30,10 +30,12 @@ Within an nxrt partition, the plugin groups eligible static FP32 operations
 into Drift graphs. A region submits once and keeps its intermediate tensors
 within the native backend. ONNX initializers embedded during the first
 region execution remain resident for the lifetime of the compiled graph.
-The current plugin ABI exposes host buffers at the region and Session
-boundaries. A KV output can feed another operation in the same region on
-the device, and passing a cache from one Session run to the next still
-uses the host-facing tensor path.
+The current plugin ABI exposes host-accessible buffers at region and
+Session boundaries. On Metal, callers can allocate a GPU-visible shared
+tensor and lend the same allocation to successive Session runs using
+external memory bindings. Drift packs and unpacks its native layout on
+the GPU. The [decoder validation](native/decoder-validation.md) demonstrates
+this handoff from prefill through two decode steps.
 
 The plugin builds as a separate library, so building nxrt's default Session
 does not require Bazel, a GPU SDK, or an ML Drift checkout.

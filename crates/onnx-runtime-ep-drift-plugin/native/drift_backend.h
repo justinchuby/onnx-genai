@@ -15,6 +15,21 @@ extern "C" {
 #endif
 
 typedef struct NxrtDriftGraph NxrtDriftGraph;
+typedef struct NxrtDriftSharedTensor NxrtDriftSharedTensor;
+
+// The caller owns the returned handle and lends its dense, host-accessible
+// base address to Session bindings. Do not read while a run writes the
+// allocation or write while any run accesses it. Release only after all
+// borrowing bindings and runs finish.
+NXRT_DRIFT_EXPORT NxrtDriftSharedTensor *
+nxrt_drift_allocate_shared_tensor(size_t bytes, void **data, char *error,
+                                  size_t error_size);
+NXRT_DRIFT_EXPORT void
+nxrt_drift_release_shared_tensor(NxrtDriftSharedTensor *tensor);
+NXRT_DRIFT_EXPORT void
+nxrt_drift_shared_tensor_transfers(const NxrtDriftSharedTensor *tensor,
+                                   uint64_t *device_reads,
+                                   uint64_t *device_writes);
 
 // Process-lifetime name of the backend implemented by this shared library.
 NXRT_DRIFT_EXPORT const char *nxrt_drift_backend_name(void);

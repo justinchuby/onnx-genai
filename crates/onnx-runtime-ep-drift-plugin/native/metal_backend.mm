@@ -4,8 +4,11 @@
 
 #import <Metal/Metal.h>
 
+#include <atomic>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "ml_drift/metal/environment.h"
 #include "ml_drift/metal/gpu_object.h"
@@ -18,6 +21,59 @@ namespace {
 struct MetalDevice {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = [device newCommandQueue];
+  std::mutex shared_copy_mutex;
+  id<MTLComputePipelineState> shared_copy = nil;
+
+  id<MTLComputePipelineState> SharedCopyPipeline() {
+    std::lock_guard<std::mutex> lock(shared_copy_mutex);
+    if (shared_copy)
+      return shared_copy;
+    constexpr const char *source = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Parameters {
+  uint height, width, channels, batch_stride, height_stride, width_stride;
+  uint slice_stride, count, pack;
+};
+kernel void nxrt_copy_drift_tensor(device uint *logical [[buffer(0)]],
+                                   device uint *packed [[buffer(1)]],
+                                   constant Parameters &p [[buffer(2)]],
+                                   uint index [[thread_position_in_grid]]) {
+  if (index >= p.count) return;
+  uint row_channels = p.pack ? (p.channels + 3) / 4 * 4 : p.channels;
+  uint channel = index % row_channels;
+  uint row = index / row_channels;
+  uint x = row % p.width;
+  uint y = (row / p.width) % p.height;
+  uint b = row / p.width / p.height;
+  uint packed_index = b * p.batch_stride + y * p.height_stride +
+                      x * p.width_stride + channel / 4 * p.slice_stride +
+                      channel % 4;
+  if (p.pack) {
+    packed[packed_index] = channel < p.channels ? logical[row * p.channels + channel] : 0;
+  } else {
+    logical[index] = packed[packed_index];
+  }
+}
+)";
+    NSError *error = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                             options:nil
+                               error:&error];
+    id<MTLFunction> copy =
+        [library newFunctionWithName:@"nxrt_copy_drift_tensor"];
+    if (copy)
+      shared_copy = [device newComputePipelineStateWithFunction:copy
+                                                          error:&error];
+    if (!shared_copy) {
+      const char *detail = error.localizedDescription.UTF8String;
+      throw std::runtime_error(
+          std::string("Compile ML Drift shared tensor transfer: ") +
+          (detail ? detail : "missing Metal pipeline"));
+    }
+    return shared_copy;
+  }
 
   MetalDevice() {
     if (!device)
@@ -39,6 +95,140 @@ std::shared_ptr<MetalDevice> SharedMetalDevice() {
   return device;
 }
 
+struct MetalSharedTensor;
+struct SharedTensors {
+  std::mutex mutex;
+  std::unordered_map<const void *, std::weak_ptr<MetalSharedTensor>> entries;
+};
+
+SharedTensors &SharedTensorRegistry() {
+  static SharedTensors registry;
+  return registry;
+}
+
+struct MetalSharedTensor final : SharedTensor {
+  std::shared_ptr<MetalDevice> device;
+  id<MTLBuffer> buffer;
+  std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> writes{0};
+  bool registered = false;
+
+  MetalSharedTensor(std::shared_ptr<MetalDevice> device, id<MTLBuffer> buffer)
+      : device(std::move(device)), buffer(buffer) {}
+  ~MetalSharedTensor() override {
+    if (!registered)
+      return;
+    auto &registry = SharedTensorRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.entries.erase(Data());
+  }
+  void *Data() const override { return buffer.contents; }
+  uint64_t DeviceReads() const override {
+    return reads.load(std::memory_order_relaxed);
+  }
+  uint64_t DeviceWrites() const override {
+    return writes.load(std::memory_order_relaxed);
+  }
+};
+
+std::shared_ptr<MetalSharedTensor> LookupSharedTensor(const void *address) {
+  auto &registry = SharedTensorRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  const auto it = registry.entries.find(address);
+  return it == registry.entries.end() ? nullptr : it->second.lock();
+}
+
+struct SharedCopy {
+  struct Parameters {
+    uint32_t height, width, channels, batch_stride, height_stride, width_stride;
+    uint32_t slice_stride, count, pack;
+  } params;
+  std::shared_ptr<MetalSharedTensor> logical;
+  ml_drift::metal::GPUResourcesWithValue::BufferParameter packed;
+};
+
+SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
+                             const MetalDevice &device,
+                             ml_drift::metal::MetalSpatialTensor *tensor,
+                             const TensorPort &port, bool pack) {
+  using namespace ml_drift;
+  if (!tensor || shared->device.get() != &device ||
+      tensor->GetStorageType() != TensorStorageType::kBuffer ||
+      tensor->GetDataType() != port.dtype ||
+      tensor->GetDescriptor().GetBHWCShape() != port.shape) {
+    throw std::runtime_error("ML Drift shared tensor requires a matching "
+                             "packed buffer on the same Metal device");
+  }
+  const auto descriptor = tensor->GetDescriptor();
+  const auto shape = descriptor.GetBHWDCShape();
+  if (shape.b <= 0 || shape.h <= 0 || shape.w <= 0 || shape.c <= 0 ||
+      shape.d != 1) {
+    throw std::runtime_error(
+        "ML Drift shared tensor requires a nonempty BHWC layout");
+  }
+  const uint64_t logical_count = port.shape.DimensionsProduct();
+  const uint64_t packed_count =
+      tensor->GetMemorySizeInBytes() / sizeof(uint32_t);
+  const uint64_t expected_packed =
+      logical_count / shape.c * ((uint64_t(shape.c) + 3) / 4 * 4);
+  if (logical_count * sizeof(uint32_t) != shared->buffer.length ||
+      packed_count != expected_packed ||
+      packed_count > std::numeric_limits<uint32_t>::max()) {
+    throw std::runtime_error("ML Drift shared tensor does not match the Metal "
+                             "buffer length or layout");
+  }
+  metal::GPUResourcesWithValue resources;
+  Check("Resolve ML Drift shared transfer buffer",
+        tensor->GetGPUResources(&descriptor, &resources));
+  if (resources.buffers.size() != 1) {
+    throw std::runtime_error(
+        "ML Drift shared tensor requires exactly one packed Metal buffer");
+  }
+  const auto target = resources.buffers.front().second;
+  if (!target.handle || target.offset > target.handle.length ||
+      packed_count * sizeof(uint32_t) > target.handle.length - target.offset) {
+    throw std::runtime_error(
+        "ML Drift shared transfer exceeds the packed Metal buffer");
+  }
+  const auto stride = [&](int b, int x, int y, int s) {
+    return static_cast<uint32_t>(
+        descriptor.GetLinearIndex(shape, b, x, y, 0, s, 0));
+  };
+  return {{static_cast<uint32_t>(shape.h), static_cast<uint32_t>(shape.w),
+           static_cast<uint32_t>(shape.c), stride(shape.b > 1, 0, 0, 0),
+           stride(0, 0, shape.h > 1, 0), stride(0, shape.w > 1, 0, 0),
+           stride(0, 0, 0, shape.c > 4),
+           static_cast<uint32_t>(pack ? packed_count : logical_count),
+           pack ? 1u : 0u},
+          std::move(shared),
+          target};
+}
+
+void EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
+                        const std::vector<SharedCopy> &copies) {
+  if (copies.empty())
+    return;
+  id<MTLComputePipelineState> pipeline = device.SharedCopyPipeline();
+  id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+  if (!encoder) {
+    throw std::runtime_error(
+        "Metal could not encode ML Drift shared tensor transfers");
+  }
+  [encoder setComputePipelineState:pipeline];
+  for (const auto &copy : copies) {
+    [encoder setBuffer:copy.logical->buffer offset:0 atIndex:0];
+    [encoder setBuffer:copy.packed.handle offset:copy.packed.offset atIndex:1];
+    [encoder setBytes:&copy.params length:sizeof(copy.params) atIndex:2];
+    const NSUInteger width = pipeline.threadExecutionWidth;
+    [encoder dispatchThreadgroups:MTLSizeMake(
+                                      (size_t(copy.params.count) + width - 1) /
+                                          width,
+                                      1, 1)
+            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+  }
+  [encoder endEncoding];
+}
+
 struct MetalUpload {
   id<MTLBuffer> source;
   id<MTLBuffer> destination;
@@ -49,6 +239,28 @@ struct MetalUpload {
 class MetalBackend final : public Backend {
 public:
   MetalBackend() : device_(SharedMetalDevice()), environment_(device_->device) {}
+
+  std::shared_ptr<SharedTensor> AllocateSharedTensor(size_t bytes) override {
+    @autoreleasepool {
+      id<MTLBuffer> buffer =
+          [device_->device newBufferWithLength:bytes
+                                       options:MTLResourceStorageModeShared];
+      if (!buffer || !buffer.contents) {
+        throw std::runtime_error(
+            "Metal could not allocate the requested shared tensor bytes");
+      }
+      auto shared = std::make_shared<MetalSharedTensor>(device_, buffer);
+      auto &registry = SharedTensorRegistry();
+      std::lock_guard<std::mutex> lock(registry.mutex);
+      shared->registered =
+          registry.entries.emplace(shared->Data(), shared).second;
+      if (!shared->registered) {
+        throw std::runtime_error(
+            "Metal returned a shared buffer address already in use");
+      }
+      return shared;
+    }
+  }
 
   const ml_drift::GpuInfo &Info() const override {
     return environment_.GetInfo();
@@ -69,12 +281,27 @@ public:
            const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
       std::vector<MetalUpload> uploads;
+      std::vector<SharedCopy> shared_inputs, shared_outputs;
+      std::vector<bool> has_shared_output(output_ids.size(), false);
+      for (size_t i = 0; i < output_ids.size(); ++i) {
+        if (auto shared = LookupSharedTensor(outputs[i])) {
+          shared_outputs.push_back(PrepareSharedCopy(
+              std::move(shared), *device_, inference_.GetTensor(output_ids[i]),
+              output_ports[i], false));
+          has_shared_output[i] = true;
+        }
+      }
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
         auto *tensor = inference_.GetTensor(input_ids[i]);
         if (!tensor) {
           throw std::runtime_error(
               "ML Drift Metal has no allocated tensor for an input");
+        }
+        if (auto shared = LookupSharedTensor(inputs[i])) {
+          shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
+                                                    tensor, port, true));
+          continue;
         }
         auto descriptor = tensor->GetDescriptor();
         if (port.dtype == ml_drift::DataType::kInt32) {
@@ -142,7 +369,9 @@ public:
         }
         [encoder endEncoding];
       }
+      EncodeSharedCopies(commands, *device_, shared_inputs);
       inference_.EncodeWithCommandBuffer(commands);
+      EncodeSharedCopies(commands, *device_, shared_outputs);
       [commands commit];
       [commands waitUntilCompleted];
       if (commands.status != MTLCommandBufferStatusCompleted) {
@@ -151,7 +380,13 @@ public:
             std::string("Execute ML Drift Metal graph: ") +
             (detail ? detail : "command did not complete"));
       }
+      for (const auto &copy : shared_inputs)
+        copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
+      for (const auto &copy : shared_outputs)
+        copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
       for (size_t i = 0; i < output_ids.size(); ++i) {
+        if (has_shared_output[i])
+          continue;
         Download(output_ports[i], outputs[i],
                  [&](auto* tensor) { return inference_.GetOutputTensor(output_ids[i], tensor); },
                  "Read ML Drift Metal output");

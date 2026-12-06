@@ -3472,6 +3472,7 @@ dependencies = [
  "cudarc",
  "half",
  "libc",
+ "libloading 0.8.9",
  "onnx-genai-runtime-config",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",

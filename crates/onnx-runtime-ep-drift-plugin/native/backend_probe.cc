@@ -76,6 +76,90 @@ bool RejectBadRegionGeometry() {
   std::puts("PASS: malformed region MatMul and Concat geometry rejected");
   return true;
 }
+bool SharedTensorHandoff() {
+  if (std::strcmp(nxrt_drift_backend_name(), "metal") != 0)
+    return true;
+  constexpr size_t count = 2 * 3 * 4 * 5;
+  const int32_t inputs_shape[] = {2, 3, 4, 5, 2, 3, 4, 5};
+  const NxrtDriftRegionNode node = {{NXRT_DRIFT_ADD, 0, 1}, {2, 3, 4, 5}, {}};
+  const uint32_t output_slot = 2;
+  const float *constants[] = {nullptr, nullptr};
+  char error[1024]{};
+  using Graph = std::unique_ptr<NxrtDriftGraph, decltype(&nxrt_drift_release)>;
+  using Shared = std::unique_ptr<NxrtDriftSharedTensor,
+                                 decltype(&nxrt_drift_release_shared_tensor)>;
+  Graph first(nxrt_drift_compile_region(inputs_shape, 2, constants, &node, 1,
+                                        &output_slot, 1, error, sizeof(error)),
+              nxrt_drift_release);
+  Graph next(nxrt_drift_compile_region(inputs_shape, 2, constants, &node, 1,
+                                       &output_slot, 1, error, sizeof(error)),
+             nxrt_drift_release);
+  void *cache_data = nullptr, *final_data = nullptr;
+  Shared cache(nxrt_drift_allocate_shared_tensor(
+                   count * sizeof(float), &cache_data, error, sizeof(error)),
+               nxrt_drift_release_shared_tensor);
+  Shared result(nxrt_drift_allocate_shared_tensor(
+                    count * sizeof(float), &final_data, error, sizeof(error)),
+                nxrt_drift_release_shared_tensor);
+  if (!first || !next || !cache || !result) {
+    std::fprintf(stderr, "Shared cache setup: %s\n", error);
+    return false;
+  }
+  std::vector<float> left(count), right(count);
+  for (size_t i = 0; i < count; ++i) {
+    left[i] = float(i) + 1;
+    right[i] = 2 * float(i % 7) - 7;
+  }
+  const void *first_inputs[] = {left.data(), right.data()};
+  const void *next_inputs[] = {cache_data, right.data()};
+  void *first_outputs[] = {cache_data};
+  void *next_outputs[] = {final_data};
+  void *wrong_data = nullptr;
+  Shared wrong_size(
+      nxrt_drift_allocate_shared_tensor((count - 1) * sizeof(float),
+                                        &wrong_data, error, sizeof(error)),
+      nxrt_drift_release_shared_tensor);
+  void *wrong_outputs[] = {wrong_data};
+  if (!wrong_size ||
+      nxrt_drift_run(first.get(), first_inputs, wrong_outputs, error,
+                     sizeof(error)) == 0 ||
+      !std::strstr(error, "does not match the Metal buffer length")) {
+    std::fprintf(stderr,
+                 "Expected Metal to reject an undersized shared output: %s\n",
+                 error);
+    return false;
+  }
+  if (nxrt_drift_run(first.get(), first_inputs, first_outputs, error,
+                     sizeof(error)) ||
+      nxrt_drift_run(next.get(), next_inputs, next_outputs, error,
+                     sizeof(error))) {
+    std::fprintf(stderr, "GPU shared cache handoff: %s\n", error);
+    return false;
+  }
+  uint64_t reads = 0, writes = 0, result_writes = 0;
+  nxrt_drift_shared_tensor_transfers(cache.get(), &reads, &writes);
+  nxrt_drift_shared_tensor_transfers(result.get(), nullptr, &result_writes);
+  if (reads != 1 || writes != 1 || result_writes != 1) {
+    std::fprintf(
+        stderr,
+        "Shared cache was not passed between Metal graphs on the GPU\n");
+    return false;
+  }
+  const auto *values = static_cast<const float *>(final_data);
+  for (size_t i = 0; i < count; ++i) {
+    if (values[i] != left[i] + 2 * right[i]) {
+      std::fprintf(stderr, "Shared cache produced incorrect data at %zu\n", i);
+      return false;
+    }
+  }
+  std::puts(
+      "PASS: Metal reused a shared tensor between graphs with padded channels");
+  return true;
+}
 } // namespace
 
-int main() { return Run(5) && Run(16) && RejectBadRegionGeometry() ? 0 : 1; }
+int main() {
+  return Run(5) && Run(16) && RejectBadRegionGeometry() && SharedTensorHandoff()
+             ? 0
+             : 1;
+}
