@@ -3,7 +3,14 @@
 The server implements llama.cpp's `GET /lora-adapters`, `POST /lora-adapters`
 and per-request `lora: [{"id": 0, "scale": 0.5}]` selection. Adapter IDs and paths
 come from the loaded package's `adapters.artifacts` contract or ordered startup file registrations. IDs select
-package-declared supported JSON, saved PEFT or GGUF adapter files; returned catalog objects can be posted back unchanged. This does not import a bare GGUF base model.
+package-declared supported JSON, saved PEFT or GGUF adapter files; returned catalog objects can be posted back unchanged.
+
+Directly loaded GGUF bases also admit explicit startup GGUF LoRA on Native CPU
+for original rank-two F32 linear coefficients or private Q8_0/Q4_K
+`DequantizePacked-29` coefficient chains. Packed admission requires streaming
+base rows, F32 activation arithmetic and the exact original immutable source
+owner/range. This scope excludes embedding/Gather targets, expert banks and
+other packed layouts; see [original-GGUF acceptance](validation/2026-12-05-gguf-lora/).
 
 GET returns every declared adapter as `{id, path, scale}`. POST replaces the
 model's default composition; omitted IDs and zero scales disable an adapter.

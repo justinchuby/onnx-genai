@@ -100,12 +100,12 @@ or realized in another graph without carrying old SSA values. Original keyed
 payload binding remains in the loader/session; cloning a descriptor is not a
 new executable or weight copy.
 
-The current source-primitive cohort passed all 86 Native tests with ORT
+An earlier source-primitive cohort passed all 86 Native tests with ORT
 unavailable and no ignored tests. It includes original parameter-geometry
 controls, standard-op MoE, the same-GGUF MoE Native golden, grouped residual half
 stage rounding, stateful n-gram lookup, causal convolution and grouped selection.
 Separately scoped checks passed 567 metadata tests and 94 preprocessing tests.
-These results do not establish Engine/HTTP integration or full Qwen4 support.
+That historical cohort alone does not establish Engine/HTTP integration or full Qwen4 support.
 
 Historical canonical inference evidence is 397 executed tests and one compiled
 doctest; that scope does not include a newly proposed dynamic ConstantOfShape
@@ -126,7 +126,7 @@ Qwen3MoE has a same-original-GGUF Python/NumPy tensor reference: actual Python
 checks 15 logits/full-KV arrays over prefill and two cached steps, maximum
 absolute error `1.1920928955078125e-6`; independent NumPy supplies all 18 arrays,
 including hidden state. The same-original-GGUF Native golden test also passed
-within the current 86-test cohort, checking all committed reference arrays. See
+within that historical 86-test cohort, checking all committed reference arrays. See
 [provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md).
 
 The shared primitives follow pinned
@@ -146,8 +146,29 @@ module supplies invented type annotations or weakens dimension guards. Original
 merged and grouped parameter geometry is retained and reshaped only as a read
 view during computation.
 
+StarCoder2 has bounded original-GGUF Native CPU and Engine acceptance, with
+same-source HF/NumPy output/cache comparisons; see its
+[original-source receipt](../../crates/onnx-genai-mobius/tests/fixtures/starcoder2/receipt.json).
+Later merged authored-F32 contracts include
+[Phi-2 projection layouts](../validation/2026-12-05-phi2/),
+[Gemma2 and explicit configuration companions](../validation/2026-12-05-gemma2/),
+[GPT-2 learned positions](../validation/2026-12-05-gpt2/),
+[Qwen3.5 dense/MoE](../validation/2026-12-05-qwen35/) and
+[Qwen3Next grouped source layouts](../validation/2026-12-05-qwen3next/).
+Qwen3.5/Next evidence includes complete same-source Native/NumPy and direct HF
+arrays plus real Engine whole/cache, committed-state, zero-history and reset
+checks. Gemma2's real 9B/27B header/config construction contains no weight
+payload; it does not establish full-weight execution.
+
+Separately, [original Qwen4 checkpoint validation](../validation/2026-12-05-qwen4-full-native/)
+records Native CPU complete-logit comparisons for one pinned three-member
+Q4_K_M checkpoint over short and EOS histories, with separately scoped HTTP
+smoke checks. This does not establish all-checkpoint, model-quality, GPU,
+multimedia or bitwise llama.cpp parity.
+
 Paired CLIP/embedding, named generation/decision and complete GGUF source groups
-have separate Engine/HTTP/Hub acceptance. Qwen4 vision/MTP, full checkpoints,
-task padding/packing, GPU execution and remaining architectures/components stay
-outside this accepted text scope. StarCoder2 is still source-only. Historical
-86-test results do not transfer to later code.
+have separate Engine/HTTP/Hub acceptance. Qwen4 vision/MTP, task padding/packing,
+GPU execution and unvalidated architectures/checkpoints remain outside these
+scoped results. Historical test counts do not transfer to later code.
+
+The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
