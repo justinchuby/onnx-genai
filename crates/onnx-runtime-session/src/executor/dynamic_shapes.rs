@@ -218,7 +218,8 @@ pub(super) fn dynamic_output_shapes(
             // always matches what the Slice kernel writes. Any error (length
             // mismatch, out-of-range axis, zero step) means "cannot resolve".
             let plan =
-                onnx_runtime_ep_api::slice::slice_plan(data_shape, starts, ends, &axes, &steps).ok()?;
+                onnx_runtime_ep_api::slice::slice_plan(data_shape, starts, ends, &axes, &steps)
+                    .ok()?;
             let count: Vec<usize> = plan.iter().map(|p| p.count).collect();
             Some(vec![count])
         }
