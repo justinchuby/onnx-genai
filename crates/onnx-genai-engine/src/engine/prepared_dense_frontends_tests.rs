@@ -17,12 +17,22 @@ mod dense_frontend_engine_source {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/olmo2_source.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/internlm2_source.rs"
+    ));
 }
 #[allow(dead_code)]
 mod routed_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/qwen2moe_fixture.rs"
+    ));
+}
+mod olmoe_frontend_engine_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/olmoe_fixture.rs"
     ));
 }
 struct DenseFrontendEngineCase<F> {
@@ -131,6 +141,33 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
         imported.sources[0].mapping().bytes(),
         case.wrapped.as_slice()
     );
+    let source_identity = imported.sources[0].mapping().identity();
+    let source_pointer = imported.sources[0].mapping().bytes().as_ptr();
+    let assert_original_owner = |engine: &mut Engine| {
+        let store = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .inference_session()
+            .initializer_store();
+        let mappings = store.retained_external_mappings().collect::<Vec<_>>();
+        assert_eq!(
+            mappings.len(),
+            1,
+            "{} one original admitted source owner",
+            case.label
+        );
+        assert_eq!(mappings[0].identity(), source_identity);
+        assert_eq!(mappings[0].bytes().as_ptr(), source_pointer);
+        for name in original.tensors.keys() {
+            let weight = store.named_initializer(name).unwrap();
+            assert_eq!(
+                store.external_mmap_provenance(weight.weight()).unwrap().0,
+                source_identity,
+                "{} original {name} initializer retains source owner",
+                case.label
+            );
+        }
+    };
     let mut mismatch = policy.clone();
     mismatch.context_limit = std::num::NonZeroUsize::new(7);
     let error = match Engine::from_prepared(prepared.clone(), mismatch) {
@@ -161,6 +198,7 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
     let mut comparisons = 0;
     for chunks in [vec![6usize], vec![2, 1, 2, 1]] {
         let mut engine = Engine::from_prepared(prepared.clone(), policy.clone())?;
+        assert_original_owner(&mut engine);
         let mut end = 0;
         for count in chunks {
             let start = end;
@@ -186,6 +224,7 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
     }
     // Logical generation admission is separate from prepared identity and raw decode.
     let mut engine = Engine::from_prepared(prepared.clone(), policy)?;
+    assert_original_owner(&mut engine);
     let forwards = Arc::new(AtomicUsize::new(0));
     let request = |tokens: Vec<u32>| {
         let mut request = crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(tokens));
@@ -305,6 +344,163 @@ fn original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_res
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"eight authored GGUF Native Engine boundary cases","cases":records}),
             )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn olmoe_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (fused, bias, label) in [
+        (false, false, "olmoe-separate-bias0"),
+        (true, false, "olmoe-fused-bias0"),
+        (false, true, "olmoe-separate-bias1"),
+        (true, true, "olmoe-fused-bias1"),
+    ] {
+        let fixture = olmoe_frontend_engine_source::Fixture::new(fused, bias);
+        let original = fixture.bytes();
+        let wrapped = fixture.bytes_with_tokenizer();
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                vocab: olmoe_frontend_engine_source::V,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.expected(
+                        &ids.iter().map(|v| i64::from(*v)).collect::<Vec<_>>(),
+                        &(0..ids.len()).map(|v| v as i64).collect::<Vec<_>>(),
+                        olmoe_frontend_engine_source::Wrong::default(),
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 4);
+    if let Some(path) = std::env::var_os("NXRT_OLMOE_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"four authored OLMoE GGUF plus explicit test tokenizer Native Engine boundary cases, not a pretrained model", "cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn internlm2_original_prepared_native_engine_nine_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (geometry, fused, bias, factor, label) in [
+        (
+            (24, 4, 2, 6, 40),
+            false,
+            false,
+            1.,
+            "internlm2-gqa-separate-bias0",
+        ),
+        (
+            (24, 4, 2, 6, 40),
+            true,
+            false,
+            1.,
+            "internlm2-gqa-fused-bias0",
+        ),
+        (
+            (24, 4, 2, 6, 40),
+            false,
+            true,
+            1.,
+            "internlm2-gqa-separate-bias1",
+        ),
+        (
+            (24, 4, 2, 6, 40),
+            true,
+            true,
+            1.,
+            "internlm2-gqa-fused-bias1",
+        ),
+        (
+            (32, 4, 4, 8, 43),
+            false,
+            false,
+            1.,
+            "internlm2-mha-separate-bias0",
+        ),
+        (
+            (32, 4, 4, 8, 43),
+            true,
+            false,
+            1.,
+            "internlm2-mha-fused-bias0",
+        ),
+        (
+            (32, 4, 4, 8, 43),
+            false,
+            true,
+            1.,
+            "internlm2-mha-separate-bias1",
+        ),
+        (
+            (32, 4, 4, 8, 43),
+            true,
+            true,
+            1.,
+            "internlm2-mha-fused-bias1",
+        ),
+        (
+            (24, 4, 2, 6, 40),
+            false,
+            false,
+            2.,
+            "internlm2-gqa-separate-linear2",
+        ),
+    ] {
+        let (h, q, kv, d, ff) = geometry;
+        let source = dense_frontend_engine_source::Internlm2Source::new(h, q, kv, d, ff, bias);
+        let original = source.bytes(fused, factor);
+        let wrapped = source.bytes_with_tokenizer(fused, factor);
+        let fixture = source.canonical;
+        let vocab = fixture.vocab;
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                vocab,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.reference(
+                        &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                        factor,
+                        1,
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 9);
+    if let Some(path) = std::env::var_os("NXRT_INTERNLM2_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "scope":"nine authored canonical InternLM2 GGUF sources with explicit test tokenizer Native Engine boundary; not a pretrained checkpoint or tokenizer",
+                "cases":records
+            }))?,
         )?;
     }
     Ok(())
