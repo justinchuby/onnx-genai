@@ -1,0 +1,682 @@
+{
+  "actual_groups": {
+    "new-packed-bias": {
+      "passed": [
+        "packed_bias_cpu_passes_keep_streamed_two_input_base_original_add_and_payload_owner",
+        "packed_bias_observable_decoded_output_or_overrideable_source_keep_standard_fallback"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "cpu-optimizer": {
+      "passed": [
+        "optimizer::tests::conv_bn_fusion_preserves_lexical_observers_and_captured_weights",
+        "optimizer::tests::cpu_silu_fusion_prefers_standard_swish_when_opset_allows",
+        "optimizer::tests::cpu_silu_fusion_records_swish_opset_without_raising_graph_import",
+        "optimizer::tests::cpu_silu_fusion_requires_private_sigmoid_output",
+        "optimizer::tests::cpu_silu_rule_rejects_near_miss_identity_domain_and_output_slots",
+        "optimizer::tests::folds_bias_add_into_matmul_nbits",
+        "optimizer::tests::folds_bias_add_regardless_of_operand_order",
+        "optimizer::tests::folds_conv_bn_relu_into_conv",
+        "optimizer::tests::folds_conv_bn_without_bias_or_relu",
+        "optimizer::tests::fused_initializer_capacity_rejects_overflow_and_isize_excess",
+        "optimizer::tests::keeps_add_when_bias_is_not_a_row_vector",
+        "optimizer::tests::keeps_add_when_matmul_nbits_already_has_bias",
+        "optimizer::tests::keeps_add_when_matmul_output_has_another_consumer",
+        "optimizer::tests::keeps_add_when_matmul_output_is_a_graph_output",
+        "optimizer::tests::skips_fusion_when_conv_output_is_shared"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "cpu-fused-matmul-bias": {
+      "passed": [
+        "kernels::fused_matmul_bias::tests::batched_matmul_with_bias",
+        "kernels::fused_matmul_bias::tests::fused_matmul_bias_bf16_matches_widened_f32_reference",
+        "kernels::fused_matmul_bias::tests::matches_matmul_then_add",
+        "kernels::fused_matmul_bias::tests::matmul_plus_row_bias"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "nbits-bias-control-flow": {
+      "passed": [
+        "if_runs_fuseable_matmul_nbits_bias_branches"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "cpu-block-quantized": {
+      "passed": [
+        "kernels::block_quantized_matmul::tests::block_quantized_matmul_manifest_counter_proves_dense_f32_dequant_dispatch",
+        "kernels::block_quantized_matmul::tests::bounded_projection_empty_rows_skip_expansion_and_preserve_bias_validation",
+        "kernels::block_quantized_matmul::tests::bounded_projection_matches_dense_and_f64_for_all_formats_and_tail_shapes",
+        "kernels::block_quantized_matmul::tests::bounded_projection_refreshes_strided_weights_for_all_activation_storage_types",
+        "kernels::block_quantized_matmul::tests::cached_dense_matches_uncached_for_supported_formats_and_activation_dtypes",
+        "kernels::block_quantized_matmul::tests::constant_mxfp4_weight_uses_bounded_cached_dense_path",
+        "kernels::block_quantized_matmul::tests::dense_layout_decoder_rejects_bad_geometry_payload_and_target_without_panicking",
+        "kernels::block_quantized_matmul::tests::dense_layouts_fill_the_given_target_and_match_for_all_formats_with_tails",
+        "kernels::block_quantized_matmul::tests::dense_weight_identity_failed_digest_is_not_published_and_warm_views_are_validated",
+        "kernels::block_quantized_matmul::tests::dense_weight_identity_rekeys_when_the_constant_source_changes",
+        "kernels::block_quantized_matmul::tests::dense_weight_identity_uses_mmap_owner_metadata_not_just_address",
+        "kernels::block_quantized_matmul::tests::derived_block_weight_state_shares_funding_without_a_semantic_codec",
+        "kernels::block_quantized_matmul::tests::e8m0_decode_covers_subnormal_extremes_and_nan",
+        "kernels::block_quantized_matmul::tests::execution_refinement_selects_current_pool_and_consumes_plan",
+        "kernels::block_quantized_matmul::tests::glm52_k_quant_and_q8_known_blocks_match_ggml_layouts",
+        "kernels::block_quantized_matmul::tests::governed_projection_refusal_matches_streaming_for_all_formats_storage_and_layouts",
+        "kernels::block_quantized_matmul::tests::iq1_m_decodes_bitsliced_fp16_two_odd_scales_and_vector_deltas",
+        "kernels::block_quantized_matmul::tests::iq1_s_decodes_eleven_bit_grids_odd_scale_and_delta",
+        "kernels::block_quantized_matmul::tests::iq2_s_decodes_ten_bit_grids_explicit_signs_and_nibble_scales",
+        "kernels::block_quantized_matmul::tests::iq2_xs_decodes_nine_bit_grids_sign_table_and_nibble_scales",
+        "kernels::block_quantized_matmul::tests::iq2_xxs_decodes_packed_grid_sign_and_scale_metadata",
+        "kernels::block_quantized_matmul::tests::iq3_s_decodes_grid_high_bits_signs_and_odd_subscales",
+        "kernels::block_quantized_matmul::tests::iq3_xxs_decodes_two_grids_packed_signs_and_scale",
+        "kernels::block_quantized_matmul::tests::iq4_nl_uses_llama_codebook_and_fp16_scale",
+        "kernels::block_quantized_matmul::tests::iq4_xs_decodes_six_bit_subscales_and_iq4_nl_values",
+        "kernels::block_quantized_matmul::tests::mxfp4_batched_matmul_with_partial_block_and_bias_matches_reference",
+        "kernels::block_quantized_matmul::tests::mxfp4_bfloat16_decode_and_prefill_match_widened_reference",
+        "kernels::block_quantized_matmul::tests::mxfp4_known_block_matches_ocp_e2m1_and_llama_layout",
+        "kernels::block_quantized_matmul::tests::new_iq_formats_register_with_upstream_block_sizes",
+        "kernels::block_quantized_matmul::tests::prepared_projection_bounds_caller_target_and_rejects_invalid_extents_before_writes",
+        "kernels::block_quantized_matmul::tests::prepared_projection_fills_caller_destination_and_preserves_separate_previous_output",
+        "kernels::block_quantized_matmul::tests::provider_factories_share_derived_grants_with_host_kv_and_recover_after_release",
+        "kernels::block_quantized_matmul::tests::selected_decoders_are_bit_exact_with_scalar_reference",
+        "kernels::block_quantized_matmul::tests::streamed_rows_match_dense_projection_oracle_for_all_formats_and_tails",
+        "kernels::block_quantized_matmul::tests::streamed_rows_reject_invalid_extents_before_computation",
+        "kernels::block_quantized_matmul::tests::streamed_workspace_is_required_and_warm_loans_make_no_issuer_calls",
+        "kernels::block_quantized_matmul::tests::vendored_iq_grid_fingerprints_match_llama_cpp",
+        "kernels::block_quantized_matmul::tests::weight_cache_concurrent_miss_builds_once",
+        "kernels::block_quantized_matmul::tests::weight_cache_disabled_and_oversize_entries_are_not_retained",
+        "kernels::block_quantized_matmul::tests::weight_cache_env_parser_handles_disable_whitespace_and_overflow",
+        "kernels::block_quantized_matmul::tests::weight_cache_is_bounded_and_lru_evicts"
+      ],
+      "ignored_not_passed": [
+        "kernels::block_quantized_matmul::tests::benchmark_prefill_4096x4096_m64"
+      ],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-quantized_matmul": {
+      "passed": [
+        "packed_rhs_matches_native_cpu"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [
+        "packed_rhs_matches_native_cuda"
+      ],
+      "failed": []
+    },
+    "session-quantized_grouped": {
+      "passed": [
+        "affine_explanation_distinguishes_topology_eligibility_and_escape",
+        "affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output",
+        "affine_rewrite_preserves_order_and_outputs_for_independent_projections",
+        "matcher_keeps_unfused_graph_on_unsupported_version_or_shared_output",
+        "packed_projection_cpu_spelling_and_parity"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-packed_grouped": {
+      "passed": [
+        "packed_grouped_cpu_parity_all_formats",
+        "packed_grouped_keeps_shared_decode_as_fallback"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [
+        "packed_grouped_cuda_parity_all_formats"
+      ],
+      "failed": []
+    },
+    "session-packed_grouped_workspace": {
+      "passed": [
+        "binding_capacity_validation_rejects_wrong_static_prefix_and_shared_symbol_conflicts",
+        "fixed_outer_strides_reach_packed_without_full_activation_snapshot",
+        "live_budget_is_exact_and_dynamic_requests_reuse_one_retained_peak",
+        "ordinary_logical_prefix_binding_uses_the_same_static_capacity_rule",
+        "transposed_snapshot_rows_receive_minimum_partial_or_preferred_operation_capacity"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-packed_parameter_overlay": {
+      "passed": [
+        "fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_source",
+        "inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering",
+        "ordinary_double_matrix_keeps_double_factor_and_activation_precision",
+        "packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_and_masks",
+        "packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-parameter_overlay_lowering": {
+      "passed": [
+        "generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_sides_and_gemm_attributes",
+        "generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits",
+        "generated_parameter_overlay_preserves_inactive_nan_payloads_and_signed_zero_bits",
+        "loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_provenance",
+        "loaded_session_builder_lowers_before_basic_optimization_and_restores_defaults",
+        "parameter_overlay_discovery_refuses_legacy_mutable_missing_and_duplicated_source_requests",
+        "parameter_overlay_shared_source_updates_both_linear_sides_and_preserves_other_consumers",
+        "parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliases"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-linear_overlay_defaults": {
+      "passed": [
+        "default_override_allocation_refusal_recovers_and_retained_outputs_own_their_capacity",
+        "duplicate_default_sources_refuse_and_do_not_leak_into_the_next_run",
+        "empty_factor_defaults_preserve_base_and_true_overrides_do_not_leak_to_next_run",
+        "external_initializer_overrides_and_output_only_defaults_use_current_run_shapes",
+        "many_default_inputs_restore_after_large_then_sparse_host_overrides",
+        "modern_loop_formal_cannot_also_be_an_initializer_default",
+        "prepare_and_run_refresh_input_presence_before_default_shape_binding",
+        "providers_without_mutable_default_capability_refuse_before_allocating_or_compiling",
+        "static_defaults_validate_shape_dtype_and_legacy_inputs_stay_immutable",
+        "string_defaults_restore_and_string_control_flow_preserves_explicit_refusal",
+        "unknown_rank_defaults_restore_after_rank_change_and_retained_outputs_keep_their_bytes"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-fused_attention_parity": {
+      "passed": [
+        "fused_attention_parity_masked",
+        "fused_attention_parity_unmasked"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-fused_gemm_parity": {
+      "passed": [
+        "fused_gemm_parity_and_fusion_fires"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-gelu_parity": {
+      "passed": [
+        "gelu_parity_and_fusion_fires"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-affine_gather": {
+      "passed": [
+        "affine_gather_cpu_plan_and_parity",
+        "affine_gather_preserves_cpu_scale_validation"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-affine_moe": {
+      "passed": [
+        "affine_moe_cpu_executes_selected_fusion_against_standard_graph",
+        "affine_moe_declines_observable_routes_and_changed_topk",
+        "dynamic_packed_projection_keeps_row_width_and_output_proofs",
+        "dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance",
+        "dynamic_routed_moe_reuses_serialized_sessions_across_token_counts_and_unit_axes",
+        "packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it",
+        "rounded_packed_decoding_and_observable_routes_keep_the_original_graph",
+        "routed_moe_does_not_guess_symbolic_products_from_leading_axes",
+        "softmax_first::cpu_softmax_first_moe_matches_source_and_private_reload",
+        "softmax_first::dynamic_softmax_first_rejects_inconsistent_symbols_and_unproved_products",
+        "softmax_first::dynamic_softmax_first_reuses_source_and_private_sessions_across_token_counts",
+        "softmax_first::native_ep_claims_complete_dynamic_moe_if_and_executes_captured_banks",
+        "softmax_first::native_moe_if_claim_declines_missing_bodies_and_unsupported_leaf",
+        "softmax_first::odd_affine_and_packed_banks_share_the_same_softmax_first_operation",
+        "softmax_first::packed_softmax_first_empty_and_unmasked_nonfinite_routes_match_source",
+        "softmax_first::softmax_first_all_canonical_packed_and_mixed_banks_match_source_and_reload",
+        "softmax_first::softmax_first_moe_admission",
+        "softmax_first::softmax_first_preserves_packed_projections_outside_affine_target",
+        "softmax_first::softmax_first_rejects_rounded_packed_decode_and_observable_regions",
+        "standard_routed_moe_empty_tokens_preserve_empty_output",
+        "static_routed_moe_shape_source_keeps_int64_dimension_guard",
+        "whole_routed_moe_fuses_all_canonical_formats_and_mixed_banks_through_serialization"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-affine_moe_workspace": {
+      "passed": [
+        "governed_moe_uses_one_exact_execution_lane_and_reuses_dynamic_peak"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-affine_grouped_workspace": {
+      "passed": [
+        "binding_capacity_validation_rejects_wrong_static_prefix_and_shared_symbol_conflicts",
+        "fixed_outer_strides_reach_affine_without_full_activation_snapshot",
+        "live_budget_is_exact_and_dynamic_requests_reuse_one_retained_peak",
+        "ordinary_logical_prefix_binding_uses_the_same_static_capacity_rule"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-native_grouped_workspace": {
+      "passed": [
+        "exact_budgets_dynamic_shapes_and_trim_cover_deferred_native_and_ready_converted_floats",
+        "fixed_outer_strides_are_charged_exactly_and_never_gathered_upstream"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-qmoe_routing_workspace": {
+      "passed": [
+        "exact_routing_composite_refuses_short_budget_and_reuses_one_owner"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-packed_moe_byte_workspace": {
+      "passed": [
+        "native_packed_moe_defers_metadata_and_admits_exact_layout_then_reuses_one_owner"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-packed_activation_workspace": {
+      "passed": [
+        "converted_inputs_join_exact_whole_operation_admission_and_pool_reuse",
+        "native_matmul_refines_packed_strides_and_admits_the_exact_composite",
+        "q8_session_admits_exact_whole_operation_reuses_and_readmits_after_trim"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-projection_fusion": {
+      "passed": [
+        "projection_fusion_flag_off_is_noop",
+        "projection_fusion_matches_unfused_and_concatenates_rows",
+        "projection_fusion_materializes_int64_split_initializer",
+        "projection_fusion_runs_after_silu_rewrite",
+        "projection_fusion_skips_bias_zero_point_and_escaping_outputs",
+        "projection_fusion_skips_projection_with_external_consumer"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-projection_rounding_boundaries": {
+      "passed": [
+        "cpu_projection_bf16_preserves_the_opposite_rounding_direction",
+        "cpu_projection_f16_preserves_intermediate_overflow_before_bias_and_relu",
+        "cpu_projection_f16_preserves_matmul_add_rounding_with_fusion_enabled",
+        "cpu_projection_f64_keeps_wide_arithmetic_and_actual_fusion"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-sibling_projection_merge_parity": {
+      "passed": [
+        "sibling_gate_up_merge_dispatch_reachability",
+        "sibling_gate_up_merge_numeric_parity",
+        "sibling_qkv_merge_dispatch_reachability",
+        "sibling_qkv_merge_numeric_parity"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-dequantize_packed_gather": {
+      "passed": [
+        "packed_gather_cpu_all_profiles_fp32",
+        "packed_gather_cpu_preserves_index_validation",
+        "packed_gather_preserves_visible_decoded_value",
+        "packed_gather_q4k_mxfp4_admitted_output_dtypes",
+        "packed_gather_rank_one_declines_fusion_and_executes_cleanly",
+        "packed_gather_rejects_integer_output_routes"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-packed_shape_only": {
+      "passed": [
+        "packed_shape_only_cpu_transport",
+        "packed_shape_only_rejects_early_opsets",
+        "reshape_19_dynamic_fp8_cpu_transport",
+        "shape_only_admission_uses_node_version_and_known_output_type",
+        "shape_only_ir9_fp8_opset_boundaries",
+        "shape_only_serialized_admission_and_transport",
+        "shape_only_serialized_admission_checks_inferred_input_type"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "session-opset25_packed_transport": {
+      "passed": [
+        "constant_of_shape_exact_bytes_on_cpu",
+        "constant_of_shape_rejects_prior_opsets_at_model_entry",
+        "packed_identity_shape_and_size_on_cpu"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "engine-peft_lora": {
+      "passed": [
+        "native_peft_config_changes_cannot_hide_behind_a_loaded_weights_cache",
+        "native_peft_empty_patterns_preserve_unicode_bindings_and_nonempty_patterns_reject_clearly",
+        "native_peft_f16_bf16_rank_two_storage_preserves_f32_computation_and_row_scales",
+        "native_peft_governor_denies_staging_before_safetensors_decode_and_recovers",
+        "native_peft_half_dtype_and_nonfinite_errors_leave_cached_valid_adapters_usable",
+        "native_peft_half_staging_denial_precedes_conversion_and_recovers",
+        "native_peft_malformed_custom_config_names_the_source_and_adapter",
+        "native_peft_pattern_change_cannot_hide_behind_loaded_factor_cache",
+        "native_peft_pattern_compilation_is_admitted_before_factor_decode_and_recovers",
+        "native_peft_pattern_order_anchors_defaults_and_exact_key_fallback_match_peft",
+        "native_peft_patterns_preserve_signed_source_alpha_and_request_scale_math",
+        "native_peft_patterns_reject_unsupported_or_invalid_inputs_without_poisoning_retry",
+        "native_peft_patterns_resolve_rank_and_alpha_independently_before_shape_validation",
+        "native_peft_rank_two_preserves_independent_row_compositions",
+        "native_peft_rejects_variants_rank_mismatch_and_unmapped_tensors_without_partial_overlay",
+        "native_peft_safetensors_use_explicit_module_targets_and_alpha_over_rank_scale",
+        "native_peft_signed_alpha_bad_configuration_preserves_base_and_corrected_retry",
+        "native_peft_signed_source_alpha_uses_common_metadata_and_request_scale_mathematics",
+        "native_portable_json_requires_f32_storage_instead_of_guessing_half_from_numbers"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "engine-packed_automatic_lora": {
+      "passed": [
+        "packed_native_saved_factors_change_real_tokens_and_reset_without_mutating_base",
+        "square_packed_axes_refuse_in_out_and_valid_reload_reuses_process_authority"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "engine-gguf_lora": {
+      "passed": [
+        "native_gguf_baked_rejects_nonzero_nonfinite_and_wrong_type_then_recovers",
+        "native_gguf_baked_unity_preserves_zero_missing_source_with_signed_manifest_markers",
+        "native_gguf_embedded_metadata_changes_cannot_hide_behind_cached_factors",
+        "native_gguf_explicit_baked_zero_or_missing_alpha_uses_unity_across_storage",
+        "native_gguf_governor_rejects_before_factor_decode_and_keeps_base_usable",
+        "native_gguf_half_invalid_storage_nonfinite_and_staging_denial_recover",
+        "native_gguf_half_rank_two_factors_preserve_f32_computation_and_independent_rows",
+        "native_gguf_k_geometry_storage_span_version_finite_and_quota_errors_preserve_retry",
+        "native_gguf_k_mixed_and_both_packed_preserve_analytical_rows_scaling_and_cache_identity",
+        "native_gguf_q4_q5_geometry_storage_versions_nonfinite_and_quota_failures_recover",
+        "native_gguf_q4_q5_mixed_and_both_packed_preserve_independent_rows_scales_and_cache_integrity",
+        "native_gguf_q8_bad_geometry_encoding_spans_versions_nonfinite_and_staging_recover",
+        "native_gguf_q8_mixed_and_both_packed_preserve_analytical_rows_and_scale_modes",
+        "native_gguf_rank_two_rectangular_factors_preserve_alpha_and_independent_row_scales",
+        "native_gguf_rejects_bad_metadata_storage_and_truncation_then_recovers",
+        "native_gguf_signed_source_alpha_preserves_request_signs_and_independent_rank_goldens",
+        "native_negative_gguf_alpha_bad_wire_zero_nonfinite_and_mismatch_preserve_base_and_retry"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "engine-startup_lora": {
+      "passed": [
+        "startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback",
+        "startup_lora_invalid_source_does_not_publish_and_corrected_registration_retries",
+        "startup_lora_process_budget_refusal_releases_and_same_authority_retries",
+        "startup_lora_real_native_signed_defaults_reset_and_without_apply_keep_base_immutable",
+        "startup_lora_without_apply_loads_beyond_active_composition_capacity_and_enables_later",
+        "startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-ir-coefficient-overlay": {
+      "passed": [
+        "parameter_overlay::complete::tests::complete_f32_matrix_and_transpose_prove_all_coefficient_uses",
+        "parameter_overlay::complete::tests::complete_source_checks_repeated_gemm_coefficient_and_bias_slots",
+        "parameter_overlay::complete::tests::complete_source_refuses_function_outer_capture_and_primitive_override",
+        "parameter_overlay::complete::tests::complete_source_refuses_gather_while_selective_overlay_keeps_its_semantics",
+        "parameter_overlay::complete::tests::complete_source_refuses_implicit_subgraph_view_capture",
+        "parameter_overlay::complete::tests::complete_source_refuses_transposed_graph_output_escape",
+        "parameter_overlay::decoded::tests::compiled_stream_contract_checks_exact_format_geometry_and_original_byte_references",
+        "parameter_overlay::decoded::tests::complete_dqp_scope_refuses_extra_raw_gather_consumer",
+        "parameter_overlay::decoded::tests::dense_and_decoded_selected_operands_cannot_double_lower_one_application",
+        "parameter_overlay::decoded::tests::dqp_scope_refuses_wrong_revision_narrow_decode_other_encoding_and_output_escape",
+        "parameter_overlay::decoded::tests::private_dqp29_q8_and_q4k_complete_coefficients_are_proven_without_payload_decode",
+        "parameter_overlay::decoded::tests::shared_decoded_dqp_chain_is_refused_even_if_both_consumers_are_matmul"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-ir-immutable-owner": {
+      "passed": [
+        "tensor::tests::immutable_byte_owner_identity_is_shared_by_clone_not_equal_contents"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-loader-actual-owner": {
+      "passed": [
+        "weights::tests::compiled_base_owner_proof_rejects_equal_bytes_replacement_and_mapping_reopen"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-original-gguf-native-lora": {
+      "passed": [
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry",
+        "engine::prepared_import::tests::original_gguf_adapter_scope_rejects_unprepared_or_gather_target_without_partial_service",
+        "engine::prepared_import::tests::original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fallback",
+        "engine::prepared_import::tests::original_q4_k_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores",
+        "engine::prepared_import::tests::original_q8_0_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-startup-coarse-catalogue": {
+      "passed": [
+        "pipeline::adapters::startup::tests::startup_count_refusal_precedes_catalogue_allocation_and_file_admission",
+        "pipeline::adapters::startup::tests::startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    },
+    "retained41-bare-gguf-lora-actual-http": {
+      "passed": [
+        "tests::bare_gguf_lora_http::original_f32_gguf_startup_external_lora_is_visible_and_executes_http_defaults"
+      ],
+      "ignored_not_passed": [],
+      "cfg_excluded_not_discovered": [],
+      "failed": []
+    }
+  },
+  "retained41_exact_current_run_names": [
+    "parameter_overlay::complete::tests::complete_f32_matrix_and_transpose_prove_all_coefficient_uses",
+    "parameter_overlay::complete::tests::complete_source_checks_repeated_gemm_coefficient_and_bias_slots",
+    "parameter_overlay::complete::tests::complete_source_refuses_function_outer_capture_and_primitive_override",
+    "parameter_overlay::complete::tests::complete_source_refuses_gather_while_selective_overlay_keeps_its_semantics",
+    "parameter_overlay::complete::tests::complete_source_refuses_implicit_subgraph_view_capture",
+    "parameter_overlay::complete::tests::complete_source_refuses_transposed_graph_output_escape",
+    "parameter_overlay::decoded::tests::compiled_stream_contract_checks_exact_format_geometry_and_original_byte_references",
+    "parameter_overlay::decoded::tests::complete_dqp_scope_refuses_extra_raw_gather_consumer",
+    "parameter_overlay::decoded::tests::dense_and_decoded_selected_operands_cannot_double_lower_one_application",
+    "parameter_overlay::decoded::tests::dqp_scope_refuses_wrong_revision_narrow_decode_other_encoding_and_output_escape",
+    "parameter_overlay::decoded::tests::private_dqp29_q8_and_q4k_complete_coefficients_are_proven_without_payload_decode",
+    "parameter_overlay::decoded::tests::shared_decoded_dqp_chain_is_refused_even_if_both_consumers_are_matmul",
+    "tensor::tests::immutable_byte_owner_identity_is_shared_by_clone_not_equal_contents",
+    "weights::tests::compiled_base_owner_proof_rejects_equal_bytes_replacement_and_mapping_reopen",
+    "generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_sides_and_gemm_attributes",
+    "generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits",
+    "generated_parameter_overlay_preserves_inactive_nan_payloads_and_signed_zero_bits",
+    "loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_provenance",
+    "loaded_session_builder_lowers_before_basic_optimization_and_restores_defaults",
+    "parameter_overlay_discovery_refuses_legacy_mutable_missing_and_duplicated_source_requests",
+    "parameter_overlay_shared_source_updates_both_linear_sides_and_preserves_other_consumers",
+    "parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliases",
+    "fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_source",
+    "inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering",
+    "ordinary_double_matrix_keeps_double_factor_and_activation_precision",
+    "packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_and_masks",
+    "packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding",
+    "engine::prepared_import::tests::original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry",
+    "engine::prepared_import::tests::original_gguf_adapter_scope_rejects_unprepared_or_gather_target_without_partial_service",
+    "engine::prepared_import::tests::original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fallback",
+    "engine::prepared_import::tests::original_q4_k_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores",
+    "engine::prepared_import::tests::original_q8_0_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores",
+    "pipeline::adapters::startup::tests::startup_count_refusal_precedes_catalogue_allocation_and_file_admission",
+    "pipeline::adapters::startup::tests::startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry",
+    "startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback",
+    "startup_lora_invalid_source_does_not_publish_and_corrected_registration_retries",
+    "startup_lora_process_budget_refusal_releases_and_same_authority_retries",
+    "startup_lora_real_native_signed_defaults_reset_and_without_apply_keep_base_immutable",
+    "startup_lora_without_apply_loads_beyond_active_composition_capacity_and_enables_later",
+    "startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof",
+    "tests::bare_gguf_lora_http::original_f32_gguf_startup_external_lora_is_visible_and_executes_http_defaults"
+  ],
+  "retained41_current_run_coverage": {
+    "ir-coefficient-overlay": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-ir-coefficient-overlay"
+      ],
+      "actual_retained_passed": [
+        "parameter_overlay::complete::tests::complete_f32_matrix_and_transpose_prove_all_coefficient_uses",
+        "parameter_overlay::complete::tests::complete_source_checks_repeated_gemm_coefficient_and_bias_slots",
+        "parameter_overlay::complete::tests::complete_source_refuses_function_outer_capture_and_primitive_override",
+        "parameter_overlay::complete::tests::complete_source_refuses_gather_while_selective_overlay_keeps_its_semantics",
+        "parameter_overlay::complete::tests::complete_source_refuses_implicit_subgraph_view_capture",
+        "parameter_overlay::complete::tests::complete_source_refuses_transposed_graph_output_escape",
+        "parameter_overlay::decoded::tests::compiled_stream_contract_checks_exact_format_geometry_and_original_byte_references",
+        "parameter_overlay::decoded::tests::complete_dqp_scope_refuses_extra_raw_gather_consumer",
+        "parameter_overlay::decoded::tests::dense_and_decoded_selected_operands_cannot_double_lower_one_application",
+        "parameter_overlay::decoded::tests::dqp_scope_refuses_wrong_revision_narrow_decode_other_encoding_and_output_escape",
+        "parameter_overlay::decoded::tests::private_dqp29_q8_and_q4k_complete_coefficients_are_proven_without_payload_decode",
+        "parameter_overlay::decoded::tests::shared_decoded_dqp_chain_is_refused_even_if_both_consumers_are_matmul"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "ir-immutable-owner": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-ir-immutable-owner"
+      ],
+      "actual_retained_passed": [
+        "tensor::tests::immutable_byte_owner_identity_is_shared_by_clone_not_equal_contents"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "loader-actual-owner": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-loader-actual-owner"
+      ],
+      "actual_retained_passed": [
+        "weights::tests::compiled_base_owner_proof_rejects_equal_bytes_replacement_and_mapping_reopen"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "session-overlay-regressions": {
+      "kind": "reuse current-run actual execution",
+      "execution_labels": [
+        "session-parameter_overlay_lowering",
+        "session-packed_parameter_overlay"
+      ],
+      "actual_retained_passed": [
+        "generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_sides_and_gemm_attributes",
+        "generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits",
+        "generated_parameter_overlay_preserves_inactive_nan_payloads_and_signed_zero_bits",
+        "loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_provenance",
+        "loaded_session_builder_lowers_before_basic_optimization_and_restores_defaults",
+        "parameter_overlay_discovery_refuses_legacy_mutable_missing_and_duplicated_source_requests",
+        "parameter_overlay_shared_source_updates_both_linear_sides_and_preserves_other_consumers",
+        "parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliases",
+        "fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_source",
+        "inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering",
+        "ordinary_double_matrix_keeps_double_factor_and_activation_precision",
+        "packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_and_masks",
+        "packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "original-gguf-native-lora": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-original-gguf-native-lora"
+      ],
+      "actual_retained_passed": [
+        "engine::prepared_import::tests::original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry",
+        "engine::prepared_import::tests::original_gguf_adapter_scope_rejects_unprepared_or_gather_target_without_partial_service",
+        "engine::prepared_import::tests::original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fallback",
+        "engine::prepared_import::tests::original_q4_k_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores",
+        "engine::prepared_import::tests::original_q8_0_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores"
+      ],
+      "additional_current_tests_not_counted_in41": [
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry"
+      ]
+    },
+    "startup-coarse-catalogue": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-startup-coarse-catalogue"
+      ],
+      "actual_retained_passed": [
+        "pipeline::adapters::startup::tests::startup_count_refusal_precedes_catalogue_allocation_and_file_admission",
+        "pipeline::adapters::startup::tests::startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "startup-lora-native-regressions": {
+      "kind": "reuse current-run actual execution",
+      "execution_labels": [
+        "engine-startup_lora"
+      ],
+      "actual_retained_passed": [
+        "startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback",
+        "startup_lora_invalid_source_does_not_publish_and_corrected_registration_retries",
+        "startup_lora_process_budget_refusal_releases_and_same_authority_retries",
+        "startup_lora_real_native_signed_defaults_reset_and_without_apply_keep_base_immutable",
+        "startup_lora_without_apply_loads_beyond_active_composition_capacity_and_enables_later",
+        "startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    },
+    "bare-gguf-lora-actual-http": {
+      "kind": "fresh ALL current names positively discovered/executed in this run",
+      "execution_labels": [
+        "retained41-bare-gguf-lora-actual-http"
+      ],
+      "actual_retained_passed": [
+        "tests::bare_gguf_lora_http::original_f32_gguf_startup_external_lora_is_visible_and_executes_http_defaults"
+      ],
+      "additional_current_tests_not_counted_in41": []
+    }
+  },
+  "no_grand_total": "overlapping current-run groups remain separately labelled; retained41 members are not added to duplicate target execution counts"
+}
