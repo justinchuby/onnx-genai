@@ -516,10 +516,18 @@ MAIN_FUNCTION($0) {
   int difference = slice * 4 - row;
   int4 words = args.input.Read(matrix_row, 0, slice);
   bool upper = args.upper != 0;
-  words.x = (upper ? difference >= k : difference <= k) ? words.x : 0;
-  words.y = (upper ? difference + 1 >= k : difference + 1 <= k) ? words.y : 0;
-  words.z = (upper ? difference + 2 >= k : difference + 2 <= k) ? words.z : 0;
-  words.w = (upper ? difference + 3 >= k : difference + 3 <= k) ? words.w : 0;
+  if ((upper && difference < k) || (!upper && difference > k)) {
+    words.x = 0;
+  }
+  if ((upper && difference + 1 < k) || (!upper && difference + 1 > k)) {
+    words.y = 0;
+  }
+  if ((upper && difference + 2 < k) || (!upper && difference + 2 > k)) {
+    words.z = 0;
+  }
+  if ((upper && difference + 3 < k) || (!upper && difference + 3 > k)) {
+    words.w = 0;
+  }
   args.output.Write(words, matrix_row, 0, slice);
 }
 )";
