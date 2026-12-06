@@ -59,6 +59,7 @@ Mul. The remaining decoder operators and KV state are on the host.
 | macOS arm64, Metal | Physical M1 Max strict Session and ONNX decoder parity |
 | macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
 | macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn strict Session on the physical Apple M1 Max GPU. Validated with Dawn release v20261204.172925. |
 | Linux, Windows, Android and iOS | Native device validation pending. The macOS-to-Windows Rust check could not enter the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
 | Browser | The native Dawn adapter depends on synchronous readback and shared-library loading. Browser support requires a browser host integration with asynchronous WebGPU readback. |
 
