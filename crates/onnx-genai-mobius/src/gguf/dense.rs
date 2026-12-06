@@ -4,7 +4,8 @@
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-    FeedForwardWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout, RoutedWeights,
+    FeedForwardWeights, NormalizationWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout,
+    RoutedWeights,
 };
 use crate::nn::{Routing, SelectedNormalization};
 use crate::{MobiusError, Result};
@@ -358,10 +359,14 @@ pub(super) fn resolve_dense(
                         QueryKeyNorm::None
                     }
                 },
-                attention_norm: format!("{stem}.attn_norm.weight"),
-                attention_norm_bias: None,
-                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
-                feed_forward_norm_bias: None,
+                attention_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.attn_norm.weight"),
+                    bias: None,
+                }),
+                feed_forward_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: None,
+                }),
                 qkv: crate::models::dense::QkvWeights::Separate {
                     query: projection(&tensors, &format!("{stem}.attn_q")),
                     key: projection(&tensors, &format!("{stem}.attn_k")),

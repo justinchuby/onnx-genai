@@ -31,6 +31,9 @@ pub struct Fixture {
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
     pub per_head_qk_layer_norm: bool,
+    pub identity_pre_norm: bool,
+    pub full_qk_norm: bool,
+    pub full_qk_per_head_control: bool,
     /// Independent routed FFN oracle: (declared experts, selected experts).
     pub routed_experts: Option<(usize, usize)>,
     pub weights: BTreeMap<String, Vec<f32>>,
@@ -66,6 +69,9 @@ impl Fixture {
             gelu_tanh: false,
             per_head_qk_norm: false,
             per_head_qk_layer_norm: false,
+            identity_pre_norm: false,
+            full_qk_norm: false,
+            full_qk_per_head_control: false,
             routed_experts: None,
             weights: BTreeMap::new(),
             wire: vec![],
@@ -242,11 +248,32 @@ impl Fixture {
             let mut ks = vec![];
             let mut vs = vec![];
             for (position, x) in xs.iter().enumerate() {
-                let normalized = self.weighted_norm(x, &format!("{stem}.attn_norm.weight"));
+                let normalized = if self.identity_pre_norm {
+                    x.clone()
+                } else {
+                    self.weighted_norm(x, &format!("{stem}.attn_norm.weight"))
+                };
                 normalized_inputs.push(normalized.clone());
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), query_width);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), kh * d);
                 let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
+                if self.full_qk_norm {
+                    for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
+                        let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
+                        assert_eq!(scales.len(), values.len());
+                        let units = if self.full_qk_per_head_control {
+                            values
+                                .chunks_exact(d)
+                                .flat_map(Self::norm)
+                                .collect::<Vec<_>>()
+                        } else {
+                            Self::norm(values)
+                        };
+                        for ((value, unit), scale) in values.iter_mut().zip(units).zip(scales) {
+                            *value = unit * scale;
+                        }
+                    }
+                }
                 if self.per_head_qk_norm {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
@@ -366,7 +393,9 @@ impl Fixture {
                     !(self.parallel_shared_norm && self.parallel_dual_norm),
                     "scalar residual fixture must choose one explicit parallel normalization contract"
                 );
-                let n = if self.parallel_dual_norm {
+                let n = if self.identity_pre_norm {
+                    residual.clone()
+                } else if self.parallel_dual_norm {
                     self.weighted_norm(&xs[t], &format!("{stem}.ffn_norm.weight"))
                 } else if self.parallel_shared_norm {
                     if self.shared_norm_sequential_control {

@@ -753,7 +753,8 @@ impl Module for SequentialHybrid {
                     ));
                 }
             };
-            hidden = dense::sequential_finish(op, hidden, branch, &layer.post, &layer.ffn, None)?;
+            hidden =
+                dense::sequential_finish(op, hidden, branch, Some(&layer.post), &layer.ffn, None)?;
             carries.push(carry);
         }
         let hidden = self.final_norm.forward(op, hidden)?;

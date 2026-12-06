@@ -9,8 +9,8 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     models::dense::{
         self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, QkvWeights, QueryKeyNorm, ResidualKind,
-        ResolvedDenseModel, RotaryLayout,
+        FeedForwardWeights, NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm,
+        ResidualKind, ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
@@ -196,10 +196,14 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 None,
             )?),
             weights: DenseLayerWeights {
-                attention_norm: tensor(&tensors, format!("{stem}.attn_norm.weight"))?,
-                attention_norm_bias: Some(tensor(&tensors, format!("{stem}.attn_norm.bias"))?),
-                feed_forward_norm: Some(tensor(&tensors, format!("{stem}.ffn_norm.weight"))?),
-                feed_forward_norm_bias: Some(tensor(&tensors, format!("{stem}.ffn_norm.bias"))?),
+                attention_norm: Some(NormalizationWeights {
+                    scale: tensor(&tensors, format!("{stem}.attn_norm.weight"))?,
+                    bias: Some(tensor(&tensors, format!("{stem}.attn_norm.bias"))?),
+                }),
+                feed_forward_norm: Some(NormalizationWeights {
+                    scale: tensor(&tensors, format!("{stem}.ffn_norm.weight"))?,
+                    bias: Some(tensor(&tensors, format!("{stem}.ffn_norm.bias"))?),
+                }),
                 attention_post_norm: None,
                 feed_forward_post_norm: None,
                 query_key_norm: QueryKeyNorm::None,

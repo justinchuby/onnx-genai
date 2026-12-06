@@ -1,0 +1,45 @@
+{
+  "cpp_model": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/olmo2.cpp",
+    "sha256": "de75f8209ab84a089ad533b8301f22fe4f328741af78f154acb08822d0aa2b32"
+  },
+  "cpp_converter": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/olmo.py",
+    "sha256": "d97ad239165f720f7c393374cd04d4d1bf7bba55d27ef2111bfa632ccc7cf6b9"
+  },
+  "cpp_text_converter": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/base.py",
+    "sha256": "083e73fe823660b48780513e33569be77683c7ba33c300ad3f9b45261bf8a162"
+  },
+  "cpp_tensor_keys": {
+    "path_at_audit": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py",
+    "sha256": "88d87ef179f3a8e154a685b9d09e0f37d82f0bc9bd6e3ae8d71cc879c197cdb7"
+  },
+  "hf_modeling": {
+    "path_at_audit": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/olmo2/modeling_olmo2.py",
+    "sha256": "80b2afd8461d2854e3e4b522c7de738bfc8ef685fb553d6d7d92af6a63b2c491"
+  },
+  "hf_config": {
+    "path_at_audit": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/olmo2/configuration_olmo2.py",
+    "sha256": "5ee92215b2274df5c554be3b75a8d21870f985c6243cf08dd1a3a21ed3bae72a"
+  },
+  "python_model": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/models/olmo.py",
+    "sha256": "7dd2f4fefad44aed0a0eb6ca4bde94d95eae825eec0742708d4d06111ef164ca"
+  },
+  "python_decoder": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/components/_decoder.py",
+    "sha256": "8e5733257ac5684b6cd74a21a0e31ad62a24bcfe961b40f127a6d3e6a2e5b0dd"
+  },
+  "python_gguf_config": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_config_mapping.py",
+    "sha256": "35e7dd04aff3dbee9b66236ee77fc0eccb214bc8d67c60501dcc5dec890e01e1"
+  },
+  "cpp_revision": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d",
+  "hf_source_version": "5.16.0.dev0",
+  "scope": "source-only pins; no model/runtime execution",
+  "python_reader": {
+    "path_at_audit": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+    "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83"
+  }
+}

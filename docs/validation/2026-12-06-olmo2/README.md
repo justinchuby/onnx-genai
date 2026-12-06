@@ -1,0 +1,9 @@
+# Original OLMo2 GGUF acceptance
+
+OLMo2 has no attention or FFN pre-norms: it normalizes each branch output before adding the residual. Its Q/K RMS normalization spans each complete projection before heads are reshaped. The shared dense builder now expresses four norm slots as Option<NormalizationWeights>; None is explicit identity, scale/bias remain one typed value and every caller migrates without compatibility fields. Existing shared/dual-norm parallel contracts remain strict. The original QKV parser is shared with StableLM; original coefficients are not permuted or repacked.
+
+Strict all-target checks and 130 positively discovered Native definitions pass. Two authored F32 sources use separate or fused QKV with Q width24, K width12 and head width6. Whole4 and cached [2,1,1] compare complete logits, hidden and all-layer KV: 48 Native/NumPy assertions, 48 actual HF/NumPy and 48 direct Native/HF arrays. Fixed tolerances are unchanged. All three per-head-versus-full-QK, pre-versus-post-norm and missing-post-norm controls are finite and distinguished. Negative geometry/rotary/SWA/source cases preserve healthy retry. The 50 prior Qwen3.5/Next/NeoX/StableLM/Qwen2MoE source and complete Native output files remain byte-identical.
+
+The reference binds exact original source extent/hash and Native observation hash and checks reviewed primary HF sources. Native deliberately uses invalid ORT paths. acceptance.json records exact commands, source/executable hashes, counts, actual HF/direct maxima and controls. The original NumPy comparator asserts full arrays without emitting maxima; none are invented. Full reports remain locally regenerable. Documentation is the only post-runtime change.
+
+This is authored F32 CPU token-ID task evidence, not OLMo3/SWA/YaRN, full checkpoints, quantized OLMo2, production tokenizers/generated text, InputsEmbeds, Engine/server integration, GPU or performance acceptance.

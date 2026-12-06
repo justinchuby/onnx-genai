@@ -75,7 +75,7 @@ pub enum ResidualKind {
     ParallelSharedNorm,
     ParallelDualNorm,
 }
-/// Explicit per-head preprocessing of query/key projections, before RoPE.
+/// Explicit whole-projection or per-head query/key preprocessing before RoPE.
 /// Scales refer to original source tensors, never transformed or inferred names.
 #[derive(Clone, Debug)]
 pub enum QueryKeyNorm {
@@ -87,6 +87,12 @@ pub enum QueryKeyNorm {
     },
     /// Head-specific [heads,width] scales, centered feature normalization.
     PerHeadLayer {
+        query: String,
+        key: String,
+        epsilon: f32,
+    },
+    /// Normalize each complete projection before splitting its heads.
+    FullRms {
         query: String,
         key: String,
         epsilon: f32,
@@ -141,7 +147,7 @@ impl Module for FeedForwardModule {
         }
     }
 }
-/// Original normalization source roles for an optional residual-branch output.
+/// Original normalization source roles for an explicit pre- or post-branch slot.
 #[derive(Clone, Debug)]
 pub struct NormalizationWeights {
     pub scale: String,
@@ -152,12 +158,12 @@ pub struct DenseLayerWeights {
     pub attention_post_norm: Option<NormalizationWeights>,
     pub feed_forward_post_norm: Option<NormalizationWeights>,
     pub query_key_norm: QueryKeyNorm,
-    pub attention_norm: String,
-    pub attention_norm_bias: Option<String>,
+    /// None explicitly preserves the raw residual input; no parameter is synthesized.
+    pub attention_norm: Option<NormalizationWeights>,
     pub qkv: QkvWeights,
     pub attention_output: LinearWeights,
-    pub feed_forward_norm: Option<String>,
-    pub feed_forward_norm_bias: Option<String>,
+    /// None explicitly leaves the FFN input unnormalized in sequential topology.
+    pub feed_forward_norm: Option<NormalizationWeights>,
     pub feed_forward: FeedForwardWeights,
 }
 /// Mathematical pairing of features inside each rotary head. Input frontends
@@ -635,6 +641,26 @@ pub fn resolve(
                 used.insert(role.clone());
             }
         }
+        if let QueryKeyNorm::FullRms {
+            query,
+            key,
+            epsilon,
+        } = &w.query_key_norm
+        {
+            require(
+                "full query/key RMS epsilon",
+                epsilon.is_finite() && *epsilon > 0.,
+                "full-width RMS normalization requires finite positive source epsilon",
+            )?;
+            for (role, extent) in [(query, q), (key, k)] {
+                require(
+                    role,
+                    shape(&def.tensors, role)? == [extent],
+                    "full query/key RMS scales must match the entire actual projection width before head reshape",
+                )?;
+                used.insert(role.clone());
+            }
+        }
         let rotary_width = match &def.position {
             PositionEncoding::Rotary { .. } => {
                 let prefix = layer.rotary_width.unwrap_or(width);
@@ -666,54 +692,38 @@ pub fn resolve(
             o == def.hidden && oi == q,
             "attention projection does not match concatenated query heads/residual width",
         )?;
-        for key in std::iter::once(&w.attention_norm).chain(w.feed_forward_norm.iter()) {
-            require(
-                key,
-                shape(&def.tensors, key)? == [def.hidden],
-                "normalization must have one scale per hidden feature",
-            )?;
-            used.insert(key.clone());
-        }
         require(
-            "residual norm",
+            "residual normalization",
             match layer.residual {
-                ResidualKind::Sequential | ResidualKind::ParallelDualNorm => {
-                    w.feed_forward_norm.is_some()
-                }
+                ResidualKind::Sequential => true,
                 ResidualKind::ParallelSharedNorm => {
-                    w.feed_forward_norm.is_none() && w.feed_forward_norm_bias.is_none()
+                    w.attention_norm.is_some() && w.feed_forward_norm.is_none()
+                }
+                ResidualKind::ParallelDualNorm => {
+                    w.attention_norm.is_some() && w.feed_forward_norm.is_some()
                 }
             },
-            "sequential and dual-norm parallel residuals require their own FFN norm; shared-norm parallel residual must reuse the actual attention-normalized Value, not a second norm",
+            "shared parallel residual requires an actual attention pre-norm and no second pre-norm; dual parallel residual requires both independent source norms; select explicit sequential identity slots for a post-norm-only topology",
         )?;
-        validate_norm_bias(
-            &def.tensors,
-            def.normalization,
-            w.attention_norm_bias.as_deref(),
-            def.hidden,
-            &mut used,
-        )?;
-        validate_norm_bias(
-            &def.tensors,
-            def.normalization,
-            w.feed_forward_norm_bias.as_deref(),
-            def.hidden,
-            &mut used,
-        )?;
-        for post in [&w.attention_post_norm, &w.feed_forward_post_norm]
-            .into_iter()
-            .flatten()
+        for norm in [
+            &w.attention_norm,
+            &w.feed_forward_norm,
+            &w.attention_post_norm,
+            &w.feed_forward_post_norm,
+        ]
+        .into_iter()
+        .flatten()
         {
             require(
-                &post.scale,
-                shape(&def.tensors, &post.scale)? == [def.hidden],
-                "residual-branch post-normalization must have one scale per residual feature",
+                &norm.scale,
+                shape(&def.tensors, &norm.scale)? == [def.hidden],
+                "normalization scale must have one value per actual residual feature",
             )?;
-            used.insert(post.scale.clone());
+            used.insert(norm.scale.clone());
             validate_norm_bias(
                 &def.tensors,
                 def.normalization,
-                post.bias.as_deref(),
+                norm.bias.as_deref(),
                 def.hidden,
                 &mut used,
             )?;
@@ -1029,7 +1039,7 @@ pub(crate) fn sequential_finish<N, F>(
     op: &mut OpBuilder<'_>,
     residual: Value,
     branch: Value,
-    norm: &N,
+    norm: Option<&N>,
     mlp: &F,
     post: Option<&N>,
 ) -> Result<Value>
@@ -1038,7 +1048,10 @@ where
     F: Module<Inputs = Value, Outputs = Value>,
 {
     let residual = op.add(&residual, &branch)?;
-    let unit = norm.forward(op, residual.clone())?;
+    let unit = match norm {
+        Some(norm) => norm.forward(op, residual.clone())?,
+        None => residual.clone(),
+    };
     let branch = mlp.forward(op, unit)?;
     let branch = match post {
         Some(norm) => norm.forward(op, branch)?,
@@ -1046,12 +1059,18 @@ where
     };
     op.add(&residual, &branch)
 }
+#[derive(Clone, Copy)]
+enum NormalizationExtent {
+    HeadFeatures,
+    FullProjection,
+}
 #[derive(Clone)]
-struct HeadNorm {
+struct QueryKeyNormalizer {
+    extent: NormalizationExtent,
     query: NormalizationModule,
     key: NormalizationModule,
 }
-impl HeadNorm {
+impl QueryKeyNormalizer {
     fn forward(
         &self,
         op: &mut OpBuilder<'_>,
@@ -1061,6 +1080,9 @@ impl HeadNorm {
         kh: usize,
         width: usize,
     ) -> Result<(Value, Value)> {
+        if matches!(self.extent, NormalizationExtent::FullProjection) {
+            return Ok((self.query.forward(op, query)?, self.key.forward(op, key)?));
+        }
         let query = op.reshape_to(&query, &[0, 0, qh as i64, width as i64])?;
         let query = self.query.forward(op, query)?;
         let query = op.reshape_to(&query, &[0, 0, -1])?;
@@ -1097,7 +1119,7 @@ struct BlockOutputs {
 #[derive(Clone)]
 enum ResidualModule {
     Sequential {
-        pre: NormalizationModule,
+        pre: Option<NormalizationModule>,
         post: Option<NormalizationModule>,
     },
     Parallel {
@@ -1113,12 +1135,12 @@ enum ParallelInput {
 #[derive(Clone)]
 struct DenseBlock {
     window: Option<SlidingWindowMask>,
-    attention_norm: NormalizationModule,
+    attention_norm: Option<NormalizationModule>,
     attention_post_norm: Option<NormalizationModule>,
     attention_softcap: Option<f32>,
     qkv: Projection3,
     output: Linear,
-    head_norm: Option<HeadNorm>,
+    query_key_normalizer: Option<QueryKeyNormalizer>,
     rotary: Option<Rotary>,
     residual: ResidualModule,
     mlp: FeedForwardModule,
@@ -1132,10 +1154,13 @@ impl Module for DenseBlock {
     type Inputs = BlockInputs;
     type Outputs = BlockOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: BlockInputs) -> Result<BlockOutputs> {
-        let normalized = self.attention_norm.forward(op, input.hidden.clone())?;
+        let normalized = match &self.attention_norm {
+            Some(norm) => norm.forward(op, input.hidden.clone())?,
+            None => input.hidden.clone(),
+        };
         let projected = self.qkv.forward(op, normalized.clone())?;
         let (mut query, mut key, value) = (projected.query, projected.key, projected.value);
-        if let Some(norm) = &self.head_norm {
+        if let Some(norm) = &self.query_key_normalizer {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
         }
@@ -1166,9 +1191,14 @@ impl Module for DenseBlock {
             None => projected,
         };
         let hidden = match &self.residual {
-            ResidualModule::Sequential { pre, post } => {
-                sequential_finish(op, input.hidden, projected, pre, &self.mlp, post.as_ref())?
-            }
+            ResidualModule::Sequential { pre, post } => sequential_finish(
+                op,
+                input.hidden,
+                projected,
+                pre.as_ref(),
+                &self.mlp,
+                post.as_ref(),
+            )?,
             ResidualModule::Parallel {
                 input: source,
                 post,
@@ -1264,13 +1294,14 @@ impl DenseDecoder {
                 }
             };
             let weights = &layer.weights;
-            let head_norm = match &weights.query_key_norm {
+            let query_key_normalizer = match &weights.query_key_norm {
                 QueryKeyNorm::None => None,
                 QueryKeyNorm::PerHeadRms {
                     query,
                     key,
                     epsilon,
-                } => Some(HeadNorm {
+                } => Some(QueryKeyNormalizer {
+                    extent: NormalizationExtent::HeadFeatures,
                     query: NormalizationModule::Rms(RmsNorm::new(
                         parameter(&c, query)?,
                         *epsilon,
@@ -1286,7 +1317,8 @@ impl DenseDecoder {
                     query,
                     key,
                     epsilon,
-                } => Some(HeadNorm {
+                } => Some(QueryKeyNormalizer {
+                    extent: NormalizationExtent::HeadFeatures,
                     query: NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
                         parameter(&c, query)?,
                         *epsilon,
@@ -1296,17 +1328,30 @@ impl DenseDecoder {
                         *epsilon,
                     )?),
                 }),
+                QueryKeyNorm::FullRms {
+                    query,
+                    key,
+                    epsilon,
+                } => Some(QueryKeyNormalizer {
+                    extent: NormalizationExtent::FullProjection,
+                    query: NormalizationModule::Rms(RmsNorm::new(
+                        parameter(&c, query)?,
+                        *epsilon,
+                        DataType::Float32,
+                    )?),
+                    key: NormalizationModule::Rms(RmsNorm::new(
+                        parameter(&c, key)?,
+                        *epsilon,
+                        DataType::Float32,
+                    )?),
+                }),
             };
             blocks.push(DenseBlock {
                 window: layer
                     .attention_window
                     .map(SlidingWindowMask::new)
                     .transpose()?,
-                attention_norm: normalization(
-                    &c,
-                    &weights.attention_norm,
-                    weights.attention_norm_bias.as_deref(),
-                )?,
+                attention_norm: weights.attention_norm.as_ref().map(|norm|normalization(&c,&norm.scale,norm.bias.as_deref())).transpose()?,
                 attention_post_norm: weights
                     .attention_post_norm
                     .as_ref()
@@ -1315,13 +1360,13 @@ impl DenseDecoder {
                 attention_softcap: c.attention_softcap,
                 qkv: layer.projection.clone(),
                 output: affine(&c, &weights.attention_output)?,
-                head_norm,
+                query_key_normalizer,
                 rotary,
                 residual: match layer.residual {
                     ResidualKind::ParallelSharedNorm | ResidualKind::ParallelDualNorm => ResidualModule::Parallel {
                         input: match layer.residual {
                             ResidualKind::ParallelSharedNorm => ParallelInput::SharedAttentionNormalized,
-                            ResidualKind::ParallelDualNorm => ParallelInput::Independent(normalization(&c,weights.feed_forward_norm.as_deref().ok_or_else(||invalid("residual norm","validated independent parallel FFN norm is absent"))?,weights.feed_forward_norm_bias.as_deref())?),
+                            ResidualKind::ParallelDualNorm => {let norm=weights.feed_forward_norm.as_ref().ok_or_else(||invalid("residual norm","validated independent parallel FFN norm is absent"))?;ParallelInput::Independent(normalization(&c,&norm.scale,norm.bias.as_deref())?)},
                             ResidualKind::Sequential => return Err(invalid("residual norm","sequential layer entered a parallel constructor; preserve validated residual capability")),
                         },
                         post: weights
@@ -1331,13 +1376,7 @@ impl DenseDecoder {
                             .transpose()?,
                     },
                     ResidualKind::Sequential => ResidualModule::Sequential {
-                        pre: normalization(
-                            &c,
-                            weights.feed_forward_norm.as_deref().ok_or_else(|| {
-                                invalid("residual norm", "validated sequential norm is absent")
-                            })?,
-                            weights.feed_forward_norm_bias.as_deref(),
-                        )?,
+                        pre: weights.feed_forward_norm.as_ref().map(|norm|normalization(&c,&norm.scale,norm.bias.as_deref())).transpose()?,
                         post: weights
                             .feed_forward_post_norm
                             .as_ref()
@@ -1383,7 +1422,15 @@ impl Module for DenseDecoder {
     type Inputs = DenseInputs;
     type Outputs = DenseOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: DenseInputs) -> Result<DenseOutputs> {
-        op.type_info(&input.embeddings)?;
+        let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
+        if embedding_dtype != DataType::Float32 {
+            return Err(invalid(
+                "embedding dtype",
+                format!(
+                    "dense computation is Float32, got {embedding_dtype:?}; explicitly cast actual embeddings before invoking the module"
+                ),
+            ));
+        }
         op.type_info(&input.positions)?;
         if let Some(position) = &self.learned_position {
             position.validate_ids(op, &input.positions)?;
@@ -1533,16 +1580,20 @@ mod tests {
             attention_post_norm: None,
             feed_forward_post_norm: None,
             query_key_norm: QueryKeyNorm::None,
-            attention_norm: tensor(&mut tensors, "attention scale", &[16]),
-            attention_norm_bias: None,
+            attention_norm: Some(NormalizationWeights {
+                scale: tensor(&mut tensors, "attention scale", &[16]),
+                bias: None,
+            }),
             qkv: crate::models::dense::QkvWeights::Separate {
                 query: projection(&mut tensors, "query matrix", 16, 16),
                 key: projection(&mut tensors, "key matrix", 8, 16),
                 value: projection(&mut tensors, "value matrix", 8, 16),
             },
             attention_output: projection(&mut tensors, "mix heads", 16, 16),
-            feed_forward_norm: Some(tensor(&mut tensors, "ff scale", &[16])),
-            feed_forward_norm_bias: None,
+            feed_forward_norm: Some(NormalizationWeights {
+                scale: tensor(&mut tensors, "ff scale", &[16]),
+                bias: None,
+            }),
             feed_forward: FeedForwardWeights::Gated {
                 gate: projection(&mut tensors, "gate matrix", 24, 16),
                 up: projection(&mut tensors, "expand matrix", 24, 16),
@@ -1720,6 +1771,94 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("full original")
+        );
+        Ok(())
+    }
+    #[test]
+    fn optional_pre_norm_slots_are_explicit_identity_and_parallel_contracts_stay_strict()
+    -> Result<()> {
+        let mut def = definition();
+        let weights = &mut def.layers[0].weights;
+        weights.attention_post_norm = weights.attention_norm.take();
+        weights.feed_forward_post_norm = weights.feed_forward_norm.take();
+        let count = def.tensors.len();
+        let resolved = resolve(def.clone(), 4, 64)?;
+        let module = DenseDecoder::new(resolved.clone(), 4096)?;
+        let mut probe = GraphBuilder::new(Limits {
+            max_nodes: 32,
+            max_inline_bytes: 64,
+        });
+        let embeddings = probe.input(
+            "wrong embeddings",
+            DataType::Float16,
+            vec![1.into(), 1.into(), 16.into()],
+        )?;
+        let positions = probe.input("positions", DataType::Int64, vec![1.into(), 1.into()])?;
+        let error = module
+            .forward(
+                &mut probe.ops(),
+                DenseInputs {
+                    embeddings: embeddings.clone(),
+                    positions,
+                    caches: vec![],
+                },
+            )
+            .err()
+            .expect("incompatible embedding dtype must fail before cache or operator construction");
+        assert!(error.to_string().contains("dense computation is Float32"));
+        probe.output("probe", &embeddings)?;
+        let rejected = probe.finish()?;
+        assert_eq!(rejected.num_nodes(), 1);
+        assert!(rejected.initializers.is_empty());
+        let built = lower(&resolved, 2048, 4096)?;
+        assert_eq!(built.source_bindings.len(), count);
+        assert_eq!(
+            built
+                .graph
+                .initializers
+                .values()
+                .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .count(),
+            count,
+            "identity normalization must not invent source parameters"
+        );
+        for residual in [
+            ResidualKind::ParallelSharedNorm,
+            ResidualKind::ParallelDualNorm,
+        ] {
+            let mut wrong = def.clone();
+            wrong.layers[0].residual = residual;
+            assert!(
+                resolve(wrong, 4, 64)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("residual normalization")
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn full_projection_query_key_norm_uses_distinct_q_and_k_widths() -> Result<()> {
+        let mut def = definition();
+        let query = tensor(&mut def.tensors, "original whole Q scale", &[16]);
+        let key = tensor(&mut def.tensors, "original whole K scale", &[8]);
+        def.layers[0].weights.query_key_norm = QueryKeyNorm::FullRms {
+            query: query.clone(),
+            key,
+            epsilon: 1e-5,
+        };
+        let resolved = resolve(def.clone(), 4, 64)?;
+        lower(&resolved, 2048, 4096)?;
+        let scale = def.tensors.get_mut(&query).unwrap();
+        scale.logical_shape = vec![4];
+        scale.storage_shape = vec![4];
+        assert!(
+            resolve(def, 4, 64)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("entire actual projection width")
         );
         Ok(())
     }

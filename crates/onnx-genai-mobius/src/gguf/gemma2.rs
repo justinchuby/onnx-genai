@@ -328,16 +328,20 @@ pub(super) fn resolve(
                     bias: None,
                 }),
                 query_key_norm: QueryKeyNorm::None,
-                attention_norm: format!("{stem}.attn_norm.weight"),
-                attention_norm_bias: None,
+                attention_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.attn_norm.weight"),
+                    bias: None,
+                }),
                 qkv: QkvWeights::Separate {
                     query: unbiased(&format!("{stem}.attn_q"))?,
                     key: unbiased(&format!("{stem}.attn_k"))?,
                     value: unbiased(&format!("{stem}.attn_v"))?,
                 },
                 attention_output: unbiased(&format!("{stem}.attn_output"))?,
-                feed_forward_norm: Some(format!("{stem}.ffn_norm.weight")),
-                feed_forward_norm_bias: None,
+                feed_forward_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: None,
+                }),
                 feed_forward: FeedForwardWeights::Gated {
                     gate: unbiased(&format!("{stem}.ffn_gate"))?,
                     up: unbiased(&format!("{stem}.ffn_up"))?,
