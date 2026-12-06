@@ -2,10 +2,12 @@
 
 The frontend is pinned to llama.cpp nightly `b12974`
 (`72a780e6a6b5e64aee96379f67765760003d7948`, 2026-12-04), including Llama Chat
-0.4.0. The static route inventory remains pinned to b12887: 60 source
-registrations give 55 distinct method/path contracts. Its registration source
-bytes match the previous b12843 audit. The stable release checked during this
-refresh was v1.1.0 (2026-11-26).
+0.4.0. The static route inventory is independently pinned to llama.cpp
+`c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (observed 2026-12-06): 68 source
+registrations give 59 distinct method/path contracts, including seven tool-runtime
+contracts delegated to the external harness. This route refresh does not change
+the UI assets. The stable release checked during the earlier UI refresh was
+v1.1.0 (2026-11-26).
 
 The b12887-to-b12974 refresh includes bounded visible/online SSE resume,
 terminal 404/410 handling and installed-app history changes. Background task and

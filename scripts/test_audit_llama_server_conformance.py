@@ -21,10 +21,10 @@ class InventoryTests(unittest.TestCase):
 
     def test_reviewed_inventory_preserves_routes_and_original_acceptance(self):
         validated = audit.validate(audit.ROOT, self.inventory)
-        self.assertEqual(len(validated["routes"]), 55)
+        self.assertEqual(len(validated["routes"]), 59)
         self.assertEqual(len(validated["acceptance"]), 9)
         self.assertEqual(
-            sum(row["scope"] == "external_harness" for row in validated["routes"]), 3
+            sum(row["scope"] == "external_harness" for row in validated["routes"]), 7
         )
         report = audit.render(validated)
         self.assertIn("not fresh passing results", report)

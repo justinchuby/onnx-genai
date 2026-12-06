@@ -1,8 +1,14 @@
 # Upstream changes after the endpoint inventory
 
-The endpoint inventory remains pinned to b12887
-(`e89795bf78b5642f851d208c18e80de01eabbc3a`). A separate comparison on
-2026-12-02 examined the 43 commits through
+The endpoint inventory now independently pins llama.cpp
+`c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (observed 2026-12-06): 68 static
+registrations / 59 contracts. Four new background-tool task contracts join the
+external-harness exclusions; no inference-server tool runtime is added. This
+route source audit does not refresh the UI or establish fresh behavioral parity.
+
+The historical comparison below started at b12887
+(`e89795bf78b5642f851d208c18e80de01eabbc3a`). On
+2026-12-02 it examined the 43 commits through
 [`7d58ebd9`](https://github.com/ggml-org/llama.cpp/compare/e89795bf78b5642f851d208c18e80de01eabbc3a...7d58ebd90fb169f49ef5c55c953ef8c8e1413096).
 This is a bounded source review, not a claim of frontend or runtime parity at
 the newer revision. Revision-bound execution receipts remain necessary.

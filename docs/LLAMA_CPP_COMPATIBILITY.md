@@ -35,10 +35,12 @@ application separately; it forwards no inference. See the
 and execution remain external-harness responsibilities; tool-call wire/display
 support is a separate inference protocol contract.
 
-The static endpoint inventory independently remains pinned to b12887
-(`e89795bf78b5642f851d208c18e80de01eabbc3a`): its 60 source registrations resolve
-to 55 distinct method/path contracts. Refreshing the frontend does not update
-that route baseline or prove complete behavioral parity. Detailed behavior
+The static endpoint inventory is independently pinned to llama.cpp
+`c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (observed 2026-12-06): its 68 source
+registrations resolve to 59 distinct method/path contracts, including seven
+external-harness exclusions. The four new background-task contracts do not add
+process execution to this server. This route refresh does not update the UI
+assets or prove complete behavioral parity. Detailed behavior
 citations below retain the revisions where each implementation was reviewed;
 source-bound browser/runtime receipts establish only their executed cases.
 The patch, build configuration and hashes are recorded with asset provenance.
