@@ -1,3 +1,5 @@
+#include "drift_backend.h"
+
 #include "backend_internal.h"
 
 #import <Metal/Metal.h>
@@ -80,3 +82,5 @@ std::unique_ptr<Backend> CreateBackend() {
 }
 
 } // namespace nxrt_drift
+
+extern "C" const char *nxrt_drift_backend_name() { return "metal"; }

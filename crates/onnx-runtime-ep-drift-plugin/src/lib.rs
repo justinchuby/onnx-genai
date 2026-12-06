@@ -10,9 +10,7 @@ use onnx_runtime_ep_api::{
     TensorMut, TensorView, WorkspacePlanning,
 };
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{
-    DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape,
-};
+use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
@@ -44,6 +42,7 @@ type Run = unsafe extern "C" fn(
 type Release = unsafe extern "C" fn(*mut c_void);
 
 struct Backend {
+    name: String,
     compile: Compile,
     run: Run,
     release: Release,
@@ -66,7 +65,20 @@ impl Backend {
                 path: path.to_path_buf(),
                 reason: format!("rebuild the ML Drift backend with drift_backend.h: {error}"),
             };
+            let query_name: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = library
+                .get(b"nxrt_drift_backend_name")
+                .map_err(symbol_error)?;
+            let name = query_name();
+            if name.is_null() {
+                return Err(EpError::EpLoadFailed {
+                    path: path.to_path_buf(),
+                    reason: "ML Drift backend did not report its identity; rebuild the library"
+                        .into(),
+                });
+            }
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
             Ok(Self {
+                name,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
@@ -306,7 +318,7 @@ use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
 /// All arguments must satisfy the ORT plugin C ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
-    _registration: *const c_char,
+    registration: *const c_char,
     api_base: *const ort::OrtApiBase,
     _logger: *const ort::OrtLogger,
     factories: *mut *mut ort::OrtEpFactory,
@@ -323,6 +335,16 @@ pub unsafe extern "C" fn CreateEpFactories(
             .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))
             .and_then(|path| Backend::load(&path).map_err(|error| error.to_string()));
         let provider = backend.and_then(|backend| {
+            // SAFETY: the ABI caller supplies a null pointer or a C string.
+            if !registration.is_null()
+                && let Some(expected) = unsafe { CStr::from_ptr(registration) }.to_bytes().strip_prefix(b"ml_drift:")
+                && expected != backend.name.as_bytes()
+            {
+                return Err(format!(
+                    "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
+                    String::from_utf8_lossy(expected), backend.name,
+                ));
+            }
             let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
             Ok(DriftProvider {
                 backend: Arc::new(backend),

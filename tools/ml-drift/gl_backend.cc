@@ -1,3 +1,5 @@
+#include "drift_backend.h"
+
 #include <condition_variable>
 #include <exception>
 #include <memory>
@@ -170,3 +172,5 @@ std::unique_ptr<Backend> CreateBackend() {
 }
 
 }  // namespace nxrt_drift
+
+extern "C" const char *nxrt_drift_backend_name() { return "opengl_es"; }

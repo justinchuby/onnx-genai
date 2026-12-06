@@ -16,6 +16,9 @@ extern "C" {
 
 typedef struct NxrtDriftGraph NxrtDriftGraph;
 
+// Process-lifetime name of the backend implemented by this shared library.
+NXRT_DRIFT_EXPORT const char *nxrt_drift_backend_name(void);
+
 enum NxrtDriftOp {
   NXRT_DRIFT_ADD = 0,
   NXRT_DRIFT_MUL = 1,

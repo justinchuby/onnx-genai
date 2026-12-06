@@ -40,7 +40,14 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "metal".into());
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
-        PluginExecutionProvider::new(path, None, "ml_drift", device, cpu)?.without_cpu_fallback(),
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            cpu,
+        )?
+        .without_cpu_fallback(),
     );
     let build = |graph| {
         InferenceSession::builder()
