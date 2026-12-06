@@ -10,8 +10,6 @@
 //!
 //! * the offline migration tool, which rewrites a package that still carries a
 //!   retired `model.io` block, and
-//! * the `genai_config.json` importer, which adapts a *foreign* producer's
-//!   format into this one, and
 //! * an explicitly selected GGUF graph recipe's companion product, which
 //!   states the generated graph's semantic ports using its actual I/O facts.
 //!

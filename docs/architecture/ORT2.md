@@ -3040,7 +3040,6 @@ onnx-genai/                               (monorepo)
 │   ├── onnx-genai-ort/                  # ORT C API bindings (current backend)
 │   ├── onnx-genai-metadata/             # inference_metadata.yaml schema
 │   ├── onnx-genai-preprocess/           # Image/tokenizer preprocessing
-│   ├── onnx-genai-genai-config/         # GenAI config
 │   └── onnx-genai-bench/               # Benchmark tools
 │
 ├── native-eps/

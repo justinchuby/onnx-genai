@@ -71,7 +71,6 @@ libloading = { workspace = true, optional = true }
 # version is selected via this crate's `cuda-*` features (or `CUDARC_CUDA_VERSION`),
 # not pinned here, so downstreams can match their ORT CUDA runtime.
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading"], optional = true }
-onnx-genai-genai-config = { workspace = true }
 onnx-genai-kv = { workspace = true }
 # Canonical CUDA runtime (`cudart`) library-name table lives here, shared with
 # the CUDA EP loader so the two can never drift (issue #1180). Consumed by

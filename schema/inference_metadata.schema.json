@@ -2787,7 +2787,7 @@
       "type": "object"
     },
     "GenerationDefaults": {
-      "description": "Author-declared text-generation defaults (sampling and beam search).\n\nMirrors the `search` section of an onnxruntime-genai `genai_config.json`.\nEvery field is optional so only values the author declared are carried over.",
+      "description": "Author-declared text-generation defaults (sampling and beam search).\n\nEvery field is optional so only values the author declared are carried over.",
       "properties": {
         "diversity_penalty": {
           "description": "Diversity penalty for diverse beam groups.",

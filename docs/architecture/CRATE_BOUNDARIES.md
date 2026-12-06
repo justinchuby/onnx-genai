@@ -39,7 +39,7 @@ in [#3102](https://github.com/justinchuby/onnx-genai/issues/3102).
 | Memory planner, memory API, governor, virtual memory, CUDA memory, memory ABI/host | Activation layout, mechanisms, policy, backing implementations and dynamic ABI are separate concerns. Do not merge them into a universal resource context. |
 | Metadata, Preprocess, Mobius | Canonical workflow semantics, request preprocessing and graph construction have distinct responsibilities. |
 | KV and Scheduler | Storage/ownership and admission/preemption policy remain separately usable. |
-| GenAI-config and ComfyUI importers | Supported external input formats; these are product features, not compatibility aliases for our old APIs. |
+| ComfyUI importer | Offline conversion of external workflows to canonical native metadata. |
 | Engine, Server, CLI, Router, Rust facade | Execution orchestration and deployment interfaces. Do not split Engine/Server by line count or route directory alone. Router is a standalone service. |
 | C/Python bindings and DLPack | Foreign ownership, ABI and packaging boundaries. |
 | `cache-fs` | Small deliberate platform/unsafe durability boundary used by a server that forbids unsafe code. |
@@ -92,7 +92,7 @@ zero-overhead guarantee.
 
 ## Workspace inventory
 
-The refactor has 73 workspace members: the shared model-I/O and native exporter
+The workspace has 72 members after removal of the GenAI-config importer: the shared model-I/O and native exporter
 now have explicit owners, and the duplicate Python distribution is removed.
 Manifest descriptions below identify responsibilities, not a guarantee of full
 operator, ABI or platform support. Integration limits above still apply.
@@ -108,7 +108,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`onnx-genai-cuda-version-guard`](../../crates/onnx-genai-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard for onnx-genai crates |
 | [`onnx-genai-engine`](../../crates/onnx-genai-engine/Cargo.toml) | Text generation engine combining ONNX Runtime, scheduling, and KV caching |
 | [`onnx-genai-fancy-regex`](../../crates/onnx-genai-fancy-regex/Cargo.toml) | Maintained Fancy Regex matcher with local fuel, scratch limits and cancellation for contextual tokenizer decoding |
-| [`onnx-genai-genai-config`](../../crates/onnx-genai-genai-config/Cargo.toml) | Compatibility layer that converts onnxruntime-genai genai_config.json into native onnx-genai inference metadata |
 | [`onnx-genai-kv`](../../crates/onnx-genai-kv/Cargo.toml) | Paged KV cache manager with tiered storage and prefix sharing |
 | [`onnx-genai-llguidance`](../../vendor/llguidance/Cargo.toml) | Audited llguidance compiler with nxrt schema correctness fixes |
 | [`onnx-genai-metadata`](../../crates/onnx-genai-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
