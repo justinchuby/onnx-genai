@@ -83,13 +83,78 @@ ml_drift::OperationType UnaryOperation(uint32_t op) {
     return OperationType::kSigmoid;
   case NXRT_DRIFT_SQRT:
     return OperationType::kSqrt;
+  case NXRT_DRIFT_ABS:
+    return OperationType::kAbs;
+  case NXRT_DRIFT_EXP:
+    return OperationType::kExp;
+  case NXRT_DRIFT_LOG:
+    return OperationType::kLog;
+  case NXRT_DRIFT_TANH:
+    return OperationType::kTanh;
+  case NXRT_DRIFT_CEIL:
+    return OperationType::kCeil;
+  case NXRT_DRIFT_FLOOR:
+    return OperationType::kFloor;
   default:
     throw std::invalid_argument("ML Drift unary operation is unsupported");
   }
 }
 
 bool IsUnary(uint32_t op) {
-  return op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT;
+  return (op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT) ||
+         (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_FLOOR);
+}
+
+ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
+                                 const ml_drift::TensorHandle &source,
+                                 uint32_t opcode,
+                                 const ml_drift::GpuInfo &gpu) {
+  using namespace ml_drift;
+  if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
+    return builder.Elementwise(source, UnaryOperation(opcode));
+  }
+  // GLSL log is undefined for nonpositive values. Use bit classification
+  // to preserve signed zero, infinities, and subnormals on GLES drivers.
+  const auto output = builder.AddTensor(source.tensor_desc.GetBHWCShape(),
+                                        DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("src", source.tensor_desc);
+  operation->AddDstTensor("dst", output.tensor_desc);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int x = linear / args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  float4 value = args.src.Read(x, y, s, b);
+  float4 result;
+  for (int lane = 0; lane < 4; ++lane) {
+    uint bits = floatBitsToUint(value[lane]);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude == 0u) {
+      result[lane] = uintBitsToFloat(0xff800000u);
+    } else if (magnitude > 0x7f800000u) {
+      result[lane] = value[lane];
+    } else if ((bits & 0x80000000u) != 0u) {
+      result[lane] = uintBitsToFloat(0x7fc00000u);
+    } else if (magnitude < 0x00800000u) {
+      // A positive subnormal is its integer mantissa times 2^-149.
+      result[lane] = log(float(magnitude)) - 103.2789299034f;
+    } else if (magnitude == 0x7f800000u) {
+      result[lane] = value[lane];
+    } else {
+      result[lane] = log(value[lane]);
+    }
+  }
+  args.dst.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(operation), "onnx_log");
+  return output;
 }
 
 int Channels(const int32_t *shape, size_t rank) {
@@ -370,15 +435,15 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
     for (size_t i = 0; i < node_count; ++i) {
       const auto &node = nodes[i];
       const bool unary = IsUnary(node.op);
-      const auto op =
-          unary ? UnaryOperation(node.op) : BinaryOperation(node.op);
       if (node.left >= values.size() || (!unary && node.right >= values.size())) {
         throw std::invalid_argument(
             "ML Drift node input must refer to an earlier value");
       }
       values.push_back(unary
-          ? builder.Elementwise(values[node.left], op)
-          : builder.Elementwise(values[node.left], values[node.right], op));
+          ? LowerUnary(builder, values[node.left], node.op,
+                       graph->backend->Info())
+          : builder.Elementwise(values[node.left], values[node.right],
+                                BinaryOperation(node.op)));
     }
     for (size_t i = 0; i < output_count; ++i) {
       if (outputs[i] < input_count || outputs[i] >= values.size()) {
@@ -454,7 +519,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             "ML Drift region CompareSelect values must name earlier operands");
       }
       if (node.op >= NXRT_DRIFT_REGION_RMS &&
-          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT) {
+          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op)) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -728,7 +793,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           throw std::invalid_argument(
               "ML Drift unary output must match its input shape");
         }
-        values.push_back(builder.Elementwise(left, UnaryOperation(node.op)));
+        values.push_back(LowerUnary(builder, left, node.op, graph->backend->Info()));
       } else if (node.op == NXRT_DRIFT_REGION_MATMUL) {
         const auto *matrix = instruction.geometry;
         const int32_t batch = matrix[0], right_batch = matrix[1];

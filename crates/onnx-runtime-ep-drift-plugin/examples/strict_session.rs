@@ -28,6 +28,62 @@ fn graph(channels: usize, second_op: &str) -> Graph {
     graph
 }
 
+fn check_unary_math(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    region_count: impl Fn() -> usize,
+) -> anyhow::Result<()> {
+    let ops = [
+        ("Abs", f32::abs as fn(f32) -> f32),
+        ("Exp", f32::exp),
+        ("Log", f32::ln),
+        ("Tanh", f32::tanh),
+        ("Ceil", f32::ceil),
+        ("Floor", f32::floor),
+    ];
+    for (op, reference) in ops {
+        let values = if op == "Log" {
+            [0.0, -0.0, -1.0, 0.125, f32::INFINITY]
+        } else {
+            [-3.25, -0.5, 0.0, 0.25, 2.75]
+        };
+        let data = Tensor::from_f32(&[1, 5], &values)?;
+        for fused in [false, true] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 18);
+            let mut value =
+                |name| graph.create_named_value(name, DataType::Float32, static_shape([1, 5]));
+            let (input, unary, result) = (value("input"), value("unary"), value("result"));
+            graph.add_input(input);
+            graph.add_output(unary);
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![unary]));
+            if fused {
+                graph.add_output(result);
+                graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(unary)], vec![result]));
+            }
+            let before = region_count();
+            let actual = build(graph)?.run(&[("input", &data)])?;
+            anyhow::ensure!(
+                region_count() == before + usize::from(fused),
+                "Drift {op} with fused={fused} selected the wrong compilation path"
+            );
+            for (index, output) in actual.iter().enumerate() {
+                for (x, produced) in values.into_iter().zip(output.to_vec_f32()) {
+                    let expected = reference(x);
+                    let expected = if index == 0 { expected } else { -expected };
+                    anyhow::ensure!(
+                        produced == expected
+                            || (produced.is_nan() && expected.is_nan())
+                            || (produced - expected).abs() <= 2e-5,
+                        "Drift {op} with fused={fused}, output {index}, input {x}: expected {expected}, got {produced}"
+                    );
+                }
+            }
+        }
+        println!("PASS: strict FP32 {op} as a standalone kernel and within a region");
+    }
+    Ok(())
+}
+
 fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 14);
@@ -711,6 +767,8 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
 
+    // SAFETY: the region diagnostic remains backed by the live library.
+    check_unary_math(build, || unsafe { region_count() })?;
     check_trilu(build)?;
 
     let mut slice = Graph::new();

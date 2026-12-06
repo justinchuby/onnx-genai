@@ -208,6 +208,12 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
         "Sigmoid" => (Lowering::Elementwise { code: 7, inputs: 1 }, 6),
         "Sqrt" => (Lowering::Elementwise { code: 8, inputs: 1 }, 6),
+        "Abs" => (Lowering::Elementwise { code: 20, inputs: 1 }, 6),
+        "Exp" => (Lowering::Elementwise { code: 21, inputs: 1 }, 6),
+        "Log" => (Lowering::Elementwise { code: 22, inputs: 1 }, 6),
+        "Tanh" => (Lowering::Elementwise { code: 23, inputs: 1 }, 6),
+        "Ceil" => (Lowering::Elementwise { code: 24, inputs: 1 }, 6),
+        "Floor" => (Lowering::Elementwise { code: 25, inputs: 1 }, 6),
         "Concat"
             if node.attributes.len() == 1
                 && node.attr("axis").and_then(|a| a.as_int()).is_some() =>

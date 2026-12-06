@@ -44,6 +44,12 @@ enum NxrtDriftOp {
   NXRT_DRIFT_NEG = 6,
   NXRT_DRIFT_SIGMOID = 7,
   NXRT_DRIFT_SQRT = 8,
+  NXRT_DRIFT_ABS = 20,
+  NXRT_DRIFT_EXP = 21,
+  NXRT_DRIFT_LOG = 22,
+  NXRT_DRIFT_TANH = 23,
+  NXRT_DRIFT_CEIL = 24,
+  NXRT_DRIFT_FLOOR = 25,
 };
 
 typedef struct NxrtDriftNode {
