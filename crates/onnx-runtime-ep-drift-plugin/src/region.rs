@@ -785,6 +785,88 @@ impl Kernel for RegionKernel {
     }
 }
 
+struct RegionProgram {
+    inputs: Vec<[i32; 4]>,
+    constants: Vec<Option<f32>>,
+    nodes: Vec<RegionNode>,
+}
+
+impl RegionProgram {
+    fn new(inputs: Vec<[i32; 4]>) -> Self {
+        let constants = vec![None; inputs.len()];
+        Self {
+            inputs,
+            constants,
+            nodes: Vec::new(),
+        }
+    }
+
+    fn constant(&mut self, value: f32) -> u32 {
+        let id = self.inputs.len() as u32;
+        self.inputs.push([1; 4]);
+        self.constants.push(Some(value));
+        id
+    }
+
+    fn emit(
+        &mut self,
+        op: u32,
+        left: u32,
+        right: u32,
+        output: [i32; 4],
+        geometry: [i32; 8],
+    ) -> u32 {
+        let id = (self.inputs.len() + self.nodes.len()) as u32;
+        self.nodes.push(RegionNode {
+            node: DriftNode { op, left, right },
+            output,
+            geometry,
+        });
+        id
+    }
+
+    fn pointwise(&mut self, op: u32, left: u32, right: u32, output: [i32; 4]) -> u32 {
+        self.emit(op, left, right, output, [0; 8])
+    }
+
+    fn compile(
+        &self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+        output: Vec<usize>,
+        result: u32,
+        action: &str,
+    ) -> Result<Box<dyn Kernel>> {
+        let constants: Vec<_> = self
+            .constants
+            .iter()
+            .map(|value| value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref))
+            .collect();
+        let mut error = [0; 1024];
+        // SAFETY: the validated program descriptors and scalar constants remain live until
+        // native compilation finishes copying them into a new owned graph.
+        let handle = unsafe {
+            (backend.compile_region)(
+                self.inputs.as_ptr().cast(),
+                self.inputs.len(),
+                constants.as_ptr(),
+                self.nodes.as_ptr(),
+                self.nodes.len(),
+                &result,
+                1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(super::DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))?,
+            output_shape: output,
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
+    }
+}
+
 pub(super) struct Gemm {
     inputs: Vec<[i32; 4]>,
     output: Vec<usize>,
@@ -857,31 +939,14 @@ impl Gemm {
         backend: &Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
-        let mut dims = self.inputs;
-        let mut constants = vec![std::ptr::null(); dims.len()];
-        let mut scalar = |value: &f32| {
-            let id = dims.len() as u32;
-            dims.push([1; 4]);
-            constants.push(std::ptr::from_ref(value));
-            id
-        };
-        let alpha = (self.alpha != 1.0).then(|| scalar(&self.alpha));
-        let beta =
-            (shapes.len() == 3 && self.beta != 0.0 && self.beta != 1.0).then(|| scalar(&self.beta));
-        let mut steps = Vec::new();
-        let mut emit = |op, left, right, output, geometry| {
-            let id = (dims.len() + steps.len()) as u32;
-            steps.push(RegionNode {
-                node: DriftNode { op, left, right },
-                output,
-                geometry,
-            });
-            id
-        };
+        let mut program = RegionProgram::new(self.inputs);
+        let alpha = (self.alpha != 1.0).then(|| program.constant(self.alpha));
+        let beta = (shapes.len() == 3 && self.beta != 0.0 && self.beta != 1.0)
+            .then(|| program.constant(self.beta));
         let mut transpose = |index: u32| {
-            let mut shape = dims[index as usize];
+            let mut shape = program.inputs[index as usize];
             shape.swap(2, 3);
-            emit(TRANSPOSE, index, 0, shape, [0, 1, 3, 2, 0, 0, 0, 0])
+            program.emit(TRANSPOSE, index, 0, shape, [0, 1, 3, 2, 0, 0, 0, 0])
         };
         let a = if self.matrix.axes.trans_a {
             transpose(0)
@@ -892,7 +957,7 @@ impl Gemm {
         let out = bhwc(&self.output).ok_or_else(|| {
             EpError::KernelFailed("ML Drift Gemm output dimensions exceed backend capacity".into())
         })?;
-        let mut result = emit(
+        let mut result = program.emit(
             MATMUL,
             a,
             b,
@@ -909,37 +974,466 @@ impl Gemm {
             ],
         );
         if let Some(alpha) = alpha {
-            result = emit(1, result, alpha, out, [0; 8]);
+            result = program.pointwise(1, result, alpha, out);
         }
         if shapes.len() == 3 && self.beta != 0.0 {
             let bias = if let Some(beta) = beta {
-                emit(1, 2, beta, dims[2], [0; 8])
+                program.pointwise(1, 2, beta, program.inputs[2])
             } else {
                 2
             };
-            result = emit(0, result, bias, out, [0; 8]);
+            result = program.pointwise(0, result, bias, out);
         }
-        let mut error = [0; 1024];
-        // SAFETY: descriptors match the region ABI, and the scalar storage remains live
-        // until compilation copies any referenced constants.
-        let handle = unsafe {
-            (backend.compile_region)(
-                dims.as_ptr().cast(),
-                dims.len(),
-                constants.as_ptr(),
-                steps.as_ptr(),
-                steps.len(),
-                &result,
-                1,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        program.compile(backend, shapes, self.output, result, "compile Gemm")
+    }
+}
+
+pub(super) struct Variadic {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    operation: u32,
+    mean: bool,
+}
+
+impl Variadic {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || opset < 8
+            || !node.attributes.is_empty()
+            || node.outputs.len() != 1
+            || shapes.is_empty()
+            || shapes.len() != node.inputs.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let operation = match node.op_type.as_str() {
+            "Sum" | "Mean" => 0,
+            "Max" => 40,
+            "Min" => 41,
+            _ => return None,
         };
-        Ok(Box::new(super::DriftKernel {
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Gemm", &error))?,
-            output_shape: self.output,
-            input_shapes: shapes.to_vec(),
-            backend: Arc::clone(backend),
+        let output = shapes.iter().try_fold(Vec::new(), |out, shape| {
+            onnx_runtime_ir::broadcast_shapes(&out, shape).ok()
+        })?;
+        bhwc(&output)?;
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output,
+            operation,
+            mean: node.op_type == "Mean",
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut program = RegionProgram::new(self.inputs);
+        let denominator =
+            (self.mean && shapes.len() > 1).then(|| program.constant(shapes.len() as f32));
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed(
+                "ML Drift variadic output dimensions exceed backend capacity".into(),
+            )
+        })?;
+        let mut result = 0;
+        // Materialize the declared broadcast shape even for the first pair.
+        for input in 1..shapes.len() {
+            result = program.pointwise(self.operation, result, input as u32, output);
+        }
+        if let Some(denominator) = denominator {
+            result = program.pointwise(2, result, denominator, output);
+        } else if shapes.len() == 1 {
+            result = program.pointwise(RESHAPE, 0, 0, output);
+        }
+        program.compile(
+            backend,
+            shapes,
+            self.output,
+            result,
+            "compile variadic operation",
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormKind {
+    Layer,
+    Rms,
+    Instance,
+    Batch,
+}
+
+pub(super) struct Normalization {
+    kind: NormKind,
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    matrix: [i32; 4],
+    channel_shape: [i32; 4],
+    epsilon: f32,
+}
+
+impl Normalization {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let kind = match node.op_type.as_str() {
+            "LayerNormalization" if opset >= 17 => NormKind::Layer,
+            "RMSNormalization" if opset >= 23 => NormKind::Rms,
+            "InstanceNormalization" if opset >= 6 => NormKind::Instance,
+            "BatchNormalization" if opset >= 7 => NormKind::Batch,
+            _ => return None,
+        };
+        if !node.is_default_domain()
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || shapes.len() != node.inputs.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        if !match kind {
+            NormKind::Layer => matches!(shapes.len(), 2 | 3),
+            NormKind::Rms => shapes.len() == 2,
+            NormKind::Instance => shapes.len() == 3,
+            NormKind::Batch => shapes.len() == 5,
+        } {
+            return None;
+        }
+        let [input, params @ ..] = shapes else {
+            return None;
+        };
+        let mut axis = -1;
+        let mut epsilon = 1e-5;
+        for (name, value) in &node.attributes {
+            match name.as_str() {
+                "axis" if matches!(kind, NormKind::Layer | NormKind::Rms) => {
+                    axis = value.as_int()?
+                }
+                "epsilon" => epsilon = value.as_float()?,
+                "stash_type"
+                    if matches!(kind, NormKind::Layer | NormKind::Rms)
+                        && value.as_int() == Some(1) => {}
+                "training_mode" if kind == NormKind::Batch && value.as_int() == Some(0) => {}
+                "momentum" if kind == NormKind::Batch => {
+                    value.as_float()?;
+                }
+                _ => return None,
+            }
+        }
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return None;
+        }
+        let inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<Vec<_>>>()?;
+        use onnx_runtime_ir::gemm::{checked_elements, validate_bias};
+        let mut channel_shape = [1; 4];
+        let matrix = if matches!(kind, NormKind::Batch | NormKind::Instance) {
+            let [_, channels, spatial @ ..] = input.as_slice() else {
+                return None;
+            };
+            if params.iter().any(|shape| shape != &[*channels])
+                || (kind == NormKind::Instance && spatial.is_empty())
+            {
+                return None;
+            }
+            channel_shape[5 - input.len()] = i32::try_from(*channels).ok()?;
+            bhwc(&[checked_elements(&input[..2])?, checked_elements(spatial)?])?
+        } else {
+            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], input.len()).ok()?[0];
+            let (outer, inner) = input.split_at(axis);
+            for param in params {
+                validate_bias(param, input).ok()?;
+            }
+            bhwc(&[checked_elements(outer)?, checked_elements(inner)?])?
+        };
+        Some(Self {
+            kind,
+            epsilon,
+            matrix,
+            channel_shape,
+            inputs,
+            output: input.clone(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let out = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let epsilon = program.constant(self.epsilon);
+        let normalized = if self.kind == NormKind::Batch {
+            let mean = program.pointwise(RESHAPE, 3, 0, self.channel_shape);
+            let variance = program.pointwise(RESHAPE, 4, 0, self.channel_shape);
+            let centered = program.pointwise(SUB_CODE, 0, mean, out);
+            let stable = program.pointwise(0, variance, epsilon, self.channel_shape);
+            let stdev = program.pointwise(8, stable, 0, self.channel_shape);
+            program.pointwise(2, centered, stdev, out)
+        } else {
+            let numerator = program.constant(1.0);
+            let exponent = (self.kind == NormKind::Rms).then(|| program.constant(2.0));
+            let reduced = [self.matrix[0], self.matrix[1], self.matrix[2], 1];
+            let x = program.pointwise(RESHAPE, 0, 0, self.matrix);
+            let centered = if self.kind == NormKind::Rms {
+                x
+            } else {
+                let mean = program.pointwise(MEAN, x, 0, reduced);
+                program.pointwise(SUB_CODE, x, mean, self.matrix)
+            };
+            let squared = if let Some(exponent) = exponent {
+                program.pointwise(3, centered, exponent, self.matrix)
+            } else {
+                program.pointwise(1, centered, centered, self.matrix)
+            };
+            let variance = program.pointwise(MEAN, squared, 0, reduced);
+            let stable = program.pointwise(0, variance, epsilon, reduced);
+            let stdev = program.pointwise(8, stable, 0, reduced);
+            let reciprocal = program.pointwise(2, numerator, stdev, reduced);
+            let normalized = program.pointwise(1, centered, reciprocal, self.matrix);
+            program.pointwise(RESHAPE, normalized, 0, out)
+        };
+        let channel_params = matches!(self.kind, NormKind::Batch | NormKind::Instance);
+        let scale = if channel_params {
+            program.pointwise(RESHAPE, 1, 0, self.channel_shape)
+        } else {
+            1
+        };
+        let scaled = program.pointwise(1, normalized, scale, out);
+        let result = if shapes.len() >= 3 {
+            let bias = if channel_params {
+                program.pointwise(RESHAPE, 2, 0, self.channel_shape)
+            } else {
+                2
+            };
+            program.pointwise(0, scaled, bias, out)
+        } else {
+            scaled
+        };
+        program.compile(
+            backend,
+            shapes,
+            self.output,
+            result,
+            "compile normalization",
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClipBound {
+    Input(u32),
+    Constant(f32),
+}
+
+pub(super) struct Clip {
+    bounds: [Option<ClipBound>; 2],
+    inputs: Vec<[i32; 4]>,
+    slots: Vec<usize>,
+    shapes: Vec<Vec<usize>>,
+}
+
+impl Clip {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Clip"
+            || !node.is_default_domain()
+            || opset < 6
+            || node.outputs.len() != 1
+            || !node.inputs.first().is_some_and(Option::is_some)
+        {
+            return None;
+        }
+        let mut bounds = [None, None];
+        let slots: Vec<_> = node
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| input.is_some().then_some(index))
+            .collect();
+        let selected = if shapes.len() == node.inputs.len() {
+            slots.iter().map(|&index| shapes[index].clone()).collect()
+        } else if shapes.len() == slots.len() {
+            shapes.to_vec()
+        } else {
+            return None;
+        };
+        if opset < 11 {
+            if node.inputs.len() != 1 {
+                return None;
+            }
+            for (name, value) in &node.attributes {
+                let index = match name.as_str() {
+                    "min" => 0,
+                    "max" => 1,
+                    _ => return None,
+                };
+                bounds[index] = Some(ClipBound::Constant(value.as_float()?));
+            }
+        } else {
+            if node.inputs.len() > 3 || !node.attributes.is_empty() {
+                return None;
+            }
+            for (runtime, &slot) in slots.iter().enumerate().skip(1) {
+                if !selected[runtime].is_empty() {
+                    return None;
+                }
+                bounds[slot - 1] = Some(ClipBound::Input(runtime as u32));
+            }
+        }
+        Some(Self {
+            bounds,
+            slots,
+            inputs: selected
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            shapes: selected,
+        })
+    }
+
+    pub(super) fn accepts_dtypes(&self, dtypes: &[DataType]) -> bool {
+        if dtypes.len() == self.slots.len() {
+            return dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+        }
+        self.slots
+            .iter()
+            .all(|&slot| dtypes.get(slot) == Some(&DataType::Float32))
+    }
+
+    pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let bounds = self.bounds.map(|bound| {
+            bound.map(|bound| match bound {
+                ClipBound::Input(index) => index,
+                ClipBound::Constant(value) => program.constant(value),
+            })
+        });
+        let mut result = 0;
+        for (op, bound) in [40, 41].into_iter().zip(bounds) {
+            if let Some(bound) = bound {
+                result = program.pointwise(op, result, bound, output);
+            }
+        }
+        if result == 0 {
+            result = program.pointwise(RESHAPE, 0, 0, output);
+        }
+        let inner = program.compile(
+            backend,
+            &self.shapes,
+            self.shapes[0].clone(),
+            result,
+            "compile Clip",
+        )?;
+        Ok(Box::new(ClipKernel {
+            inner,
+            slots: self.slots,
         }))
+    }
+}
+
+struct ClipKernel {
+    inner: Box<dyn Kernel>,
+    slots: Vec<usize>,
+}
+
+impl Kernel for ClipKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() == self.slots.len() {
+            return self.inner.execute(inputs, outputs);
+        }
+        let selected = self
+            .slots
+            .iter()
+            .map(|&index| inputs.get(index).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Clip inputs differ from the compiled bounds".into())
+            })?;
+        self.inner.execute(&selected, outputs)
+    }
+}
+
+pub(super) struct Activation {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    alpha: f32,
+    beta: Option<f32>,
+}
+
+impl Activation {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.outputs.len() != 1
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let mut alpha = 1.0;
+        let mut beta = None;
+        match (node.op_type.as_str(), shapes) {
+            ("Swish", [_]) if opset >= 24 => {}
+            ("SwiGLU", [x, y]) if opset >= 28 && x == y => {}
+            ("HardSigmoid", [_]) if opset >= 6 => {
+                alpha = 0.2;
+                beta = Some(0.5);
+            }
+            _ => return None,
+        }
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "alpha" => alpha = value.as_float()?,
+                "beta" if beta.is_some() => beta = Some(value.as_float()?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output: shapes[0].clone(),
+            alpha,
+            beta,
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let alpha = (self.alpha != 1.).then(|| program.constant(self.alpha));
+        let range = self.beta.map(|beta| {
+            (
+                program.constant(beta),
+                program.constant(0.),
+                program.constant(1.),
+            )
+        });
+        let scaled = alpha.map_or(0, |alpha| program.pointwise(1, 0, alpha, output));
+        let result = if let Some((beta, min, max)) = range {
+            let shifted = program.pointwise(0, scaled, beta, output);
+            let clamped = program.pointwise(40, shifted, min, output);
+            program.pointwise(41, clamped, max, output)
+        } else {
+            let gate = program.pointwise(7, scaled, 0, output);
+            let activated = program.pointwise(1, 0, gate, output);
+            if shapes.len() == 2 {
+                program.pointwise(1, activated, 1, output)
+            } else {
+                activated
+            }
+        };
+        program.compile(backend, shapes, self.output, result, "compile activation")
     }
 }

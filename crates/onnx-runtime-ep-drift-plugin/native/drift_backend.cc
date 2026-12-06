@@ -64,6 +64,8 @@ ml_drift::OperationType BinaryOperation(uint32_t op) {
   switch (op) {
     case NXRT_DRIFT_ADD: return OperationType::kAdd;
     case NXRT_DRIFT_SUB: return OperationType::kSub;
+    case NXRT_DRIFT_MAXIMUM: return OperationType::kMaximum;
+    case NXRT_DRIFT_MINIMUM: return OperationType::kMinimum;
     case NXRT_DRIFT_MUL: return OperationType::kMul;
     case NXRT_DRIFT_DIV: return OperationType::kDiv;
     case NXRT_DRIFT_POW: return OperationType::kPow;
@@ -118,7 +120,8 @@ bool IsUnary(uint32_t op) {
 }
 
 bool IsBinary(uint32_t op) {
-  return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_SUB;
+  return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_SUB ||
+         op == NXRT_DRIFT_MAXIMUM || op == NXRT_DRIFT_MINIMUM;
 }
 
 ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
@@ -184,6 +187,79 @@ MAIN_FUNCTION($0) {
 }
 )";
   builder.AddGpuOperation({source}, output, std::move(operation), "onnx_log");
+  return output;
+}
+
+ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
+                             const ml_drift::TensorHandle &source) {
+  ml_drift::ElementwiseDescriptor descriptor;
+  for (char lane : {'x', 'y', 'z', 'w'}) {
+    const std::string component(1, lane);
+    descriptor.code += "out_value." + component +
+        " = (ucl::Reinterpret<float, uint>(in_value." + component +
+        ") & 0x7fffffffu) > 0x7f800000u ? 1.0f : 0.0f;\n";
+  }
+  return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
+}
+
+enum class ExtremaAction { kMax, kMin, kApplyMask, kShiftedExp };
+
+ml_drift::TensorHandle Extrema(ml_drift::GpuModelBuilder &builder,
+                             const ml_drift::TensorHandle &left,
+                             const ml_drift::TensorHandle &right,
+                             ExtremaAction action) {
+  using namespace ml_drift;
+  const auto shape = left.tensor_desc.GetBHWCShape();
+  const auto expanded = right.tensor_desc.GetBHWCShape() == shape
+                           ? right
+                           : builder.Tile(right, shape);
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("left", left.tensor_desc);
+  op->AddSrcTensor("right", expanded.tensor_desc);
+  op->AddDstTensor("output", output.tensor_desc);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  float4 left = args.left.Read(x, y, s, b);
+  float4 right = args.right.Read(x, y, s, b);
+  float4 result;
+)";
+  for (char lane : {'x', 'y', 'z', 'w'}) {
+    const std::string a = std::string("left.") + lane;
+    const std::string b = std::string("right.") + lane;
+    const std::string result_lane = std::string("result.") + lane;
+    const auto magnitude = [](const std::string &value) {
+      return "(ucl::Reinterpret<float, uint>(" + value + ") & 0x7fffffffu)";
+    };
+    if (action == ExtremaAction::kApplyMask) {
+      // A runtime NaN is valid in WGSL, but a nonfinite constant is rejected.
+      op->code_ += "  " + result_lane + " = " + a + ";\n";
+      op->code_ += "  if (" + b + " > 0.0f) {\n    " + result_lane +
+                   " = ucl::Reinterpret<uint, float>(0x7f800000u | "
+                   "(ucl::Convert<uint>(" + b + ") << 22u));\n  }\n";
+    } else if (action == ExtremaAction::kShiftedExp) {
+      // If the maximum is infinite, avoid subtracting infinities.
+      op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
+                   result_lane + " = " + a + " == " + b + " ? 1.0f : 0.0f;\n";
+      op->code_ += "  } else {\n    " + result_lane + " = exp(" + a + " - " + b + ");\n  }\n";
+    } else {
+      const auto kernel = action == ExtremaAction::kMax ? "max(" : "min(";
+      op->code_ += "  if (" + magnitude(a) + " > 0x7f800000u) {\n    " + result_lane + " = " + a +
+                   ";\n  } else if (" + magnitude(b) + " > 0x7f800000u) {\n    " + result_lane + " = " + b +
+                   ";\n  } else {\n    " + result_lane + " = " + kernel + a + ", " + b + ");\n  }\n";
+    }
+  }
+  op->code_ += "  args.output.Write(result, x, y, s, b);\n}\n";
+  builder.AddGpuOperation({left, expanded}, output, std::move(op),
+                          "onnx_extrema");
   return output;
 }
 
@@ -905,8 +981,14 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         const auto expanded = left.tensor_desc.GetBHWCShape() == output_shape
                                   ? left
                                   : builder.Tile(left, output_shape);
-        values.push_back(
-            builder.Elementwise(expanded, right, BinaryOperation(node.op)));
+        if (node.op == NXRT_DRIFT_MAXIMUM || node.op == NXRT_DRIFT_MINIMUM) {
+          values.push_back(Extrema(builder, expanded, right,
+                                  node.op == NXRT_DRIFT_MAXIMUM
+                                      ? ExtremaAction::kMax : ExtremaAction::kMin));
+        } else {
+          values.push_back(
+              builder.Elementwise(expanded, right, BinaryOperation(node.op)));
+        }
       } else {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
@@ -1049,7 +1131,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_REDUCE_MEAN:
       case NXRT_DRIFT_REDUCE_L1:
       case NXRT_DRIFT_REDUCE_L2:
-      case NXRT_DRIFT_REDUCE_SUM_SQUARE: {
+      case NXRT_DRIFT_REDUCE_SUM_SQUARE:
+      case NXRT_DRIFT_REDUCE_LOG_SUM:
+      case NXRT_DRIFT_REDUCE_LOG_SUM_EXP: {
         if (!permutation || permutation[0] < 0 || permutation[0] > 15 ||
             (permutation[1] != 0 && permutation[1] != 1) ||
             (permutation[1] && permutation[0])) {
@@ -1067,20 +1151,101 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
             result = builder.Elementwise(result, OperationType::kAbs);
           if (op == NXRT_DRIFT_REDUCE_L2 || op == NXRT_DRIFT_REDUCE_SUM_SQUARE)
             result = builder.Elementwise(result, OperationType::kSquare);
-          if (!reduced.empty()) {
+          if (!reduced.empty() && op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP) {
+            auto maximum = builder.Reduce(value, Reduce::Type::kMaximum, reduced);
+            auto shifted = Extrema(builder, value, maximum, ExtremaAction::kShiftedExp);
+            auto sum = builder.Reduce(shifted, Reduce::Type::kSum, reduced);
+            auto log_sum = LowerUnary(builder, sum, NXRT_DRIFT_LOG, graph->backend->Info());
+            result = builder.Elementwise(log_sum, maximum, OperationType::kAdd);
+          } else if (!reduced.empty()) {
             const Reduce::Type operations[] = {
                 Reduce::Type::kSum, Reduce::Type::kProduct,
                 Reduce::Type::kMaximum, Reduce::Type::kMinimum,
                 Reduce::Type::kMean, Reduce::Type::kSum,
-                Reduce::Type::kSum, Reduce::Type::kSum};
+                Reduce::Type::kSum, Reduce::Type::kSum, Reduce::Type::kSum};
             result = builder.Reduce(result, operations[op - NXRT_DRIFT_REDUCE_SUM], reduced);
           }
+          if (!reduced.empty() &&
+              (op == NXRT_DRIFT_REDUCE_MAX || op == NXRT_DRIFT_REDUCE_MIN ||
+               op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP)) {
+            auto mask = builder.Reduce(NanMask(builder, value), Reduce::Type::kMaximum, reduced);
+            result = Extrema(builder, result, mask, ExtremaAction::kApplyMask);
+          }
+          if (op == NXRT_DRIFT_REDUCE_LOG_SUM)
+            result = LowerUnary(builder, result, NXRT_DRIFT_LOG, graph->backend->Info());
           if (op == NXRT_DRIFT_REDUCE_L2)
             result = builder.Elementwise(result, OperationType::kSqrt);
         }
         if (result.id == value.id) {
           result = builder.AddTensor(shape, DataType::kFloat32);
           builder.Copy(value, result);
+        }
+        break;
+      }
+      case NXRT_DRIFT_CUMSUM: {
+        if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
+            (permutation[1] != 0 && permutation[1] != 1) ||
+            (permutation[2] != 0 && permutation[2] != 1)) {
+          throw std::invalid_argument("ML Drift CumSum has invalid scan parameters");
+        }
+        const int axis = permutation[0];
+        const bool exclusive = permutation[1];
+        const bool reverse = permutation[2];
+        const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
+        const int32_t dimensions[] = {shape.b, shape.h, shape.w, shape.c};
+        const auto reverse_axis = [&](const TensorHandle &source) {
+          int32_t starts[4] = {};
+          int32_t steps[] = {1, 1, 1, 1};
+          starts[axis] = dimensions[axis] - 1;
+          steps[axis] = -1;
+          return LowerSlice(builder, source, starts, steps, dimensions);
+        };
+        if (reverse && dimensions[axis] > 1)
+          result = reverse_axis(result);
+        if (exclusive) {
+          std::array<int32_t, 4> padded{shape.b, shape.h, shape.w, shape.c};
+          if (padded[axis] == std::numeric_limits<int32_t>::max()) {
+            throw std::invalid_argument("ML Drift CumSum padded axis exceeds backend capacity");
+          }
+          ++padded[axis];
+          Channels(padded.data(), padded.size());
+          PadAttributes padding;
+          padding.prepended = BHWC(0, 0, 0, 0);
+          padding.prepended.set(axes[axis], 1);
+          padding.appended = BHWC(0, 0, 0, 0);
+          result = builder.Padding(result, padding);
+        }
+        if (exclusive || dimensions[axis] > 1)
+          result = builder.Cumsum(result, axes[axis]);
+        if (exclusive) {
+          const int32_t starts[4] = {};
+          const int32_t steps[] = {1, 1, 1, 1};
+          result = LowerSlice(builder, result, starts, steps, dimensions);
+        }
+        if (reverse && dimensions[axis] > 1)
+          result = reverse_axis(result);
+        if (result.id == value.id) {
+          result = builder.AddTensor(shape, DataType::kFloat32);
+          builder.Copy(value, result);
+        }
+        break;
+      }
+      case NXRT_DRIFT_TILE: {
+        if (!permutation) {
+          throw std::invalid_argument("ML Drift Tile requires an output shape");
+        }
+        Channels(permutation, 4);
+        for (int axis = 0; axis < 4; ++axis) {
+          if (permutation[axis] % input[axis] != 0) {
+            throw std::invalid_argument("ML Drift Tile output dimensions must be integer multiples of the input");
+          }
+        }
+        const BHWC tiled(permutation[0], permutation[1], permutation[2], permutation[3]);
+        if (tiled == shape) {
+          result = builder.AddTensor(shape, DataType::kFloat32);
+          builder.Copy(value, result);
+        } else {
+          result = builder.Tile(value, tiled);
         }
         break;
       }

@@ -21,7 +21,7 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
 
 The example requires `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
-compares six runs to a host calculation, and checks that an unsupported Max causes Session construction to fail.
+compares six runs to a host calculation, and checks that an unsupported Mod causes Session construction to fail.
 The strict example also checks that multiple operations compile together,
 that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
@@ -32,6 +32,17 @@ Relu, Sign, Sinh, Softsign, Tan and Tanh. Each can run as a standalone
 Drift kernel or inside a compiled region. The layout kernels cover Flatten,
 Identity, and Squeeze, including Squeeze with omitted axes or an explicit
 runtime INT64 axes input from opset 13.
+
+Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
+Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
+The FP32 reduction kernels accept static input tensors up to rank four and
+specialize to attribute or runtime axes. Global average/max pooling and
+global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization
+kernels support the primary output of LayerNormalization, RMSNormalization,
+InstanceNormalization and inference-mode BatchNormalization. CumSum accepts
+runtime INT32 or INT64 axes and supports the reverse and exclusive flags.
+Tile accepts positive runtime repeats. HardSigmoid, Swish and SwiGLU
+support their scalar attributes and run inside a single Drift graph.
 
 Within an nxrt partition, the plugin groups eligible static FP32 operations
 into Drift graphs. A region submits once and keeps its intermediate tensors

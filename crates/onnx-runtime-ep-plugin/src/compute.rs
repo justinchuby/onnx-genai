@@ -145,6 +145,8 @@ pub enum ShapeInference {
     ReshapeData { allowzero: bool },
     /// Slice — output shape derived from inputs[1..=4] at Compute time.
     SliceData,
+    /// Global pooling preserves N and C and reduces every spatial axis.
+    GlobalPool,
     /// Reduction ops with keepdims / axes.
     Reduction {
         keepdims: bool,
@@ -552,6 +554,7 @@ impl ShapeInference {
             | "Atanh"
             | "ThresholdedRelu"
             | "Swish"
+            | "SwiGLU"
             // `com.microsoft` shape-preserving activations, same mechanism.
             // `Silu` is listed even though ORT 1.28 does not register it:
             // this EP does, and an op the host cannot run is precisely one it
@@ -729,6 +732,8 @@ impl ShapeInference {
 
             // ── Slice ─────────────────────────────────────────────────────
             "Slice" => Self::SliceData,
+
+            "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
             op_name if reduction_axes_input_since(op_name).is_some() => {
@@ -5955,6 +5960,21 @@ fn infer_shapes(
                 onnx_runtime_ep_api::slice::slice_plan(data.shape, &starts, &ends, &axes, &steps)
                     .map_err(|error| error.to_string())?;
             Ok(vec![plan.into_iter().map(|axis| axis.count).collect()])
+        }
+
+        ShapeInference::GlobalPool => {
+            let [input] = inputs else {
+                return Err("Global pooling requires one input".into());
+            };
+            if input.shape.len() < 3 {
+                return Err(format!(
+                    "Global pooling requires [N, C, spatial...] input, got {:?}",
+                    input.shape
+                ));
+            }
+            let mut output = input.shape.to_vec();
+            output[2..].fill(1);
+            Ok(vec![output])
         }
 
         ShapeInference::Reduction {

@@ -177,6 +177,10 @@ fn check_reductions(
         &input_shape,
         &[1., -2., 3., 4., -5., 6., 7., 8., 9., 10., 11., 12.],
     )?;
+    let with_nan = Tensor::from_f32(
+        &input_shape,
+        &[1., -2., f32::NAN, 4., -5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
     let axes = Tensor::from_i64(&[2], &[0, -1])?;
     for (op, expected) in [
         ("ReduceSum", [26., 38.]),
@@ -187,6 +191,22 @@ fn check_reductions(
         ("ReduceL1", [30., 48.]),
         ("ReduceL2", [208_f32.sqrt(), 442_f32.sqrt()]),
         ("ReduceSumSquare", [208., 442.]),
+        ("ReduceLogSum", [26_f32.ln(), 38_f32.ln()]),
+        (
+            "ReduceLogSumExp",
+            [
+                [1_f32, -2., 3., 7., 8., 9.]
+                    .map(f32::exp)
+                    .into_iter()
+                    .sum::<f32>()
+                    .ln(),
+                [4_f32, -5., 6., 10., 11., 12.]
+                    .map(f32::exp)
+                    .into_iter()
+                    .sum::<f32>()
+                    .ln(),
+            ],
+        ),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 18);
@@ -199,7 +219,8 @@ fn check_reductions(
         let mut node = Node::new(NodeId(0), op, vec![Some(input), Some(dims)], vec![output]);
         node.attributes.insert("keepdims".into(), Attribute::Int(0));
         graph.insert_node(node);
-        let actual = build(graph)?.run(&[("data", &data), ("axes", &axes)])?;
+        let mut session = build(graph)?;
+        let actual = session.run(&[("data", &data), ("axes", &axes)])?;
         let values = actual[0].to_vec_f32();
         anyhow::ensure!(
             values.len() == expected.len()
@@ -209,6 +230,47 @@ fn check_reductions(
                     .all(|(a, b)| (a - b).abs() < 1e-4),
             "strict {op} expected {expected:?}, got {values:?}"
         );
+        if matches!(op, "ReduceMax" | "ReduceMin") {
+            let actual = session.run(&[("data", &with_nan), ("axes", &axes)])?;
+            let values = actual[0].to_vec_f32();
+            anyhow::ensure!(
+                values[0].is_nan() && values[1] == expected[1],
+                "strict {op} did not propagate NaN within the affected group"
+            );
+        }
+        if op == "ReduceLogSumExp" {
+            for (data, expected) in [
+                ([1000.; 12], [1000. + 6_f32.ln(); 2]),
+                (
+                    [
+                        f32::INFINITY,
+                        0.,
+                        1.,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                        2.,
+                        3.,
+                        4.,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ],
+                    [f32::INFINITY, f32::NEG_INFINITY],
+                ),
+            ] {
+                let data = Tensor::from_f32(&input_shape, &data)?;
+                let actual = session.run(&[("data", &data), ("axes", &axes)])?;
+                let values = actual[0].to_vec_f32();
+                anyhow::ensure!(
+                    values
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, b)| a == b || (a - b).abs() < 1e-4),
+                    "strict {op} failed with large or infinite inputs: expected {expected:?}, got {values:?}"
+                );
+            }
+        }
         println!("PASS: strict FP32 {op} over runtime batch and channel axes");
     }
     Ok(())
@@ -257,6 +319,361 @@ fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
         );
     }
     println!("PASS: strict FP32 Gemm with transposes, alpha, and broadcast bias");
+    Ok(())
+}
+
+fn check_variadic(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let a = Tensor::from_f32(&[], &[2.])?;
+    let b = Tensor::from_f32(&[3], &[1., 4., -3.])?;
+    let c = Tensor::from_f32(&[2, 1], &[-1., 3.])?;
+    let with_nan = Tensor::from_f32(&[2, 1], &[-1., f32::NAN])?;
+    for (op, expected) in [
+        ("Sum", [2., 5., -2., 6., 9., 2.]),
+        ("Mean", [2. / 3., 5. / 3., -2. / 3., 2., 3., 2. / 3.]),
+        ("Max", [2., 4., 2., 3., 4., 3.]),
+        ("Min", [-1., -1., -3., 1., 2., -3.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let a_id = graph.create_named_value("a", DataType::Float32, static_shape([]));
+        let b_id = graph.create_named_value("b", DataType::Float32, static_shape([3]));
+        let c_id = graph.create_named_value("c", DataType::Float32, static_shape([2, 1]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+        for value in [a_id, b_id, c_id] {
+            graph.add_input(value);
+        }
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(a_id), Some(b_id), Some(c_id)],
+            vec![output],
+        ));
+        let mut session = build(graph)?;
+        let actual = session.run(&[("a", &a), ("b", &b), ("c", &c)])?;
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            values.len() == expected.len()
+                && values
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+            "strict broadcast {op}: expected {expected:?}, got {values:?}"
+        );
+        if matches!(op, "Max" | "Min") {
+            let actual = session.run(&[("a", &a), ("b", &b), ("c", &with_nan)])?;
+            let values = actual[0].to_vec_f32();
+            anyhow::ensure!(
+                values[..3] == expected[..3] && values[3..].iter().all(|value| value.is_nan()),
+                "strict {op} did not propagate NaN across the broadcast row"
+            );
+        }
+        println!("PASS: strict FP32 three-input broadcast {op}");
+    }
+    Ok(())
+}
+
+fn check_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [2, 2, 2];
+    let values = [1., 2., 3., 4., 3., 5., 7., 9.];
+    let gains = [1., 2., -1., 3.];
+    let offsets = [0.5, -0.5];
+    let epsilon = 0.001;
+    let data = Tensor::from_f32(&shape, &values)?;
+    let weights = Tensor::from_f32(&[2, 2], &gains)?;
+    let bias = Tensor::from_f32(&[2], &offsets)?;
+    for (name, rms, axis) in [
+        ("LayerNormalization", false, Some(1)),
+        ("RMSNormalization", true, Some(1)),
+        ("LayerNormalization", false, None),
+        ("RMSNormalization", true, None),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2, 2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_input(scale);
+        graph.add_output(y);
+        let mut inputs = vec![Some(x), Some(scale)];
+        let mut feeds = vec![("x", &data), ("scale", &weights)];
+        if !rms {
+            let id = graph.create_named_value("bias", DataType::Float32, static_shape([2]));
+            graph.add_input(id);
+            inputs.push(Some(id));
+            feeds.push(("bias", &bias));
+        }
+        let mut node = Node::new(NodeId(0), name, inputs, vec![y]);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(epsilon));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&feeds)?;
+        let output = actual[0].to_vec_f32();
+        let width = if axis.is_some() { 4 } else { 2 };
+        for (row, (input, output)) in values
+            .chunks_exact(width)
+            .zip(output.chunks_exact(width))
+            .enumerate()
+        {
+            let mean = if rms {
+                0.
+            } else {
+                input.iter().sum::<f32>() / width as f32
+            };
+            let variance = input
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / width as f32;
+            let divisor = (variance + epsilon).sqrt();
+            for (index, (&value, &actual)) in input.iter().zip(output).enumerate() {
+                let gain = gains[(row * width + index) % gains.len()];
+                let offset = if rms { 0. } else { offsets[index % 2] };
+                let expected = (value - mean) / divisor * gain + offset;
+                anyhow::ensure!(
+                    (actual - expected).abs() < 1e-5,
+                    "strict {name} differs at {index}: expected {expected}, got {actual}"
+                );
+            }
+        }
+        println!("PASS: strict FP32 {name} axis={axis:?}");
+    }
+    Ok(())
+}
+
+fn check_global_pooling(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let input_shape = [1, 2, 2, 2];
+    let data = Tensor::from_f32(&input_shape, &[-1., 2., 3., 4., 2., -2., 2., -2.])?;
+    for (name, power, expected) in [
+        ("GlobalAveragePool", None, [2., 0.]),
+        ("GlobalMaxPool", None, [4., 2.]),
+        ("GlobalLpPool", Some(1), [10., 8.]),
+        ("GlobalLpPool", Some(2), [30_f32.sqrt(), 4.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 1, 1]));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), name, vec![Some(input)], vec![output]);
+        if let Some(power) = power {
+            node.attributes.insert("p".into(), Attribute::Int(power));
+        }
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &data)])?;
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            values.len() == expected.len()
+                && values
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+            "strict {name} p={power:?}: expected {expected:?}, got {values:?}"
+        );
+        println!("PASS: strict FP32 {name} p={power:?}");
+    }
+    Ok(())
+}
+
+fn check_channel_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [1, 2, 2, 2];
+    let values = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let data = Tensor::from_f32(&shape, &values)?;
+    let scale = Tensor::from_f32(&[2], &[2., 3.])?;
+    let bias = Tensor::from_f32(&[2], &[1., -1.])?;
+    let mean = Tensor::from_f32(&[2], &[2.5, 6.5])?;
+    let variance = Tensor::from_f32(&[2], &[1.25, 1.25])?;
+    let expected = values
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let channel = i / 4;
+            (input - [2.5, 6.5][channel]) / (1.25_f32 + 1e-5).sqrt() * [2., 3.][channel]
+                + [1., -1.][channel]
+        })
+        .collect::<Vec<_>>();
+    for (op, batch) in [
+        ("BatchNormalization", true),
+        ("InstanceNormalization", false),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut inputs = vec![Some(input)];
+        let mut feeds = vec![("x", &data)];
+        for (name, tensor) in [
+            ("scale", &scale),
+            ("bias", &bias),
+            ("mean", &mean),
+            ("variance", &variance),
+        ]
+        .into_iter()
+        .take(if batch { 4 } else { 2 })
+        {
+            let id = graph.create_named_value(name, DataType::Float32, static_shape([2]));
+            graph.add_input(id);
+            inputs.push(Some(id));
+            feeds.push((name, tensor));
+        }
+        graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+        let actual = build(graph)?.run(&feeds)?;
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            values
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+            "strict {op}: expected {expected:?}, got {values:?}"
+        );
+        println!("PASS: strict FP32 {op} across channels");
+    }
+    Ok(())
+}
+
+fn check_clip(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let x = Tensor::from_f32(&[5], &[-2., -1., 0., 1., 2.])?;
+    let bounds = [
+        Tensor::from_f32(&[], &[-1.])?,
+        Tensor::from_f32(&[], &[1.])?,
+    ];
+    for (opset, include_min, expected) in [
+        (10, true, [-1., -1., 0., 1., 1.]),
+        (18, true, [-1., -1., 0., 1., 1.]),
+        (18, false, [-2., -1., 0., 1., 1.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([5]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([5]));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut inputs = vec![Some(input)];
+        let mut feeds = vec![("x", &x)];
+        if opset >= 11 {
+            for (index, name) in ["min", "max"].into_iter().enumerate() {
+                if index == 0 && !include_min {
+                    inputs.push(None);
+                } else {
+                    let id = graph.create_named_value(name, DataType::Float32, static_shape([]));
+                    graph.add_input(id);
+                    inputs.push(Some(id));
+                    feeds.push((name, &bounds[index]));
+                }
+            }
+        }
+        let mut node = Node::new(NodeId(0), "Clip", inputs, vec![output]);
+        if opset < 11 {
+            node.attributes.insert("min".into(), Attribute::Float(-1.0));
+            node.attributes.insert("max".into(), Attribute::Float(1.0));
+        }
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "strict Clip opset {opset}, min present={include_min} differs"
+        );
+    }
+    println!("PASS: strict FP32 Clip with legacy attributes and optional scalar inputs");
+    Ok(())
+}
+
+fn check_cumsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let data = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    let axis = Tensor::from_raw(DataType::Int32, vec![], &(-1_i32).to_le_bytes())?;
+    for (exclusive, reverse, expected) in [
+        (false, false, [1., 3., 6., 4., 9., 15.]),
+        (true, false, [0., 1., 3., 0., 4., 9.]),
+        (false, true, [6., 5., 3., 15., 11., 6.]),
+        (true, true, [5., 3., 0., 11., 6., 0.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+        let dim = graph.create_named_value("axis", DataType::Int32, static_shape([]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+        graph.add_input(input);
+        graph.add_input(dim);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(input), Some(dim)],
+            vec![output],
+        );
+        node.attributes
+            .insert("exclusive".into(), Attribute::Int(i64::from(exclusive)));
+        node.attributes
+            .insert("reverse".into(), Attribute::Int(i64::from(reverse)));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &data), ("axis", &axis)])?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "strict CumSum exclusive={exclusive} reverse={reverse}: expected {expected:?}, got {:?}",
+            actual[0].to_vec_f32()
+        );
+    }
+    println!("PASS: strict FP32 CumSum with all reverse and exclusive flags");
+    Ok(())
+}
+
+fn check_attr_activations(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let values: [f32; 5] = [-3., -1., 0., 1., 3.];
+    let data = Tensor::from_f32(&[5], &values)?;
+    let factors = [1., 2., 3., 4., 5.];
+    let factor = Tensor::from_f32(&[5], &factors)?;
+    for (op, opset) in [("HardSigmoid", 18), ("Swish", 24), ("SwiGLU", 28)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([5]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([5]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut feeds = vec![("x", &data)];
+        let mut inputs = vec![Some(x)];
+        if op == "SwiGLU" {
+            let b = graph.create_named_value("b", DataType::Float32, static_shape([5]));
+            graph.add_input(b);
+            inputs.push(Some(b));
+            feeds.push(("b", &factor));
+        }
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        if op == "HardSigmoid" {
+            node.attributes.insert("beta".into(), Attribute::Float(0.2));
+        }
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&feeds)?;
+        for (index, (&value, produced)) in values.iter().zip(actual[0].to_vec_f32()).enumerate() {
+            let expected = if op == "HardSigmoid" {
+                (0.5 * value + 0.2).clamp(0., 1.)
+            } else {
+                value / (1. + (-0.5 * value).exp())
+                    * if op == "SwiGLU" { factors[index] } else { 1. }
+            };
+            anyhow::ensure!(
+                (produced - expected).abs() < 1e-5,
+                "strict {op} value {value} expected {expected}, got {produced}"
+            );
+        }
+        println!("PASS: strict FP32 {op} with runtime tensors and explicit attributes");
+    }
     Ok(())
 }
 
@@ -999,6 +1416,37 @@ fn main() -> anyhow::Result<()> {
     check_predicates(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
+    check_variadic(build)?;
+    check_normalization(build)?;
+    check_global_pooling(build)?;
+    check_channel_normalization(build)?;
+    check_clip(build)?;
+    check_cumsum(build)?;
+    check_attr_activations(build)?;
+    let mut tile = Graph::new();
+    tile.opset_imports.insert(String::new(), 18);
+    let source = tile.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let repeat = tile.create_named_value("repeat", DataType::Int64, static_shape([2]));
+    let output = tile.create_named_value("y", DataType::Float32, static_shape([4, 6]));
+    tile.add_input(source);
+    tile.add_input(repeat);
+    tile.add_output(output);
+    tile.insert_node(Node::new(
+        NodeId(0),
+        "Tile",
+        vec![Some(source), Some(repeat)],
+        vec![output],
+    ));
+    let data = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let repeats = Tensor::from_i64(&[2], &[2, 3])?;
+    let actual = build(tile)?.run(&[("x", &data), ("repeat", &repeats)])?;
+    let expected = [1., 2., 1., 2., 1., 2., 3., 4., 3., 4., 3., 4.].repeat(2);
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == expected,
+        "strict Tile did not repeat both dimensions"
+    );
+    println!("PASS: strict FP32 Tile repeats two nonsingleton axes");
+
     check_trilu(build)?;
 
     let mut slice = Graph::new();
@@ -1088,13 +1536,18 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 subtraction inside a region");
 
-    match build(graph(5, "Max")) {
-        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Max"),
+    let mut unsupported = graph(5, "Mod");
+    unsupported
+        .node_mut(NodeId(1))
+        .attributes
+        .insert("fmod".into(), Attribute::Int(1));
+    match build(unsupported) {
+        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Mod"),
         Err(error) => anyhow::ensure!(
             error.to_string().contains("CPU fallback is disabled"),
-            "unsupported Max produced an unexpected error: {error:#}"
+            "unsupported Mod produced an unexpected error: {error:#}"
         ),
     }
-    println!("PASS: unsupported Max was rejected with CPU fallback disabled");
+    println!("PASS: unsupported Mod was rejected with CPU fallback disabled");
     Ok(())
 }

@@ -733,9 +733,10 @@ impl ExecutionProvider for DriftProvider {
             if slice::is_slice(node, opset) {
                 return slice::supports(node, shapes, dtypes);
             }
-            if is_expand(node, opset) {
+            if is_expand(node, opset) || is_tile(node, opset) {
                 return dtypes == [DataType::Float32, DataType::Int64]
-                    && expand_input_shape(shapes).is_some();
+                    && expand_input_shape(shapes).is_some()
+                    && (!is_tile(node, opset) || shapes[1] == [shapes[0].len()]);
             }
             if is_f32_cast(node, opset) {
                 return matches!(dtypes, [DataType::Int64 | DataType::Bool])
@@ -757,6 +758,25 @@ impl ExecutionProvider for DriftProvider {
             }
             if node.op_type == "Gemm" {
                 return float_inputs && region::Gemm::new(node, opset, shapes).is_some();
+            }
+            if matches!(node.op_type.as_str(), "Sum" | "Mean" | "Max" | "Min") {
+                return float_inputs && region::Variadic::new(node, opset, shapes).is_some();
+            }
+            if matches!(
+                node.op_type.as_str(),
+                "LayerNormalization"
+                    | "RMSNormalization"
+                    | "BatchNormalization"
+                    | "InstanceNormalization"
+            ) {
+                return float_inputs && region::Normalization::new(node, opset, shapes).is_some();
+            }
+            if node.op_type == "Clip" {
+                return region::Clip::new(node, opset, shapes)
+                    .is_some_and(|clip| clip.accepts_dtypes(dtypes));
+            }
+            if matches!(node.op_type.as_str(), "Swish" | "SwiGLU" | "HardSigmoid") {
+                return float_inputs && region::Activation::new(node, opset, shapes).is_some();
             }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
@@ -872,11 +892,12 @@ impl ExecutionProvider for DriftProvider {
                 Arc::clone(&self.backend),
             )?));
         }
-        if is_expand(node, opset) {
+        if is_expand(node, opset) || is_tile(node, opset) {
             let input_dims = expand_input_shape(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!("ML Drift cannot expand inputs {shapes:?}"))
             })?;
-            return Ok(Box::new(ExpandKernel {
+            return Ok(Box::new(RepeatKernel {
+                tile: is_tile(node, opset),
                 backend: Arc::clone(&self.backend),
                 input_shape: shapes[0].clone(),
                 input_dims,
@@ -913,6 +934,18 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(gemm) = region::Gemm::new(node, opset, shapes) {
             return gemm.compile(&self.backend, shapes);
+        }
+        if let Some(variadic) = region::Variadic::new(node, opset, shapes) {
+            return variadic.compile(&self.backend, shapes);
+        }
+        if let Some(normalization) = region::Normalization::new(node, opset, shapes) {
+            return normalization.compile(&self.backend, shapes);
+        }
+        if let Some(clip) = region::Clip::new(node, opset, shapes) {
+            return clip.compile(&self.backend);
+        }
+        if let Some(activation) = region::Activation::new(node, opset, shapes) {
+            return activation.compile(&self.backend, shapes);
         }
         let lowering = opcode(node, opset).ok_or_else(|| {
             EpError::KernelFailed(format!(
@@ -1407,6 +1440,15 @@ fn is_expand(node: &Node, opset: u64) -> bool {
         && node.attributes.is_empty()
 }
 
+fn is_tile(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Tile"
+        && opset >= 6
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && node.outputs.len() == 1
+        && node.attributes.is_empty()
+}
+
 fn expand_input_shape(shapes: &[Vec<usize>]) -> Option<[i32; 4]> {
     let [input, target] = shapes else { return None };
     let [rank] = target.as_slice() else {
@@ -1425,7 +1467,8 @@ fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
     }
 }
 
-struct ExpandKernel {
+struct RepeatKernel {
+    tile: bool,
     backend: Arc<Backend>,
     input_shape: Vec<usize>,
     input_dims: [i32; 4],
@@ -1433,12 +1476,13 @@ struct ExpandKernel {
     compiled: Mutex<Option<DriftKernel>>,
 }
 
-impl Kernel for ExpandKernel {
+impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let operator = if self.tile { "Tile" } else { "Expand" };
         let [_, target] = inputs else {
-            return Err(EpError::KernelFailed(
-                "ML Drift Expand requires data and target shape".into(),
-            ));
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} requires data and an INT64 shape parameter"
+            )));
         };
         let data = target.data_ptr::<i64>();
         if target.dtype != DataType::Int64
@@ -1448,9 +1492,9 @@ impl Kernel for ExpandKernel {
             || target.is_absent()
             || (self.rank > 0 && (data.is_null() || !data.is_aligned()))
         {
-            return Err(EpError::KernelFailed(
-                "ML Drift Expand requires a dense INT64 target shape".into(),
-            ));
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} requires a dense rank-one INT64 parameter"
+            )));
         }
         let values = if self.rank == 0 {
             &[]
@@ -1460,16 +1504,32 @@ impl Kernel for ExpandKernel {
         };
         let target_shape = values
             .iter()
-            .map(|&dim| usize::try_from(dim))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| {
-                EpError::KernelFailed("ML Drift Expand target dimension is out of range".into())
-            })?;
-        let output_shape = onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
-            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+            .map(|&dim| {
+                usize::try_from(dim).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift {operator} parameter {dim} is out of range"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output_shape = if self.tile {
+            if target_shape.len() != self.input_shape.len() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Tile repeat count must match the input rank".into(),
+                ));
+            }
+            self.input_shape.iter().zip(&target_shape).map(|(&extent, &repeat)| {
+                extent.checked_mul(repeat).filter(|&value| value > 0).ok_or_else(|| {
+                    EpError::KernelFailed(format!("ML Drift Tile cannot repeat extent {extent} by {repeat} on this GPU"))
+                })
+            }).collect::<Result<Vec<_>>>()?
+        } else {
+            onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
+                .map_err(|error| EpError::KernelFailed(error.to_string()))?
+        };
         let output_dims = expand_bhwc(&output_shape).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift Expand supports rank five only with a leading singleton: {output_shape:?}"
+                "ML Drift {operator} needs positive dimensions and a leading singleton for rank five: {output_shape:?}"
             ))
         })?;
         let mut cache = self
@@ -1485,15 +1545,34 @@ impl Kernel for ExpandKernel {
         let mut error = [0; 1024];
         // SAFETY: both descriptors hold four positive BHWC dimensions.
         let handle = unsafe {
-            (self.backend.compile_expand)(
-                self.input_dims.as_ptr(),
-                output_dims.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            if self.tile {
+                (self.backend.compile_layout)(
+                    14,
+                    self.input_dims.as_ptr(),
+                    output_dims.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            } else {
+                (self.backend.compile_expand)(
+                    self.input_dims.as_ptr(),
+                    output_dims.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
         };
         let kernel = cache.insert(DriftKernel {
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Expand", &error))?,
+            handle: NonNull::new(handle).ok_or_else(|| {
+                diagnostic(
+                    if self.tile {
+                        "compile Tile"
+                    } else {
+                        "compile Expand"
+                    },
+                    &error,
+                )
+            })?,
             output_shape,
             input_shapes: vec![self.input_shape.clone()],
             backend: Arc::clone(&self.backend),

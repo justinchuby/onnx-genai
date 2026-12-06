@@ -16,6 +16,15 @@ enum Operation {
     L1 = 8,
     L2 = 9,
     SumSquare = 10,
+    LogSum = 11,
+    LogSumExp = 12,
+    CumSum = 13,
+}
+
+#[derive(Clone, Copy)]
+struct Scan {
+    exclusive: bool,
+    reverse: bool,
 }
 
 pub(super) struct Reduction {
@@ -24,12 +33,75 @@ pub(super) struct Reduction {
     noop_empty_axes: bool,
     axes: Option<Vec<i64>>,
     runtime_axes: bool,
+    spatial_only: bool,
+    scan: Option<Scan>,
 }
 
 impl Reduction {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
         if !node.is_default_domain() || node.outputs.len() != 1 {
             return None;
+        }
+        if node.op_type == "CumSum" {
+            if opset < 11 || !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
+                return None;
+            }
+            let mut scan = Scan {
+                exclusive: false,
+                reverse: false,
+            };
+            for (key, value) in &node.attributes {
+                let value = flag(value.as_int()?)?;
+                match key.as_str() {
+                    "exclusive" => scan.exclusive = value,
+                    "reverse" => scan.reverse = value,
+                    _ => return None,
+                }
+            }
+            return Some(Self {
+                operation: Operation::CumSum,
+                keep_dims: true,
+                noop_empty_axes: false,
+                axes: None,
+                runtime_axes: true,
+                spatial_only: false,
+                scan: Some(scan),
+            });
+        }
+        let spatial_only = matches!(
+            node.op_type.as_str(),
+            "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool"
+        );
+        if spatial_only {
+            if !matches!(node.inputs.as_slice(), [Some(_)]) {
+                return None;
+            }
+            let operation = match node.op_type.as_str() {
+                "GlobalAveragePool" if node.attributes.is_empty() => Operation::Mean,
+                "GlobalMaxPool" if node.attributes.is_empty() => Operation::Max,
+                "GlobalLpPool" => {
+                    let power = match node.attr("p") {
+                        None if node.attributes.is_empty() => 2,
+                        Some(value) if node.attributes.len() == 1 => value.as_int()?,
+                        _ => return None,
+                    };
+                    match power {
+                        1 => Operation::L1,
+                        2 => Operation::L2,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            return Some(Self {
+                operation,
+                keep_dims: true,
+                noop_empty_axes: false,
+                axes: None,
+                runtime_axes: false,
+                spatial_only: true,
+                scan: None,
+            });
         }
         let operation = match node.op_type.as_str() {
             "ReduceSum" => Operation::Sum,
@@ -40,6 +112,8 @@ impl Reduction {
             "ReduceL1" => Operation::L1,
             "ReduceL2" => Operation::L2,
             "ReduceSumSquare" => Operation::SumSquare,
+            "ReduceLogSum" => Operation::LogSum,
+            "ReduceLogSumExp" => Operation::LogSumExp,
             _ => return None,
         };
         let modern = opset
@@ -73,10 +147,17 @@ impl Reduction {
             noop_empty_axes,
             axes,
             runtime_axes,
+            spatial_only: false,
+            scan: None,
         })
     }
 
     pub(super) fn supports(&self, shapes: &[Vec<usize>], types: &[DataType]) -> bool {
+        if self.scan.is_some() {
+            return matches!((shapes, types),
+                ([data, axis], [DataType::Float32, DataType::Int32 | DataType::Int64])
+                if !data.is_empty() && bhwc(data).is_some() && axis.is_empty());
+        }
         match (self.runtime_axes, shapes, types) {
             (true, [input, axes], [DataType::Float32, DataType::Int64]) => {
                 bhwc(input).is_some() && matches!(axes.as_slice(), [count] if *count <= input.len())
@@ -92,9 +173,48 @@ impl Reduction {
     }
 
     fn plan(&self, input: &[usize], axes: &[i64]) -> Result<([i32; 4], Vec<usize>)> {
+        if let Some(scan) = self.scan {
+            let [axis] = axes else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift CumSum requires one axis".into(),
+                ));
+            };
+            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[*axis], input.len())
+                .map_err(|error| EpError::KernelFailed(format!("ML Drift CumSum: {error}")))?[0];
+            if scan.exclusive {
+                let mut padded = input.to_vec();
+                padded[axis] = padded[axis].checked_add(1).ok_or_else(|| {
+                    EpError::KernelFailed("ML Drift CumSum axis is too large".into())
+                })?;
+                if bhwc(&padded).is_none() {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift CumSum padded dimensions exceed GPU index capacity".into(),
+                    ));
+                }
+            }
+            return Ok((
+                [
+                    (axis + 4 - input.len()) as i32,
+                    i32::from(scan.exclusive),
+                    i32::from(scan.reverse),
+                    0,
+                ],
+                input.to_vec(),
+            ));
+        }
         let mut reduced = vec![false; input.len()];
         let noop = axes.is_empty() && self.noop_empty_axes;
-        if axes.is_empty() {
+        if self.spatial_only {
+            let spatial = reduced
+                .get_mut(2..)
+                .filter(|dims| !dims.is_empty())
+                .ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift global pooling needs an NCHW or NCW input".into(),
+                    )
+                })?;
+            spatial.fill(true);
+        } else if axes.is_empty() {
             reduced.fill(!noop);
         } else {
             for axis in
@@ -135,7 +255,7 @@ impl Reduction {
                     "ML Drift reduction input shape is unsupported: {shapes:?}"
                 ))
             })?;
-        let axes_count = if self.runtime_axes {
+        let axes_count = if self.runtime_axes && self.scan.is_none() {
             let [_, axes] = shapes else {
                 return Err(EpError::KernelFailed(
                     "ML Drift reduction requires a rank-one axes tensor".into(),
@@ -188,23 +308,53 @@ impl Kernel for ReductionKernel {
                 "ML Drift reduction requires dense host FP32 data and optional INT64 axes".into(),
             )
         };
-        let (input, axes) = match (self.axes_count, inputs) {
-            (Some(count), [input, axes])
-                if dense(axes) && axes.dtype == DataType::Int64 && axes.shape == [count] =>
-            {
-                let pointer = axes.data_ptr::<i64>();
-                let values = if count == 0 {
-                    &[][..]
-                } else if pointer.is_null() || !pointer.is_aligned() {
-                    return Err(invalid());
-                } else {
-                    // SAFETY: the validated dense axes tensor has exactly count INT64 entries.
-                    unsafe { std::slice::from_raw_parts(pointer, count) }
-                };
-                (input, values)
+        let axis;
+        let (input, axes) = if self.spec.scan.is_some() {
+            let [input, axis_input] = inputs else {
+                return Err(invalid());
+            };
+            if !dense(axis_input) || !axis_input.shape.is_empty() {
+                return Err(invalid());
             }
-            (None, [input]) => (input, self.spec.axes.as_deref().unwrap_or_default()),
-            _ => return Err(invalid()),
+            axis = match axis_input.dtype {
+                DataType::Int32 => {
+                    let pointer = axis_input.data_ptr::<i32>();
+                    if pointer.is_null() || !pointer.is_aligned() {
+                        return Err(invalid());
+                    }
+                    // SAFETY: the validated axis tensor addresses a single INT32 element.
+                    [i64::from(unsafe { pointer.read() })]
+                }
+                DataType::Int64 => {
+                    let pointer = axis_input.data_ptr::<i64>();
+                    if pointer.is_null() || !pointer.is_aligned() {
+                        return Err(invalid());
+                    }
+                    // SAFETY: the validated axis tensor addresses a single INT64 element.
+                    [unsafe { pointer.read() }]
+                }
+                _ => return Err(invalid()),
+            };
+            (input, axis.as_slice())
+        } else {
+            match (self.axes_count, inputs) {
+                (Some(count), [input, axes])
+                    if dense(axes) && axes.dtype == DataType::Int64 && axes.shape == [count] =>
+                {
+                    let pointer = axes.data_ptr::<i64>();
+                    let values = if count == 0 {
+                        &[][..]
+                    } else if pointer.is_null() || !pointer.is_aligned() {
+                        return Err(invalid());
+                    } else {
+                        // SAFETY: the validated dense axes tensor has exactly count INT64 entries.
+                        unsafe { std::slice::from_raw_parts(pointer, count) }
+                    };
+                    (input, values)
+                }
+                (None, [input]) => (input, self.spec.axes.as_deref().unwrap_or_default()),
+                _ => return Err(invalid()),
+            }
         };
         let [output] = outputs else {
             return Err(invalid());
@@ -276,5 +426,39 @@ impl Kernel for ReductionKernel {
             return Err(diagnostic("execute reduction", &error));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn axes_inputs_respect_schema_and_empty_axes_semantics() {
+        for (op, since) in [("ReduceSum", 13), ("ReduceMean", 18)] {
+            let mut node = Node::new(
+                NodeId(0),
+                op,
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2)],
+            );
+            node.attributes.insert("keepdims".into(), Attribute::Int(0));
+            assert!(Reduction::for_node(&node, since - 1).is_none());
+            let ordinary = Reduction::for_node(&node, since).unwrap();
+            assert_eq!(
+                ordinary.plan(&[2, 3], &[]).unwrap(),
+                ([12, 0, 0, 0], vec![])
+            );
+            assert_eq!(
+                ordinary.plan(&[2, 3], &[-1]).unwrap(),
+                ([8, 0, 0, 0], vec![2])
+            );
+            assert!(ordinary.plan(&[2, 3], &[0, -2]).is_err());
+            node.attributes
+                .insert("noop_with_empty_axes".into(), Attribute::Int(1));
+            let noop = Reduction::for_node(&node, since).unwrap();
+            assert_eq!(noop.plan(&[2, 3], &[]).unwrap(), ([0, 1, 0, 0], vec![2, 3]));
+        }
     }
 }
