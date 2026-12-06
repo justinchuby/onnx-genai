@@ -91,15 +91,22 @@ class GlWorker {
   std::thread thread_;
 };
 
-GlWorker& Worker() {
-  static GlWorker worker;
+std::shared_ptr<GlWorker> AcquireWorker() {
+  static std::mutex mutex;
+  static std::weak_ptr<GlWorker> active_worker;
+  const std::lock_guard guard(mutex);
+  auto worker = active_worker.lock();
+  if (!worker) {
+    worker = std::make_shared<GlWorker>();
+    active_worker = worker;
+  }
   return worker;
 }
 
 class GlBackend final : public Backend {
  public:
-  GlBackend() {
-    Worker().Invoke([this](auto& environment) {
+  GlBackend() : worker_(AcquireWorker()) {
+    worker_->Invoke([this](auto& environment) {
       if (!environment) {
         std::unique_ptr<ml_drift::gl::EglEnvironment> candidate;
         Check(
@@ -122,14 +129,14 @@ class GlBackend final : public Backend {
   }
 
   ~GlBackend() override {
-    Worker().Invoke([this](auto&) { inference_.reset(); });
+    worker_->Invoke([this](auto&) { inference_.reset(); });
   }
 
   const ml_drift::GpuInfo& Info() const override { return info_; }
 
   void Compile(const ml_drift::CreateGpuModelInfo& options,
                ml_drift::GpuModel& model) override {
-    Worker().Invoke([&](auto&) {
+    worker_->Invoke([&](auto&) {
       auto inference = std::make_unique<ml_drift::gl::GlInferenceContext>();
       Check("Compile ML Drift OpenGL ES graph",
             inference->InitFromGpuModel(options, &model));
@@ -141,7 +148,7 @@ class GlBackend final : public Backend {
            const std::vector<ml_drift::ValueId>& input_ids,
            const std::vector<ml_drift::ValueId>& output_ids,
            const float* const* inputs, float* const* outputs) override {
-    Worker().Invoke([&](auto&) {
+    worker_->Invoke([&](auto&) {
       for (size_t i = 0; i < input_ids.size(); ++i) {
         Check("Upload ML Drift OpenGL ES input",
               inference_->SetInputTensor(input_ids[i],
@@ -161,6 +168,9 @@ class GlBackend final : public Backend {
   }
 
  private:
+  // Drop the EGL thread with the last graph, before the host unloads the
+  // backend or process-wide teardown starts destroying graphics libraries.
+  std::shared_ptr<GlWorker> worker_;
   ml_drift::GpuInfo info_;
   // GL resources are only accessed on the EGL worker.
   std::unique_ptr<ml_drift::gl::GlInferenceContext> inference_;
