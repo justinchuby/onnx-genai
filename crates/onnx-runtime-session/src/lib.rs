@@ -1279,41 +1279,61 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
         return Ok(());
     }
 
-    {
-        let nodes_before = graph.num_nodes();
-        let mut span = trace_span("session.optimize_graph", "session");
-        onnx_runtime_optimizer::run_passes(
-            graph,
-            &passes,
-            &onnx_runtime_ir::graph_rewrite::PassContext::new(),
-        )?;
-        if let Some(span) = span.as_mut() {
-            span.set_args(
-                Args::new()
-                    .with("passes", passes.len() as u64)
-                    .with("nodes_before", nodes_before as u64)
-                    .with("nodes_after_passes", graph.num_nodes() as u64),
-            );
-        }
-    }
-
-    // Re-infer shapes over the rewritten graph: fused nodes' outputs (and any
-    // value whose producer changed) must be re-resolved before compile.
     let registry = onnx_runtime_shape_inference::InferenceRegistry::native_runtime_registry();
     let opset_imports = graph.opset_imports.clone();
-    {
-        let mut span = trace_span("session.optimize_shape_inference", "session");
-        registry.infer_graph(
-            graph,
-            &opset_imports,
-            onnx_runtime_shape_inference::MergePolicy::Permissive,
-        )?;
-        if let Some(span) = span.as_mut() {
-            span.set_args(
-                Args::new()
-                    .with("nodes", graph.num_nodes() as u64)
-                    .with("opset_domains", opset_imports.len() as u64),
-            );
+    loop {
+        let nodes_before = graph.num_nodes();
+        {
+            let mut span = trace_span("session.optimize_graph", "session");
+            onnx_runtime_optimizer::run_passes(
+                graph,
+                &passes,
+                &onnx_runtime_ir::graph_rewrite::PassContext::new(),
+            )?;
+            if let Some(span) = span.as_mut() {
+                span.set_args(
+                    Args::new()
+                        .with("passes", passes.len() as u64)
+                        .with("nodes_before", nodes_before as u64)
+                        .with("nodes_after_passes", graph.num_nodes() as u64),
+                );
+            }
+        }
+
+        // Re-infer shapes over the rewritten graph: fused nodes' outputs (and any
+        // value whose producer changed) must be re-resolved before compile.
+        {
+            let mut span = trace_span("session.optimize_shape_inference", "session");
+            registry.infer_graph(
+                graph,
+                &opset_imports,
+                onnx_runtime_shape_inference::MergePolicy::Permissive,
+            )?;
+            if let Some(span) = span.as_mut() {
+                span.set_args(
+                    Args::new()
+                        .with("nodes", graph.num_nodes() as u64)
+                        .with("opset_domains", opset_imports.len() as u64),
+                );
+            }
+        }
+
+        // Shape inference can resolve a runtime tensor's geometry after its
+        // shape arguments were folded. Revisit Shape consumers of those facts.
+        if graph.num_nodes() >= nodes_before
+            || !graph.nodes.values().any(|node| {
+                node.is_default_domain()
+                    && node.op_type == "Shape"
+                    && node.input_values().next().is_some_and(|input| {
+                        graph.try_value(input).is_some_and(|value| {
+                            value
+                                .tensor_shape()
+                                .is_some_and(|shape| onnx_runtime_ir::is_fully_static(shape))
+                        })
+                    })
+            })
+        {
+            break;
         }
     }
 
@@ -3310,6 +3330,51 @@ mod option_tests {
                 ..
             } if op_type == "Swish" && graph_version == "21"
         ));
+    }
+
+    #[test]
+    fn optimization_folds_shape_after_inferring_slice_with_folded_bounds() {
+        use onnx_runtime_ir::{
+            DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+        };
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 14);
+        let data = graph.create_named_value("data", DataType::Float32, static_shape([4]));
+        let start = graph.create_named_value("start", DataType::Int64, static_shape([1]));
+        let end = graph.create_named_value("end", DataType::Int64, static_shape([1]));
+        let axis = graph.create_symbol(None);
+        let sliced =
+            graph.create_named_value("sliced", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        let output = graph.create_named_value("output", DataType::Int64, static_shape([1]));
+        graph.add_input(data);
+        graph.add_output(output);
+        graph.set_initializer(
+            start,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(data)], vec![end]));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Slice",
+            vec![Some(data), Some(start), Some(end)],
+            vec![sliced],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Shape",
+            vec![Some(sliced)],
+            vec![output],
+        ));
+
+        optimize_graph(&mut graph, OptimizationLevel::Basic).unwrap();
+
+        let WeightRef::Inline(output_data) = &graph.initializers[&output] else {
+            panic!("expected an inline output for Shape(Slice(...))");
+        };
+        assert_eq!(&output_data.data[..], &3i64.to_le_bytes());
     }
 
     #[test]

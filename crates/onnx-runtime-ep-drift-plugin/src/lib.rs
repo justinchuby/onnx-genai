@@ -1,0 +1,2196 @@
+//! ORT-style plugin callbacks backed by an explicitly selected ML Drift library.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+use onnx_runtime_ep_api::{
+    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch, Result,
+    TensorMut, TensorView, WorkspacePlanning,
+};
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
+
+mod region;
+mod slice;
+
+const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
+
+#[repr(C)]
+struct DriftNode {
+    op: u32,
+    left: u32,
+    right: u32,
+}
+
+type Compile = unsafe extern "C" fn(
+    *const i32,
+    usize,
+    u32,
+    *const DriftNode,
+    usize,
+    *const u32,
+    usize,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+type CompileTrilu = unsafe extern "C" fn(i32, i32, i32, u32, *mut c_char, usize) -> *mut c_void;
+type CompileMatMul =
+    unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+type CompileBroadcast =
+    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileLayout =
+    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileSelect =
+    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileConcat =
+    unsafe extern "C" fn(*const i32, usize, i32, *mut c_char, usize) -> *mut c_void;
+type CompileGather =
+    unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
+type Run = unsafe extern "C" fn(
+    *mut c_void,
+    *const *const c_void,
+    *const *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
+type Release = unsafe extern "C" fn(*mut c_void);
+
+type CompileRegion = unsafe extern "C" fn(
+    *const i32,
+    usize,
+    *const *const f32,
+    *const region::RegionNode,
+    usize,
+    *const u32,
+    usize,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+
+struct Backend {
+    name: String,
+    compile: Compile,
+    compile_region: CompileRegion,
+    compile_matmul: CompileMatMul,
+    compile_trilu: CompileTrilu,
+    compile_gather: CompileGather,
+    compile_concat: CompileConcat,
+    compile_select: CompileSelect,
+    compile_broadcast: CompileBroadcast,
+    compile_layout: CompileLayout,
+    compile_slice: slice::CompileSlice,
+    compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
+    cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
+    copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
+    run: Run,
+    release: Release,
+    _library: libloading::Library,
+}
+
+impl Backend {
+    fn load(path: &Path) -> Result<Self> {
+        // SAFETY: a plugin library explicitly supplied by the caller must honor
+        // the ABI in drift_backend.h. The owned library outlives every symbol.
+        unsafe {
+            let library =
+                libloading::Library::new(path).map_err(|error| EpError::EpLoadFailed {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "select a built ML Drift backend using {BACKEND_PATH}: {error}"
+                    ),
+                })?;
+            let symbol_error = |error| EpError::EpLoadFailed {
+                path: path.to_path_buf(),
+                reason: format!("rebuild the ML Drift backend with drift_backend.h: {error}"),
+            };
+            let query_name: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = library
+                .get(b"nxrt_drift_backend_name")
+                .map_err(symbol_error)?;
+            let name = query_name();
+            if name.is_null() {
+                return Err(EpError::EpLoadFailed {
+                    path: path.to_path_buf(),
+                    reason: "ML Drift backend did not report its identity; rebuild the library"
+                        .into(),
+                });
+            }
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            Ok(Self {
+                name,
+                compile_region: *library
+                    .get(b"nxrt_drift_compile_region")
+                    .map_err(symbol_error)?,
+                compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
+                compile_matmul: *library
+                    .get(b"nxrt_drift_compile_matmul")
+                    .map_err(symbol_error)?,
+                compile_select: *library
+                    .get(b"nxrt_drift_compile_select")
+                    .map_err(symbol_error)?,
+                compile_concat: *library
+                    .get(b"nxrt_drift_compile_concat")
+                    .map_err(symbol_error)?,
+                compile_trilu: *library
+                    .get(b"nxrt_drift_compile_trilu")
+                    .map_err(symbol_error)?,
+                compile_gather: *library
+                    .get(b"nxrt_drift_compile_gather_rows")
+                    .map_err(symbol_error)?,
+                compile_broadcast: *library
+                    .get(b"nxrt_drift_compile_broadcast")
+                    .map_err(symbol_error)?,
+                compile_slice: *library
+                    .get(b"nxrt_drift_compile_slice")
+                    .map_err(symbol_error)?,
+                compile_expand: *library
+                    .get(b"nxrt_drift_compile_expand")
+                    .map_err(symbol_error)?,
+                compile_layout: *library
+                    .get(b"nxrt_drift_compile_layout")
+                    .map_err(symbol_error)?,
+                cast_i64: *library
+                    .get(b"nxrt_drift_compile_i64_to_f32")
+                    .map_err(symbol_error)?,
+                copy_words: *library
+                    .get(b"nxrt_drift_compile_copy_words")
+                    .map_err(symbol_error)?,
+                run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
+                release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
+                _library: library,
+            })
+        }
+    }
+}
+
+fn diagnostic(action: &str, error: &[c_char]) -> EpError {
+    // SAFETY: the buffer is initially zeroed and the backend writes with snprintf.
+    let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+    EpError::KernelFailed(format!("ML Drift {action}: {detail}"))
+}
+
+#[derive(Clone, Copy)]
+enum Lowering {
+    Elementwise { code: u32, inputs: usize },
+    MatMul,
+    Gather,
+    Concat,
+    Layout(LayoutOp),
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum LayoutOp {
+    Transpose = 0,
+    Softmax = 1,
+    Mean = 2,
+}
+
+#[cfg(test)]
+impl Lowering {
+    fn code(self) -> Option<u32> {
+        match self {
+            Self::Elementwise { code, .. } => Some(code),
+            Self::MatMul | Self::Gather | Self::Concat | Self::Layout(_) => None,
+        }
+    }
+}
+
+fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
+    let (lowering, minimum) = match node.op_type.as_str() {
+        "Add" => (Lowering::Elementwise { code: 0, inputs: 2 }, 7),
+        "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
+        "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
+        "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),
+        "Cos" => (Lowering::Elementwise { code: 4, inputs: 1 }, 7),
+        "Sin" => (Lowering::Elementwise { code: 5, inputs: 1 }, 7),
+        "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
+        "Sigmoid" => (Lowering::Elementwise { code: 7, inputs: 1 }, 6),
+        "Sqrt" => (Lowering::Elementwise { code: 8, inputs: 1 }, 6),
+        "Concat"
+            if node.attributes.len() == 1
+                && node.attr("axis").and_then(|a| a.as_int()).is_some() =>
+        {
+            (Lowering::Concat, 4)
+        }
+        "Transpose"
+            if node.attributes.iter().all(|(name, value)| {
+                name == "perm" && matches!(value, onnx_runtime_ir::Attribute::Ints(_))
+            }) =>
+        {
+            (Lowering::Layout(LayoutOp::Transpose), 1)
+        }
+        "Softmax"
+            if node
+                .attributes
+                .iter()
+                .all(|(name, value)| name == "axis" && value.as_int().is_some()) =>
+        {
+            (Lowering::Layout(LayoutOp::Softmax), 13)
+        }
+        "ReduceMean"
+            if opset <= 17
+                && node
+                    .attributes
+                    .iter()
+                    .all(|(name, value)| match name.as_str() {
+                        "axes" => matches!(value, onnx_runtime_ir::Attribute::Ints(_)),
+                        "keepdims" => matches!(value.as_int(), Some(0 | 1)),
+                        _ => false,
+                    }) =>
+        {
+            (Lowering::Layout(LayoutOp::Mean), 1)
+        }
+        "MatMul" => (Lowering::MatMul, 1),
+        "Gather"
+            if node.attributes.iter().all(|(name, value)| {
+                name == "axis" && matches!(value, onnx_runtime_ir::Attribute::Int(0 | -2))
+            }) =>
+        {
+            (Lowering::Gather, 1)
+        }
+        _ => return None,
+    };
+    let inputs = match lowering {
+        Lowering::Elementwise { inputs, .. } => inputs,
+        Lowering::MatMul | Lowering::Gather => 2,
+        Lowering::Layout(_) => 1,
+        Lowering::Concat => node.inputs.len(),
+    };
+    if !matches!(node.domain.as_str(), "" | "ai.onnx")
+        || opset < minimum
+        || inputs == 0
+        || node.inputs.len() != inputs
+        || node.inputs.iter().any(Option::is_none)
+        || node.outputs.len() != 1
+        || (!matches!(
+            lowering,
+            Lowering::Gather | Lowering::Concat | Lowering::Layout(_)
+        ) && !node.attributes.is_empty())
+    {
+        return None;
+    }
+    Some(lowering)
+}
+
+fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
+    let (first, rest) = shapes.split_first()?;
+    if rest.iter().any(|shape| shape != first) {
+        return None;
+    }
+    checked_dims(first)
+}
+
+fn checked_dims(shape: &[usize]) -> Option<Vec<i32>> {
+    let mut elements = 1usize;
+    shape
+        .iter()
+        .map(|&dim| {
+            elements = elements.checked_mul(dim)?;
+            (dim > 0 && elements <= (i32::MAX - 3) as usize).then_some(dim as i32)
+        })
+        .collect()
+}
+
+fn bhwc(shape: &[usize]) -> Option<[i32; 4]> {
+    let mut padded = [1; 4];
+    padded
+        .get_mut(4usize.checked_sub(shape.len())?..)?
+        .copy_from_slice(&checked_dims(shape)?);
+    Some(padded)
+}
+
+struct ConcatShape {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    axis: i32,
+}
+
+fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
+    let first = shapes.first()?;
+    let rank = first.len();
+    if !(1..=4).contains(&rank) {
+        return None;
+    }
+    let axis = node.attr("axis")?.as_int()?;
+    let axis = usize::try_from(if axis < 0 { axis + rank as i64 } else { axis }).ok()?;
+    let mut output = first.clone();
+    *output.get_mut(axis)? = 0;
+    let mut inputs = Vec::new();
+    for shape in shapes {
+        if shape.len() != rank
+            || shape
+                .iter()
+                .zip(first)
+                .enumerate()
+                .any(|(dim, (a, b))| dim != axis && a != b)
+        {
+            return None;
+        }
+        if shape[axis] > 0 {
+            inputs.push(bhwc(shape)?);
+            output[axis] = output[axis].checked_add(shape[axis])?;
+        }
+    }
+    bhwc(&output)?;
+    Some(ConcatShape {
+        inputs,
+        output,
+        axis: (4 - rank + axis) as i32,
+    })
+}
+
+struct LayoutShape {
+    input: [i32; 4],
+    permutation: [i32; 4],
+    output: Vec<usize>,
+}
+
+fn layout_shape(op: LayoutOp, node: &Node, shapes: &[Vec<usize>]) -> Option<LayoutShape> {
+    use onnx_runtime_ir::Attribute;
+    let [shape] = shapes else { return None };
+    let input = bhwc(shape)?;
+    let rank = shape.len();
+    let mut permutation = [0, 1, 2, 3];
+    let mut output = shape.clone();
+    let is_last = |axis: i64| rank != 0 && (axis == -1 || axis == rank as i64 - 1);
+    match op {
+        LayoutOp::Transpose => {
+            let axes = match node.attr("perm") {
+                Some(Attribute::Ints(axes)) => axes.clone(),
+                None => (0..rank as i64).rev().collect(),
+                _ => return None,
+            };
+            if axes.len() != rank {
+                return None;
+            }
+            let mut seen = [false; 4];
+            for (output_axis, axis) in axes.into_iter().enumerate() {
+                let axis = usize::try_from(axis).ok()?;
+                let dim = *shape.get(axis)?;
+                if seen[axis] {
+                    return None;
+                }
+                seen[axis] = true;
+                output[output_axis] = dim;
+                permutation[4 - rank + output_axis] = (4 - rank + axis) as i32;
+            }
+        }
+        LayoutOp::Softmax => {
+            if !is_last(node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1)) {
+                return None;
+            }
+        }
+        LayoutOp::Mean => {
+            match node.attr("axes") {
+                Some(Attribute::Ints(axes)) if axes.len() == 1 && is_last(axes[0]) => {}
+                Some(Attribute::Ints(axes)) if axes.is_empty() && rank == 1 => {}
+                None if rank == 1 => {}
+                _ => return None,
+            }
+            output.pop()?;
+            if node
+                .attr("keepdims")
+                .and_then(Attribute::as_int)
+                .unwrap_or(1)
+                == 1
+            {
+                output.push(1);
+            }
+        }
+    }
+    Some(LayoutShape {
+        input,
+        permutation,
+        output,
+    })
+}
+
+struct BroadcastShape {
+    left: [i32; 4],
+    right: [i32; 4],
+    output: Vec<usize>,
+}
+
+fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
+    let [lhs, rhs] = shapes else { return None };
+    let rank = lhs.len().max(rhs.len());
+    if rank > 4 {
+        return None;
+    }
+    let left = bhwc(lhs)?;
+    let right = bhwc(rhs)?;
+    let output = left
+        .into_iter()
+        .zip(right)
+        .skip(4 - rank)
+        .map(|(a, b)| (a == b || a == 1 || b == 1).then_some(a.max(b) as usize))
+        .collect::<Option<Vec<_>>>()?;
+    checked_dims(&output)?;
+    Some(BroadcastShape {
+        left,
+        right,
+        output,
+    })
+}
+
+struct MatMulShape {
+    batch: i32,
+    right_batch: i32,
+    rows: i32,
+    inner: i32,
+    columns: i32,
+    output: Vec<usize>,
+}
+
+fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
+    let [left, right] = shapes else { return None };
+    let [prefix @ .., rows, inner] = left.as_slice() else {
+        return None;
+    };
+    let [right_prefix @ .., right_inner, columns] = right.as_slice() else {
+        return None;
+    };
+    let right_is_shared =
+        right_prefix.len() <= prefix.len() && right_prefix.iter().all(|dim| *dim == 1);
+    if inner != right_inner || (!right_is_shared && prefix != right_prefix) {
+        return None;
+    }
+    checked_dims(left)?;
+    checked_dims(right)?;
+    let mut output = prefix.to_vec();
+    output.extend([*rows, *columns]);
+    checked_dims(&output)?;
+    let batch = i32::try_from(prefix.iter().product::<usize>()).ok()?;
+    Some(MatMulShape {
+        batch,
+        right_batch: if right_is_shared { 1 } else { batch },
+        rows: *rows as i32,
+        inner: *inner as i32,
+        columns: *columns as i32,
+        output,
+    })
+}
+
+struct GatherShape {
+    rows: i32,
+    columns: i32,
+    indices: i32,
+    output: Vec<usize>,
+}
+
+fn gather_shape(shapes: &[Vec<usize>]) -> Option<GatherShape> {
+    let [data, indices] = shapes else { return None };
+    let [rows, columns] = data.as_slice() else {
+        return None;
+    };
+    checked_dims(data)?;
+    checked_dims(indices)?;
+    let mut output = indices.clone();
+    output.push(*columns);
+    checked_dims(&output)?;
+    Some(GatherShape {
+        rows: *rows as i32,
+        columns: *columns as i32,
+        indices: indices.iter().product::<usize>() as i32,
+        output,
+    })
+}
+
+/// Adapter tensors at the plugin ABI are host allocations. GPU computation and
+/// internal tensors are owned by the selected ML Drift library.
+struct DriftProvider {
+    backend: Arc<Backend>,
+    host: CpuExecutionProvider,
+}
+
+impl ExecutionProvider for DriftProvider {
+    fn name(&self) -> &str {
+        "ml_drift"
+    }
+    fn device_type(&self) -> DeviceType {
+        DeviceType::Cpu
+    }
+    fn device_id(&self) -> DeviceId {
+        DeviceId::cpu()
+    }
+    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        vec![Box::new(region::FuseRegions)]
+    }
+
+    fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
+        Ok(graph
+            .nodes
+            .values()
+            .filter(|node| region::is_region(node) || region::is_cast_view(node))
+            .map(|node| node.id)
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        _: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if region::is_cast_view(request.node) {
+            let [Some(input)] = request.node.inputs.as_slice() else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires one INT64 input".into(),
+                ));
+            };
+            let [Some(output)] = request.node.outputs.as_slice() else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires one FP32 output".into(),
+                ));
+            };
+            let source = request.graph.value(*input);
+            let result = request.graph.value(*output);
+            let output_shape = as_static_shape(&result.shape).ok_or_else(|| {
+                EpError::KernelFailed("ML Drift cast view requires a static output shape".into())
+            })?;
+            if source.dtype != DataType::Int64 || result.dtype != DataType::Float32 {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires INT64 to FP32".into(),
+                ));
+            }
+            return CastF32Kernel::compile(&self.backend, shapes, output_shape);
+        }
+        region::compile(&self.backend, request.graph, request.node, shapes)
+    }
+
+    fn supports_op(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+        _: &[TensorLayout],
+    ) -> KernelMatch {
+        let shapes = shapes
+            .iter()
+            .map(|shape| as_static_shape(shape))
+            .collect::<Option<Vec<_>>>();
+        let supported = shapes.as_deref().is_some_and(|shapes| {
+            let float_inputs = dtypes.len() == node.inputs.len()
+                && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            if constant_fill(node, opset).is_some() {
+                return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
+            }
+            if let Some(select) = SelectOp::for_node(node, opset) {
+                return dtypes == select.inputs() && select_shape(shapes).is_some();
+            }
+            if let Some(trilu) = Trilu::for_node(node, opset) {
+                return trilu.accepts_dtypes(dtypes) && trilu.geometry(shapes).is_some();
+            }
+            if slice::is_slice(node, opset) {
+                return slice::supports(node, shapes, dtypes);
+            }
+            if is_expand(node, opset) {
+                return dtypes == [DataType::Float32, DataType::Int64]
+                    && expand_input_shape(shapes).is_some();
+            }
+            if is_f32_cast(node, opset) {
+                return matches!(dtypes, [DataType::Int64 | DataType::Bool]) && cast_elements(shapes).is_some();
+            }
+            if let Some(layout) = WordLayout::for_node(node, opset) {
+                return matches!(dtypes, [data, DataType::Int64] if layout.word_count(shapes, *data).is_some());
+            }
+            match opcode(node, opset) {
+                Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
+                Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
+                Some(Lowering::Layout(op)) => {
+                    float_inputs && layout_shape(op, node, shapes).is_some()
+                }
+                Some(Lowering::Elementwise { inputs, .. }) => {
+                    float_inputs
+                        && (drift_shape(shapes).is_some()
+                            || (inputs == 2 && broadcast_shape(shapes).is_some()))
+                }
+                Some(Lowering::Gather) => {
+                    matches!(
+                        dtypes,
+                        [DataType::Float32, DataType::Int32 | DataType::Int64]
+                    ) && gather_shape(shapes).is_some()
+                }
+                None => false,
+            }
+        });
+        if !supported {
+            return KernelMatch::unsupported(
+                "ML Drift needs a supported dtype and representable static input shapes",
+            );
+        }
+        KernelMatch::Supported {
+            workspace_planning: WorkspacePlanning::Metadata,
+            cost: onnx_runtime_ep_api::Cost::ZERO,
+            required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+            output_layouts: vec![TensorLayout::contiguous()],
+        }
+    }
+
+    fn get_kernel(
+        &self,
+        node: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if let Some(value) = constant_fill(node, opset) {
+            let rank = fill_rank(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot fill a constant for {shapes:?}"))
+            })?;
+            return Ok(Box::new(FillKernel {
+                backend: Arc::clone(&self.backend),
+                rank,
+                value,
+                compiled: Mutex::new(None),
+            }));
+        }
+        if let Some(select) = SelectOp::for_node(node, opset) {
+            let (output_shape, input_dims, output_dims) =
+                select_shape(shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!("ML Drift cannot broadcast {shapes:?}"))
+                })?;
+            let mut error = [0; 1024];
+            // SAFETY: the shape arrays contain the validated BHWC descriptors.
+            let handle = unsafe {
+                (self.backend.compile_select)(
+                    u32::from(select == SelectOp::Where),
+                    input_dims.as_ptr().cast(),
+                    output_dims.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(SelectKernel {
+                graph: DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Equal/Where", &error))?,
+                    backend: Arc::clone(&self.backend),
+                },
+                select,
+                input_shapes: shapes.to_vec(),
+                output_shape,
+            }));
+        }
+        if let Some(trilu) = Trilu::for_node(node, opset) {
+            let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift Trilu needs a static nonempty matrix and optional scalar k, got {shapes:?}"
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: dimensions are positive and within the backend's index range.
+            let handle = unsafe {
+                (self.backend.compile_trilu)(
+                    matrices,
+                    rows,
+                    columns,
+                    u32::from(trilu.upper),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(TriluKernel {
+                graph: DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Trilu", &error))?,
+                    backend: Arc::clone(&self.backend),
+                },
+                spec: trilu,
+                shape: shapes[0].clone(),
+                rows,
+                columns,
+            }));
+        }
+        if slice::is_slice(node, opset) {
+            return Ok(Box::new(slice::SliceKernel::new(
+                node,
+                shapes,
+                Arc::clone(&self.backend),
+            )?));
+        }
+        if is_expand(node, opset) {
+            let input_dims = expand_input_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot expand inputs {shapes:?}"))
+            })?;
+            return Ok(Box::new(ExpandKernel {
+                backend: Arc::clone(&self.backend),
+                input_shape: shapes[0].clone(),
+                input_dims,
+                rank: shapes[1][0],
+                compiled: Mutex::new(None),
+            }));
+        }
+        if is_f32_cast(node, opset) {
+            let [input_shape] = shapes else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Cast requires one input shape".into(),
+                ));
+            };
+            return CastF32Kernel::compile(&self.backend, shapes, input_shape.clone());
+        }
+        if let Some(layout) = WordLayout::for_node(node, opset) {
+            let elements = layout.elements(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift cannot copy {} inputs {shapes:?}",
+                    node.op_type
+                ))
+            })?;
+            return Ok(Box::new(WordLayoutKernel {
+                layout,
+                backend: Arc::clone(&self.backend),
+                compiled: Mutex::new(None),
+                elements,
+                input_shape: shapes[0].clone(),
+                parameter_count: shapes[1][0],
+            }));
+        }
+        let lowering = opcode(node, opset).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift cannot compile {} at opset {opset}",
+                node.op_type
+            ))
+        })?;
+        if matches!(lowering, Lowering::Concat) {
+            let shape = concat_shape(node, shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot concatenate inputs {shapes:?}"))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the shape array has one positive BHWC descriptor per native input.
+            let handle = unsafe {
+                (self.backend.compile_concat)(
+                    shape.inputs.as_ptr().cast(),
+                    shape.inputs.len(),
+                    shape.axis,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Concat", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                backend: Arc::clone(&self.backend),
+            }));
+        }
+        if let Lowering::Layout(op) = lowering {
+            let shape = layout_shape(op, node, shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift cannot lower {} with these attributes and input shapes {shapes:?}",
+                    node.op_type
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the backend borrows two four-element layout descriptors.
+            let handle = unsafe {
+                (self.backend.compile_layout)(
+                    op as u32,
+                    shape.input.as_ptr(),
+                    shape.permutation.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile layout operation", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                backend: Arc::clone(&self.backend),
+            }));
+        }
+        if matches!(lowering, Lowering::Gather) {
+            let shape = gather_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift does not support Gather input shapes {shapes:?}"
+                ))
+            })?;
+            return Ok(Box::new(GatherKernel {
+                backend: Arc::clone(&self.backend),
+                compiled: Mutex::new(None),
+                shape,
+                input_shapes: shapes.to_vec(),
+                immutable_table: false,
+            }));
+        }
+        let Lowering::Elementwise { code, inputs } = lowering else {
+            let shape = matmul_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift does not support MatMul input shapes {shapes:?}"
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: all dimensions are positive and products fit Drift's index type.
+            let handle = unsafe {
+                (self.backend.compile_matmul)(
+                    shape.batch,
+                    shape.right_batch,
+                    shape.rows,
+                    shape.inner,
+                    shape.columns,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile MatMul", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                backend: Arc::clone(&self.backend),
+            }));
+        };
+        if inputs == 2 && shapes.len() == 2 && shapes[0] != shapes[1] {
+            let shape = broadcast_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift cannot broadcast {} inputs {shapes:?}",
+                    node.op_type
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the backend borrows two positive four-element shapes.
+            let handle = unsafe {
+                (self.backend.compile_broadcast)(
+                    code,
+                    shape.left.as_ptr(),
+                    shape.right.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile broadcast", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                backend: Arc::clone(&self.backend),
+            }));
+        }
+        let shape = drift_shape(shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
+                node.op_type
+            ))
+        })?;
+        let program = DriftNode {
+            op: code,
+            left: 0,
+            right: 1,
+        };
+        let output = inputs as u32;
+        let mut error = [0; 1024];
+        // SAFETY: this call borrows the descriptors only during compilation.
+        let handle = unsafe {
+            (self.backend.compile)(
+                shape.as_ptr(),
+                shape.len(),
+                inputs as u32,
+                &program,
+                1,
+                &output,
+                1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
+            output_shape: shapes[0].clone(),
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(&self.backend),
+        }))
+    }
+
+    fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
+        self.host.allocate(size, alignment)
+    }
+    fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
+        self.host.deallocate(buffer)
+    }
+    fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
+        self.host.copy(src, dst, size)
+    }
+    fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
+        self.host.copy_async(src, dst, size)
+    }
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
+    if !node.is_default_domain()
+        || node.op_type != "ConstantOfShape"
+        || opset < 9
+        || !matches!(node.inputs.as_slice(), [Some(_)])
+        || node.outputs.len() != 1
+        || node.attributes.len() > 1
+    {
+        return None;
+    }
+    if node.attributes.is_empty() {
+        return Some(0.0);
+    }
+    let onnx_runtime_ir::Attribute::Tensor(value) = node.attr("value")? else {
+        return None;
+    };
+    if value.dtype != DataType::Float32 || value.dims != [1] {
+        return None;
+    }
+    Some(f32::from_le_bytes((&value.data[..]).try_into().ok()?))
+}
+
+fn fill_rank(shapes: &[Vec<usize>]) -> Option<usize> {
+    let [shape] = shapes else { return None };
+    let [rank] = shape.as_slice() else {
+        return None;
+    };
+    (*rank <= 4).then_some(*rank)
+}
+
+struct FillKernel {
+    backend: Arc<Backend>,
+    rank: usize,
+    value: f32,
+    compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
+}
+
+impl Kernel for FillKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([shape], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape requires one shape and one output".into(),
+            ));
+        };
+        let source = shape.data_ptr::<i64>();
+        if shape.dtype != DataType::Int64
+            || shape.shape != [self.rank]
+            || !shape.device.device_type.is_host_accessible()
+            || !shape.is_contiguous()
+            || shape.is_absent()
+            || (self.rank > 0 && (source.is_null() || !source.is_aligned()))
+            || output.shape.len() != self.rank
+            || output.dtype != DataType::Float32
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape requires dense INT64 shape and FP32 output".into(),
+            ));
+        }
+        let values = if self.rank == 0 {
+            &[]
+        } else {
+            // SAFETY: the validated shape view spans the compiled number of INT64 values.
+            unsafe { std::slice::from_raw_parts(source, self.rank) }
+        };
+        if !values
+            .iter()
+            .zip(output.shape)
+            .all(|(&requested, &actual)| usize::try_from(requested) == Ok(actual))
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape output does not match requested dimensions".into(),
+            ));
+        }
+        if output.shape.contains(&0) {
+            return Ok(());
+        }
+        let dims = bhwc(output.shape).ok_or_else(|| {
+            EpError::KernelFailed(format!("ML Drift cannot fill output {:?}", output.shape))
+        })?;
+        let destination = output.data_ptr_mut::<f32>();
+        if destination.is_null() || !destination.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape output is null or unaligned".into(),
+            ));
+        }
+        let mut cache = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift ConstantOfShape graph lock was poisoned".into())
+        })?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((shape, graph)) if *shape == dims => graph,
+            _ => {
+                // SAFETY: the scalar and output descriptors each contain four positive extents.
+                let handle = unsafe {
+                    (self.backend.compile_expand)(
+                        [1; 4].as_ptr(),
+                        dims.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &cache
+                    .insert((
+                        dims,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile ConstantOfShape", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: the fill scalar and the validated output view remain live throughout the call.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [std::ptr::from_ref(&self.value).cast::<c_void>()].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute ConstantOfShape", &error));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectOp {
+    Equal,
+    Where,
+}
+
+impl SelectOp {
+    fn for_node(node: &Node, opset: u64) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.outputs.len() != 1
+            || node.inputs.iter().any(Option::is_none)
+            || !node.attributes.is_empty()
+        {
+            return None;
+        }
+        match (node.op_type.as_str(), node.inputs.len()) {
+            ("Equal", 2) if opset >= 11 => Some(Self::Equal),
+            ("Where", 3) if opset >= 9 => Some(Self::Where),
+            _ => None,
+        }
+    }
+
+    fn inputs(self) -> &'static [DataType] {
+        match self {
+            Self::Equal => &[DataType::Float32; 2],
+            Self::Where => &[DataType::Bool, DataType::Float32, DataType::Float32],
+        }
+    }
+
+    fn output(self) -> DataType {
+        match self {
+            Self::Equal => DataType::Bool,
+            Self::Where => DataType::Float32,
+        }
+    }
+}
+
+type SelectShape = (Vec<usize>, Vec<[i32; 4]>, [i32; 4]);
+
+fn select_shape(shapes: &[Vec<usize>]) -> Option<SelectShape> {
+    let inputs = shapes
+        .iter()
+        .map(|shape| bhwc(shape))
+        .collect::<Option<Vec<_>>>()?;
+    let output = shapes.iter().try_fold(Vec::new(), |output, input| {
+        onnx_runtime_ir::broadcast_shapes(&output, input).ok()
+    })?;
+    let dims = bhwc(&output)?;
+    Some((output, inputs, dims))
+}
+
+struct SelectKernel {
+    graph: DeviceGraph,
+    select: SelectOp,
+    input_shapes: Vec<Vec<usize>>,
+    output_shape: Vec<usize>,
+}
+
+impl Kernel for SelectKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Equal/Where needs one output".into(),
+            ));
+        };
+        if inputs.len() != self.input_shapes.len()
+            || inputs
+                .iter()
+                .zip(&self.input_shapes)
+                .zip(self.select.inputs())
+                .any(|((input, shape), dtype)| {
+                    input.shape != shape
+                        || input.dtype != *dtype
+                        || !input.is_contiguous()
+                        || input.is_absent()
+                        || !input.device.device_type.is_host_accessible()
+                })
+            || output.dtype != self.select.output()
+            || output.shape != self.output_shape
+            || !output.is_contiguous()
+            || output.is_absent()
+            || !output.device.device_type.is_host_accessible()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Equal/Where needs dense host tensors matching the compiled signature"
+                    .into(),
+            ));
+        }
+        let condition = if self.select == SelectOp::Where {
+            let data = inputs[0].data_ptr::<u8>();
+            if data.is_null() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Where condition is null".into(),
+                ));
+            }
+            // SAFETY: the validated dense input contains one byte per BOOL.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data, self.input_shapes[0].iter().product()) };
+            // The native GPU wire format uses 32-bit lanes for condition values.
+            bytes.iter().copied().map(i32::from).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut source = Vec::with_capacity(inputs.len());
+        for (input, dtype) in inputs.iter().zip(self.select.inputs()) {
+            if *dtype == DataType::Bool {
+                source.push(condition.as_ptr().cast::<c_void>());
+            } else {
+                let ptr = input.data_ptr::<f32>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift Equal/Where input is null or unaligned".into(),
+                    ));
+                }
+                source.push(ptr.cast::<c_void>());
+            }
+        }
+        let mut bool_lanes = Vec::new();
+        let destination = if self.select == SelectOp::Equal {
+            bool_lanes.resize(self.output_shape.iter().product(), 0i32);
+            bool_lanes.as_mut_ptr().cast::<c_void>()
+        } else {
+            let ptr = output.data_ptr_mut::<f32>();
+            if ptr.is_null() || !ptr.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Where output is null or unaligned".into(),
+                ));
+            }
+            ptr.cast::<c_void>()
+        };
+        let mut error = [0; 1024];
+        // SAFETY: all storage covers the compiled shapes and remains alive for this call.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                source.as_ptr(),
+                [destination].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Equal/Where", &error));
+        }
+        if self.select == SelectOp::Equal {
+            let ptr = output.data_ptr_mut::<u8>();
+            if ptr.is_null() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Equal output is null".into(),
+                ));
+            }
+            // SAFETY: the dense BOOL output has one byte for every wire-format lane.
+            let output_bytes = unsafe { std::slice::from_raw_parts_mut(ptr, bool_lanes.len()) };
+            for (byte, lane) in output_bytes.iter_mut().zip(bool_lanes) {
+                *byte = lane as u8;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_expand(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Expand"
+        && opset >= 8
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && node.outputs.len() == 1
+        && node.attributes.is_empty()
+}
+
+fn expand_input_shape(shapes: &[Vec<usize>]) -> Option<[i32; 4]> {
+    let [input, target] = shapes else { return None };
+    let [rank] = target.as_slice() else {
+        return None;
+    };
+    if *rank > 5 {
+        return None;
+    }
+    expand_bhwc(input)
+}
+
+fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
+    match shape {
+        [1, rest @ ..] if rest.len() == 4 => bhwc(rest),
+        _ => bhwc(shape),
+    }
+}
+
+struct ExpandKernel {
+    backend: Arc<Backend>,
+    input_shape: Vec<usize>,
+    input_dims: [i32; 4],
+    rank: usize,
+    compiled: Mutex<Option<DriftKernel>>,
+}
+
+impl Kernel for ExpandKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [_, target] = inputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Expand requires data and target shape".into(),
+            ));
+        };
+        let data = target.data_ptr::<i64>();
+        if target.dtype != DataType::Int64
+            || target.shape != [self.rank]
+            || !target.device.device_type.is_host_accessible()
+            || !target.is_contiguous()
+            || target.is_absent()
+            || (self.rank > 0 && (data.is_null() || !data.is_aligned()))
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Expand requires a dense INT64 target shape".into(),
+            ));
+        }
+        let values = if self.rank == 0 {
+            &[]
+        } else {
+            // SAFETY: the validated dense INT64 view provides exactly rank elements.
+            unsafe { std::slice::from_raw_parts(data, self.rank) }
+        };
+        let target_shape = values
+            .iter()
+            .map(|&dim| usize::try_from(dim))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| {
+                EpError::KernelFailed("ML Drift Expand target dimension is out of range".into())
+            })?;
+        let output_shape = onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
+            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+        let output_dims = expand_bhwc(&output_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift Expand supports rank five only with a leading singleton: {output_shape:?}"
+            ))
+        })?;
+        let mut cache = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Expand graph lock was poisoned".into()))?;
+        if let Some(kernel) = cache
+            .as_ref()
+            .filter(|kernel| kernel.output_shape == output_shape)
+        {
+            return kernel.execute(&inputs[..1], outputs);
+        }
+        let mut error = [0; 1024];
+        // SAFETY: both descriptors hold four positive BHWC dimensions.
+        let handle = unsafe {
+            (self.backend.compile_expand)(
+                self.input_dims.as_ptr(),
+                output_dims.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let kernel = cache.insert(DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Expand", &error))?,
+            output_shape,
+            input_shapes: vec![self.input_shape.clone()],
+            backend: Arc::clone(&self.backend),
+        });
+        kernel.execute(&inputs[..1], outputs)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Trilu {
+    upper: bool,
+    has_diagonal: bool,
+}
+
+impl Trilu {
+    fn for_node(node: &Node, opset: u64) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.op_type != "Trilu"
+            || opset < 14
+            || node.outputs.len() != 1
+        {
+            return None;
+        }
+        let has_diagonal = match node.inputs.as_slice() {
+            [Some(_)] | [Some(_), None] => false,
+            [Some(_), Some(_)] => true,
+            _ => return None,
+        };
+        let upper = match node.attributes.len() {
+            0 => true,
+            1 => match node.attr("upper")?.as_int()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            upper,
+            has_diagonal,
+        })
+    }
+
+    fn accepts_dtypes(self, dtypes: &[DataType]) -> bool {
+        if self.has_diagonal {
+            dtypes == [DataType::Float32, DataType::Int64]
+        } else {
+            // An omitted trailing input may be carried as an undefined slot.
+            matches!(dtypes, [DataType::Float32] | [DataType::Float32, _])
+        }
+    }
+
+    fn geometry(self, shapes: &[Vec<usize>]) -> Option<[i32; 3]> {
+        let shape = match (self.has_diagonal, shapes) {
+            (true, [matrix, diagonal]) if diagonal.is_empty() => matrix,
+            (false, [matrix]) => matrix,
+            (false, [matrix, absent]) if absent.is_empty() => matrix,
+            _ => return None,
+        };
+        let dimensions = checked_dims(shape)?;
+        let [leading @ .., rows, columns] = dimensions.as_slice() else {
+            return None;
+        };
+        Some([leading.iter().product(), *rows, *columns])
+    }
+
+    fn diagonal(self, inputs: &[TensorView], rows: i32, columns: i32) -> Result<i32> {
+        let bad_diagonal = || {
+            EpError::KernelFailed(
+                "ML Drift Trilu k must be an aligned dense host scalar INT64 tensor".into(),
+            )
+        };
+        if !self.has_diagonal {
+            return match inputs {
+                [_] => Ok(0),
+                [_, absent] if absent.is_absent() => Ok(0),
+                _ => Err(bad_diagonal()),
+            };
+        }
+        let [_, input] = inputs else {
+            return Err(bad_diagonal());
+        };
+        let value = input.data_ptr::<i64>();
+        if input.dtype != DataType::Int64
+            || !input.shape.is_empty()
+            || !input.device.device_type.is_host_accessible()
+            || input.is_absent()
+            || value.is_null()
+            || !value.is_aligned()
+        {
+            return Err(bad_diagonal());
+        }
+        // SAFETY: the checked, live scalar contains one aligned INT64.
+        let k = unsafe { *value };
+        // Every actual col - row is strictly between these bounds. Clamping
+        // outside them preserves both inequalities, including INT64 extrema.
+        Ok(k.clamp(-i64::from(rows), i64::from(columns)) as i32)
+    }
+}
+
+struct TriluKernel {
+    graph: DeviceGraph,
+    spec: Trilu,
+    shape: Vec<usize>,
+    rows: i32,
+    columns: i32,
+}
+
+impl Kernel for TriluKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let (Some(input), [output]) = (inputs.first(), outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Trilu requires one matrix input and output".into(),
+            ));
+        };
+        let source = input.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if input.dtype != DataType::Float32
+            || output.dtype != DataType::Float32
+            || input.shape != self.shape
+            || output.shape != self.shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+            || source.is_null()
+            || destination.is_null()
+            || !source.is_aligned()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Trilu requires aligned dense host FP32 input and output of shape {:?}",
+                self.shape,
+            )));
+        }
+        let diagonal = self.spec.diagonal(inputs, self.rows, self.columns)?;
+        let mut error = [0; 1024];
+        // SAFETY: matrix views span the compiled shape, and the scalar and
+        // views remain live until this synchronous run returns.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [
+                    source.cast::<c_void>(),
+                    (&raw const diagonal).cast::<c_void>(),
+                ]
+                .as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Trilu", &error));
+        }
+        Ok(())
+    }
+}
+
+fn is_f32_cast(node: &Node, opset: u64) -> bool {
+    cfg!(target_endian = "little")
+        && node.is_default_domain()
+        && node.op_type == "Cast"
+        && opset >= 6
+        && matches!(node.inputs.as_slice(), [Some(_)])
+        && node.outputs.len() == 1
+        && node.attr("to").and_then(|a| a.as_int()) == Some(1)
+        && node.attributes.iter().all(|(name, attr)| {
+            name == "to"
+                || (opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1)))
+        })
+}
+
+fn cast_elements(shapes: &[Vec<usize>]) -> Option<i32> {
+    let [shape] = shapes else { return None };
+    let size = shape
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
+    (size > 0 && size <= ((i32::MAX - 3) / 4) as usize).then_some(size as i32)
+}
+
+struct CastF32Kernel {
+    graph: DeviceGraph,
+    shape: Vec<usize>,
+    output_shape: Vec<usize>,
+}
+
+impl CastF32Kernel {
+    fn compile(
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+        output_shape: Vec<usize>,
+    ) -> Result<Box<dyn Kernel>> {
+        let count = cast_elements(shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!("ML Drift cannot cast input shapes {shapes:?}"))
+        })?;
+        if output_shape
+            .iter()
+            .try_fold(1usize, |count, &dim| count.checked_mul(dim))
+            != Some(count as usize)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift cast output {output_shape:?} does not match the input element count"
+            )));
+        }
+        let mut error = [0; 1024];
+        // SAFETY: count is positive and was checked against the backend's bound.
+        let handle = unsafe { (backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
+        Ok(Box::new(Self {
+            graph: DeviceGraph {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                backend: Arc::clone(backend),
+            },
+            shape: shapes[0].clone(),
+            output_shape,
+        }))
+    }
+}
+
+impl Kernel for CastF32Kernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([input], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires one input and one output".into(),
+            ));
+        };
+        let source = input.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<f32>();
+        if !matches!(input.dtype, DataType::Int64 | DataType::Bool)
+            || output.dtype != DataType::Float32
+            || input.shape != self.shape
+            || output.shape != self.output_shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+            || source.is_null()
+            || destination.is_null()
+            || (input.dtype == DataType::Int64 && !source.cast::<i64>().is_aligned())
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires dense INT64 or BOOL input and FP32 output".into(),
+            ));
+        }
+        let bool_words = if input.dtype == DataType::Bool {
+            // SAFETY: a validated dense BOOL view provides one byte per element.
+            let bytes = unsafe { std::slice::from_raw_parts(source, self.shape.iter().product()) };
+            // Pack the predicates as canonical integer words for the GPU cast.
+            bytes.iter().map(|&value| i64::from(value != 0)).collect()
+        } else {
+            Vec::new()
+        };
+        let source = if input.dtype == DataType::Bool {
+            bool_words.as_ptr().cast::<c_void>()
+        } else {
+            source.cast::<c_void>()
+        };
+        let mut error = [0; 1024];
+        // SAFETY: each little-endian INT64 provides two 32-bit words in the input.
+        // Both views span all compiled elements and outlive the synchronous call.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [source].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Cast", &error));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WordLayout {
+    Unsqueeze,
+    Reshape { allow_zero: bool },
+}
+
+impl WordLayout {
+    fn for_node(node: &Node, opset: u64) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.inputs.len() != 2
+            || node.inputs.iter().any(Option::is_none)
+            || node.outputs.len() != 1
+        {
+            return None;
+        }
+        match node.op_type.as_str() {
+            "Unsqueeze" if opset >= 13 && node.attributes.is_empty() => Some(Self::Unsqueeze),
+            "Reshape" if opset >= 5 && node.attributes.is_empty() => {
+                Some(Self::Reshape { allow_zero: false })
+            }
+            "Reshape" if opset >= 14 && node.attributes.len() == 1 => {
+                let allow_zero = match node.attr("allowzero")?.as_int()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                Some(Self::Reshape { allow_zero })
+            }
+            _ => None,
+        }
+    }
+
+    fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
+        layout_words(self.elements(shapes)?, dtype)
+    }
+
+    fn elements(self, shapes: &[Vec<usize>]) -> Option<usize> {
+        let [data, params] = shapes else { return None };
+        let [count] = params.as_slice() else {
+            return None;
+        };
+        if matches!(self, Self::Unsqueeze) {
+            if *count == 0 {
+                return None;
+            }
+            i64::try_from(data.len().checked_add(*count)?).ok()?;
+        }
+        let elements = data.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+        layout_words(elements, DataType::Float32)?;
+        Some(elements)
+    }
+
+    fn output_shape(self, input: &[usize], params: &[i64]) -> Option<Vec<usize>> {
+        match self {
+            Self::Unsqueeze => {
+                let rank = input.len() + params.len();
+                let mut inserted = vec![false; rank];
+                for &axis in params {
+                    let axis = if axis < 0 { axis + rank as i64 } else { axis };
+                    let slot = inserted.get_mut(usize::try_from(axis).ok()?)?;
+                    if std::mem::replace(slot, true) {
+                        return None;
+                    }
+                }
+                let mut dims = input.iter().copied();
+                inserted
+                    .into_iter()
+                    .map(|insert| if insert { Some(1) } else { dims.next() })
+                    .collect()
+            }
+            Self::Reshape { allow_zero } => {
+                let elements = input.iter().product::<usize>();
+                let mut inferred = None;
+                let mut output = Vec::with_capacity(params.len());
+                for (axis, &dim) in params.iter().enumerate() {
+                    let resolved = match dim {
+                        -1 if inferred.is_none() => {
+                            inferred = Some(axis);
+                            1
+                        }
+                        0 if !allow_zero => *input.get(axis)?,
+                        _ => usize::try_from(dim).ok()?,
+                    };
+                    output.push(resolved);
+                }
+                let known = output.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+                if let Some(axis) = inferred {
+                    output[axis] = elements.checked_div(known)?;
+                }
+                (output.iter().product::<usize>() == elements).then_some(output)
+            }
+        }
+    }
+}
+
+struct DeviceGraph {
+    handle: NonNull<c_void>,
+    backend: Arc<Backend>,
+}
+
+// SAFETY: backend runs serialize and retain neither input nor output pointers.
+unsafe impl Send for DeviceGraph {}
+// SAFETY: shared references access the graph only through that serialized API.
+unsafe impl Sync for DeviceGraph {}
+
+impl Drop for DeviceGraph {
+    fn drop(&mut self) {
+        // SAFETY: one owning handle, with the backend kept alive.
+        unsafe { (self.backend.release)(self.handle.as_ptr()) }
+    }
+}
+
+fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
+    let words = match dtype {
+        DataType::Float32 => elements,
+        DataType::Int64 => elements.checked_mul(2)?,
+        _ => return None,
+    };
+    (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
+}
+
+struct WordLayoutKernel {
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(i32, DeviceGraph)>>,
+    elements: usize,
+    layout: WordLayout,
+    input_shape: Vec<usize>,
+    parameter_count: usize,
+}
+
+impl Kernel for WordLayoutKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([data, params], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift layout copy requires two inputs and one output".into(),
+            ));
+        };
+        let valid = |input: &TensorView| {
+            input.device.device_type.is_host_accessible()
+                && input.is_contiguous()
+                && !input.is_absent()
+        };
+        let parameter_data = params.data_ptr::<i64>();
+        let source = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if !valid(data)
+            || !valid(params)
+            || params.dtype != DataType::Int64
+            || data.shape != self.input_shape
+            || params.shape != [self.parameter_count]
+            || output.dtype != data.dtype
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+            || (self.parameter_count > 0
+                && (parameter_data.is_null() || !parameter_data.is_aligned()))
+            || source.is_null()
+            || !source.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift layout copy requires dense host tensors".into(),
+            ));
+        }
+        let values = if self.parameter_count == 0 {
+            &[]
+        } else {
+            // SAFETY: the host parameter view matches the compiled INT64 length.
+            unsafe { std::slice::from_raw_parts(parameter_data, self.parameter_count) }
+        };
+        let expected = self
+            .layout
+            .output_shape(&self.input_shape, values)
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "ML Drift layout copy parameters describe an invalid output shape".into(),
+                )
+            })?;
+        if output.shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift layout copy output shape {:?} differs from {expected:?}",
+                output.shape
+            )));
+        }
+        let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift layout copy requires FP32 or INT64 data".into())
+        })?;
+        let mut cache = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift layout graph lock was poisoned".into()))?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((count, graph)) if *count == words => graph,
+            _ => {
+                // SAFETY: the count is positive and within the backend's index range.
+                let handle =
+                    unsafe { (self.backend.copy_words)(words, error.as_mut_ptr(), error.len()) };
+                &cache
+                    .insert((
+                        words,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile layout copy", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: these layouts preserve the number and physical order of all
+        // words. The backend copies exactly the compiled number of words.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast::<c_void>()].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute layout copy", &error));
+        }
+        Ok(())
+    }
+}
+
+struct DriftKernel {
+    handle: NonNull<c_void>,
+    output_shape: Vec<usize>,
+    input_shapes: Vec<Vec<usize>>,
+    backend: Arc<Backend>,
+}
+
+// SAFETY: the backend contract serializes concurrent runs on the handle and
+// all calls complete before returning. The owned backend outlives the handle.
+unsafe impl Send for DriftKernel {}
+// SAFETY: identical to Send, with no Rust mutable state behind shared references.
+unsafe impl Sync for DriftKernel {}
+
+impl Drop for DriftKernel {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and released exactly once here.
+        unsafe { (self.backend.release)(self.handle.as_ptr()) }
+    }
+}
+
+fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
+    let count = input.shape.iter().product();
+    let convert = |index: i64| -> Result<i32> {
+        let bound = i64::from(bound);
+        if index < -bound || index >= bound {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather index {index} is outside [{}, {bound}); provide an index within the table",
+                -bound
+            )));
+        }
+        Ok(if index < 0 {
+            (index + bound) as i32
+        } else {
+            index as i32
+        })
+    };
+    if input.dtype == DataType::Int64 {
+        let data = input.data_ptr::<i64>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .copied()
+                .map(convert)
+                .collect();
+        }
+    } else {
+        let data = input.data_ptr::<i32>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .map(|&index| convert(i64::from(index)))
+                .collect();
+        }
+    }
+    Err(EpError::KernelFailed(
+        "ML Drift Gather index tensor is null or unaligned".into(),
+    ))
+}
+
+struct GatherKernel {
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<DeviceGraph>>,
+    shape: GatherShape,
+    input_shapes: Vec<Vec<usize>>,
+    immutable_table: bool,
+}
+
+impl Kernel for GatherKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_table = constants.first() == Some(&true);
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([table, indices], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather requires two inputs and one output".into(),
+            ));
+        };
+        if table.dtype != DataType::Float32
+            || !matches!(indices.dtype, DataType::Int32 | DataType::Int64)
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || output.dtype != DataType::Float32
+            || output.shape != self.shape.output
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather requires dense host inputs {:?} and FP32 output {:?}",
+                self.input_shapes, self.shape.output
+            )));
+        }
+        let table = table.data_ptr::<f32>();
+        let output = output.data_ptr_mut::<f32>();
+        if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather table or output is null or unaligned".into(),
+            ));
+        }
+        let normalized = normalize_indices(indices, self.shape.rows)?;
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Gather graph lock was poisoned".into()))?;
+        let mut error = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some(graph) => graph,
+            None => {
+                // SAFETY: the table is borrowed from a valid view. When marked
+                // immutable, the backend copies it before returning.
+                let handle = unsafe {
+                    (self.backend.compile_gather)(
+                        self.shape.rows,
+                        self.shape.columns,
+                        self.shape.indices,
+                        if self.immutable_table {
+                            table
+                        } else {
+                            std::ptr::null()
+                        },
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                compiled.insert(DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Gather", &error))?,
+                    backend: Arc::clone(&self.backend),
+                })
+            }
+        };
+        let sources = [table.cast::<c_void>(), normalized.as_ptr().cast::<c_void>()];
+        let inputs = if self.immutable_table {
+            &sources[1..]
+        } else {
+            &sources[..]
+        };
+        // SAFETY: the live inputs and output match the graph's compiled signature.
+        let status = unsafe {
+            (self.backend.run)(
+                graph.handle.as_ptr(),
+                inputs.as_ptr(),
+                [output.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Gather", &error));
+        }
+        Ok(())
+    }
+}
+
+impl Kernel for DriftKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.input_shapes.len() {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift expected {} inputs, got {}",
+                self.input_shapes.len(),
+                inputs.len()
+            )));
+        }
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed("ML Drift expected one output".into()));
+        };
+        if inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+            input.dtype != DataType::Float32
+                || input.shape != shape
+                || !input.device.device_type.is_host_accessible()
+                || !input.is_contiguous()
+                || input.is_absent()
+        }) || output.dtype != DataType::Float32
+            || output.shape != self.output_shape
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift expected dense host tensors with input shapes {:?} and FP32 output shape {:?}",
+                self.input_shapes, self.output_shape
+            )));
+        }
+        let mut source = Vec::<*const c_void>::with_capacity(inputs.len());
+        for (input, shape) in inputs.iter().zip(&self.input_shapes) {
+            if shape.contains(&0) {
+                continue;
+            }
+            let data = input.data_ptr::<f32>();
+            if data.is_null() || !data.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift FP32 input is null or unaligned".into(),
+                ));
+            }
+            source.push(data.cast());
+        }
+        let destination = output.data_ptr_mut::<f32>();
+        if destination.is_null() || !destination.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift FP32 output is null or unaligned".into(),
+            ));
+        }
+        let destination = [destination.cast::<c_void>()];
+        let mut error = [0; 1024];
+        // SAFETY: the checked live contiguous views cover the compiled shape;
+        // the backend neither retains these pointers nor writes to the inputs.
+        let status = unsafe {
+            (self.backend.run)(
+                self.handle.as_ptr(),
+                source.as_ptr(),
+                destination.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute", &error));
+        }
+        Ok(())
+    }
+}
+
+use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
+
+// The factory can fail before the shared EP helper stores the host API.
+unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut ort::OrtStatus {
+    // SAFETY: a non-null pointer to the API base and its returned table are
+    // owned by the calling ORT host for the lifetime of the plugin.
+    let create_status = unsafe {
+        api_base
+            .as_ref()
+            .and_then(|base| base.GetApi)
+            .and_then(|get| get(ort::ORT_API_VERSION).as_ref())
+            .and_then(|api| api.CreateStatus)
+    };
+    let Some(create_status) = create_status else {
+        return std::ptr::null_mut();
+    };
+    let message = std::ffi::CString::new(error.replace('\0', "")).expect("removed embedded NUL");
+    // SAFETY: ORT copies the NUL-terminated diagnostic during the call.
+    unsafe { create_status(ort::ORT_FAIL, message.as_ptr()) }
+}
+
+/// # Safety
+/// All arguments must satisfy the ORT plugin C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CreateEpFactories(
+    registration: *const c_char,
+    api_base: *const ort::OrtApiBase,
+    _logger: *const ort::OrtLogger,
+    factories: *mut *mut ort::OrtEpFactory,
+    capacity: usize,
+    count: *mut usize,
+) -> *mut ort::OrtStatus {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: count and api_base are supplied by the ABI caller.
+        if !count.is_null() {
+            unsafe { *count = 0 };
+        }
+        let backend = std::env::var_os(BACKEND_PATH)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))
+            .and_then(|path| Backend::load(&path).map_err(|error| error.to_string()));
+        let provider = backend.and_then(|backend| {
+            // SAFETY: the ABI caller supplies a null pointer or a C string.
+            if !registration.is_null()
+                && let Some(expected) = unsafe { CStr::from_ptr(registration) }.to_bytes().strip_prefix(b"ml_drift:")
+                && expected != backend.name.as_bytes()
+            {
+                return Err(format!(
+                    "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
+                    String::from_utf8_lossy(expected), backend.name,
+                ));
+            }
+            let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
+            Ok(DriftProvider {
+                backend: Arc::new(backend),
+                host,
+            })
+        });
+        match provider {
+            Ok(provider) => unsafe {
+                onnx_runtime_ep_plugin::factory::create_ep_factories_for_shared_ep(
+                    api_base,
+                    factories,
+                    capacity,
+                    count,
+                    "ml_drift",
+                    Arc::new(std::sync::Mutex::new(Box::new(provider))),
+                    Vec::new(),
+                    onnx_runtime_ep_plugin::device::DeviceSupport::cpu_only(),
+                    std::ptr::null_mut(),
+                )
+            },
+            // SAFETY: api_base belongs to the ABI caller.
+            Err(error) => unsafe { factory_error(api_base, &error) },
+        }
+    });
+    // SAFETY: api_base belongs to the ABI caller.
+    result.unwrap_or_else(|_| unsafe { factory_error(api_base, "ML Drift factory panicked") })
+}
+
+/// # Safety
+/// The factory must be a live pointer returned by CreateEpFactories.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus {
+    std::panic::catch_unwind(|| unsafe {
+        onnx_runtime_ep_plugin::factory::release_ep_factory(factory)
+    })
+    .unwrap_or_else(|_| {
+        onnx_runtime_ep_plugin::panic_to_fail_status("ML Drift factory release panicked")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn checked_shape_rejects_broadcast_empty_and_unrepresentable_channels() {
+        assert_eq!(drift_shape(&[vec![1, 5], vec![1, 5]]), Some(vec![1, 5]));
+        assert_eq!(drift_shape(&[vec![], vec![]]), Some(vec![]));
+        assert_eq!(drift_shape(&[vec![2, 5], vec![1, 5]]), None);
+        assert_eq!(drift_shape(&[vec![0, 5], vec![0, 5]]), None);
+        let oversized = vec![i32::MAX as usize];
+        assert_eq!(drift_shape(&[oversized.clone(), oversized]), None);
+    }
+
+    #[test]
+    fn matmul_admits_matching_batches_or_shared_right_matrices() {
+        let shape = matmul_shape(&[vec![2, 5, 3], vec![3, 7]]).unwrap();
+        assert_eq!(shape.output, [2, 5, 7]);
+        assert_eq!(shape.right_batch, 1);
+        let shape = matmul_shape(&[vec![1, 2, 5, 3], vec![1, 2, 3, 7]]).unwrap();
+        assert_eq!(shape.output, [1, 2, 5, 7]);
+        assert_eq!(shape.right_batch, 2);
+        assert!(matmul_shape(&[vec![2, 5, 3], vec![3, 3, 7]]).is_none());
+        assert!(matmul_shape(&[vec![2, 5, 3], vec![2, 4, 7]]).is_none());
+    }
+
+    #[test]
+    fn lowering_requires_the_matching_standard_schema() {
+        let mut node = Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        assert_eq!(opcode(&node, 7).and_then(Lowering::code), Some(0));
+        assert!(opcode(&node, 6).is_none());
+        node.domain = "private".into();
+        assert!(opcode(&node, 18).is_none());
+        node.domain.clear();
+        node.op_type = "Mul".into();
+        assert_eq!(opcode(&node, 18).and_then(Lowering::code), Some(1));
+        node.attributes
+            .insert("legacy_axis".into(), Attribute::Int(0));
+        assert!(opcode(&node, 18).is_none());
+    }
+}

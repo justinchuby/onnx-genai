@@ -1,0 +1,173 @@
+#ifndef NXRT_ML_DRIFT_BACKEND_H_
+#define NXRT_ML_DRIFT_BACKEND_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32) && defined(NXRT_DRIFT_BUILD_BACKEND)
+#define NXRT_DRIFT_EXPORT __declspec(dllexport)
+#else
+#define NXRT_DRIFT_EXPORT
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct NxrtDriftGraph NxrtDriftGraph;
+typedef struct NxrtDriftSharedTensor NxrtDriftSharedTensor;
+
+// The caller owns the returned handle and lends its dense, host-accessible
+// base address to Session bindings. Do not read while a run writes the
+// allocation or write while any run accesses it. Release only after all
+// borrowing bindings and runs finish.
+NXRT_DRIFT_EXPORT NxrtDriftSharedTensor *
+nxrt_drift_allocate_shared_tensor(size_t bytes, void **data, char *error,
+                                  size_t error_size);
+NXRT_DRIFT_EXPORT void
+nxrt_drift_release_shared_tensor(NxrtDriftSharedTensor *tensor);
+NXRT_DRIFT_EXPORT void
+nxrt_drift_shared_tensor_transfers(const NxrtDriftSharedTensor *tensor,
+                                   uint64_t *device_reads,
+                                   uint64_t *device_writes);
+
+// Process-lifetime name of the backend implemented by this shared library.
+NXRT_DRIFT_EXPORT const char *nxrt_drift_backend_name(void);
+
+enum NxrtDriftOp {
+  NXRT_DRIFT_ADD = 0,
+  NXRT_DRIFT_MUL = 1,
+  NXRT_DRIFT_DIV = 2,
+  NXRT_DRIFT_POW = 3,
+  NXRT_DRIFT_COS = 4,
+  NXRT_DRIFT_SIN = 5,
+  NXRT_DRIFT_NEG = 6,
+  NXRT_DRIFT_SIGMOID = 7,
+  NXRT_DRIFT_SQRT = 8,
+};
+
+typedef struct NxrtDriftNode {
+  uint32_t op;
+  uint32_t left;
+  uint32_t right;
+} NxrtDriftNode;
+
+// Values 0 through input_count - 1 are inputs, followed by the output of each
+// node. Every value has the same dense FP32 shape, represented as a flat
+// vector. Returns null on failure and writes a diagnostic if error is non-null.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
+                   const NxrtDriftNode *nodes, size_t node_count,
+                   const uint32_t *outputs, size_t output_count, char *error,
+                   size_t error_size);
+
+// Region shapes use BHWC. Nonnull constant inputs are copied during compile
+// and omitted from the run argument array.
+enum {
+  NXRT_DRIFT_REGION_MATMUL = 9,
+  NXRT_DRIFT_REGION_RESHAPE = 10,
+  NXRT_DRIFT_REGION_TRANSPOSE = 11,
+  NXRT_DRIFT_REGION_SOFTMAX = 12,
+  NXRT_DRIFT_REGION_MEAN = 13,
+  NXRT_DRIFT_REGION_EXPAND = 14,
+  NXRT_DRIFT_REGION_CONCAT = 15,
+  NXRT_DRIFT_REGION_SLICE = 16,
+  NXRT_DRIFT_REGION_RMS = 17,
+  NXRT_DRIFT_REGION_SMALL_ATTENTION = 18,
+  NXRT_DRIFT_REGION_COMPARE_SELECT = 19,
+};
+typedef struct NxrtDriftRegionNode {
+  NxrtDriftNode node;
+  int32_t output[4];
+  int32_t geometry[8];
+} NxrtDriftRegionNode;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+                          const float *const *constant_data,
+                          const NxrtDriftRegionNode *nodes, size_t node_count,
+                          const uint32_t *outputs, size_t output_count,
+                          char *error, size_t error_size);
+
+// Shapes are four positive BHWC dimensions. Singleton dimensions broadcast.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
+                            const int32_t right[4], char *error,
+                            size_t error_size);
+
+enum NxrtDriftLayoutOp {
+  NXRT_DRIFT_TRANSPOSE = 0,
+  NXRT_DRIFT_SOFTMAX_LAST = 1,
+  NXRT_DRIFT_MEAN_LAST = 2,
+};
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
+                         const int32_t permutation[4], char *error,
+                         size_t error_size);
+
+// Dense FP32 matrices use row-major [batch, rows, columns] storage.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
+                         int32_t inner, int32_t columns, char *error,
+                         size_t error_size);
+
+// Gather from a row-major FP32 matrix along the row axis. Indices use
+// contiguous int32 storage and must already be normalized into [0, rows).
+// When immutable_data is supplied, the compiled graph owns the table and
+// takes only the indices as a runtime input.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
+                              const float *immutable_data, char *error,
+                              size_t error_size);
+
+// Equal has two FP32 inputs and writes INT32 predicate lanes. Where takes
+// an INT32 predicate and two FP32 values. Shapes are positive BHWC.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+                         const int32_t *output, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
+                         char *error, size_t error_size);
+
+// Positive BHWC input and output sizes with resolved first indices and strides.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
+                        const int32_t *strides, const int32_t *counts,
+                        char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
+                             size_t error_size);
+
+// Compile concatenation of positive-size FP32 BHWC inputs.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
+                          int32_t axis, char *error, size_t error_size);
+
+// FP32 Trilu preserves selected 32-bit words. The second input is an INT32
+// scalar diagonal normalized to [-rows, columns] before submission.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
+                         uint32_t upper, char *error, size_t error_size);
+
+// Compile a bit-preserving GPU copy of contiguous 32-bit words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
+
+// Input pointers address full dense tensors in the compiled input types.
+// Outputs use the compiled dense output types.
+// Input and output arrays have the counts supplied to compile.
+// A single compiled graph can be reused. Runs on that graph are serialized.
+NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
+                                     const void *const *inputs,
+                                     void *const *outputs, char *error,
+                                     size_t error_size);
+NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);
+
+#ifdef __cplusplus
+}
+#endif
+#undef NXRT_DRIFT_EXPORT
+#endif

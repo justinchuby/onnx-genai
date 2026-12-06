@@ -1,0 +1,785 @@
+//! Compile topologically contiguous static FP32 regions into one ML Drift graph.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
+
+use super::{
+    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SelectOp, WordLayout, bhwc, concat_shape,
+    diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
+};
+
+static COMPILED_REGIONS: AtomicUsize = AtomicUsize::new(0);
+static COMPILED_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+static RESIDENT_INITIALIZERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Monotonic count of successfully compiled Drift region graphs.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_drift_compiled_regions() -> usize {
+    COMPILED_REGIONS.load(Ordering::Relaxed)
+}
+
+/// Monotonic count of original ONNX operations compiled into Drift regions.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_drift_region_operations() -> usize {
+    COMPILED_OPERATIONS.load(Ordering::Relaxed)
+}
+
+/// Monotonic count of initializer bindings compiled into Drift regions.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_drift_resident_initializers() -> usize {
+    RESIDENT_INITIALIZERS.load(Ordering::Relaxed)
+}
+
+const DOMAIN: &str = "nxrt.ml_drift";
+const OP: &str = "Region";
+const MATMUL: u32 = 9;
+const RESHAPE: u32 = 10;
+const TRANSPOSE: u32 = 11;
+const SOFTMAX: u32 = 12;
+const MEAN: u32 = 13;
+const EXPAND: u32 = 14;
+const CONCAT: u32 = 15;
+const SLICE: u32 = 16;
+const RECORD_WORDS: usize = 15;
+
+#[repr(C)]
+pub(super) struct RegionNode {
+    node: DriftNode,
+    output: [i32; 4],
+    geometry: [i32; 8],
+}
+
+pub(super) fn is_region(node: &Node) -> bool {
+    node.domain == DOMAIN && node.op_type == OP && node.version == Some(1)
+}
+
+struct Instruction {
+    op: u32,
+    first_operand: usize,
+    output: [i32; 4],
+    geometry: [i32; 8],
+}
+
+impl Instruction {
+    fn arity(&self) -> usize {
+        if self.op == COMPARE_SELECT_CODE {
+            4
+        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+fn constant_i64(graph: &Graph, parameter: ValueId) -> Option<Vec<i64>> {
+    if !graph.is_constant_initializer(parameter) {
+        return None;
+    }
+    let onnx_runtime_ir::WeightRef::Inline(tensor) = graph.initializers.get(&parameter)? else {
+        return None;
+    };
+    if tensor.dtype != DataType::Int64 || !matches!(tensor.dims.as_slice(), [0..=5]) {
+        return None;
+    }
+    let values = onnx_runtime_ir::read_vec_le::<i64>(&tensor.data).ok()?;
+    (values.len() == tensor.dims[0]).then_some(values)
+}
+
+fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
+    if !node.overload.is_empty() || node.has_runtime_artifact() {
+        return None;
+    }
+    let opset = graph.effective_opset(node)?;
+    let fp32_shape = |id| {
+        let value = graph.try_value(id)?;
+        if value.dtype != DataType::Float32 {
+            return None;
+        }
+        as_static_shape(value.tensor_shape()?)
+    };
+    let output = fp32_shape(node.output_values().next()?)?;
+    let geometry = expand_bhwc(&output)?;
+    if node.domain == DOMAIN && node.op_type == COMPARE_SELECT && node.version == Some(1) {
+        let inputs = node
+            .input_values()
+            .map(fp32_shape)
+            .collect::<Option<Vec<_>>>()?;
+        let [a, b, t, f] = inputs.as_slice() else {
+            return None;
+        };
+        let condition = onnx_runtime_ir::broadcast_shapes(a, b).ok()?;
+        let result = onnx_runtime_ir::broadcast_shapes(t, f).ok()?;
+        if onnx_runtime_ir::broadcast_shapes(&condition, &result).ok()? == output {
+            return Some(Instruction {
+                op: COMPARE_SELECT_CODE,
+                first_operand: 0,
+                output: geometry,
+                geometry: [0; 8],
+            });
+        }
+        return None;
+    }
+    if let Some(layout) = WordLayout::for_node(node, opset) {
+        let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
+            return None;
+        };
+        let input = fp32_shape(*data)?;
+        expand_bhwc(&input)?;
+        let values = constant_i64(graph, *parameter)?;
+        return (layout.output_shape(&input, &values)? == output).then_some(Instruction {
+            op: RESHAPE,
+            first_operand: 0,
+            output: geometry,
+            geometry: [0; 8],
+        });
+    }
+    if is_expand(node, opset) {
+        let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
+            return None;
+        };
+        let input = fp32_shape(*data)?;
+        expand_bhwc(&input)?;
+        let target = constant_i64(graph, *parameter)?
+            .into_iter()
+            .map(usize::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        return (onnx_runtime_ir::broadcast_shapes(&input, &target).ok()? == output).then_some(
+            Instruction {
+                op: EXPAND,
+                first_operand: 0,
+                output: geometry,
+                geometry: [0; 8],
+            },
+        );
+    }
+    if super::slice::is_slice(node, opset) {
+        use onnx_runtime_ep_api::slice::{slice_axes_steps, slice_plan};
+        let [Some(data), Some(starts), Some(ends), rest @ ..] = node.inputs.as_slice() else {
+            return None;
+        };
+        let input = fp32_shape(*data)?;
+        bhwc(&input)?;
+        let starts = constant_i64(graph, *starts)?;
+        let ends = constant_i64(graph, *ends)?;
+        let optional = |index| match rest.get(index).copied().flatten() {
+            Some(id) => constant_i64(graph, id).map(Some),
+            None => Some(None),
+        };
+        let axes = optional(0)?;
+        let steps = optional(1)?;
+        let (axes, steps) = slice_axes_steps(starts.len(), axes.as_deref(), steps.as_deref());
+        let plan = slice_plan(&input, &starts, &ends, &axes, &steps).ok()?;
+        if !plan
+            .iter()
+            .map(|axis| axis.count)
+            .eq(output.iter().copied())
+        {
+            return None;
+        }
+        let mut parameters = [0; 8];
+        parameters[4..].fill(1);
+        let leading = 4 - input.len();
+        for (index, axis) in plan.iter().enumerate() {
+            parameters[leading + index] = i32::try_from(axis.start).ok()?;
+            parameters[4 + leading + index] = if axis.count == 1 {
+                1
+            } else {
+                i32::try_from(axis.step).ok()?
+            };
+        }
+        return Some(Instruction {
+            op: SLICE,
+            first_operand: 0,
+            output: geometry,
+            geometry: parameters,
+        });
+    }
+    let inputs = node
+        .input_values()
+        .map(fp32_shape)
+        .collect::<Option<Vec<_>>>()?;
+    if matches!(opcode(node, opset)?, Lowering::Concat) {
+        let [left, right] = inputs.as_slice() else {
+            return None;
+        };
+        let concat = concat_shape(node, &inputs)?;
+        if output != concat.output {
+            return None;
+        }
+        let (op, first_operand) = if left.contains(&0) {
+            (RESHAPE, 1)
+        } else if right.contains(&0) {
+            (RESHAPE, 0)
+        } else {
+            (CONCAT, 0)
+        };
+        return Some(Instruction {
+            op,
+            first_operand,
+            output: geometry,
+            geometry: [concat.axis, 0, 0, 0, 0, 0, 0, 0],
+        });
+    }
+    for shape in &inputs {
+        bhwc(shape)?;
+    }
+    match opcode(node, opset)? {
+        Lowering::Elementwise { code, .. } => {
+            let expected = match inputs.as_slice() {
+                [input] => input.clone(),
+                [left, right] => onnx_runtime_ir::broadcast_shapes(left, right).ok()?,
+                _ => return None,
+            };
+            (output == expected).then_some(Instruction {
+                op: code,
+                first_operand: 0,
+                output: geometry,
+                geometry: [0; 8],
+            })
+        }
+        Lowering::MatMul => {
+            let matrix = matmul_shape(&inputs)?;
+            (output == matrix.output).then_some(Instruction {
+                op: MATMUL,
+                first_operand: 0,
+                output: geometry,
+                geometry: [
+                    matrix.batch,
+                    matrix.right_batch,
+                    matrix.rows,
+                    matrix.inner,
+                    matrix.columns,
+                    0,
+                    0,
+                    0,
+                ],
+            })
+        }
+        Lowering::Layout(op) => {
+            let layout = layout_shape(op, node, &inputs)?;
+            let mut parameters = [0; 8];
+            parameters[..4].copy_from_slice(&layout.permutation);
+            let code = match op {
+                LayoutOp::Transpose => TRANSPOSE,
+                LayoutOp::Softmax => SOFTMAX,
+                LayoutOp::Mean => MEAN,
+            };
+            (output == layout.output).then_some(Instruction {
+                op: code,
+                first_operand: 0,
+                output: geometry,
+                geometry: parameters,
+            })
+        }
+        _ => None,
+    }
+}
+
+const CAST_VIEW: &str = "CastInt64View";
+const COMPARE_SELECT: &str = "CompareSelect";
+const COMPARE_SELECT_CODE: u32 = 19;
+
+pub(super) fn is_cast_view(node: &Node) -> bool {
+    node.domain == DOMAIN && node.op_type == CAST_VIEW && node.version == Some(1)
+}
+
+struct FuseCastViews;
+
+impl OptimizationPass for FuseCastViews {
+    fn name(&self) -> &str {
+        "MLDriftFuseCastViews"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let groups = graph
+            .nodes
+            .values()
+            .filter_map(|cast| {
+                if !super::is_f32_cast(cast, graph.effective_opset(cast)?)
+                    || cast.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let intermediate = cast.input_values().next()?;
+                let metadata = graph.try_value(intermediate)?;
+                let id = metadata.producer?;
+                if metadata.dtype != DataType::Int64
+                    || metadata.is_graph_output
+                    || captured.contains(&intermediate)
+                    || graph.consumers(intermediate) != [cast.id]
+                {
+                    return None;
+                }
+                let view = graph.node(id);
+                let Some(layout @ WordLayout::Unsqueeze) =
+                    WordLayout::for_node(view, graph.effective_opset(view)?)
+                else {
+                    return None;
+                };
+                let [Some(data), Some(axes)] = view.inputs.as_slice() else {
+                    return None;
+                };
+                let data_info = graph.try_value(*data)?;
+                let output_id = cast.output_values().next()?;
+                let output_info = graph.try_value(output_id)?;
+                if data_info.dtype != DataType::Int64 || output_info.dtype != DataType::Float32 {
+                    return None;
+                }
+                let shape = as_static_shape(data_info.tensor_shape()?)?;
+                let expected = layout.output_shape(&shape, &constant_i64(graph, *axes)?)?;
+                if as_static_shape(metadata.tensor_shape()?)? != expected
+                    || as_static_shape(output_info.tensor_shape()?)? != expected
+                {
+                    return None;
+                }
+                let mut fused = Node::new(cast.id, CAST_VIEW, vec![Some(*data)], vec![output_id]);
+                fused.domain = DOMAIN.into();
+                fused.version = Some(1);
+                fused.name.clone_from(&cast.name);
+                Some((vec![id, cast.id], fused))
+            })
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+struct FuseCompareSelect;
+
+impl OptimizationPass for FuseCompareSelect {
+    fn name(&self) -> &str {
+        "MLDriftFuseCompareSelect"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let groups = graph
+            .nodes
+            .values()
+            .filter_map(|select| {
+                if SelectOp::for_node(select, graph.effective_opset(select)?)? != SelectOp::Where
+                    || select.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let [Some(condition), Some(t), Some(f)] = select.inputs.as_slice() else {
+                    return None;
+                };
+                let metadata = graph.try_value(*condition)?;
+                let compare = graph.node(metadata.producer?);
+                if metadata.dtype != DataType::Bool
+                    || metadata.is_graph_output
+                    || captured.contains(condition)
+                    || graph.consumers(*condition) != [select.id]
+                    || SelectOp::for_node(compare, graph.effective_opset(compare)?)?
+                        != SelectOp::Equal
+                    || compare.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let [Some(a), Some(b)] = compare.inputs.as_slice() else {
+                    return None;
+                };
+                let mut fused = Node::new(
+                    select.id,
+                    COMPARE_SELECT,
+                    vec![Some(*a), Some(*b), Some(*t), Some(*f)],
+                    select.output_values().collect(),
+                );
+                fused.domain = DOMAIN.into();
+                fused.version = Some(1);
+                fused.name.clone_from(&select.name);
+                instruction(graph, &fused)?;
+                Some((vec![compare.id, select.id], fused))
+            })
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+pub(super) struct FuseRegions;
+
+impl OptimizationPass for FuseRegions {
+    fn name(&self) -> &str {
+        "MLDriftFuseRegions"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        context: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        // Admit and validate the composed rewrite once. CompareSelect is
+        // just an intermediate representation until this pass builds its region.
+        FuseCastViews.run(graph, context)?;
+        FuseCompareSelect.run(graph, context)?;
+        let Ok(order) = graph.topological_order() else {
+            return Ok(());
+        };
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let supported: HashMap<_, _> = order
+            .iter()
+            .filter_map(|&id| {
+                let node = graph.node(id);
+                // Lexical uses are not ordinary consumer edges. Preserve
+                // their producer and value identity through the rewrite.
+                if node.output_values().any(|value| captured.contains(&value)) {
+                    return None;
+                }
+                instruction(graph, node).map(|op| (id, op))
+            })
+            .collect();
+        // Contiguous topological intervals are convex. The rewrite cannot
+        // create a dependency cycle through an external operation.
+        let mut groups = Vec::new();
+        for members in order.split(|id| !supported.contains_key(id)) {
+            let Some(&last) = members.last() else {
+                continue;
+            };
+            if members.len() == 1 && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE) {
+                continue;
+            }
+            if let Some(replacement) = make_node(graph, &supported, members) {
+                groups.push((members.to_vec(), replacement));
+            }
+        }
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+fn make_node(
+    graph: &Graph,
+    instructions: &HashMap<NodeId, Instruction>,
+    members: &[NodeId],
+) -> Option<Node> {
+    let internal: HashSet<_> = members.iter().copied().collect();
+    let mut boundary = Vec::new();
+    let mut slots = HashMap::new();
+    for &id in members {
+        for operand in graph
+            .node(id)
+            .input_values()
+            .skip(instructions[&id].first_operand)
+            .take(instructions[&id].arity())
+        {
+            if !graph
+                .value(operand)
+                .producer
+                .is_some_and(|producer| internal.contains(&producer))
+            {
+                let next = boundary.len();
+                slots.entry(operand).or_insert_with(|| {
+                    boundary.push(Some(operand));
+                    next
+                });
+            }
+        }
+    }
+    if boundary.is_empty() {
+        return None;
+    }
+    let mut program = Vec::with_capacity(members.len() * RECORD_WORDS);
+    for (index, &id) in members.iter().enumerate() {
+        let node = graph.node(id);
+        let op = &instructions[&id];
+        let mut operands = node
+            .input_values()
+            .skip(op.first_operand)
+            .take(op.arity())
+            .map(|value| slots[&value] as i64);
+        program.extend([
+            i64::from(op.op),
+            operands.next()?,
+            operands.next().unwrap_or(0),
+        ]);
+        program.extend(op.output.into_iter().map(i64::from));
+        let mut geometry = op.geometry.map(i64::from);
+        if op.op == COMPARE_SELECT_CODE {
+            geometry[0] = operands.next()?;
+            geometry[1] = operands.next()?;
+        }
+        program.extend(geometry);
+        slots.insert(node.output_values().next()?, boundary.len() + index);
+    }
+    let mut outputs = Vec::new();
+    let mut output_slots = Vec::new();
+    for &id in members {
+        let value = graph.node(id).output_values().next()?;
+        if graph.value(value).is_graph_output
+            || graph
+                .consumers(value)
+                .into_iter()
+                .any(|consumer| !internal.contains(&consumer))
+        {
+            outputs.push(value);
+            output_slots.push(i64::try_from(slots[&value]).ok()?);
+        }
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+    let root = *members.last()?;
+    let mut node = Node::new(root, OP, boundary, outputs);
+    node.name.clone_from(&graph.node(root).name);
+    node.domain = DOMAIN.into();
+    node.version = Some(1);
+    node.attributes
+        .insert("instructions".into(), Attribute::Ints(program));
+    node.attributes
+        .insert("output_slots".into(), Attribute::Ints(output_slots));
+    Some(node)
+}
+
+pub(super) fn compile(
+    backend: &Arc<Backend>,
+    graph: &Graph,
+    node: &Node,
+    shapes: &[Vec<usize>],
+) -> Result<Box<dyn Kernel>> {
+    let invalid = || {
+        EpError::KernelFailed(format!(
+            "ML Drift region '{}' needs well-formed static FP32 inputs, instructions and output",
+            node.name
+        ))
+    };
+    let data = node
+        .attr("instructions")
+        .and_then(Attribute::as_ints)
+        .ok_or_else(invalid)?;
+    let dimensions = shapes
+        .iter()
+        .map(|shape| expand_bhwc(shape))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    if dimensions.is_empty()
+        || dimensions.len() != node.inputs.len()
+        || node
+            .input_values()
+            .any(|id| graph.value(id).dtype != DataType::Float32)
+        || data.len() < RECORD_WORDS
+        || data.len() % RECORD_WORDS != 0
+    {
+        return Err(invalid());
+    }
+    let output_shapes = node
+        .outputs
+        .iter()
+        .map(|output| {
+            let value = graph.try_value((*output)?)?;
+            if value.dtype != DataType::Float32 {
+                return None;
+            }
+            as_static_shape(value.tensor_shape()?)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    let output_slots = node
+        .attr("output_slots")
+        .and_then(Attribute::as_ints)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|&slot| u32::try_from(slot))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    if output_slots.is_empty() || output_slots.len() != output_shapes.len() {
+        return Err(invalid());
+    }
+    let mut instructions = Vec::with_capacity(data.len() / RECORD_WORDS);
+    for record in data.chunks_exact(RECORD_WORDS) {
+        let mut dims = [0i32; 12];
+        for (src, dst) in record[3..].iter().zip(&mut dims) {
+            *dst = i32::try_from(*src).map_err(|_| invalid())?;
+        }
+        instructions.push(RegionNode {
+            node: DriftNode {
+                op: u32::try_from(record[0]).map_err(|_| invalid())?,
+                left: u32::try_from(record[1]).map_err(|_| invalid())?,
+                right: u32::try_from(record[2]).map_err(|_| invalid())?,
+            },
+            output: dims[..4].try_into().map_err(|_| invalid())?,
+            geometry: dims[4..].try_into().map_err(|_| invalid())?,
+        });
+    }
+    for (&slot, shape) in output_slots.iter().zip(&output_shapes) {
+        let index = (slot as usize)
+            .checked_sub(shapes.len())
+            .ok_or_else(invalid)?;
+        let expected = expand_bhwc(shape).ok_or_else(invalid)?;
+        if instructions.get(index).map(|node| node.output) != Some(expected) {
+            return Err(invalid());
+        }
+    }
+    Ok(Box::new(RegionKernel {
+        backend: Arc::clone(backend),
+        dimensions,
+        instructions,
+        output_shapes,
+        output_slots,
+        input_shapes: shapes.to_vec(),
+        constants: vec![false; shapes.len()],
+        compiled: Mutex::new(None),
+    }))
+}
+
+struct RegionKernel {
+    backend: Arc<Backend>,
+    dimensions: Vec<[i32; 4]>,
+    instructions: Vec<RegionNode>,
+    output_shapes: Vec<Vec<usize>>,
+    output_slots: Vec<u32>,
+    input_shapes: Vec<Vec<usize>>,
+    constants: Vec<bool>,
+    compiled: Mutex<Option<DeviceGraph>>,
+}
+
+impl Kernel for RegionKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        if constants.len() == self.constants.len() {
+            self.constants.copy_from_slice(constants);
+            // The native graph carries at least one runtime argument.
+            if self.constants.iter().all(|&constant| constant) {
+                self.constants[0] = false;
+            }
+        }
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.input_shapes.len()
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.dtype != DataType::Float32
+                    || input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || outputs.len() != self.output_shapes.len()
+            || outputs
+                .iter()
+                .zip(&self.output_shapes)
+                .any(|(output, shape)| {
+                    output.dtype != DataType::Float32
+                        || output.shape != shape
+                        || !output.device.device_type.is_host_accessible()
+                        || !output.is_contiguous()
+                        || output.is_absent()
+                })
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift region requires dense host FP32 inputs {:?} and outputs {:?}",
+                self.input_shapes, self.output_shapes
+            )));
+        }
+        let destinations = outputs
+            .iter_mut()
+            .map(|output| {
+                let pointer = output.data_ptr_mut::<f32>();
+                if pointer.is_null() || !pointer.is_aligned() {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift region output is null or unaligned".into(),
+                    ));
+                }
+                Ok(pointer.cast::<c_void>())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut sources = Vec::with_capacity(inputs.len());
+        let mut constant_data = Vec::with_capacity(inputs.len());
+        for (input, &constant) in inputs.iter().zip(&self.constants) {
+            let source = input.data_ptr::<f32>();
+            if source.is_null() || !source.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift region input is null or unaligned".into(),
+                ));
+            }
+            constant_data.push(if constant { source } else { std::ptr::null() });
+            if !constant {
+                sources.push(source.cast::<c_void>());
+            }
+        }
+        let mut guard = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift region cache lock was poisoned".into()))?;
+        let mut error = [0; 1024];
+        let graph = match guard.as_ref() {
+            Some(graph) => graph,
+            None => {
+                // SAFETY: the validated live constants and descriptors match the native ABI.
+                // The native compiler copies initializer contents before returning.
+                let handle = unsafe {
+                    (self.backend.compile_region)(
+                        self.dimensions.as_ptr().cast(),
+                        self.dimensions.len(),
+                        constant_data.as_ptr(),
+                        self.instructions.as_ptr(),
+                        self.instructions.len(),
+                        self.output_slots.as_ptr(),
+                        self.output_slots.len(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                let handle =
+                    NonNull::new(handle).ok_or_else(|| diagnostic("compile region", &error))?;
+                COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
+                COMPILED_OPERATIONS.fetch_add(self.instructions.len(), Ordering::Relaxed);
+                RESIDENT_INITIALIZERS.fetch_add(
+                    self.constants.iter().filter(|&&constant| constant).count(),
+                    Ordering::Relaxed,
+                );
+                guard.insert(DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                })
+            }
+        };
+        // SAFETY: all live pointers span the validated shapes and the call is synchronous.
+        let status = unsafe {
+            (self.backend.run)(
+                graph.handle.as_ptr(),
+                sources.as_ptr(),
+                destinations.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute region", &error));
+        }
+        Ok(())
+    }
+}

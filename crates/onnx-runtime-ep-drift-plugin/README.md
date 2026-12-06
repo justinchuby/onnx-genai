@@ -1,0 +1,41 @@
+# ML Drift execution provider
+
+The plugin uses the nxrt Session plugin bridge. Set
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` to a backend library exposing the ABI in
+[`drift_backend.h`](native/drift_backend.h). The bridge uses host
+allocations at the boundary. The backend manages GPU allocations, dispatch,
+and completion. Current operator coverage includes static FP32 elementwise operations, including broadcasting for rank at most four, FP32 MatMul with equal batch prefixes or a shared right matrix,
+and row-wise Gather from an FP32 matrix with integer indices.
+
+To exercise the physical GPU through the Session on macOS, first build the
+Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
+and strict example.
+
+```sh
+crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
+cargo build -p onnx-runtime-ep-drift-plugin --lib --example strict_session
+NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
+  target/debug/examples/strict_session \
+  target/debug/libonnx_runtime_ep_drift_plugin.dylib metal
+```
+
+The example requires `PluginExecutionProvider::without_cpu_fallback()`.
+It checks that each Add → Mul graph is covered by one nxrt plugin partition,
+compares six runs to a host calculation, and checks that an unsupported Sub causes Session construction to fail.
+The strict example also checks that multiple operations compile together,
+that a region can expose both an intermediate and its final result, and
+that a compiled region reuses an immutable matrix across runs.
+
+Within an nxrt partition, the plugin groups eligible static FP32 operations
+into Drift graphs. A region submits once and keeps its intermediate tensors
+within the native backend. ONNX initializers embedded during the first
+region execution remain resident for the lifetime of the compiled graph.
+The current plugin ABI exposes host-accessible buffers at region and
+Session boundaries. On Metal, callers can allocate a GPU-visible shared
+tensor and lend the same allocation to successive Session runs using
+external memory bindings. Drift packs and unpacks its native layout on
+the GPU. The [decoder validation](native/decoder-validation.md) demonstrates
+this handoff from prefill through two decode steps.
+
+The plugin builds as a separate library, so building nxrt's default Session
+does not require Bazel, a GPU SDK, or an ML Drift checkout.

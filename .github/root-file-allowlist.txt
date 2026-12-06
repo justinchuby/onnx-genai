@@ -84,5 +84,4 @@ codecov.yml
 dispatch_manifest.toml
 feature_gate_exemptions.toml
 requirements-cuda-dev.txt
-roy_validate.sh
 rust-toolchain.toml

@@ -2880,6 +2880,15 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Whether the EP requires exclusive ownership through its graph rewrite.
+    ///
+    /// The executor runs the provider's claim rewrite before leaf coverage
+    /// checks and excludes heterogeneous placement. The provider must reject
+    /// uncovered nodes in its rewrite and decline executable leaf kernels.
+    fn requires_exclusive_graph_claim(&self) -> bool {
+        false
+    }
+
     /// EP-specific optimization passes, run after the generic optimizer.
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         Vec::new()

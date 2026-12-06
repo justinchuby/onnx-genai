@@ -60,6 +60,7 @@ pub mod reverse_sequence;
 pub mod rnn;
 pub mod routed_execution;
 pub mod routed_experts;
+pub mod slice;
 pub mod sources;
 pub mod standard_activation;
 pub mod standard_math;
