@@ -119,6 +119,12 @@ impl TensorBytes {
     pub fn as_slice(&self) -> &[u8] {
         self.0.as_bytes()
     }
+    /// Whether both complete immutable byte arrays share the very same
+    /// TensorByteStorage Arc owner. This is not content equality, an overlap
+    /// test for arbitrary underlying mappings, or a serialized cache key.
+    pub fn shares_owner_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 impl From<Vec<u8>> for TensorBytes {
     /// Standalone construction transfers existing bytes without admission.
@@ -294,6 +300,16 @@ impl WeightRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immutable_byte_owner_identity_is_shared_by_clone_not_equal_contents() {
+        let original = TensorBytes::from(vec![1, 2, 3]);
+        let cloned = original.clone();
+        let independent = TensorBytes::from(vec![1, 2, 3]);
+        assert_eq!(original, independent);
+        assert!(original.shares_owner_with(&cloned));
+        assert!(!original.shares_owner_with(&independent));
+    }
 
     #[test]
     fn graph_clones_share_constant_payloads_and_release_the_last_owner() {

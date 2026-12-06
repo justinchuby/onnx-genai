@@ -77,6 +77,8 @@ mod import_policy;
 mod load;
 pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
 #[cfg(feature = "native-backend")]
+mod gguf_adapters;
+#[cfg(feature = "native-backend")]
 mod gguf_sources;
 #[cfg(feature = "native-backend")]
 mod prepared_image;

@@ -246,6 +246,15 @@ mod error {
         #[error(transparent)]
         ParameterOverlay(#[from] onnx_runtime_ir::parameter_overlay::ParameterOverlayError),
 
+        #[error(
+            "compiled adapter parameter {parameter:?} lost its original immutable source owner: {source}"
+        )]
+        ParameterBaseOwner {
+            parameter: String,
+            #[source]
+            source: onnx_runtime_loader::LoaderError,
+        },
+
         #[error("execution provider unavailable: {0}")]
         ExecutionProviderUnavailable(String),
 
@@ -1116,6 +1125,7 @@ impl SessionBuilder {
         // Optimize stage. Off by default; only runs when a level is selected.
         optimize_graph(&mut graph, level)?;
 
+        let original_weights = std::sync::Arc::clone(&weights);
         let mut session = InferenceSession::from_parts(
             graph,
             weights,
@@ -1130,6 +1140,18 @@ impl SessionBuilder {
                 execution_resources: self.execution_resources,
             },
         )?;
+        // Packed overlay capabilities are published only after the actual
+        // provider has compiled the base without expanding its original matrix.
+        for ports in &parameter_inputs {
+            for (original, compiled) in ports.compiled_packed_sources(session.graph())? {
+                original_weights
+                    .validate_shared_backing(original, session.exec.weights(), compiled)
+                    .map_err(|source| SessionError::ParameterBaseOwner {
+                        parameter: ports.parameter().name().to_owned(),
+                        source,
+                    })?;
+            }
+        }
         if !self.warmup_shapes.is_empty() {
             let mut span = trace_span("session.warmup", "session");
             session.warmup(&self.warmup_shapes)?;

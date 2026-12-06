@@ -167,6 +167,9 @@ impl PreparedModel {
             #[cfg(feature = "native-backend")]
             {
                 let imported = self.imported.as_ref().unwrap();
+                if !config.startup_lora.is_empty() {
+                    imported.adapter_product.as_ref().context("prepared GGUF has no complete original GGUF linear adapter source product; prepare a fresh model with the actual startup sources before enabling LoRA")?.validate_capacity(config.startup_lora.len())?;
+                }
                 let requested = config
                     .mmproj
                     .as_ref()
@@ -326,6 +329,23 @@ impl PreparedModel {
         }
     }
     #[cfg(feature = "native-backend")]
+    pub(super) fn startup_adapter_product(
+        &self,
+        count: usize,
+    ) -> anyhow::Result<Option<&super::gguf_adapters::ImportedAdapterProduct>> {
+        if count == 0 {
+            return Ok(None);
+        }
+        match self.imported.as_ref() {
+            None => Ok(None),
+            Some(imported) => {
+                let product=imported.adapter_product.as_ref().context("prepared original source has no complete original GGUF linear adapter scope; prepare a fresh model with its actual startup factor files before enabling LoRA")?;
+                product.validate_capacity(count)?;
+                Ok(Some(product))
+            }
+        }
+    }
+    #[cfg(feature = "native-backend")]
     pub(super) fn import(&self) -> Option<&Arc<PreparedImport>> {
         self.imported.as_ref()
     }
@@ -342,6 +362,7 @@ pub(crate) struct PreparedImport {
     pub(super) planning: super::governor::HostPlanningDomain,
     pub(super) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
+    pub(super) adapter_product: Option<super::gguf_adapters::ImportedAdapterProduct>,
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
     pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     // Preserve the admitted request spelling alongside the canonical source.
@@ -386,8 +407,8 @@ impl PreparedImport {
             "bare GGUF graph import has Native CPU execution capability, but the requested or automatically resolved device is {device:?}; select --device cpu or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
-            config.startup_lora.is_empty(),
-            "bare GGUF decoder import does not yet declare an adapter service/source-role product; remove --lora/--lora-scaled or use an authored package with proved Native adapter mappings"
+            config.startup_lora.is_empty() || config.mmproj.is_none(),
+            "direct GGUF startup adapters require an ordinary decoder complete-source product; paired producer workflows need their explicit composite adapter contract"
         );
         ensure!(
             config.package_variant.is_none(),
@@ -493,7 +514,7 @@ impl PreparedImport {
         let module =
             gguf::resolve(index, options).context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
-        let product = module
+        let mut product = module
             .build(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
@@ -559,12 +580,31 @@ impl PreparedImport {
             let document = metadata.document().clone();
             (metadata.into_metadata(), document)
         };
+        let adapter_product = if config.startup_lora.is_empty() {
+            None
+        } else {
+            let product = super::gguf_adapters::ImportedAdapterProduct::prepare(
+                &mut product,
+                &metadata,
+                config.startup_lora.len(),
+            )
+            .context("admit original GGUF complete original GGUF linear adapter source roles")?;
+            Some(product)
+        };
         let mut hash = Sha256::new();
         for (label, bytes) in gguf::compiler_source_inputs()
             .into_iter()
             .chain(onnx_genai_mobius::compiler_source_inputs())
         {
             hash_compiler_source(&mut hash, label, bytes);
+        }
+        if let Some(product) = &adapter_product {
+            crate::state_identity::part(&mut hash, product.identity());
+            hash_compiler_source(
+                &mut hash,
+                "engine/gguf_adapters.rs",
+                include_bytes!("gguf_adapters.rs"),
+            );
         }
         crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v2");
         for &ordinal in &group.index().source_order {
@@ -600,6 +640,7 @@ impl PreparedImport {
             companion_sources: Vec::new(),
             companion_selection: None,
             image_geometry: None,
+            adapter_product,
             directory,
             metadata,
             tokenizer,

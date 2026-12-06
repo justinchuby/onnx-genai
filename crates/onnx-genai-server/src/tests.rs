@@ -17620,3 +17620,7 @@ mod tokenizer_source;
 
 #[cfg(feature = "native-backend")]
 pub(crate) mod prepared_gguf;
+
+#[cfg(feature = "native-backend")]
+#[path = "tests_bare_gguf_lora_http.rs"]
+mod bare_gguf_lora_http;

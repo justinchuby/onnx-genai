@@ -1,7 +1,7 @@
 // Original container metadata used through the real Engine/HTTP front doors.
 use serde_json::json;
 impl Fixture {
-    fn bare_facts(&self, context: u32) -> Vec<wire::Fact> {
+    pub(super) fn bare_facts(&self, context: u32) -> Vec<wire::Fact> {
         let mut heads = 4u32.to_le_bytes().to_vec();
         heads.extend((self.head_dims.len() as u64).to_le_bytes());
         for &width in &self.head_dims {

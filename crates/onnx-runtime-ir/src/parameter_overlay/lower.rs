@@ -12,8 +12,21 @@ pub struct ParameterInputLayout {
     left_factor: String,
     right_factor: String,
     output_mask: String,
+    streaming_bases: Vec<decoded::StreamingBase>,
 }
 impl ParameterInputLayout {
+    /// Inspect actual streamed base topology and return original/compiled byte
+    /// references. The cold factory MUST additionally prove these pairs resolve
+    /// to the same retained physical owner before publishing an adapter layout.
+    pub fn compiled_packed_sources<'a>(
+        &'a self,
+        graph: &'a Graph,
+    ) -> Result<Vec<(&'a WeightRef, &'a WeightRef)>, ParameterOverlayError> {
+        self.streaming_bases
+            .iter()
+            .map(|base| base.inspect(graph, self.parameter.name()))
+            .collect()
+    }
     pub fn parameter(&self) -> &MatrixParameter {
         &self.parameter
     }
@@ -167,14 +180,21 @@ pub(super) fn lower(
             parameter.columns,
             vec![Dim::Symbolic(rank), Dim::Static(parameter.columns)],
         );
+        let mut streaming_bases = Vec::new();
         for usage in &parameter.uses {
-            lower_use(
+            let base_output_name = lower_use(
                 &mut graph,
                 usage,
                 &parameter,
                 ParameterPorts { active, u, v, mask },
                 &mut names,
             );
+            if let Some(contract) = &parameter.streaming {
+                streaming_bases.push(decoded::StreamingBase {
+                    contract: contract.clone(),
+                    output_name: base_output_name,
+                });
+            }
         }
         inputs.push(ParameterInputLayout {
             parameter,
@@ -182,6 +202,7 @@ pub(super) fn lower(
             left_factor: u_name,
             right_factor: v_name,
             output_mask: mask_name,
+            streaming_bases,
         });
     }
     graph.validate().map_err(|errors| refusal("<lowered graph>","SSA publication",format!("parameter lowering produced invalid edges {errors:?}; report this lowering defect before executing the graph")))?;
@@ -336,14 +357,15 @@ fn lower_use(
     parameter: &MatrixParameter,
     ports: ParameterPorts,
     names: &mut Names,
-) {
+) -> String {
     let ParameterPorts { active, u, v, mask } = ports;
     // Keep the original output id, its consumers and graph-output position.
     // Only its producer changes: the base operation gets a fresh output.
     let output_shape = graph.value(usage.output).tensor_shape().cloned();
+    let base_output_name = names.fresh("base");
     let base = value(
         graph,
-        names.fresh("base"),
+        base_output_name.clone(),
         parameter.output_dtype,
         output_shape,
     );
@@ -426,4 +448,5 @@ fn lower_use(
     graph
         .subgraphs
         .insert((conditional, "then_branch".into()), body);
+    base_output_name
 }

@@ -6,18 +6,15 @@ use onnx_genai_metadata::{
     AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetRequest,
 };
 use onnx_runtime_loader::GgufMetadataValue;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 pub(crate) struct StartupSources {
     service: Arc<AdapterServiceContract>,
-    // Standard authored metadata maps retain their existing opaque-container
-    // boundary. This vector and its string/path payload are separately admitted.
+    // Runtime-only original roots accompany real external file declarations;
+    // small catalogue descriptors use ordinary owned Rust containers.
     roots: Vec<(String, PathBuf)>,
     pub(crate) aliases: Vec<String>,
     pub(super) default_selection: AdapterSelection,
-    // Retained descriptor backing drops before its admission.
-    leases: Vec<MemoryLease>,
 }
 impl std::ops::Deref for StartupSources {
     type Target = AdapterServiceContract;
@@ -35,7 +32,6 @@ impl StartupSources {
             roots: Vec::new(),
             aliases: Vec::new(),
             default_selection: AdapterSelection::default(),
-            leases: Vec::new(),
         }
     }
 
@@ -85,55 +81,34 @@ pub(crate) fn register(
     authority: &dyn MemoryGovernor,
     without_apply: bool,
 ) -> anyhow::Result<StartupSources> {
-    let per_file = std::mem::size_of::<String>()
-        + std::mem::size_of::<AdapterActivation>()
-        + std::mem::size_of::<(String, PathBuf)>()
-        + std::mem::size_of::<MemoryLease>();
-    let descriptors = adapters
-        .len()
-        .checked_mul(per_file)
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<MemoryLease>()))
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<StartupSources>()))
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<AdapterActivation>>()))
-        .context("startup source catalogue admission overflow")?;
-    let descriptors = authority
-        .reserve(
-            onnx_runtime_memory_api::Tier::Host,
-            u64::try_from(descriptors)?,
-            Holder::CpuDerivedWeights.role(),
-            Holder::CpuDerivedWeights.id(),
-        )
-        .context("admit startup catalogue vectors before allocation")?;
-    let mut leases = Vec::new();
-    leases.try_reserve_exact(
-        adapters
-            .len()
-            .checked_add(1)
-            .context("startup lease count overflow")?,
-    )?;
-    leases.push(descriptors);
+    anyhow::ensure!(
+        adapters.len() <= service.cache.max_entries,
+        "--lora registers {} files but adapters.cache.max_entries={}; increase the declared retention capacity so all startup adapters can remain loaded",
+        adapters.len(),
+        service.cache.max_entries
+    );
     let mut aliases = Vec::new();
-    aliases.try_reserve_exact(adapters.len())?;
+    aliases.try_reserve_exact(adapters.len()).context(
+        "allocate startup adapter alias catalogue; reduce adapter count or release Host memory",
+    )?;
     let mut row = Vec::new();
-    row.try_reserve_exact(adapters.len())?;
+    row.try_reserve_exact(adapters.len()).context(
+        "allocate startup adapter default selection; reduce adapter count or release Host memory",
+    )?;
     let mut rows = Vec::new();
-    rows.try_reserve_exact(1)?;
+    rows.try_reserve_exact(1)
+        .context("allocate startup selection row owner; release Host memory and retry")?;
     rows.push(row);
     let mut roots = Vec::new();
-    roots.try_reserve_exact(adapters.len())?;
+    roots.try_reserve_exact(adapters.len()).context(
+        "allocate startup adapter original roots; reduce adapter count or release Host memory",
+    )?;
     let mut sources = StartupSources {
         service: Arc::new(service),
         roots,
         aliases,
         default_selection: AdapterSelection { rows },
-        leases,
     };
-    anyhow::ensure!(
-        adapters.len() <= sources.service.cache.max_entries,
-        "--lora registers {} files but adapters.cache.max_entries={}; increase the declared retention capacity so all startup adapters can remain loaded",
-        adapters.len(),
-        sources.service.cache.max_entries
-    );
     for (ordinal, adapter) in adapters.iter().enumerate() {
         anyhow::ensure!(
             adapter.scale.is_finite(),
@@ -189,16 +164,6 @@ pub(crate) fn register(
             ),
         };
         let rank = index.tensors.iter().find(|(name, _)| name.ends_with(".lora_a")).and_then(|(_, tensor)| tensor.decoded_shape.as_deref().unwrap_or(&tensor.storage.shape).first()).copied().context("--lora GGUF contains no ordinary .lora_a factor; export complete exact named low-rank factor pairs")?;
-        let mut digits = 1usize;
-        let mut remaining = ordinal;
-        while remaining >= 10 {
-            remaining /= 10;
-            digits += 1;
-        }
-        let alias_bytes = "startup-lora-"
-            .len()
-            .checked_add(digits)
-            .context("startup catalog key length overflow")?;
         let id = sources
             .service
             .artifacts
@@ -207,35 +172,7 @@ pub(crate) fn register(
             .max()
             .map_or(Some(0), |id| id.checked_add(1))
             .context("startup adapter wire ID overflow")?;
-        // Known entry fields and payloads are charged once. The authored
-        // metadata table's allocator/node slack remains the documented opaque
-        // configuration boundary, rather than an invented whole-BTree bound.
-        let retained = path
-            .as_os_str()
-            .len()
-            .checked_add(root.as_os_str().len())
-            .and_then(|bytes| bytes.checked_add(alias_bytes.checked_mul(5)?))
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<AdapterArtifact>()))
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<String>()))
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<AdapterWeightArtifact>()))
-            .and_then(|bytes| bytes.checked_add("float32onnx-genai.adapters.gguf@11".len()))
-            .context("startup source descriptor admission overflow")?;
-        sources.leases.push(
-            authority
-                .reserve(
-                    onnx_runtime_memory_api::Tier::Host,
-                    u64::try_from(retained)?,
-                    Holder::CpuDerivedWeights.role(),
-                    Holder::CpuDerivedWeights.id(),
-                )
-                .context("admit startup source root and artifact descriptors before ownership")?,
-        );
-        let mut alias = String::new();
-        alias
-            .try_reserve_exact(alias_bytes)
-            .context("allocate admitted startup catalog key")?;
-        write!(&mut alias, "startup-lora-{ordinal}")
-            .context("format admitted startup catalog key")?;
+        let alias = format!("startup-lora-{ordinal}");
         anyhow::ensure!(
             !sources.service.artifacts.contains_key(&alias),
             "--lora generated catalog key {alias:?} conflicts with an authored artifact; rename the authored catalog key"
@@ -303,6 +240,31 @@ mod tests {
         }
     }
     #[test]
+    fn startup_count_refusal_precedes_catalogue_allocation_and_file_admission() {
+        let mut declaration = service();
+        declaration.cache.max_entries = 0;
+        let ledger = LeaseLedger::new(0, 0, 0);
+        let books = LedgerGovernor::new(ledger.clone());
+        let adapters = [crate::StartupLoraAdapter {
+            path: std::path::PathBuf::from("missing-oversized-startup.gguf"),
+            scale: 1.,
+        }];
+        let error = register(declaration, &adapters, &books, false)
+            .err()
+            .expect("count guard must reject before opening or funding a file");
+        assert!(
+            format!("{error:#}").contains("adapters.cache.max_entries=0"),
+            "{error:#}"
+        );
+        assert!(
+            !error.chain().any(|cause| cause
+                .downcast_ref::<onnx_runtime_memory_api::MemoryError>()
+                .is_some()),
+            "coarse count refusal must not be masked by descriptor credits or file backing admission"
+        );
+    }
+
+    #[test]
     fn startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("real.gguf");
@@ -340,7 +302,7 @@ mod tests {
         let books = LedgerGovernor::new(ledger.clone());
         let error = register(service(), &adapters, &books, false)
             .err()
-            .expect("real header staging must require more than the admitted descriptor budget");
+            .expect("real GGUF header/index admission must exceed the limited backing budget");
         assert!(
             error.chain().any(|cause| cause
                 .downcast_ref::<onnx_runtime_memory_api::MemoryError>()
@@ -362,7 +324,15 @@ mod tests {
         let owned = register(service(), &adapters, &books, false).unwrap();
         assert_eq!(owned.default_selection.rows[0][0].scale, -0.5);
         assert_eq!(owned.artifacts["startup-lora-0"].alpha, -2.0);
-        assert!(ledger.used(Tier::Host) > 0);
+        assert_eq!(owned.aliases, vec!["startup-lora-0"]);
+        assert_eq!(
+            owned.root("startup-lora-0", root.path()),
+            root.path().canonicalize().unwrap()
+        );
+        assert_eq!(
+            std::path::Path::new(&owned.artifacts["startup-lora-0"].weights[0].location),
+            adapters[0].path.canonicalize().unwrap()
+        );
         drop(owned);
         assert_eq!(ledger.used(Tier::Host), 0);
     }
