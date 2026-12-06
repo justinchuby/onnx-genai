@@ -345,6 +345,8 @@ pub(super) fn resolve_dense(
                 optional_layer_integer(index, &key("feed_forward_length"), i, count)?
             },
             weights: DenseLayerWeights {
+                attention_post_norm: None,
+                feed_forward_post_norm: None,
                 query_key_norm: match profile {
                     DenseProfile::Qwen3 | DenseProfile::Qwen3Moe => QueryKeyNorm::PerHeadRms {
                         query: format!("{stem}.attn_q_norm.weight"),
@@ -422,6 +424,8 @@ pub(super) fn resolve_dense(
     }
     let hidden = scalar(index, &key("embedding_length"))?;
     let def = DenseDefinition {
+        attention_softcap: None,
+        final_softcap: None,
         normalization: crate::models::dense::NormalizationKind::Rms,
         embedding_gain: if matches!(profile, DenseProfile::Gemma) {
             (hidden as f32).sqrt()

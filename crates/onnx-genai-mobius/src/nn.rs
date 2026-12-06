@@ -393,3 +393,6 @@ pub use attention_window::{SlidingWindowMask, WindowInputs};
 
 mod projection;
 pub use projection::{Projection3, ProjectionValues};
+
+mod softcap;
+pub use softcap::Softcap;

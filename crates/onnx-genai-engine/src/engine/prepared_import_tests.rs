@@ -6,6 +6,10 @@ use serde_json::Value;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/gemma2_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
@@ -26,6 +30,25 @@ mod oracle {
             env!("CARGO_MANIFEST_DIR"),
             "/../onnx-runtime-loader/tests/support/gguf_split_encoding.rs"
         ));
+    }
+    impl Fixture {
+        pub fn bare_gemma2(&self, include_scale: bool) -> Vec<u8> {
+            let mut facts = self.gemma2_facts(false);
+            if !include_scale {
+                facts.retain(|fact| {
+                    !matches!(
+                        fact.0.as_str(),
+                        "gemma2.attention.scale" | "gemma2.attention.query_pre_attn_scalar"
+                    )
+                });
+            }
+            facts.extend(
+                self.bare_facts(64)
+                    .into_iter()
+                    .filter(|fact| fact.0.starts_with("tokenizer.")),
+            );
+            wire::container(&facts, &self.wire)
+        }
     }
     impl Fixture {
         pub fn bare_quantized_split_with_alignment(&self, alignment: u32) -> [Vec<u8>; 3] {
@@ -2488,3 +2511,137 @@ fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_a
 include!("prepared_gguf_lora_tests.rs");
 
 include!("prepared_gguf_packed_lora_tests.rs");
+
+#[test]
+fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_healthy_native_retry()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original.gguf");
+    let config_path = root.path().join("config.json");
+    let fixture = oracle::Fixture::gemma2(64);
+    let config_value = fixture.gemma2_derived_config();
+    let raw = serde_json::to_vec(&config_value).unwrap();
+    std::fs::write(&path, fixture.bare_gemma2(false)).unwrap();
+    std::fs::write(&config_path, &raw).unwrap();
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(4);
+    let prepare = |policy: &EngineConfig| {
+        Engine::prepare_model_source(&path, policy, None, ModelLoadControl::uncancelled())
+    };
+    let error = prepare(&policy)
+        .err()
+        .expect("missing original scalar must not be guessed from geometry");
+    assert!(format!("{error:#}").contains("missing authoritative attention scale"));
+    policy.gguf_import.hf_config = Some(config_path.clone());
+    let original = prepare(&policy).unwrap();
+    let imported = original.import().unwrap();
+    assert_eq!(imported.source_context, 64);
+    assert_eq!(imported.effective_context, 4);
+    assert_eq!(imported.sources.len(), 1);
+    assert!(imported.companion_sources.is_empty());
+    assert_eq!(
+        imported.model_config_source.as_ref().unwrap().bytes(),
+        raw.as_slice()
+    );
+    let original_identity = imported.identity;
+    let original_cache_key = crate::keyed_weights::GraphWeightFiles::from_prepared(imported)
+        .unwrap()
+        .prepared_identity()
+        .unwrap();
+    assert_eq!(
+        original_cache_key.0, original_identity,
+        "existing prepared graph/state cache consumes this product identity"
+    );
+    let assert_native = |prepared, policy: EngineConfig| {
+        let mut engine = Engine::from_prepared(prepared, policy).unwrap();
+        let actual = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[1, 3, 2], 0)
+            .unwrap();
+        near(
+            &actual.iter().flatten().copied().collect::<Vec<_>>(),
+            &fixture.reference(&[1, 3, 2], 1., 1)["logits"],
+            "original GGUF with explicitly selected companion",
+        );
+    };
+    assert_native(original.clone(), policy.clone());
+    let mut absent = policy.clone();
+    absent.gguf_import.hf_config = None;
+    assert!(
+        Engine::from_prepared(original.clone(), absent.clone())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("configuration selection changed")
+    );
+    let other_path = root.path().join("other.json");
+    std::fs::write(&other_path, &raw).unwrap();
+    let mut other = policy.clone();
+    other.gguf_import.hf_config = Some(other_path);
+    assert!(
+        Engine::from_prepared(original.clone(), other)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("configuration selection changed")
+    );
+    let replacement = root.path().join("replacement.json");
+    let mut spaced = raw.clone();
+    spaced.extend_from_slice(b"\n ");
+    std::fs::write(&replacement, &spaced).unwrap();
+    std::fs::rename(&replacement, &config_path).unwrap();
+    original.checkpoint(ModelLoadPhase::ResolveModel).unwrap();
+    let reformatted = prepare(&policy).unwrap();
+    let changed_cache_key =
+        crate::keyed_weights::GraphWeightFiles::from_prepared(reformatted.import().unwrap())
+            .unwrap()
+            .prepared_identity()
+            .unwrap();
+    assert_ne!(changed_cache_key.0, original_cache_key.0);
+    assert_eq!(
+        (changed_cache_key.1, changed_cache_key.2),
+        (original_cache_key.1, original_cache_key.2),
+        "original weight bytes/length stay the same; only config product identity changes"
+    );
+    assert_ne!(
+        reformatted.import().unwrap().identity,
+        original_identity,
+        "exact raw config bytes, not only parsed semantic fields, bind prepared/cache identity"
+    );
+    assert_native(original, policy.clone());
+    assert_native(reformatted.clone(), policy.clone());
+    let malformed = vec![b' '; spaced.len()];
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&config_path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, &malformed).unwrap();
+    drop(file);
+    assert!(
+        reformatted
+            .checkpoint(ModelLoadPhase::ResolveModel)
+            .is_err(),
+        "in-place original config mutation must invalidate the pinned source"
+    );
+    assert!(
+        prepare(&policy).is_err(),
+        "malformed JSON cannot publish a prepared capability"
+    );
+    std::fs::write(&replacement, &raw).unwrap();
+    std::fs::rename(&replacement, &config_path).unwrap();
+    let healthy = prepare(&policy).unwrap();
+    assert_eq!(healthy.import().unwrap().identity, original_identity);
+    assert_native(healthy, policy.clone());
+    // Same original explicit-scale GGUF, same graph semantics: presence still
+    // binds the supplied original config as a distinct semantic source role.
+    std::fs::write(&path, fixture.bare_gemma2(true)).unwrap();
+    let without = prepare(&absent).unwrap();
+    let with = prepare(&policy).unwrap();
+    assert_ne!(
+        without.import().unwrap().identity,
+        with.import().unwrap().identity
+    );
+    assert_native(without, absent);
+    assert_native(with, policy);
+}

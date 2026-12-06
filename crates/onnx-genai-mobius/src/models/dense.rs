@@ -9,7 +9,7 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, LayerNorm, Linear, Mlp,
-        Projection3, RmsNorm, RoutedMlp, Routing, SlidingWindowMask, WindowInputs,
+        Projection3, RmsNorm, RoutedMlp, Routing, SlidingWindowMask, Softcap, WindowInputs,
     },
 };
 use onnx_runtime_ir::{Attribute, DataType, TensorData};
@@ -133,8 +133,16 @@ impl Module for FeedForwardModule {
         }
     }
 }
+/// Original normalization source roles for an optional residual-branch output.
+#[derive(Clone, Debug)]
+pub struct NormalizationWeights {
+    pub scale: String,
+    pub bias: Option<String>,
+}
 #[derive(Clone, Debug)]
 pub struct DenseLayerWeights {
+    pub attention_post_norm: Option<NormalizationWeights>,
+    pub feed_forward_post_norm: Option<NormalizationWeights>,
     pub query_key_norm: QueryKeyNorm,
     pub attention_norm: String,
     pub attention_norm_bias: Option<String>,
@@ -177,6 +185,8 @@ pub struct DenseLayerDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct DenseDefinition {
+    pub attention_softcap: Option<f32>,
+    pub final_softcap: Option<f32>,
     pub normalization: NormalizationKind,
     /// InputsEmbeds supplies raw embedding vectors. The declared embedding
     /// gain is applied inside this graph exactly once, as for token lookups.
@@ -222,6 +232,8 @@ pub struct ResolvedDenseModel {
     rotary_scale: f32,
     rotary_layout: RotaryLayout,
     attention_scale: Option<f32>,
+    attention_softcap: Option<f32>,
+    final_softcap: Option<f32>,
     cache_dtype: DataType,
     weights: DenseWeights,
     tensors: BTreeMap<String, TensorBinding>,
@@ -449,6 +461,14 @@ pub fn resolve(
         def.attention_scale.is_none_or(f32::is_finite),
         "attention scale must be finite",
     )?;
+    for (field, cap) in [
+        ("attention softcap", def.attention_softcap),
+        ("final softcap", def.final_softcap),
+    ] {
+        if let Some(cap) = cap {
+            Softcap::new(cap).map_err(|error| invalid(field, error))?;
+        }
+    }
     require(
         "cache dtype",
         matches!(
@@ -622,6 +642,24 @@ pub fn resolve(
             def.hidden,
             &mut used,
         )?;
+        for post in [&w.attention_post_norm, &w.feed_forward_post_norm]
+            .into_iter()
+            .flatten()
+        {
+            require(
+                &post.scale,
+                shape(&def.tensors, &post.scale)? == [def.hidden],
+                "residual-branch post-normalization must have one scale per residual feature",
+            )?;
+            used.insert(post.scale.clone());
+            validate_norm_bias(
+                &def.tensors,
+                def.normalization,
+                post.bias.as_deref(),
+                def.hidden,
+                &mut used,
+            )?;
+        }
         require(
             "attention window",
             layer
@@ -681,6 +719,8 @@ pub fn resolve(
         rotary_scale: def.rotary_scale,
         rotary_layout: def.rotary_layout,
         attention_scale: def.attention_scale,
+        attention_softcap: def.attention_softcap,
+        final_softcap: def.final_softcap,
         cache_dtype: def.cache_dtype,
         weights: def.weights,
         tensors: def.tensors,
@@ -819,13 +859,20 @@ struct BlockOutputs {
 }
 #[derive(Clone)]
 enum ResidualModule {
-    Sequential(NormalizationModule),
-    ParallelSharedNorm,
+    Sequential {
+        pre: NormalizationModule,
+        post: Option<NormalizationModule>,
+    },
+    ParallelSharedNorm {
+        post: Option<NormalizationModule>,
+    },
 }
 #[derive(Clone)]
 struct DenseBlock {
     window: Option<SlidingWindowMask>,
     attention_norm: NormalizationModule,
+    attention_post_norm: Option<NormalizationModule>,
+    attention_softcap: Option<f32>,
     qkv: Projection3,
     output: Linear,
     head_norm: Option<HeadNorm>,
@@ -871,6 +918,9 @@ impl Module for DenseBlock {
         if let Some(scale) = self.attention_scale {
             attributes.push(("scale", Attribute::Float(scale)));
         }
+        if let Some(cap) = self.attention_softcap {
+            attributes.push(("softcap", Attribute::Float(cap)));
+        }
         let window = self
             .window
             .as_ref()
@@ -913,15 +963,27 @@ impl Module for DenseBlock {
             value = op.cast(&value, self.cache_dtype)?;
         }
         let projected = self.output.forward(op, context)?;
+        let projected = match &self.attention_post_norm {
+            Some(norm) => norm.forward(op, projected)?,
+            None => projected,
+        };
         let hidden = match &self.residual {
-            ResidualModule::Sequential(norm) => {
+            ResidualModule::Sequential { pre, post } => {
                 let residual = op.add(&input.hidden, &projected)?;
-                let unit = norm.forward(op, residual.clone())?;
+                let unit = pre.forward(op, residual.clone())?;
                 let ffn = self.mlp.forward(op, unit)?;
+                let ffn = match post {
+                    Some(norm) => norm.forward(op, ffn)?,
+                    None => ffn,
+                };
                 op.add(&residual, &ffn)?
             }
-            ResidualModule::ParallelSharedNorm => {
+            ResidualModule::ParallelSharedNorm { post } => {
                 let ffn = self.mlp.forward(op, normalized)?;
+                let ffn = match post {
+                    Some(norm) => norm.forward(op, ffn)?,
+                    None => ffn,
+                };
                 let branches = op.add(&projected, &ffn)?;
                 op.add(&input.hidden, &branches)?
             }
@@ -940,6 +1002,7 @@ pub struct DenseDecoder {
     blocks: Vec<DenseBlock>,
     output_norm: NormalizationModule,
     output: Linear,
+    final_softcap: Option<Softcap>,
     gain: f32,
     hidden: usize,
     input_vocab: usize,
@@ -1010,6 +1073,12 @@ impl DenseDecoder {
                     &weights.attention_norm,
                     weights.attention_norm_bias.as_deref(),
                 )?,
+                attention_post_norm: weights
+                    .attention_post_norm
+                    .as_ref()
+                    .map(|norm| normalization(&c, &norm.scale, norm.bias.as_deref()))
+                    .transpose()?,
+                attention_softcap: c.attention_softcap,
                 qkv: layer.projection.clone(),
                 output: affine(&c, &weights.attention_output)?,
                 head_norm,
@@ -1030,14 +1099,27 @@ impl DenseDecoder {
                     layout: c.rotary_layout,
                 },
                 residual: match layer.residual {
-                    ResidualKind::ParallelSharedNorm => ResidualModule::ParallelSharedNorm,
-                    ResidualKind::Sequential => ResidualModule::Sequential(normalization(
-                        &c,
-                        weights.feed_forward_norm.as_deref().ok_or_else(|| {
-                            invalid("residual norm", "validated sequential norm is absent")
-                        })?,
-                        weights.feed_forward_norm_bias.as_deref(),
-                    )?),
+                    ResidualKind::ParallelSharedNorm => ResidualModule::ParallelSharedNorm {
+                        post: weights
+                            .feed_forward_post_norm
+                            .as_ref()
+                            .map(|norm| normalization(&c, &norm.scale, norm.bias.as_deref()))
+                            .transpose()?,
+                    },
+                    ResidualKind::Sequential => ResidualModule::Sequential {
+                        pre: normalization(
+                            &c,
+                            weights.feed_forward_norm.as_deref().ok_or_else(|| {
+                                invalid("residual norm", "validated sequential norm is absent")
+                            })?,
+                            weights.feed_forward_norm_bias.as_deref(),
+                        )?,
+                        post: weights
+                            .feed_forward_post_norm
+                            .as_ref()
+                            .map(|norm| normalization(&c, &norm.scale, norm.bias.as_deref()))
+                            .transpose()?,
+                    },
                 },
                 mlp: layer.mlp.clone(),
                 query_heads: layer.query_heads,
@@ -1055,6 +1137,7 @@ impl DenseDecoder {
                 c.weights.output_norm_bias.as_deref(),
             )?,
             output: affine(&c, &c.weights.output)?,
+            final_softcap: c.final_softcap.map(Softcap::new).transpose()?,
             gain: c.embedding_gain,
             hidden: c.hidden,
             input_vocab: c.input_vocab,
@@ -1105,6 +1188,10 @@ impl Module for DenseDecoder {
         }
         let hidden = self.output_norm.forward(op, hidden)?;
         let logits = self.output.forward(op, hidden.clone())?;
+        let logits = match &self.final_softcap {
+            Some(cap) => cap.forward(op, logits)?,
+            None => logits,
+        };
         Ok(DenseOutputs {
             logits,
             hidden,
@@ -1206,6 +1293,8 @@ mod tests {
         let output_norm = tensor(&mut tensors, "final scale", &[16]);
         let output = projection(&mut tensors, "language projection", 7, 16);
         let w = DenseLayerWeights {
+            attention_post_norm: None,
+            feed_forward_post_norm: None,
             query_key_norm: QueryKeyNorm::None,
             attention_norm: tensor(&mut tensors, "attention scale", &[16]),
             attention_norm_bias: None,
@@ -1224,6 +1313,8 @@ mod tests {
             },
         };
         DenseDefinition {
+            attention_softcap: None,
+            final_softcap: None,
             normalization: crate::models::dense::NormalizationKind::Rms,
             embedding_gain: 1.,
             activation: Activation::Silu,

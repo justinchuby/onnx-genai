@@ -194,6 +194,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             declared_value_width: Some(value_width),
             declared_feed_forward: Some(feed_forward),
             weights: DenseLayerWeights {
+                attention_post_norm: None,
+                feed_forward_post_norm: None,
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: format!("{stem}.attn_norm.weight"),
                 attention_norm_bias: Some(format!("{stem}.attn_norm.bias")),
@@ -247,6 +249,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         .transpose()?;
     dense::resolve(
         DenseDefinition {
+            attention_softcap: None,
+            final_softcap: None,
             normalization: NormalizationKind::Layer,
             embedding_gain: 1.,
             activation: Activation::GeluTanh,

@@ -1,0 +1,37 @@
+{
+  "scope": "public canonical GGUF complete headers only; no payload included or read by test",
+  "cohorts": [
+    {
+      "repository": "bartowski/gemma-2-9b-it-GGUF",
+      "revision": "d731033f3dc4018261fd39896e50984d398b4ac5",
+      "filename": "gemma-2-9b-it-Q4_K_M.gguf",
+      "full_object_bytes": 5761057728,
+      "exact_header_http_range": "bytes 0-6056895/5761057728",
+      "http_response_ends_before_first_payload": true,
+      "complete_header_bytes": 6056896,
+      "complete_header_sha256": "42f7914405ce50e95982b4ad894361fcfdc88b5aefead5554cecaf96a468bec2",
+      "tensor_count": 464,
+      "metadata_count": 33,
+      "alignment": 32,
+      "first_payload_offset": 6056896
+    },
+    {
+      "repository": "bartowski/gemma-2-27b-it-GGUF",
+      "revision": "a8874ad70a9d2ce99d6d41c25920b11bb330aecd",
+      "filename": "gemma-2-27b-it-Q4_K_M.gguf",
+      "full_object_bytes": 16645381632,
+      "exact_header_http_range": "bytes 0-6059519/16645381632",
+      "http_response_ends_before_first_payload": true,
+      "complete_header_bytes": 6059520,
+      "complete_header_sha256": "c7438a6a477fb12963864d03b89517b50fba7ed1e138a40c652528059af97bea",
+      "tensor_count": 508,
+      "metadata_count": 33,
+      "alignment": 32,
+      "first_payload_offset": 6059520
+    }
+  ],
+  "config_fixtures": "derived source facts from pinned Google source plus exact original header geometry; not downloaded original HF config.json",
+  "google_primary_revision": "014acb7ac4563a5f77c76d7ff98f31b568c16508",
+  "google_primary_config_sha256": "43bcc8e024815e18e41045fd168509669ffc2af506061fa598db795e021dafd1",
+  "google_primary_model_sha256": "0a8d3617867caad99adf5428b3e68242b5c067c9666e5efa578837d34db9b089"
+}

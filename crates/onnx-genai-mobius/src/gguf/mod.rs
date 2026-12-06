@@ -1,6 +1,10 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
+mod companion;
+pub use companion::CompanionModelConfig;
 mod dense;
+mod gemma2;
+mod gemma2_companion;
 mod phi2;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
@@ -24,8 +28,11 @@ pub struct BuildOptions {
 /// Build the architecture actually declared by this admitted GGUF index.
 /// Current direct production coverage is explicit dense causal LLAMA/Qwen2/Qwen3/Gemma and explicit-window StarCoder2 profiles. Other
 /// Mobius architecture routes remain explicit work, not a generic fallback.
+/// This convenience task entry has no companion. For caller-selected original
+/// model config facts, use `resolve(index, options, Some(&config))` followed by
+/// the resolved module's existing `build` method.
 pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel> {
-    resolve(index, options)?.build(
+    resolve(index, options, None)?.build(
         options.sequence_source,
         crate::builder::Limits {
             max_nodes: options.max_nodes,
@@ -74,7 +81,22 @@ impl ResolvedDecoder {
         }
     }
 }
-pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedDecoder> {
+pub fn resolve(
+    index: &GgufIndex<'_>,
+    options: BuildOptions,
+    companion: Option<&CompanionModelConfig>,
+) -> Result<ResolvedDecoder> {
+    if companion.is_some()
+        && !matches!(
+            index.metadata.get("general.architecture"),
+            Some(GgufMetadataValue::String("gemma2"))
+        )
+    {
+        return Err(MobiusError::InvalidArgument(format!(
+            "GGUF companion model configuration {:?} is not consumed by this source frontend; omit it or select a frontend with a complete typed companion contract",
+            companion.map(CompanionModelConfig::origin)
+        )));
+    }
     if matches!(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
@@ -101,14 +123,21 @@ pub fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedD
     } else {
         Ok(ResolvedDecoder {
             context_limit: options.context_limit,
-            model: ResolvedKind::Dense(Box::new(resolve_dense(index, options)?)),
+            model: ResolvedKind::Dense(Box::new(resolve_dense(index, options, companion)?)),
         })
     }
 }
 
 /// Resolve original parameter roles once; tasks choose their sequence input separately.
-fn resolve_dense(index: &GgufIndex<'_>, options: BuildOptions) -> Result<model::DenseDecoder> {
+fn resolve_dense(
+    index: &GgufIndex<'_>,
+    options: BuildOptions,
+    companion: Option<&CompanionModelConfig>,
+) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("gemma2")) => {
+            model::DenseDecoder::new(gemma2::resolve(index, options, companion)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("phi2")) => {
             model::DenseDecoder::new(phi2::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -152,6 +181,13 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
+        ("gguf/companion.rs", include_bytes!("companion.rs")),
+        (
+            "gguf/gemma2_companion.rs",
+            include_bytes!("gemma2_companion.rs"),
+        ),
+        ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
         ("gguf/phi2.rs", include_bytes!("phi2.rs")),
         ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
