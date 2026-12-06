@@ -7,6 +7,7 @@ mod gemma2;
 mod gemma2_companion;
 mod gpt2;
 mod phi2;
+mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
 mod starcoder2;
@@ -48,6 +49,7 @@ pub struct ResolvedDecoder {
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
+    Sequential(Box<crate::models::sequential_hybrid::SequentialHybrid>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
@@ -57,6 +59,7 @@ impl ResolvedDecoder {
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
+            ResolvedKind::Sequential(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
     }
@@ -73,6 +76,7 @@ impl ResolvedDecoder {
             ResolvedKind::Dense(module) => {
                 model::CausalLMTask { options: task }.build(module, limits)
             }
+            ResolvedKind::Sequential(module) => module.build(task, limits),
             ResolvedKind::Hybrid { facts, module } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
@@ -97,6 +101,15 @@ pub fn resolve(
             "GGUF companion model configuration {:?} is not consumed by this source frontend; omit it or select a frontend with a complete typed companion contract",
             companion.map(CompanionModelConfig::origin)
         )));
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("qwen35" | "qwen35moe"))
+    ) {
+        return Ok(ResolvedDecoder {
+            model: ResolvedKind::Sequential(Box::new(qwen35::resolve(index, options)?)),
+            context_limit: options.context_limit,
+        });
     }
     if matches!(
         index.metadata.get("general.architecture"),
@@ -185,6 +198,15 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
+        ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
+        (
+            "models/sequential_hybrid.rs",
+            include_bytes!("../models/sequential_hybrid.rs"),
+        ),
+        (
+            "models/state_ports.rs",
+            include_bytes!("../models/state_ports.rs"),
+        ),
         (
             "nn/learned_position.rs",
             include_bytes!("../nn/learned_position.rs"),

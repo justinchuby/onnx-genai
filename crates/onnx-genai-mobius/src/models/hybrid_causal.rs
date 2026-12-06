@@ -2,153 +2,21 @@
 //! Ports and canonical state contracts are authored here, not in nn modules.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, Parameter},
     gguf::qwen4exp_facts::{MixerRoles, Qwen4ExpDefinition},
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
 };
 use onnx_genai_metadata::{
-    BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort,
-    KvCacheLayout, KvNamedLayout, LiteralValue, ScalarValue, SequenceInputKind, ShapeRecurrence,
-    StateAliasing, StateGroupCapabilities, StateKind, StatePortRole, StateReuse, StateUpdate,
-    TensorContract, TensorDimension,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
+    StateUpdate,
 };
 use onnx_runtime_ir::{Attribute, DataType, TensorData};
 use std::collections::BTreeSet;
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid causal task: {s}"))
 }
-enum PortMode {
-    Fixed(i64),
-    Bounded {
-        axis: usize,
-        name: &'static str,
-        max: usize,
-    },
-    Append {
-        max: usize,
-        role: StatePortRole,
-    },
-}
-fn port(
-    graph: &mut GraphBuilder,
-    layer: usize,
-    role: &str,
-    shape: &[i64],
-    dtype: DataType,
-    mode: PortMode,
-) -> Result<(Value, DecoderStatePort)> {
-    let (variable, seed, append, kind) = match mode {
-        PortMode::Fixed(seed) => (None, seed, false, None),
-        PortMode::Bounded { axis, name, max } => (Some((axis, name, max)), 0, false, None),
-        PortMode::Append { max, role } => (Some((2, "past_tokens", max)), 0, true, Some(role)),
-    };
-    let input = if append {
-        format!("past_key_values.{layer}.{role}")
-    } else {
-        format!("past_state.{layer}.{role}")
-    };
-    let output = if append {
-        format!("present.{layer}.{role}")
-    } else {
-        format!("present_state.{layer}.{role}")
-    };
-    let mut dims = Vec::new();
-    let mut contract_shape = Vec::new();
-    let mut initial = Vec::new();
-    for (axis, &n) in shape.iter().enumerate() {
-        if let Some((v, name, _)) = variable
-            && axis == v
-        {
-            dims.push(graph.symbol(name)?);
-            contract_shape.push(TensorDimension::Symbol(name.into()));
-            initial.push(TensorDimension::Fixed(0));
-        } else {
-            dims.push(usize::try_from(n).map_err(|_| invalid(format!("state port {role:?} dimension {axis}={n} must be nonnegative and fit the platform")))?.into());
-            contract_shape.push(TensorDimension::Fixed(n));
-            initial.push(TensorDimension::Fixed(n));
-        }
-    }
-    let tensor = graph.input(&input, dtype, dims)?;
-    let contract = TensorContract {
-        dtype: if dtype == DataType::Int64 {
-            "int64"
-        } else {
-            "float32"
-        }
-        .into(),
-        shape: contract_shape,
-        optional: false,
-        batch_layout: BatchLayout::RequestAligned { axis: 0 },
-        padding: Vec::new(),
-    };
-    let initial = TensorContract {
-        shape: initial,
-        ..contract.clone()
-    };
-    let value = if dtype == DataType::Int64 {
-        ScalarValue::Integer(seed)
-    } else {
-        ScalarValue::Float(seed as f64)
-    };
-    Ok((
-        tensor,
-        DecoderStatePort {
-            contract,
-            recurrence: variable.map_or(ShapeRecurrence::Invariant, |(axis, _, _)| {
-                ShapeRecurrence::Bounded {
-                    axis,
-                    max: String::new(),
-                }
-            }),
-            maximum_extent: variable.map(|(_, _, max)| max),
-            initializer: Some(DecoderStateInitializer {
-                contract: initial,
-                value: LiteralValue::Scalar(value),
-            }),
-            role: kind,
-            layer: Some(layer),
-            batch_axis: Some(0),
-            input,
-            output,
-        },
-    ))
-}
-fn group(name: String, ports: Vec<DecoderStatePort>, append: bool) -> DecoderStateGroup {
-    DecoderStateGroup {
-        name,
-        kind: if append {
-            StateKind::FullAttention
-        } else {
-            StateKind::Recurrent
-        },
-        properties: None,
-        sequence_axis: append.then_some(2),
-        layout: if append {
-            "head_major_bnsh"
-        } else {
-            "explicit"
-        }
-        .into(),
-        aliasing: StateAliasing::Forbidden,
-        update: Some(if append {
-            StateUpdate::Append
-        } else {
-            StateUpdate::Replace
-        }),
-        reuse: StateReuse {
-            prefix_reusable: false,
-            evictable_prefix: false,
-        },
-        capabilities: StateGroupCapabilities {
-            rollback_positions: None,
-            snapshot: true,
-            fork: true,
-            cascade: BTreeSet::new(),
-        },
-        ports,
-    }
-}
+use super::state_ports::{PortMode, group, port};
 pub struct HybridCausalLMTask;
 impl HybridCausalLMTask {
     /// No padding/packed validity or embedding-only lexical-ID inference is

@@ -1,0 +1,1272 @@
+{
+  "status": "passed",
+  "base_commit": "708aa5796c96c54f34d5a713cf225354f47176ba",
+  "changed_source_sha256": {
+    "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs": "033fd52ef74c6a876ae95526b1392aca2ba34cea7e4f83f291a3083251cf2d00",
+    "crates/onnx-genai-mobius/README.md": "29c43df4eaec6d4df99c63939758a6e5a627a7296918b5363f171eeb7176d3cf",
+    "crates/onnx-genai-mobius/src/gguf/mod.rs": "eda8dab0ec71f44f22e1800c820e02ac1be699e3bce9b73c65a5d592c24adeac",
+    "crates/onnx-genai-mobius/src/gguf/qwen35.rs": "03e5c5d4aa3d6edc2b1a6a3699d598d473bff542a36f46d477f6e14a89799d64",
+    "crates/onnx-genai-mobius/src/models/dense.rs": "6f630917fe43c691576f96641db378f3232d453c02302190feac00fa61ba44d2",
+    "crates/onnx-genai-mobius/src/models/hybrid_causal.rs": "5b11e842ff0b431b4165b72e5ad81788a70a5e437169b61d0019269ade423289",
+    "crates/onnx-genai-mobius/src/models/mod.rs": "49a33558f0d699605ef287976e55cfc0c2d5207aaab8295ec89b46bfbc4b10e0",
+    "crates/onnx-genai-mobius/src/models/sequential_hybrid.rs": "01f1b1401e39d8808c9da533b923e2b6a5c7e931c0f8e6e4fd8af42b58950502",
+    "crates/onnx-genai-mobius/src/models/state_ports.rs": "18edf87fc0ab2046711f27ab74fe0c7257039d74472408de001e39a7302ce074",
+    "crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py": "4ff76bdca6ad092ff8dd4f7e7b92b6d1396219bfae582b6ebbbd17f8c35f8439",
+    "crates/onnx-genai-mobius/tests/fixtures/qwen35_sources.json": "5f031d1d98f34502caa5821b8439c5a86d527df859e59df71286094df35a451d",
+    "crates/onnx-genai-mobius/tests/qwen35_native.rs": "9d239bf180ad7fff4e94d12faf1e7808232b73228f62dc06274f56c3f6bfc7b9",
+    "crates/onnx-genai-mobius/tests/support/qwen35_fixture.rs": "32b336394f8d12b3b5dd3df6224abcd28c7d3f6f8126102c833210c268936f7c"
+  },
+  "runtime_gate_receipt_sha256": "a62f6796fc51437d110673a281329b5ce27915c0260ad37966a524f8634c11ce",
+  "actual_native_passed": [
+    "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+    "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+    "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+    "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+    "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+    "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+    "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+    "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+    "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+    "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+    "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+    "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+    "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+    "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+    "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+    "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+    "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+    "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+    "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+    "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+    "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+    "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+    "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+    "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+    "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+    "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+    "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+    "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+    "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+    "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+    "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+    "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+    "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+    "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+    "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+    "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+    "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+    "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+    "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+    "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+    "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+    "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+    "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+    "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+    "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+    "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+    "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+    "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+    "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+    "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+    "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+    "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation",
+    "canonical_3d_and_4d_queries_execute_identical_causal_window_masks",
+    "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+    "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+    "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions",
+    "grouped_gated_delta_full_chunked_state_trajectory_zero_nearzero_match_scalar",
+    "gated_delta_mixer_bf16_stage_rounding_and_original_source_match_scalar",
+    "gated_delta_mixer_f16_stage_rounding_and_original_source_match_scalar",
+    "gated_delta_mixer_f32_tiled_source_whole_and_chunks_match_all_scalar_state",
+    "gated_delta_mixer_silu_is_explicit_independent_output_gate_control",
+    "gated_rms_half_cast_before_scale_is_observed_at_actual_native_stage",
+    "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+    "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+    "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+    "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+    "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+    "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+    "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+    "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding",
+    "gemma_native_authored_q4_effective_norm_gelu_matches_scalar_multistep",
+    "gemma_native_effective_norm_gelu_tanh_tied_raw_output_matches_scalar_wrong_gain_control",
+    "gemma_native_non_square_lookup_gain_keeps_unrounded_primary_semantics",
+    "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+    "gpt2_learned_positions_half_kv_boundaries",
+    "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+    "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+    "original_f32_activation_views_match_independent_scalar",
+    "original_half_activation_views_match_rounded_scalar",
+    "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+    "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+    "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+    "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+    "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+    "qwen2_native_authored_q4_bias_matches_split_half_scalar_multistep",
+    "qwen2_native_split_half_qkv_bias_matches_scalar_and_rejects_wrong_adjacent_control",
+    "qwen35_kernel_one_preserves_real_empty_convolution_history",
+    "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+    "qwen35moe_nonperiodic_original_fused_and_separate_banks",
+    "qwen3_native_authored_q4_per_head_rms_matches_scalar_multistep",
+    "qwen3_native_per_head_rms_split_half_matches_scalar_and_rejects_no_norm_control",
+    "qwen4exp_original_gguf_causal_task_native_canonical_seeds_and_multistep_outputs",
+    "qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_build",
+    "qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources",
+    "qwen4_mixed_original_storage_task_native_whole_eos_chunks_all_states",
+    "qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build",
+    "qwen4_mixed_unequal_attention_index_partial_rope_native_all_states_and_eos_chunks",
+    "qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix",
+    "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+    "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+    "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+    "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+    "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+    "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip"
+  ],
+  "discovered_targets": [
+    {
+      "target": "Running unittests src/lib.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_mobius-93411787a11907b4)",
+      "names": [
+        "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+        "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+        "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+        "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+        "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+        "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+        "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+        "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+        "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+        "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+        "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+        "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+        "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+        "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+        "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+        "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+        "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+        "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+        "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+        "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+        "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+        "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+        "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+        "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+        "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+        "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+        "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+        "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+        "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+        "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+        "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+        "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+        "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+        "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+        "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+        "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+        "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+        "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+        "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+        "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+        "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+        "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+        "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+        "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+        "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+        "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+        "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+        "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+        "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+        "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+        "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+        "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation"
+      ]
+    },
+    {
+      "target": "Running tests/attention_window_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/attention_window_native-318441156dd50738)",
+      "names": [
+        "canonical_3d_and_4d_queries_execute_identical_causal_window_masks"
+      ]
+    },
+    {
+      "target": "Running tests/direct_dense_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/direct_dense_native-8b3b6bac891b6ee7)",
+      "names": [
+        "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+        "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+        "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions"
+      ]
+    },
+    {
+      "target": "Running tests/gated_delta_core_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gated_delta_core_native-598a83db031f53e3)",
+      "names": [
+        "grouped_gated_delta_full_chunked_state_trajectory_zero_nearzero_match_scalar"
+      ]
+    },
+    {
+      "target": "Running tests/gated_delta_mixer_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gated_delta_mixer_native-f7d0c918ee692b35)",
+      "names": [
+        "gated_delta_mixer_bf16_stage_rounding_and_original_source_match_scalar",
+        "gated_delta_mixer_f16_stage_rounding_and_original_source_match_scalar",
+        "gated_delta_mixer_f32_tiled_source_whole_and_chunks_match_all_scalar_state",
+        "gated_delta_mixer_silu_is_explicit_independent_output_gate_control",
+        "gated_rms_half_cast_before_scale_is_observed_at_actual_native_stage"
+      ]
+    },
+    {
+      "target": "Running tests/gemma2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gemma2_native-042a83c6ef08d4f6)",
+      "names": [
+        "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+        "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+        "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+        "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+        "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+        "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+        "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+        "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding"
+      ]
+    },
+    {
+      "target": "Running tests/gemma_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gemma_native-b5ca1349c947681d)",
+      "names": [
+        "gemma_native_authored_q4_effective_norm_gelu_matches_scalar_multistep",
+        "gemma_native_effective_norm_gelu_tanh_tied_raw_output_matches_scalar_wrong_gain_control",
+        "gemma_native_non_square_lookup_gain_keeps_unrounded_primary_semantics"
+      ]
+    },
+    {
+      "target": "Running tests/gpt2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gpt2_native-ef398bd1b1dc5359)",
+      "names": [
+        "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+        "gpt2_learned_positions_half_kv_boundaries"
+      ]
+    },
+    {
+      "target": "Running tests/nn_modules_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/nn_modules_native-8b8d7aa060fedcab)",
+      "names": [
+        "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+        "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+        "original_f32_activation_views_match_independent_scalar",
+        "original_half_activation_views_match_rounded_scalar",
+        "unpacked_parameter_geometry_refuses_before_registration_then_native_retry"
+      ]
+    },
+    {
+      "target": "Running tests/phi2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/phi2_native-10bd153687ab9192)",
+      "names": [
+        "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+        "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+        "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+        "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs"
+      ]
+    },
+    {
+      "target": "Running tests/qwen2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen2_native-684e40caabf0a105)",
+      "names": [
+        "qwen2_native_authored_q4_bias_matches_split_half_scalar_multistep",
+        "qwen2_native_split_half_qkv_bias_matches_scalar_and_rejects_wrong_adjacent_control"
+      ]
+    },
+    {
+      "target": "Running tests/qwen35_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen35_native-a628d55f1cb83cbf)",
+      "names": [
+        "qwen35_kernel_one_preserves_real_empty_convolution_history",
+        "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+        "qwen35moe_nonperiodic_original_fused_and_separate_banks"
+      ]
+    },
+    {
+      "target": "Running tests/qwen3_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen3_native-2663c8f717a0f648)",
+      "names": [
+        "qwen3_native_authored_q4_per_head_rms_matches_scalar_multistep",
+        "qwen3_native_per_head_rms_split_half_matches_scalar_and_rejects_no_norm_control"
+      ]
+    },
+    {
+      "target": "Running tests/qwen4exp_causal_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_causal_native-f95c415b0c092820)",
+      "names": [
+        "qwen4exp_original_gguf_causal_task_native_canonical_seeds_and_multistep_outputs",
+        "qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_build"
+      ]
+    },
+    {
+      "target": "Running tests/qwen4exp_mixed_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_mixed_native-214b27eefa8f29b2)",
+      "names": [
+        "qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources",
+        "qwen4_mixed_original_storage_task_native_whole_eos_chunks_all_states",
+        "qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build"
+      ]
+    },
+    {
+      "target": "Running tests/qwen4exp_unequal_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_unequal_native-b92b52dd0819db60)",
+      "names": [
+        "qwen4_mixed_unequal_attention_index_partial_rope_native_all_states_and_eos_chunks",
+        "qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix"
+      ]
+    },
+    {
+      "target": "Running tests/shared_dense_safetensors_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/shared_dense_safetensors_native-bf54c6c39a1db0d9)",
+      "names": [
+        "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+        "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv"
+      ]
+    },
+    {
+      "target": "Running tests/starcoder2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/starcoder2_native-01d366d50f61b4c4)",
+      "names": [
+        "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+        "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+        "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+        "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip"
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/metadata.log",
+      "sha256": "ed3c16a333edc6eda7f38543de895c65b8a193eef2b65a1f7f29342136a448df"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-mobius-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/strict-mobius-all-targets.log",
+      "sha256": "79280c1167bf04dcf84f0f70373d33788381f33254bc8b296a96fb3c324aa779"
+    },
+    {
+      "name": "native-regressions-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "gated_delta_core_native",
+        "--test",
+        "gated_delta_mixer_native",
+        "--test",
+        "qwen4exp_causal_native",
+        "--test",
+        "qwen4exp_mixed_native",
+        "--test",
+        "qwen4exp_unequal_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "qwen2_native",
+        "--test",
+        "qwen3_native",
+        "--test",
+        "gemma_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "attention_window_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/native-regressions-discover.log",
+      "sha256": "4335d12faaf4d45d46140f865463c23cf9b43d7ab032f1ad6f419ab1bffdcdb5"
+    },
+    {
+      "name": "native-regressions-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "gated_delta_core_native",
+        "--test",
+        "gated_delta_mixer_native",
+        "--test",
+        "qwen4exp_causal_native",
+        "--test",
+        "qwen4exp_mixed_native",
+        "--test",
+        "qwen4exp_unequal_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "qwen2_native",
+        "--test",
+        "qwen3_native",
+        "--test",
+        "gemma_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "attention_window_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/native-regressions-execute.log",
+      "sha256": "2ac7485b04c22a2b54678d6803d64cc8850f7fb8c4260e11410f5c37672215b5"
+    },
+    {
+      "name": "reference-qwen35-merged-separate-experts-k3",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py",
+        "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-merged-separate-experts-k3",
+        "--gguf",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-merged-separate-experts-k3.gguf",
+        "--native",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-merged-separate-experts-k3-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-merged-separate-experts-k3.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-qwen35-separate-separate-experts-k3",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py",
+        "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-separate-separate-experts-k3",
+        "--gguf",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-separate-separate-experts-k3.gguf",
+        "--native",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-separate-separate-experts-k3-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-separate-separate-experts-k3.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-qwen35moe-merged-fused-experts-k3",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py",
+        "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35moe-merged-fused-experts-k3",
+        "--gguf",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35moe-merged-fused-experts-k3.gguf",
+        "--native",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35moe-merged-fused-experts-k3-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35moe-merged-fused-experts-k3.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-qwen35moe-separate-separate-experts-k3",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py",
+        "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35moe-separate-separate-experts-k3",
+        "--gguf",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35moe-separate-separate-experts-k3.gguf",
+        "--native",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35moe-separate-separate-experts-k3-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35moe-separate-separate-experts-k3.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-qwen35-merged-separate-experts-k1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-mobius/tests/fixtures/qwen35_reference.py",
+        "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-merged-separate-experts-k1",
+        "--gguf",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-merged-separate-experts-k1.gguf",
+        "--native",
+        "/private/tmp/nxrt-qwen35-native-r96/original-gguf/qwen35-merged-separate-experts-k1-native.json"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-qwen35-native-r96/reference-qwen35-merged-separate-experts-k1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "runtime_executables": {
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_mobius-93411787a11907b4": {
+      "bytes": 41896704,
+      "sha256": "cdacd5bfbda1683de95cd039dc3f8b7d2c184a8121f4493fd16bda219ee7e9d2",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/attention_window_native-318441156dd50738": {
+      "bytes": 76852464,
+      "sha256": "16c3972f5265dd11be0fae51f83b275c4612c3ffa56fccfd685dc47d35022727",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/direct_dense_native-8b3b6bac891b6ee7": {
+      "bytes": 80524144,
+      "sha256": "8ee49904824e15851d753ebda66f8177c521245a24fcbe29e1cea96ce1339d2d",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gated_delta_core_native-598a83db031f53e3": {
+      "bytes": 76975264,
+      "sha256": "4160b2f4200d791fde4c7c48aed0e507d2340392ada065a6ee6f55128dcc5df3",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gated_delta_mixer_native-f7d0c918ee692b35": {
+      "bytes": 77511152,
+      "sha256": "f80e9790e2eb04db56e2b8bdeecc57f61a8cf518496f37c8c2fe664ac599f928",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gemma2_native-042a83c6ef08d4f6": {
+      "bytes": 81102480,
+      "sha256": "b232d0f9fe1048e88a82ba9f570e37df715dc0a81637dadb2ea844fddbb41aef",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gemma_native-b5ca1349c947681d": {
+      "bytes": 80570736,
+      "sha256": "2b747c2dd7d83f561596ce2f012c9a5484939a31013e74b961a1f9a3adcbf84a",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gpt2_native-ef398bd1b1dc5359": {
+      "bytes": 80610560,
+      "sha256": "a2803de86be8b3c2bce151754d6ae24670b2b406e25c6b0e8bb254a356306769",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/nn_modules_native-8b8d7aa060fedcab": {
+      "bytes": 77755456,
+      "sha256": "5068d760205735bd73eab7f7df3e84ef80fc8eadabb688247c9ea65c9803deae",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/phi2_native-10bd153687ab9192": {
+      "bytes": 80847392,
+      "sha256": "07067b42b535c6e777dbf578af4245d8bfb48e15b581136cfdd17494643cda6f",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen2_native-684e40caabf0a105": {
+      "bytes": 80569840,
+      "sha256": "679a9a44fbfce924cfc44da02dc497ad23e26a7529608f35513804d3ab8f9844",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen35_native-a628d55f1cb83cbf": {
+      "bytes": 80687632,
+      "sha256": "263d4d6c226d69d4c3f441a29a3063751adc8218e7ed660f8cf06254b4953500",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen3_native-2663c8f717a0f648": {
+      "bytes": 80606496,
+      "sha256": "8b3237703be9d15ec79d9f6de9731486af7e2c7054ff7ec41ecfd7ae3170ed78",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_causal_native-f95c415b0c092820": {
+      "bytes": 98398976,
+      "sha256": "f7d86fab0f6e2fa8fa271f9aec04ce51f4eb3b905705d45df1ecfea5bbf546e4",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_mixed_native-214b27eefa8f29b2": {
+      "bytes": 102636288,
+      "sha256": "8da398ba79dc56eee3192cf76110ec752e7721d09d93489db20f6a59ffda3e49",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen4exp_unequal_native-b92b52dd0819db60": {
+      "bytes": 106763952,
+      "sha256": "4dad53526588907a6aa19619d0c083ecf9e733f9d0dfb4fbfd2a2d57a82903ac",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/shared_dense_safetensors_native-bf54c6c39a1db0d9": {
+      "bytes": 78737472,
+      "sha256": "d1e6e17aaf715e1c4b89f1e08eb83a86733f6f82143a739468bfc6895c400226",
+      "observed_after": "native-regressions-execute"
+    },
+    "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/starcoder2_native-01d366d50f61b4c4": {
+      "bytes": 80868832,
+      "sha256": "68e758a30aa450ca014573a31803d459a2d45120ae674a8e03f45a0b48121d62",
+      "observed_after": "native-regressions-execute"
+    }
+  },
+  "reference_cohorts": {
+    "qwen35-merged-separate-experts-k3": {
+      "original_sha256": "a81de5fbd706411996bbf75efd84e1bba7547e64757d9c09a6822a2a2e9e7a27",
+      "original_bytes": 50464,
+      "native_observation_sha256": "bd06900d877d7b6643833613e03293eb1baf039c3096518f55fce1b65b21b96a",
+      "reference_report_sha256": "e8d4124ca16f0a08aa76c80d5d2ba83912ff232dbd78fa3727e020e1b398c097",
+      "native_numpy_arrays": 204,
+      "direct_native_hf_arrays": 204,
+      "native_numpy_max_abs": 2.2649765014648438e-06,
+      "native_hf_max_abs": 1.4901161193847656e-06,
+      "key_heads": 2,
+      "value_heads": 6,
+      "schedule": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ],
+      "convolution_kernel": 3,
+      "convolution_history": 2,
+      "zero_conv_arrays": 0,
+      "wrong_controls": {
+        "wrong_gate": {
+          "max_abs": 0.5337523818016052,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_layout": {
+          "max_abs": 0.6125457882881165,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_l2": {
+          "max_abs": 0.3264737129211426,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_full_rotary": {
+          "max_abs": 0.045701444149017334,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "extra_offset": {
+          "max_abs": 0.43054503202438354,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "old_ffn_norm": {
+          "max_abs": 0.4408027231693268,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        }
+      },
+      "storage_types": [
+        0
+      ]
+    },
+    "qwen35-separate-separate-experts-k3": {
+      "original_sha256": "1617edc91c7f1d962bb448cd209f24f9bf4f35b4449f80143e581805d73957f4",
+      "original_bytes": 50816,
+      "native_observation_sha256": "237e10a091ce12b936fd9e763ffb432ea9c1e7bb037a752220d91fc0859b6dbb",
+      "reference_report_sha256": "87dae5b8933b39d38e5b7327a0ec3b5e0a20a7c4014de5cb9418d75b740b4229",
+      "native_numpy_arrays": 204,
+      "direct_native_hf_arrays": 204,
+      "native_numpy_max_abs": 3.7401914596557617e-06,
+      "native_hf_max_abs": 3.4570693969726562e-06,
+      "key_heads": 2,
+      "value_heads": 6,
+      "schedule": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ],
+      "convolution_kernel": 3,
+      "convolution_history": 2,
+      "zero_conv_arrays": 0,
+      "wrong_controls": {
+        "wrong_gate": {
+          "max_abs": 0.7447094321250916,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_layout": {
+          "max_abs": 0.2778821587562561,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_l2": {
+          "max_abs": 0.13967835903167725,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_full_rotary": {
+          "max_abs": 0.03984636068344116,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "extra_offset": {
+          "max_abs": 0.17090651392936707,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "old_ffn_norm": {
+          "max_abs": 0.19925744831562042,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        }
+      },
+      "storage_types": [
+        0
+      ]
+    },
+    "qwen35moe-merged-fused-experts-k3": {
+      "original_sha256": "7ffd68d54d8af4c98b910b3d2bd0fa101f5a42f955d8477445f7c6c57dc94753",
+      "original_bytes": 78432,
+      "native_observation_sha256": "adfdc2ef27ddda7803eec0abfaf9e75c585ac594a82652d3db1f8ffd134d1a3a",
+      "reference_report_sha256": "0df570291f5083dff6fd2415522fb8df5030a871b7a14e2b905a996d33291769",
+      "native_numpy_arrays": 204,
+      "direct_native_hf_arrays": 204,
+      "native_numpy_max_abs": 1.1324882507324219e-06,
+      "native_hf_max_abs": 1.3113021850585938e-06,
+      "key_heads": 2,
+      "value_heads": 6,
+      "schedule": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ],
+      "convolution_kernel": 3,
+      "convolution_history": 2,
+      "zero_conv_arrays": 0,
+      "wrong_controls": {
+        "wrong_gate": {
+          "max_abs": 0.3415326476097107,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_layout": {
+          "max_abs": 0.37049898505210876,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_l2": {
+          "max_abs": 0.23198199272155762,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_full_rotary": {
+          "max_abs": 0.06213459372520447,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "extra_offset": {
+          "max_abs": 0.272458553314209,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "old_ffn_norm": {
+          "max_abs": 0.14879262447357178,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        }
+      },
+      "storage_types": [
+        0
+      ]
+    },
+    "qwen35moe-separate-separate-experts-k3": {
+      "original_sha256": "b0e8826f721f5670b6aa91c902ebe045c2f347bf7ada060d571e094715bd2214",
+      "original_bytes": 79136,
+      "native_observation_sha256": "816a823d9c53fb00ffd323870a77a941e4d8acbe79b6239579d39805ba841e33",
+      "reference_report_sha256": "c4808e701009c5e7c854251f83bc95f0168fd13ca406c90544e89b6492996f70",
+      "native_numpy_arrays": 204,
+      "direct_native_hf_arrays": 204,
+      "native_numpy_max_abs": 3.2186508178710938e-06,
+      "native_hf_max_abs": 1.7881393432617188e-06,
+      "key_heads": 2,
+      "value_heads": 6,
+      "schedule": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ],
+      "convolution_kernel": 3,
+      "convolution_history": 2,
+      "zero_conv_arrays": 0,
+      "wrong_controls": {
+        "wrong_gate": {
+          "max_abs": 0.39168381690979004,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_layout": {
+          "max_abs": 0.3651515245437622,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_l2": {
+          "max_abs": 0.21001094579696655,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_full_rotary": {
+          "max_abs": 0.1316210925579071,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "extra_offset": {
+          "max_abs": 0.23873695731163025,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "old_ffn_norm": {
+          "max_abs": 0.22116893529891968,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        }
+      },
+      "storage_types": [
+        0
+      ]
+    },
+    "qwen35-merged-separate-experts-k1": {
+      "original_sha256": "c5363e24263a02cec304ec86c16a41278b4f949a2398fac0f4942ebb8bf4f46d",
+      "original_bytes": 49504,
+      "native_observation_sha256": "78f8ca8f741093467a8762d3ebf0c6ee471ff5c96cccc153392411dff1f1bd2e",
+      "reference_report_sha256": "a802b0cb0acdcab79127701f5fa898af8c5c7bf95b31074176c134da2048dce3",
+      "native_numpy_arrays": 204,
+      "direct_native_hf_arrays": 204,
+      "native_numpy_max_abs": 2.562999725341797e-06,
+      "native_hf_max_abs": 2.652406692504883e-06,
+      "key_heads": 2,
+      "value_heads": 6,
+      "schedule": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ],
+      "convolution_kernel": 1,
+      "convolution_history": 0,
+      "zero_conv_arrays": 51,
+      "wrong_controls": {
+        "wrong_gate": {
+          "max_abs": 0.8066344261169434,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_layout": {
+          "max_abs": 1.1660767793655396,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_l2": {
+          "max_abs": 0.48205122351646423,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "wrong_full_rotary": {
+          "max_abs": 0.20178112387657166,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "extra_offset": {
+          "max_abs": 0.3784802556037903,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        },
+        "old_ffn_norm": {
+          "max_abs": 0.7830942869186401,
+          "distinguishes_at_native_tolerance": true,
+          "status": "distinguished"
+        }
+      },
+      "storage_types": [
+        0
+      ]
+    }
+  },
+  "native_numpy_arrays": 1020,
+  "direct_native_hf_arrays": 1020,
+  "native_numpy_max_abs": 3.7401914596557617e-06,
+  "native_hf_max_abs": 3.4570693969726562e-06,
+  "reference_provenance": "Original fixture wire construction and independent NumPy Source class unchanged; critical reader/HF source hashes are checked by the committed driver against qwen35_sources.json. Complete per-array reports and raw Native arrays remain in the local gate directory and can be regenerated by the test/driver commands recorded here.",
+  "post_runtime_documentation_delta": {
+    "path": "crates/onnx-genai-mobius/README.md",
+    "before_sha256": "2e2c1e5e6c3300975630a99793989124125edd3542d40371100d0dd8abfe4a94",
+    "after_sha256": "326c9200a462fec05b3f4b8afe9c8cc0614be7fef90e64357bc94b9ce5e48068",
+    "scope": "Documentation only, after runtime gate."
+  },
+  "scope": "Native CPU original Qwen35 dense/MoE authored F32 profiles; whole/prefill/cache/InputsEmbeds, mixed-state ownership and actual complete arrays, unchanged tolerances. Native uses deliberately invalid ORT paths.",
+  "limits": [
+    "No full Qwen35 checkpoint execution",
+    "No quantized Qwen35, tokenizer/generated text, task padding/packing, GPU or performance acceptance",
+    "Qwen4 regressions here are authored tiny/frozen-array tests; full real Qwen4 checkpoint evidence is separate",
+    "No whole-project completion claim"
+  ],
+  "final_engine_boundary": {
+    "receipt_sha256": "d629cdd0ac57b2a74412ded807b32c04ede58e9dc72a900edfe3e96f47d64a6b",
+    "steps": [
+      {
+        "name": "metadata",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "metadata",
+          "--locked",
+          "--offline",
+          "--format-version",
+          "1"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/metadata.log",
+        "sha256": "ed3c16a333edc6eda7f38543de895c65b8a193eef2b65a1f7f29342136a448df"
+      },
+      {
+        "name": "format",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "fmt",
+          "--all",
+          "--",
+          "--check"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/format.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "strict-mobius-engine-all-targets",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "clippy",
+          "--locked",
+          "--offline",
+          "--no-deps",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "-p",
+          "onnx-genai-engine",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/strict-mobius-engine-all-targets.log",
+        "sha256": "0636433959c1b697e8bc8ae0373d773e325f22be47155b58d4c242da97571b2a"
+      },
+      {
+        "name": "qwen35-default-source-capture-discover",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "--test",
+          "qwen35_native",
+          "--",
+          "--list"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/qwen35-default-source-capture-discover.log",
+        "sha256": "b9e6207625a95428b34dbe8a2f0666d4c4a00d04dbf142cad4a96f2a4ced4da1"
+      },
+      {
+        "name": "qwen35-default-source-capture-execute",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "--test",
+          "qwen35_native",
+          "--",
+          "--test-threads=1"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/qwen35-default-source-capture-execute.log",
+        "sha256": "d506375c55d3f1f3119a42d7a1b69c0696b3ae9ee95a85e1bfd96d347bfcbf59"
+      },
+      {
+        "name": "actual-native-engine-boundary-discover",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-genai-engine",
+          "--lib",
+          "engine::prepared_import::tests::qwen35_prepared_native_engine_zero_conv_and_mixed_state_commit_reset_retry",
+          "--",
+          "--list",
+          "--exact"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/actual-native-engine-boundary-discover.log",
+        "sha256": "936fdd3f64c8e72b9e6c9ae48714032f6ac533042858b27bf88b452014b475e7"
+      },
+      {
+        "name": "actual-native-engine-boundary-execute",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-genai-engine",
+          "--lib",
+          "engine::prepared_import::tests::qwen35_prepared_native_engine_zero_conv_and_mixed_state_commit_reset_retry",
+          "--",
+          "--exact",
+          "--test-threads=1"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-qwen35-engine-native-r98/actual-native-engine-boundary-execute.log",
+        "sha256": "b2ee6f36fdcf098eb47c62e53389ee7d1cb55530a49d19b831f7d40dbf51388d"
+      }
+    ],
+    "runtime_executables": {
+      "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen35_native-a628d55f1cb83cbf": {
+        "bytes": 80785968,
+        "sha256": "c9076bf17974711bdf981d7a2544cc6a3de56cf817c916fba2d696f2e859c82d",
+        "observed_after": "qwen35-default-source-capture-execute"
+      },
+      "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_engine-ad7fb855153133fb": {
+        "bytes": 250700256,
+        "sha256": "63247d4b9ae6351b0f3e2dba6f05de531508aef2292311b2975e1609d389297f",
+        "observed_after": "actual-native-engine-boundary-execute"
+      }
+    },
+    "actual_native_case": [
+      "engine::prepared_import::tests::qwen35_prepared_native_engine_zero_conv_and_mixed_state_commit_reset_retry"
+    ],
+    "actual_repeated_capture_cases": [
+      "qwen35_kernel_one_preserves_real_empty_convolution_history",
+      "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+      "qwen35moe_nonperiodic_original_fused_and_separate_banks"
+    ],
+    "unchanged_production_source_join": {
+      "prior_receipt_sha256": "a62f6796fc51437d110673a281329b5ce27915c0260ad37966a524f8634c11ce",
+      "prior_native_cases": [
+        "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+        "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+        "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+        "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+        "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+        "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+        "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+        "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+        "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+        "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+        "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+        "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+        "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+        "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+        "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+        "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+        "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+        "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+        "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+        "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+        "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+        "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+        "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+        "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+        "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+        "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+        "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+        "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+        "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+        "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+        "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+        "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+        "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+        "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+        "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+        "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+        "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+        "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+        "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+        "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+        "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+        "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+        "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+        "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+        "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+        "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+        "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+        "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+        "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+        "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+        "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+        "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation",
+        "canonical_3d_and_4d_queries_execute_identical_causal_window_masks",
+        "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+        "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+        "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions",
+        "grouped_gated_delta_full_chunked_state_trajectory_zero_nearzero_match_scalar",
+        "gated_delta_mixer_bf16_stage_rounding_and_original_source_match_scalar",
+        "gated_delta_mixer_f16_stage_rounding_and_original_source_match_scalar",
+        "gated_delta_mixer_f32_tiled_source_whole_and_chunks_match_all_scalar_state",
+        "gated_delta_mixer_silu_is_explicit_independent_output_gate_control",
+        "gated_rms_half_cast_before_scale_is_observed_at_actual_native_stage",
+        "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+        "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+        "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+        "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+        "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+        "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+        "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+        "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding",
+        "gemma_native_authored_q4_effective_norm_gelu_matches_scalar_multistep",
+        "gemma_native_effective_norm_gelu_tanh_tied_raw_output_matches_scalar_wrong_gain_control",
+        "gemma_native_non_square_lookup_gain_keeps_unrounded_primary_semantics",
+        "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+        "gpt2_learned_positions_half_kv_boundaries",
+        "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+        "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+        "original_f32_activation_views_match_independent_scalar",
+        "original_half_activation_views_match_rounded_scalar",
+        "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+        "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+        "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+        "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+        "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+        "qwen2_native_authored_q4_bias_matches_split_half_scalar_multistep",
+        "qwen2_native_split_half_qkv_bias_matches_scalar_and_rejects_wrong_adjacent_control",
+        "qwen35_kernel_one_preserves_real_empty_convolution_history",
+        "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+        "qwen35moe_nonperiodic_original_fused_and_separate_banks",
+        "qwen3_native_authored_q4_per_head_rms_matches_scalar_multistep",
+        "qwen3_native_per_head_rms_split_half_matches_scalar_and_rejects_no_norm_control",
+        "qwen4exp_original_gguf_causal_task_native_canonical_seeds_and_multistep_outputs",
+        "qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_build",
+        "qwen4_context_ceiling_bounds_actual_task_states_without_changing_sources",
+        "qwen4_mixed_original_storage_task_native_whole_eos_chunks_all_states",
+        "qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build",
+        "qwen4_mixed_unequal_attention_index_partial_rope_native_all_states_and_eos_chunks",
+        "qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix",
+        "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+        "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+        "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+        "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+        "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+        "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip"
+      ],
+      "changed_only_test_and_doc_paths": [
+        "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
+        "crates/onnx-genai-mobius/README.md",
+        "crates/onnx-genai-mobius/tests/qwen35_native.rs",
+        "crates/onnx-genai-mobius/tests/support/qwen35_fixture.rs"
+      ]
+    },
+    "bit_identical_reference_inputs": {
+      "qwen35-merged-separate-experts-k3.gguf": "a81de5fbd706411996bbf75efd84e1bba7547e64757d9c09a6822a2a2e9e7a27",
+      "qwen35-merged-separate-experts-k3-native.json": "bd06900d877d7b6643833613e03293eb1baf039c3096518f55fce1b65b21b96a",
+      "qwen35-separate-separate-experts-k3.gguf": "1617edc91c7f1d962bb448cd209f24f9bf4f35b4449f80143e581805d73957f4",
+      "qwen35-separate-separate-experts-k3-native.json": "237e10a091ce12b936fd9e763ffb432ea9c1e7bb037a752220d91fc0859b6dbb",
+      "qwen35moe-merged-fused-experts-k3.gguf": "7ffd68d54d8af4c98b910b3d2bd0fa101f5a42f955d8477445f7c6c57dc94753",
+      "qwen35moe-merged-fused-experts-k3-native.json": "adfdc2ef27ddda7803eec0abfaf9e75c585ac594a82652d3db1f8ffd134d1a3a",
+      "qwen35moe-separate-separate-experts-k3.gguf": "b0e8826f721f5670b6aa91c902ebe045c2f347bf7ada060d571e094715bd2214",
+      "qwen35moe-separate-separate-experts-k3-native.json": "816a823d9c53fb00ffd323870a77a941e4d8acbe79b6239579d39805ba841e33",
+      "qwen35-merged-separate-experts-k1.gguf": "c5363e24263a02cec304ec86c16a41278b4f949a2398fac0f4942ebb8bf4f46d",
+      "qwen35-merged-separate-experts-k1-native.json": "78f8ca8f741093467a8762d3ebf0c6ee471ff5c96cccc153392411dff1f1bd2e"
+    },
+    "scope": "Test wrapper embeds a tiny WordLevel tokenizer without changing original tensors. Real Engine prepare+metadata validate+load, five dense/MoE K3/K1 profiles, whole/cached logits, current_len, recurrent flag, all three actual conv snapshot shapes/dtypes including zero, reset/reinitialize, prepared context6/requested7 refusal then healthy6 retry. No production or model math change after the R96 model/reference gate."
+  },
+  "final_post_runtime_doc_delta": {
+    "path": "crates/onnx-genai-mobius/README.md",
+    "before_sha256": "326c9200a462fec05b3f4b8afe9c8cc0614be7fef90e64357bc94b9ce5e48068",
+    "after_sha256": "29c43df4eaec6d4df99c63939758a6e5a627a7296918b5363f171eeb7176d3cf"
+  }
+}

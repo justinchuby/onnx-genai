@@ -1,0 +1,841 @@
+//! Standard pre-norm sequential decoder with typed attention/recurrent carries.
+//! No family names, lexical hash inputs, stream mixers or invented parameters.
+use super::{
+    decoder::{BuiltModel, TaskOptions},
+    dense::{self, FeedForwardModule, FeedForwardWeights, KvValues, Rotary, RotaryLayout},
+    state_ports::{PortMode, group, port},
+};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    component::{LinearWeights, TensorBinding},
+    nn::{
+        Activation, ExpertGateUp, ExpertLinear, GatedDeltaMixer, GatedDeltaMixerConfig,
+        GatedDeltaMixerInputs, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear,
+        ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, Routing,
+    },
+};
+use onnx_genai_metadata::{
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
+    StateUpdate,
+};
+use onnx_runtime_ir::DataType;
+use std::collections::{BTreeMap, BTreeSet};
+fn bad(why: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!("sequential hybrid decoder: {why}"))
+}
+#[derive(Clone, Debug)]
+pub enum SourcePair {
+    Separate { first: String, second: String },
+    Concatenated(String),
+}
+#[derive(Clone, Debug)]
+pub struct DeltaWeights {
+    pub qkv_gate: SourcePair,
+    pub beta_alpha: SourcePair,
+    pub convolution: String,
+    pub decay: String,
+    pub dt_bias: String,
+    pub norm: String,
+    pub output: String,
+}
+#[derive(Clone, Debug)]
+pub struct GatedMhaDefinition {
+    pub query_gate: LinearWeights,
+    pub key: LinearWeights,
+    pub value: LinearWeights,
+    pub output: LinearWeights,
+    pub query_norm: String,
+    pub key_norm: String,
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub head_width: usize,
+    pub rotary_width: usize,
+    pub rotary_base: f64,
+    pub rotary_scale: f32,
+    pub rotary_layout: RotaryLayout,
+}
+#[derive(Clone, Debug)]
+pub enum MixerDefinition {
+    GatedMha(GatedMhaDefinition),
+    GatedDelta {
+        config: GatedDeltaMixerConfig,
+        weights: DeltaWeights,
+    },
+}
+#[derive(Clone, Debug)]
+pub enum ExpertProjection {
+    Separate { gate: String, up: String },
+    Concatenated { source: String, intermediate: usize },
+}
+#[derive(Clone, Debug)]
+pub struct RoutedDefinition {
+    pub router: LinearWeights,
+    pub gate_up: ExpertProjection,
+    pub down: String,
+    pub experts: usize,
+    pub routing: Routing,
+}
+#[derive(Clone, Debug)]
+pub enum FfnDefinition {
+    Dense(FeedForwardWeights),
+    RoutedShared {
+        routed: RoutedDefinition,
+        shared_gate: LinearWeights,
+        shared_up: LinearWeights,
+        shared_down: LinearWeights,
+        gate: String,
+    },
+}
+#[derive(Clone, Debug)]
+pub struct LayerDefinition {
+    pub mixer_norm: String,
+    pub ffn_norm: String,
+    pub mixer: MixerDefinition,
+    pub ffn: FfnDefinition,
+    pub declared_ffn: Option<usize>,
+}
+#[derive(Clone, Debug)]
+pub struct Definition {
+    pub hidden: usize,
+    pub context: usize,
+    pub input_vocab: Option<usize>,
+    pub epsilon: f32,
+    pub activation: Activation,
+    pub embedding: String,
+    pub output_norm: String,
+    pub output: LinearWeights,
+    pub layers: Vec<LayerDefinition>,
+    pub tensors: BTreeMap<String, TensorBinding>,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum CarryKind {
+    Kv {
+        heads: usize,
+        width: usize,
+    },
+    Delta {
+        channels: usize,
+        history: usize,
+        heads: usize,
+        key_width: usize,
+        value_width: usize,
+    },
+}
+#[derive(Clone)]
+pub enum Carry {
+    Kv(KvValues),
+    Delta {
+        convolution: Value,
+        recurrent: Value,
+    },
+}
+pub struct Inputs {
+    pub embeddings: Value,
+    pub positions: Value,
+    pub carries: Vec<Carry>,
+}
+pub struct Outputs {
+    pub hidden: Value,
+    pub logits: Value,
+    pub carries: Vec<Carry>,
+}
+#[derive(Clone)]
+struct GatedMha {
+    query_gate: HeadwiseGateProjection,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    query_norm: RmsNorm,
+    key_norm: RmsNorm,
+    rotary: Rotary,
+    heads: usize,
+    kv_heads: usize,
+}
+impl GatedMha {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        positions: &Value,
+        cache: KvValues,
+    ) -> Result<(Value, KvValues)> {
+        let projected = self.query_gate.forward(op, hidden.clone())?;
+        let query = self.query_norm.forward(op, projected.query)?;
+        let query = op.reshape_to(&query, &[0, 0, -1])?;
+        let key = self.key.forward(op, hidden.clone())?;
+        let key = op.reshape_to(&key, &[0, 0, self.kv_heads as i64, -1])?;
+        let key = self.key_norm.forward(op, key)?;
+        let key = op.reshape_to(&key, &[0, 0, -1])?;
+        let value = self.value.forward(op, hidden)?;
+        let (cos, sin) = self.rotary.phases(op, positions)?;
+        let query = self.rotary.rotate(op, &query, &cos, &sin, self.heads)?;
+        let key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        let (context, cache) = dense::causal_attention(
+            op,
+            query,
+            key,
+            value,
+            cache,
+            dense::CausalAttentionOptions {
+                query_heads: self.heads,
+                kv_heads: self.kv_heads,
+                cache_dtype: DataType::Float32,
+                scale: None,
+                softcap: None,
+                window: None,
+            },
+        )?;
+        let gate = op.unary("Sigmoid", &projected.gate)?;
+        let gate = op.reshape_to(&gate, &[0, 0, -1])?;
+        let context = op.mul(&context, &gate)?;
+        Ok((self.output.forward(op, context)?, cache))
+    }
+}
+#[derive(Clone)]
+enum Mixer {
+    Mha(GatedMha),
+    Delta(GatedDeltaMixer),
+}
+#[derive(Clone)]
+enum Ffn {
+    Dense(FeedForwardModule),
+    Shared(RoutedWithShared),
+}
+impl Module for Ffn {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        match self {
+            Self::Dense(m) => m.forward(op, x),
+            Self::Shared(m) => m.forward(op, x),
+        }
+    }
+}
+#[derive(Clone)]
+struct Layer {
+    pre: RmsNorm,
+    post: RmsNorm,
+    mixer: Mixer,
+    ffn: Ffn,
+    carry: CarryKind,
+}
+#[derive(Clone)]
+pub struct SequentialHybrid {
+    hidden: usize,
+    context: usize,
+    input_vocab: usize,
+    output_vocab: usize,
+    embedding: Parameter,
+    final_norm: RmsNorm,
+    output: Linear,
+    layers: Vec<Layer>,
+    sources: Vec<TensorBinding>,
+}
+impl SequentialHybrid {
+    pub fn source_context(&self) -> usize {
+        self.context
+    }
+    pub fn resolve(
+        def: Definition,
+        max_layers: usize,
+        max_tensors: usize,
+        max_rotary_bytes: usize,
+    ) -> Result<Self> {
+        if def.hidden == 0
+            || def.context == 0
+            || i64::try_from(def.hidden).is_err()
+            || i64::try_from(def.context).is_err()
+            || def.layers.is_empty()
+            || def.layers.len() > max_layers
+            || def.tensors.len() > max_tensors
+            || !def.epsilon.is_finite()
+            || def.epsilon <= 0.
+        {
+            return Err(bad(
+                "positive representable hidden/context, finite positive normalization epsilon and bounded nonempty layers/tensors are required; check source metadata or raise the coarse construction limit",
+            ));
+        }
+        let mut used = BTreeSet::new();
+        let parameter = |name: &str, used: &mut BTreeSet<String>| -> Result<Parameter> {
+            let p = dense::source_parameter(&def.tensors, name)?;
+            p.validate_geometry()?;
+            used.insert(name.into());
+            Ok(p)
+        };
+        let norm = |name: &str, width: usize, used: &mut BTreeSet<String>| -> Result<RmsNorm> {
+            let p = parameter(name, used)?;
+            if p.binding().logical_shape != [width] {
+                return Err(bad(format!(
+                    "normalization {name:?} requires original [{width}] effective scale, not an offset gamma"
+                )));
+            }
+            RmsNorm::new(p, def.epsilon, DataType::Float32)
+        };
+        let pair = |p: &SourcePair, used: &mut BTreeSet<String>| -> Result<ProjectionPairWeights> {
+            Ok(match p {
+                SourcePair::Separate { first, second } => ProjectionPairWeights::Separate {
+                    first: parameter(first, used)?,
+                    second: parameter(second, used)?,
+                },
+                SourcePair::Concatenated(name) => {
+                    ProjectionPairWeights::Concatenated(parameter(name, used)?)
+                }
+            })
+        };
+        let embedding = parameter(&def.embedding, &mut used)?;
+        let e = &embedding.binding().logical_shape;
+        if e.len() != 2
+            || e.contains(&0)
+            || e[1] != def.hidden
+            || def.input_vocab.is_some_and(|v| v != e[0])
+        {
+            return Err(bad(
+                "original embedding must match declared positive [input_vocabulary,hidden] geometry; do not pad/rewrite the source",
+            ));
+        }
+        let input_vocab = e[0];
+        let final_norm = norm(&def.output_norm, def.hidden, &mut used)?;
+        let output = dense::source_affine(&def.tensors, &def.output, &mut used)?;
+        if output.input_width() != def.hidden {
+            return Err(bad(
+                "original output projection columns must match residual hidden width",
+            ));
+        }
+        let output_vocab = output.output_width();
+        let mut total_rotary = 0usize;
+        for layer in &def.layers {
+            if let MixerDefinition::GatedMha(a) = &layer.mixer {
+                total_rotary = total_rotary
+                    .checked_add(
+                        (a.rotary_width / 2)
+                            .checked_mul(4)
+                            .ok_or_else(|| bad("rotary scratch extent overflow"))?,
+                    )
+                    .ok_or_else(|| {
+                        bad("rotary scratch extent overflow; reduce the declared geometry")
+                    })?;
+            }
+        }
+        if total_rotary > max_rotary_bytes {
+            return Err(bad(
+                "rotary frequencies exceed coarse construction bytes; raise max_inline_bytes or reduce declared geometry",
+            ));
+        }
+        let mut layers = Vec::with_capacity(def.layers.len());
+        for l in &def.layers {
+            let pre = norm(&l.mixer_norm, def.hidden, &mut used)?;
+            let post = norm(&l.ffn_norm, def.hidden, &mut used)?;
+            let (mixer, carry) = match &l.mixer {
+                MixerDefinition::GatedMha(a) => {
+                    let q = a
+                        .query_heads
+                        .checked_mul(a.head_width)
+                        .filter(|&v| v > 0 && i64::try_from(v).is_ok())
+                        .ok_or_else(|| bad("query extent must be positive and fit int64"))?;
+                    let k = a
+                        .kv_heads
+                        .checked_mul(a.head_width)
+                        .filter(|&v| v > 0 && i64::try_from(v).is_ok())
+                        .ok_or_else(|| bad("key extent must be positive and fit int64"))?;
+                    if a.kv_heads == 0
+                        || !a.query_heads.is_multiple_of(a.kv_heads)
+                        || a.rotary_width > a.head_width
+                    {
+                        return Err(bad(
+                            "attention query heads must group over positive KV heads and rotary prefix fit actual head width",
+                        ));
+                    }
+                    let query = dense::source_affine(&def.tensors, &a.query_gate, &mut used)?;
+                    let key = dense::source_affine(&def.tensors, &a.key, &mut used)?;
+                    let value = dense::source_affine(&def.tensors, &a.value, &mut used)?;
+                    let out = dense::source_affine(&def.tensors, &a.output, &mut used)?;
+                    if query.input_width() != def.hidden
+                        || key.input_width() != def.hidden
+                        || value.input_width() != def.hidden
+                        || key.output_width() != k
+                        || value.output_width() != k
+                        || out.input_width() != q
+                        || out.output_width() != def.hidden
+                    {
+                        return Err(bad(
+                            "original gated MHA matrices must match actual residual/query/KV geometry",
+                        ));
+                    }
+                    let m = GatedMha {
+                        query_gate: HeadwiseGateProjection::new(
+                            query,
+                            a.query_heads,
+                            a.head_width,
+                        )?,
+                        key,
+                        value,
+                        output: out,
+                        query_norm: norm(&a.query_norm, a.head_width, &mut used)?,
+                        key_norm: norm(&a.key_norm, a.head_width, &mut used)?,
+                        rotary: Rotary::new(
+                            a.rotary_width,
+                            a.rotary_base,
+                            a.rotary_scale,
+                            a.rotary_layout,
+                            None,
+                        )?,
+                        heads: a.query_heads,
+                        kv_heads: a.kv_heads,
+                    };
+                    (
+                        Mixer::Mha(m),
+                        CarryKind::Kv {
+                            heads: a.kv_heads,
+                            width: a.head_width,
+                        },
+                    )
+                }
+                MixerDefinition::GatedDelta { config, weights: w } => {
+                    if config.hidden != def.hidden || config.dtype != DataType::Float32 {
+                        return Err(bad(
+                            "GDN mixer must declare the actual residual width and explicit F32 computation/state",
+                        ));
+                    }
+                    let convolution = parameter(&w.convolution, &mut used)?;
+                    let shape = &convolution.binding().logical_shape;
+                    if !matches!(shape.as_slice(),[_,k] if *k>0)
+                        && !matches!(shape.as_slice(),[_,1,k] if *k>0)
+                    {
+                        return Err(bad(
+                            "GDN original convolution requires positive [channels,kernel] or depthwise [channels,1,kernel] geometry; retain the original depthwise kernel",
+                        ));
+                    }
+                    let carry = CarryKind::Delta {
+                        channels: shape[0],
+                        history: *shape
+                            .last()
+                            .ok_or_else(|| bad("validated convolution kernel absent"))?
+                            - 1,
+                        heads: config.core.value_heads,
+                        key_width: config.core.key_width,
+                        value_width: config.core.value_width,
+                    };
+                    let m = GatedDeltaMixer::new(
+                        *config,
+                        GatedDeltaMixerWeights {
+                            qkv_gate: pair(&w.qkv_gate, &mut used)?,
+                            beta_alpha: pair(&w.beta_alpha, &mut used)?,
+                            convolution,
+                            decay: parameter(&w.decay, &mut used)?,
+                            dt_bias: parameter(&w.dt_bias, &mut used)?,
+                            norm: parameter(&w.norm, &mut used)?,
+                            output: parameter(&w.output, &mut used)?,
+                        },
+                    )?;
+                    (Mixer::Delta(m), carry)
+                }
+            };
+            let (ffn, width) = match &l.ffn {
+                FfnDefinition::Dense(w) => {
+                    let (m, width) = dense::feed_forward(
+                        &def.tensors,
+                        w,
+                        def.activation,
+                        def.hidden,
+                        &mut used,
+                    )?;
+                    (Ffn::Dense(m), width)
+                }
+                FfnDefinition::RoutedShared {
+                    routed,
+                    shared_gate,
+                    shared_up,
+                    shared_down,
+                    gate,
+                } => {
+                    let router = dense::source_affine(&def.tensors, &routed.router, &mut used)?;
+                    let gate_up = match &routed.gate_up {
+                        ExpertProjection::Separate { gate, up } => ExpertGateUp::separate(
+                            ExpertLinear::new(parameter(gate, &mut used)?)?,
+                            ExpertLinear::new(parameter(up, &mut used)?)?,
+                        )?,
+                        ExpertProjection::Concatenated {
+                            source,
+                            intermediate,
+                        } => ExpertGateUp::concatenated(
+                            ExpertLinear::new(parameter(source, &mut used)?)?,
+                            *intermediate,
+                        )?,
+                    };
+                    let width = gate_up.intermediate_width();
+                    if router.input_width() != def.hidden || gate_up.experts() != routed.experts {
+                        return Err(bad(
+                            "routed source expert count/residual width differs from its declared original geometry",
+                        ));
+                    }
+                    let route = RoutedMlp::new(
+                        router,
+                        gate_up,
+                        ExpertLinear::new(parameter(&routed.down, &mut used)?)?,
+                        def.activation,
+                        routed.routing,
+                    )?;
+                    let (shared, _) = dense::feed_forward(
+                        &def.tensors,
+                        &FeedForwardWeights::Gated {
+                            gate: shared_gate.clone(),
+                            up: shared_up.clone(),
+                            down: shared_down.clone(),
+                        },
+                        def.activation,
+                        def.hidden,
+                        &mut used,
+                    )?;
+                    let FeedForwardModule::Gated(shared) = shared else {
+                        return Err(bad("validated shared FFN must produce a gated module"));
+                    };
+                    let gate = parameter(gate, &mut used)?;
+                    (
+                        Ffn::Shared(RoutedWithShared::from_vector_gate(
+                            route,
+                            shared,
+                            gate,
+                            DataType::Float32,
+                        )?),
+                        width,
+                    )
+                }
+            };
+            if l.declared_ffn.is_some_and(|n| n != width) {
+                return Err(bad(
+                    "declared routed/dense FFN width differs from actual original expert or affine extent",
+                ));
+            }
+            layers.push(Layer {
+                pre,
+                post,
+                mixer,
+                ffn,
+                carry,
+            });
+        }
+        for name in def.tensors.keys() {
+            if !used.contains(name) {
+                return Err(bad(format!(
+                    "source tensor {name:?} has no semantic role in this complete selected topology; select its actual task/profile instead of dropping it"
+                )));
+            }
+        }
+        Ok(Self {
+            hidden: def.hidden,
+            context: def.context,
+            input_vocab,
+            output_vocab,
+            embedding,
+            final_norm,
+            output,
+            layers,
+            sources: def.tensors.values().cloned().collect(),
+        })
+    }
+}
+impl Module for SequentialHybrid {
+    type Inputs = Inputs;
+    type Outputs = Outputs;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Inputs) -> Result<Outputs> {
+        if input.carries.len() != self.layers.len() {
+            return Err(bad(
+                "every layer requires exactly its declared KV or convolution/recurrent carry",
+            ));
+        }
+        let ty = op
+            .type_info(&input.embeddings)?
+            .ok_or_else(|| bad("embeddings require known F32 [1,tokens,hidden] facts"))?;
+        if ty.dtype != DataType::Float32
+            || ty.rank() != 3
+            || ty.shape[0].as_const() != Some(1)
+            || ty.shape[2].as_const() != Some(self.hidden as i64)
+        {
+            return Err(bad(
+                "embeddings require dense-valid batch-one F32 [1,tokens,actual hidden] geometry",
+            ));
+        }
+        if !op.type_info(&input.positions)?.is_some_and(|t| {
+            t.dtype == DataType::Int64 && t.rank() == 2 && t.shape[0].as_const() == Some(1)
+        }) {
+            return Err(bad(
+                "positions require explicit Int64 [1,tokens] text coordinates independent of fixed recurrent-state shape",
+            ));
+        }
+        for (layer, carry) in self.layers.iter().zip(&input.carries) {
+            let check = |v: &Value, expected: &[Option<usize>], role: &str| -> Result<()> {
+                let t = op.type_info(v)?.ok_or_else(|| {
+                    bad(format!("{role} requires known original F32 state geometry"))
+                })?;
+                if t.dtype != DataType::Float32
+                    || t.rank() != expected.len()
+                    || expected
+                        .iter()
+                        .zip(&t.shape)
+                        .any(|(n, d)| n.is_some_and(|n| d.as_const() != Some(n as i64)))
+                {
+                    return Err(bad(format!(
+                        "{role} requires F32 {expected:?}; bind the exact state contract for this layer"
+                    )));
+                }
+                Ok(())
+            };
+            match (layer.carry, carry) {
+                (CarryKind::Kv { heads, width }, Carry::Kv(kv)) => {
+                    check(
+                        &kv.key,
+                        &[Some(1), Some(heads), None, Some(width)],
+                        "past key",
+                    )?;
+                    check(
+                        &kv.value,
+                        &[Some(1), Some(heads), None, Some(width)],
+                        "past value",
+                    )?;
+                }
+                (
+                    CarryKind::Delta {
+                        channels,
+                        history,
+                        heads,
+                        key_width,
+                        value_width,
+                    },
+                    Carry::Delta {
+                        convolution,
+                        recurrent,
+                    },
+                ) => {
+                    check(
+                        convolution,
+                        &[Some(1), Some(channels), Some(history)],
+                        "convolution history",
+                    )?;
+                    check(
+                        recurrent,
+                        &[Some(1), Some(heads), Some(key_width), Some(value_width)],
+                        "recurrent carry",
+                    )?;
+                }
+                _ => {
+                    return Err(bad(
+                        "state variant differs from typed layer mixer; bind actual per-layer state ports",
+                    ));
+                }
+            }
+        }
+        let mut hidden = input.embeddings;
+        let mut carries = Vec::with_capacity(self.layers.len());
+        for (layer, carry) in self.layers.iter().zip(input.carries) {
+            let normalized = layer.pre.forward(op, hidden.clone())?;
+            let (branch, carry) = match (&layer.mixer, carry) {
+                (Mixer::Mha(m), Carry::Kv(kv)) => {
+                    let (branch, kv) = m.forward(op, normalized, &input.positions, kv)?;
+                    (branch, Carry::Kv(kv))
+                }
+                (
+                    Mixer::Delta(m),
+                    Carry::Delta {
+                        convolution,
+                        recurrent,
+                    },
+                ) => {
+                    let y = m.forward(
+                        op,
+                        GatedDeltaMixerInputs {
+                            hidden: normalized,
+                            convolution_history: Some(convolution),
+                            recurrent_state: Some(recurrent),
+                        },
+                    )?;
+                    (
+                        y.output,
+                        Carry::Delta {
+                            convolution: y.convolution_history,
+                            recurrent: y.recurrent_state,
+                        },
+                    )
+                }
+                _ => {
+                    return Err(bad(
+                        "preflighted carry changed variant while building graph",
+                    ));
+                }
+            };
+            hidden = dense::sequential_finish(op, hidden, branch, &layer.post, &layer.ffn, None)?;
+            carries.push(carry);
+        }
+        let hidden = self.final_norm.forward(op, hidden)?;
+        let logits = self.output.forward(op, hidden.clone())?;
+        Ok(Outputs {
+            hidden,
+            logits,
+            carries,
+        })
+    }
+}
+impl SequentialHybrid {
+    pub fn build(&self, task: TaskOptions, limits: Limits) -> Result<BuiltModel> {
+        let context = task.effective_context(self.context);
+        let mut graph = GraphBuilder::new(limits);
+        let s = graph.symbol("tokens")?;
+        let input = match task.sequence_source {
+            SequenceInputKind::TokenIds => {
+                graph.input("input_ids", DataType::Int64, vec![1.into(), s])?
+            }
+            SequenceInputKind::InputsEmbeds => graph.input(
+                "inputs_embeds",
+                DataType::Float32,
+                vec![1.into(), s, self.hidden.into()],
+            )?,
+        };
+        let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), s])?;
+        let mut carries = Vec::new();
+        let mut groups = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            match layer.carry {
+                CarryKind::Kv { heads, width } => {
+                    let (key, k) = port(
+                        &mut graph,
+                        i,
+                        "key",
+                        &[1, heads as i64, 0, width as i64],
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Key,
+                        },
+                    )?;
+                    let (value, v) = port(
+                        &mut graph,
+                        i,
+                        "value",
+                        &[1, heads as i64, 0, width as i64],
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Value,
+                        },
+                    )?;
+                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
+                    carries.push(Carry::Kv(KvValues { key, value }));
+                }
+                CarryKind::Delta {
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let (convolution, c) = port(
+                        &mut graph,
+                        i,
+                        "gdn_conv",
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    let (recurrent, r) = port(
+                        &mut graph,
+                        i,
+                        "gdn_recurrent",
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
+                    carries.push(Carry::Delta {
+                        convolution,
+                        recurrent,
+                    });
+                }
+            }
+        }
+        let embeddings = match task.sequence_source {
+            SequenceInputKind::TokenIds => {
+                super::embedding::TokenEmbedding::new(self.embedding.clone())?
+                    .forward(&mut graph.ops(), input)?
+            }
+            SequenceInputKind::InputsEmbeds => input,
+        };
+        let result = self.forward(
+            &mut graph.ops(),
+            Inputs {
+                embeddings,
+                positions,
+                carries,
+            },
+        )?;
+        graph.output("logits", &result.logits)?;
+        graph.output("last_hidden_state", &result.hidden)?;
+        for (i, carry) in result.carries.into_iter().enumerate() {
+            match carry {
+                Carry::Kv(kv) => {
+                    graph.output(&format!("present.{i}.key"), &kv.key)?;
+                    graph.output(&format!("present.{i}.value"), &kv.value)?;
+                }
+                Carry::Delta {
+                    convolution,
+                    recurrent,
+                } => {
+                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
+                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
+                }
+            }
+        }
+        let names = groups
+            .iter()
+            .map(|g| g.name.clone())
+            .collect::<BTreeSet<_>>();
+        for g in &mut groups {
+            g.capabilities.cascade = names
+                .iter()
+                .filter(|n| n.as_str() != g.name.as_str())
+                .cloned()
+                .collect();
+        }
+        let mut kv_inputs = Vec::new();
+        let mut kv_outputs = Vec::new();
+        let mut pairs = Vec::new();
+        for g in &groups {
+            for p in &g.ports {
+                if g.update == Some(StateUpdate::Append) {
+                    kv_inputs.push(p.input.clone());
+                    kv_outputs.push(p.output.clone());
+                } else {
+                    pairs.push(onnx_genai_metadata::LoopStatePair {
+                        input: p.input.clone(),
+                        output: p.output.clone(),
+                    });
+                }
+            }
+        }
+        let decoder = DecoderAbi {
+            sequence_source: Some(task.sequence_source),
+            token_input: (task.sequence_source == SequenceInputKind::TokenIds)
+                .then(|| "input_ids".into()),
+            inputs_embeds_input: (task.sequence_source == SequenceInputKind::InputsEmbeds)
+                .then(|| "inputs_embeds".into()),
+            position_ids_input: Some("position_ids".into()),
+            logits_output: Some("logits".into()),
+            hidden_output: Some("last_hidden_state".into()),
+            kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
+            kv_inputs: Some(kv_inputs),
+            kv_outputs: Some(kv_outputs),
+            state_pairs: Some(pairs),
+            state_groups: groups,
+            aliasing: Some(StateAliasing::Forbidden),
+            ..DecoderAbi::default()
+        };
+        Ok(BuiltModel {
+            graph: graph.finish()?,
+            decoder,
+            source_bindings: self.sources.clone(),
+            input_embedding: self.embedding.binding().clone(),
+            input_vocab: self.input_vocab,
+            output_vocab: self.output_vocab,
+            max_sequence_length: context,
+        })
+    }
+}
