@@ -247,6 +247,39 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict INT64 Unsqueeze preserves all bits");
 
+    let mut unsqueeze_f32 = Graph::new();
+    unsqueeze_f32.opset_imports.insert(String::new(), 14);
+    let data = unsqueeze_f32.create_named_value("data", DataType::Float32, static_shape([2, 2]));
+    let axes = unsqueeze_f32.create_named_value("axes", DataType::Int64, static_shape([1]));
+    let output =
+        unsqueeze_f32.create_named_value("output", DataType::Float32, static_shape([2, 1, 2]));
+    unsqueeze_f32.add_input(data);
+    unsqueeze_f32.add_output(output);
+    unsqueeze_f32.set_initializer(
+        axes,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                1i64.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    unsqueeze_f32.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(data), Some(axes)],
+        vec![output],
+    ));
+    let data = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let actual = build(unsqueeze_f32)?.run(&[("data", &data)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [1., 2., 3., 4.],
+        "incorrect strict FP32 Unsqueeze"
+    );
+    println!("PASS: strict FP32 Unsqueeze");
+
     for empty_past in [false, true] {
         let mut concat = Graph::new();
         concat.opset_imports.insert(String::new(), 14);

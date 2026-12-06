@@ -510,8 +510,7 @@ impl ExecutionProvider for DriftProvider {
                 return dtypes == [DataType::Int64] && cast_elements(shapes).is_some();
             }
             if let Some(layout) = WordLayout::for_node(node, opset) {
-                return matches!(dtypes, [data, DataType::Int64] if layout.accepts(*data))
-                    && layout.words(shapes).is_some();
+                return matches!(dtypes, [data, DataType::Int64] if layout.word_count(shapes, *data).is_some());
             }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
@@ -581,23 +580,17 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(layout) = WordLayout::for_node(node, opset) {
-            let words = layout.words(shapes).ok_or_else(|| {
+            let elements = layout.elements(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "ML Drift cannot copy {} inputs {shapes:?}",
                     node.op_type
                 ))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: words is positive and within the backend's index range.
-            let handle =
-                unsafe { (self.backend.copy_words)(words, error.as_mut_ptr(), error.len()) };
             return Ok(Box::new(WordLayoutKernel {
                 layout,
-                graph: DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile layout copy", &error))?,
-                    backend: Arc::clone(&self.backend),
-                },
+                backend: Arc::clone(&self.backend),
+                compiled: Mutex::new(None),
+                elements,
                 input_shape: shapes[0].clone(),
                 parameter_count: shapes[1][0],
             }));
@@ -994,30 +987,24 @@ impl WordLayout {
         }
     }
 
-    fn accepts(self, data: DataType) -> bool {
-        match self {
-            Self::Unsqueeze => data == DataType::Int64,
-            Self::Reshape { .. } => data == DataType::Float32,
-        }
+    fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
+        layout_words(self.elements(shapes)?, dtype)
     }
 
-    fn words(self, shapes: &[Vec<usize>]) -> Option<i32> {
+    fn elements(self, shapes: &[Vec<usize>]) -> Option<usize> {
         let [data, params] = shapes else { return None };
         let [count] = params.as_slice() else {
             return None;
         };
-        let words_per_value = match self {
-            Self::Unsqueeze if *count > 0 => {
-                i64::try_from(data.len().checked_add(*count)?).ok()?;
-                2usize
+        if matches!(self, Self::Unsqueeze) {
+            if *count == 0 {
+                return None;
             }
-            Self::Reshape { .. } => 1,
-            Self::Unsqueeze => return None,
-        };
-        let words = data
-            .iter()
-            .try_fold(words_per_value, |a, &b| a.checked_mul(b))?;
-        (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
+            i64::try_from(data.len().checked_add(*count)?).ok()?;
+        }
+        let elements = data.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+        layout_words(elements, DataType::Float32)?;
+        Some(elements)
     }
 
     fn output_shape(self, input: &[usize], params: &[i64]) -> Option<Vec<usize>> {
@@ -1080,8 +1067,19 @@ impl Drop for DeviceGraph {
     }
 }
 
+fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
+    let words = match dtype {
+        DataType::Float32 => elements,
+        DataType::Int64 => elements.checked_mul(2)?,
+        _ => return None,
+    };
+    (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
+}
+
 struct WordLayoutKernel {
-    graph: DeviceGraph,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(i32, DeviceGraph)>>,
+    elements: usize,
     layout: WordLayout,
     input_shape: Vec<usize>,
     parameter_count: usize,
@@ -1104,7 +1102,6 @@ impl Kernel for WordLayoutKernel {
         let destination = output.data_ptr_mut::<u32>();
         if !valid(data)
             || !valid(params)
-            || !self.layout.accepts(data.dtype)
             || params.dtype != DataType::Int64
             || data.shape != self.input_shape
             || params.shape != [self.parameter_count]
@@ -1143,16 +1140,39 @@ impl Kernel for WordLayoutKernel {
                 output.shape
             )));
         }
-        let source = [source.cast::<c_void>()];
-        let destination = [destination.cast::<c_void>()];
+        let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift layout copy requires FP32 or INT64 data".into())
+        })?;
+        let mut cache = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift layout graph lock was poisoned".into()))?;
         let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((count, graph)) if *count == words => graph,
+            _ => {
+                // SAFETY: the count is positive and within the backend's index range.
+                let handle =
+                    unsafe { (self.backend.copy_words)(words, error.as_mut_ptr(), error.len()) };
+                &cache
+                    .insert((
+                        words,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile layout copy", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
         // SAFETY: these layouts preserve the number and physical order of all
         // words. The backend copies exactly the compiled number of words.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                source.as_ptr(),
-                destination.as_ptr(),
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast::<c_void>()].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
                 error.as_mut_ptr(),
                 error.len(),
             )
