@@ -1,7 +1,7 @@
 # llama.cpp protocol compatibility
 
 The [generated endpoint registration matrix](LLAMA_CPP_ENDPOINT_MATRIX.md) inventories
-all 55 static upstream method/path contracts, including aliases and conditional routes.
+all 59 static upstream method/path contracts, including aliases and conditional routes.
 Its route-presence results are separate from the behavioral evidence below.
 The [behavioral acceptance matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md) links concrete
 test assertions and preserves unfinished requirements. Source links are distinct
@@ -26,7 +26,7 @@ their Python packages or preloading their libraries. The default wheel has no
 ORT dependency; `ort` and `ort-cuda` extras supply explicit test/reference runs.
 
 The server embeds official Llama Chat 0.4.0 from
-[llama.cpp nightly b12974](https://github.com/ggml-org/llama.cpp/tree/72a780e6a6b5e64aee96379f67765760003d7948/ui/apps/chat),
+[immutable llama.cpp c8abb2d](https://github.com/ggml-org/llama.cpp/tree/c8abb2d842ab729f9a5fb819f6348fd0d62518ef/ui/apps/chat),
 built with upstream's `VITE_PUBLIC_AGENTIC=false` chat-only configuration and a
 small patch connecting direct chat/control/replay fetches to upstream
 `config.json` server routing. The official static server can host the same
@@ -39,8 +39,9 @@ The static endpoint inventory is independently pinned to llama.cpp
 `c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (observed 2026-12-06): its 68 source
 registrations resolve to 59 distinct method/path contracts, including seven
 external-harness exclusions. The four new background-task contracts do not add
-process execution to this server. This route refresh does not update the UI
-assets or prove complete behavioral parity. Detailed behavior
+process execution to this server. The static inventory is independent of the
+bundled UI source and assets; neither route presence nor an asset refresh proves
+complete behavioral parity. Detailed behavior
 citations below retain the revisions where each implementation was reviewed;
 source-bound browser/runtime receipts establish only their executed cases.
 The patch, build configuration and hashes are recorded with asset provenance.

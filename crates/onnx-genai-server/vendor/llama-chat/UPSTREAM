@@ -1,5 +1,5 @@
 https://github.com/ggml-org/llama.cpp.git
-72a780e6a6b5e64aee96379f67765760003d7948
+c8abb2d842ab729f9a5fb819f6348fd0d62518ef
 ui/apps/chat
 Built with npm ci && npm run build; scripts/llama_chat/server-config.patch applied; VITE_PUBLIC_AGENTIC=false (official chat-only build).
 Official config.json transport and unmodified CLI static server.

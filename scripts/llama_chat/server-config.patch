@@ -1,7 +1,7 @@
 diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/lib/services/chat.service.ts
 --- a/ui/apps/chat/src/lib/services/chat.service.ts
 +++ b/ui/apps/chat/src/lib/services/chat.service.ts
-@@ -52,6 +52,7 @@
+@@ -55,6 +55,7 @@
  	imageContentPart,
  	toolResultMediaParts
  } from '#lib/utils/media-content-parts.ts';
@@ -9,7 +9,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  import { streamIdentity } from '#lib/utils/stream-identity.ts';
  
  /** How stored messages are shaped for the model a request goes to. */
-@@ -103,7 +104,7 @@
+@@ -106,7 +107,7 @@
  	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
  		try {
  			const url = model ? `${API_SLOTS.LIST}?model=${encodeURIComponent(model)}` : API_SLOTS.LIST;
@@ -18,7 +18,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  
  			if (!res.ok) return true;
  
-@@ -825,7 +826,7 @@
+@@ -870,7 +871,7 @@
  	 * conv::model identity when a model was bound at POST time.
  	 */
  	static async lookupStreamSessions(conversationIds: string[]): Promise<ApiStreamSession[]> {
@@ -27,7 +27,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  			body: JSON.stringify({ conversation_ids: conversationIds }),
  			headers: getJsonHeaders(),
  			method: 'POST'
-@@ -925,7 +926,7 @@
+@@ -970,7 +971,7 @@
  		}
  
  		try {
@@ -36,7 +36,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  				body: JSON.stringify(requestBody),
  				headers: getJsonHeaders(),
  				method: 'POST',
-@@ -1311,7 +1312,7 @@
+@@ -1356,7 +1357,7 @@
  				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
  			}
  
@@ -45,7 +45,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  				body: JSON.stringify(requestBody),
  				headers,
  				method: 'POST',
-@@ -1423,7 +1424,7 @@
+@@ -1468,7 +1469,7 @@
  		if (model) body.model = model;
  
  		try {
@@ -54,7 +54,7 @@ diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/li
  				body: JSON.stringify(body),
  				headers: getJsonHeaders(),
  				method: 'POST'
-@@ -1454,7 +1455,7 @@
+@@ -1499,7 +1500,7 @@
  		const query = `${STREAM_QUERY_PARAMS.CONV_ID}=${encodeURIComponent(streamId)}`;
  		const offset = from === undefined ? '' : `&${STREAM_QUERY_PARAMS.FROM}=${from}`;
  
@@ -213,5 +213,38 @@ new file mode 100644
 +		setServerBase('https://second.example/api');
 +		await ChatService.stopReasoning('separate');
 +		expect(request.mock.calls[1][0]).toBe('https://second.example/api/v1/chat/completions/control');
++	});
++});
+diff --git a/ui/apps/chat/tests/unit/model-load-progress.test.ts b/ui/apps/chat/tests/unit/model-load-progress.test.ts
+new file mode 100644
+--- /dev/null
++++ b/ui/apps/chat/tests/unit/model-load-progress.test.ts
+@@ -0,0 +1,28 @@
++import type { ModelLoadProgress } from '#lib/types/models.js';
++import type { ApiModelLoadStage } from '#lib/types/api.js';
++import { modelLoadFraction, modelLoadProgressText } from '#lib/utils/progress.ts';
++import { describe, expect, it } from 'vitest';
++
++describe('official model-load progress contract', () => {
++	it('handles status-only loading without inventing stage progress', () => {
++		expect(modelLoadFraction(null)).toBe(0);
++		expect(modelLoadProgressText(null)).toBeNull();
++	});
++	it('accepts real progress before a stage plan is known', () => {
++		const progress = { current: 'text_model', value: 0.35 } as ModelLoadProgress;
++		expect(modelLoadFraction(progress)).toBeCloseTo(0.35);
++		expect(modelLoadProgressText(progress)).toBe('Loading weights 35%');
++	});
++	it('retains the legitimate projector phase after the obsolete bare-stage notification was removed', () => {
++		const stages = ['text_model', 'mmproj_model'] as ApiModelLoadStage[];
++		expect(modelLoadFraction({ current: 'text_model', stages, value: 1 })).toBeCloseTo(0.9);
++		expect(modelLoadFraction({ current: 'mmproj_model', stages, value: 0.5 })).toBeCloseTo(0.95);
++		expect(modelLoadProgressText({ current: 'mmproj_model', stages, value: 1 })).toBe('Loading projector 100%');
++	});
++	it('respects all declared draft and projector stages instead of assuming two phases', () => {
++		const stages = ['text_model', 'spec_model', 'mmproj_model'] as ApiModelLoadStage[];
++		expect(modelLoadFraction({ current: 'text_model', stages, value: 1 })).toBeCloseTo(0.8);
++		expect(modelLoadFraction({ current: 'spec_model', stages, value: 1 })).toBeCloseTo(0.9);
++		expect(modelLoadFraction({ current: 'mmproj_model', stages, value: 1 })).toBeCloseTo(1);
 +	});
 +});

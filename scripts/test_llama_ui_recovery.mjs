@@ -46,7 +46,7 @@ const proof = {
     ONNX_GENAI_ORT_LIB: "/nxrt-deliberately-missing-ort/libonnxruntime.dylib",
   },
 };
-assert.equal(proof.upstream.commit, "72a780e6a6b5e64aee96379f67765760003d7948");
+assert.equal(proof.upstream.commit, "c8abb2d842ab729f9a5fb819f6348fd0d62518ef");
 const { chromium } = await import(pathToFileURL(resolve(playwright)).href);
 const { createChatServer } = await import(
   pathToFileURL(resolve(vendor, "cli/server.mjs")).href

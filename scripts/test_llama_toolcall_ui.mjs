@@ -40,7 +40,7 @@ const proof = {
   requests: [],
   responses: [],
 };
-assert.equal(proof.upstream.commit, "72a780e6a6b5e64aee96379f67765760003d7948");
+assert.equal(proof.upstream.commit, "c8abb2d842ab729f9a5fb819f6348fd0d62518ef");
 const dir = await mkdtemp(join(tmpdir(), "nxrt-native-toolcall-ui-"));
 let browser,
   backend,
@@ -63,10 +63,11 @@ try {
     delete tokenizer.model.vocab[old];
     tokenizer.model.vocab[text] = id;
   }
+  const stopMarker = "<fixture-stop>";
   const wire =
-    'before<|tools_prefix|>[{"read":{"city":"Paris"}}]<|tools_suffix|>after';
+    'before<|tools_prefix|>[{"read":{"city":"Paris"}}]<|tools_suffix|>after' + stopMarker;
   const bad =
-    'before<|tools_prefix|>[{"read":{"city":"wrong"}}]<|tools_suffix|>after';
+    'before<|tools_prefix|>[{"read":{"city":"wrong"}}]<|tools_suffix|>after' + stopMarker;
   tokenizer.decoder = {
     type: "Sequence",
     decoders: [
@@ -160,6 +161,7 @@ try {
   const forbidden = [],
     errors = [],
     posts = [];
+  proof.posts = posts; proof.rawErrors = errors; proof.forbiddenRequests = forbidden;
   context.on("request", (request) => {
     const path = new URL(request.url()).pathname;
     if (/^\/tools(?:\/|$)/.test(path) || path === "/cors-proxy")
@@ -173,7 +175,8 @@ try {
       posts.push(request.postDataJSON());
   });
   const custom = {
-    max_tokens: 1,
+    max_tokens: 2,
+    stop: [stopMarker],
     temperature: 0,
     logit_bias: { 22: 1000, 23: 1001 },
     tool_choice: "required",
@@ -282,6 +285,7 @@ try {
   proof.rendered = await message.innerText();
   assert(/read/i.test(proof.rendered));
   assert(!proof.rendered.includes("<|tools_"));
+  assert(!proof.rendered.includes(stopMarker), "the actual stop marker must not render");
   await page.reload({ waitUntil: "networkidle" });
   const restored = page
     .getByLabel("Assistant message with actions", { exact: true })
@@ -289,6 +293,7 @@ try {
   await restored.waitFor();
   proof.restored = await restored.innerText();
   assert(/read/i.test(proof.restored), "persisted call missing after reload");
+  assert(!proof.restored.includes(stopMarker), "the stop marker must not persist");
   assert.deepEqual(forbidden, []);
   assert.equal(overflow, false);
   assert.deepEqual(errors, []);
@@ -302,6 +307,10 @@ try {
     !posts.some((x) => x.messages.some((m) => m.role === "tool")),
     "UI executed/injected a tool result",
   );
+  const toolPost = posts.find((x) => x.tools?.some((t) => t.function?.name === "read"));
+  assert.equal(toolPost.max_tokens, 2);
+  assert.deepEqual(toolPost.stop, [stopMarker]);
+  assert.equal(toolPost.tool_choice, "required");
   const after = await executionSnapshot(api);
   assert.equal(
     after.predicted - baseline.predicted,
@@ -321,6 +330,7 @@ try {
   proof.backendDiagnostics = diagnostics;
   throw error;
 } finally {
+  proof.posts = (proof.posts ?? []).slice(0, 64); proof.rawErrors = (proof.rawErrors ?? []).slice(0, 64); proof.forbiddenRequests = (proof.forbiddenRequests ?? []).slice(0, 64); proof.backendDiagnostics = diagnostics;
   await writeFile(receiptPath, JSON.stringify(proof, null, 2));
   if (browser) await browser.close();
   if (ui) {
