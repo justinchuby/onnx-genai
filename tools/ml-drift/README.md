@@ -60,9 +60,24 @@ Mul. The remaining decoder operators and KV state are on the host.
 | macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
 | macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn strict Session on the physical Apple M1 Max GPU. Validated with Dawn release v20261204.172925. |
-| Linux, Windows, Android and iOS | Native device validation pending. The macOS-to-Windows Rust check could not enter the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
-| Browser | The native Dawn adapter depends on synchronous readback and shared-library loading. Browser support requires a browser host integration with asynchronous WebGPU readback. |
+| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. App signing, packaging, and device execution are pending. |
+| Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
+| Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. Browser execution needs a WASM Session host, a browser WebGPU device entry point and suspendable readback through ML Drift's Emscripten path. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
 staging. An nxrt partition may currently contain multiple Drift submissions.
+
+## iOS cross-build
+
+With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
+
+```sh
+tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
+  --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
+  --apple_platform_type=ios --ios_minimum_os=17.0
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+  cargo build --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
+    --lib --example strict_session
+```

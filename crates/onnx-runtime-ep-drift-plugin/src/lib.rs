@@ -314,6 +314,25 @@ impl Kernel for DriftKernel {
 
 use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
 
+// The factory can fail before the shared EP helper stores the host API.
+unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut ort::OrtStatus {
+    // SAFETY: a non-null pointer to the API base and its returned table are
+    // owned by the calling ORT host for the lifetime of the plugin.
+    let create_status = unsafe {
+        api_base
+            .as_ref()
+            .and_then(|base| base.GetApi)
+            .and_then(|get| get(ort::ORT_API_VERSION).as_ref())
+            .and_then(|api| api.CreateStatus)
+    };
+    let Some(create_status) = create_status else {
+        return std::ptr::null_mut();
+    };
+    let message = std::ffi::CString::new(error.replace('\0', "")).expect("removed embedded NUL");
+    // SAFETY: ORT copies the NUL-terminated diagnostic during the call.
+    unsafe { create_status(ort::ORT_FAIL, message.as_ptr()) }
+}
+
 /// # Safety
 /// All arguments must satisfy the ORT plugin C ABI.
 #[unsafe(no_mangle)]
@@ -365,19 +384,12 @@ pub unsafe extern "C" fn CreateEpFactories(
                     std::ptr::null_mut(),
                 )
             },
-            Err(error) => {
-                // SAFETY: the host owns the API table and status creation callback.
-                unsafe {
-                    let api = (*api_base).GetApi.unwrap()(ort::ORT_API_VERSION);
-                    let message = std::ffi::CString::new(error.replace('\0', "")).unwrap();
-                    (*api).CreateStatus.unwrap()(ort::ORT_FAIL, message.as_ptr())
-                }
-            }
+            // SAFETY: api_base belongs to the ABI caller.
+            Err(error) => unsafe { factory_error(api_base, &error) },
         }
     });
-    result.unwrap_or_else(|_| {
-        onnx_runtime_ep_plugin::panic_to_fail_status("ML Drift factory panicked")
-    })
+    // SAFETY: api_base belongs to the ABI caller.
+    result.unwrap_or_else(|_| unsafe { factory_error(api_base, "ML Drift factory panicked") })
 }
 
 /// # Safety
