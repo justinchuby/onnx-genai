@@ -1,15 +1,16 @@
 # ML Drift execution provider
 
-The feasibility probe builds against ML Drift commit
-`a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a`. It requires a Metal-capable Mac,
-Xcode, and Bazel 8.0.0 or a Bazel launcher that honors the upstream version pin.
+The backend adapters build against ML Drift commit
+`a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a`. Use Bazel 8.0.0 or a Bazel
+launcher that honors the upstream version pin.
 
 ```sh
-BAZEL=/path/to/bazel-8.0.0 tools/ml-drift/run-metal-probe.sh /path/to/ml-drift
+BAZEL=/path/to/bazel-8.0.0 tools/ml-drift/run-backend-probe.sh /path/to/ml-drift metal
 ```
 
-The probe compiles an FP32 Add → Mul graph with ML Drift and submits it to
-Metal. It compares logical output values with a host calculation. Each shape
+The probe compiles an FP32 Add → Mul graph with ML Drift and executes the
+requested backend. It exposes both node outputs and compares their logical
+values with a host calculation. Each shape
 uses three input sets with one compiled context. The five-channel case checks
 the logical boundary of a tensor with channel padding. The runner stages the
 probe in a temporary Bazel package in the upstream checkout and removes that
@@ -18,11 +19,20 @@ package on exit.
 ## Backend interface
 
 `drift_backend.h` defines the C boundary used by the probe. A compiled graph
-owns its backend context and can be reused across requests. The Metal adapter
-serializes each graph's runs and checks command completion before reading the
-result. Its current lowering covers same-shape dense FP32 Add and Mul. The
-Bazel target `libnxrt_drift_metal.dylib` exposes the same interface for the EP
-adapter. Host staging in this implementation is explicit.
+owns its backend context and can be reused across requests. The shared graph layer
+serializes calls on each compiled graph. Its lowering covers same-shape dense
+FP32 Add and Mul. Host staging is explicit.
+
+| Probe argument | Shared library Bazel target | Backend dependency |
+| --- | --- | --- |
+| `metal` | `libnxrt_drift_metal.dylib` | Xcode and a Metal GPU |
+| `opencl` | `nxrt_drift_opencl_backend` | A GPU OpenCL driver discoverable by ML Drift |
+| `opengl_es` | `nxrt_drift_opengl_es_backend` | EGL and OpenGL ES 3.1 libraries |
+| `webgpu` | `nxrt_drift_webgpu_backend` | Native Dawn registered as `@dawn` using the pinned checkout’s WebGPU setup |
+
+The three portable targets receive their library prefix and extension from
+Bazel. The WebGPU adapter uses native Dawn's synchronous readback. Browser
+WebGPU requires an async host integration and a browser-compatible nxrt build.
 
 ## Cross-platform acceptance
 
@@ -33,8 +43,8 @@ each backend on a system that exposes it, including Android for OpenCL and
 OpenGL ES, Apple targets for Metal, and Dawn native and browser configurations
 for WebGPU. A platform-independent C interface still needs an appropriate
 deployment path on each target, including static integration on targets where
-native shared-library loading is unavailable. The probe currently exercises
-macOS Metal.
+native shared-library loading is unavailable. Backend source coverage does
+not imply a given operating system or driver has passed the probe.
 
 ## Integration and acceptance
 
