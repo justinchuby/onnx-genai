@@ -68,18 +68,16 @@ impl RoutedWithShared {
     ) -> Result<Self> {
         let hidden = routed.hidden_width();
         if dtype != DataType::Float32
-            || shared.gate.dtype != dtype
-            || shared.up.dtype != dtype
+            || shared.pair.output_dtypes() != [dtype; 2]
             || shared.down.dtype != dtype
         {
-            return Err(invalid(
-                "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation; preserve source storage and deliberately choose F32 before composing",
-            ));
+            return Err(invalid(format!(
+                "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation: declared {dtype:?}, shared pair output dtypes {:?}, shared down {:?}; preserve source storage and deliberately choose F32 before composing",
+                shared.pair.output_dtypes(),
+                shared.down.dtype
+            )));
         }
-        if shared.gate.input_width() != hidden
-            || shared.up.input_width() != hidden
-            || shared.down.output_width() != hidden
-        {
+        if shared.pair.input_width() != hidden || shared.down.output_width() != hidden {
             return Err(invalid(format!(
                 "routed-with-shared requires shared MLP input/output hidden width {hidden} and a bias-free learned scalar gate [1,{hidden}]; shared intermediate width is independent of routed experts"
             )));

@@ -82,8 +82,11 @@ fn shared(f: &SyntheticQwen4Fixture, stem: &str) -> RoutedWithShared {
     )
     .unwrap();
     let shared = GatedMlp::new(
-        linear(f, &format!("{stem}.ffn_gate_shexp.weight")),
-        linear(f, &format!("{stem}.ffn_up_shexp.weight")),
+        onnx_genai_mobius::nn::ProjectionPair::separate(
+            linear(f, &format!("{stem}.ffn_gate_shexp.weight")),
+            linear(f, &format!("{stem}.ffn_up_shexp.weight")),
+        )
+        .unwrap(),
         linear(f, &format!("{stem}.ffn_down_shexp.weight")),
         Activation::Silu,
     )

@@ -1,7 +1,9 @@
 //! Stateful projected gated-delta mixer built from format-independent operators.
+use super::projection::slice_last;
 use super::{
-    CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, GroupedProjection,
-    Linear, ShortConvActivation, ShortConvInputs, compute_dtype, invalid, read_parameter,
+    CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, Linear,
+    ProjectionPair, ProjectionPairWeights, ShortConvActivation, ShortConvInputs, compute_dtype,
+    invalid, read_parameter,
 };
 use crate::{
     Result,
@@ -20,116 +22,6 @@ pub enum GatedDeltaOutputGate {
 pub enum ValueHeadLayout {
     Grouped,
     Tiled,
-}
-/// Real original matrices, either separate or concatenated by output rows.
-/// Concatenated weights are read once and their ACTIVATIONS are sliced; packed
-/// source bytes are never divided into invented named weight files.
-pub enum ProjectionPairWeights {
-    Separate {
-        first: Parameter,
-        second: Parameter,
-    },
-    Concatenated(Parameter),
-    /// One original matrix interleaves all declared fields inside each group.
-    /// First/second list the field widths contributing to each pair output,
-    /// flattened group-major per field then concatenated, never source repack.
-    GroupedFields {
-        projection: Parameter,
-        groups: usize,
-        first: Vec<usize>,
-        second: Vec<usize>,
-    },
-}
-#[derive(Clone)]
-enum ProjectionPair {
-    Separate(Linear, Linear),
-    Concatenated(Linear, usize, usize),
-    GroupedFields(GroupedProjection, usize),
-}
-impl ProjectionPair {
-    fn new(
-        weights: ProjectionPairWeights,
-        input: usize,
-        first: usize,
-        second: usize,
-        dtype: DataType,
-    ) -> Result<Self> {
-        let width = first
-            .checked_add(second)
-            .ok_or_else(|| invalid("gated delta projection row count overflow"))?;
-        let checked = |parameter: Parameter, rows| -> Result<Linear> {
-            let linear = Linear::new(parameter, None, dtype)?;
-            if linear.input_width() != input || linear.output_width() != rows {
-                return Err(invalid(format!(
-                    "gated delta projection requires actual [{rows},{input}] logical weight geometry"
-                )));
-            }
-            Ok(linear)
-        };
-        Ok(match weights {
-            ProjectionPairWeights::Separate {
-                first: a,
-                second: b,
-            } => Self::Separate(checked(a, first)?, checked(b, second)?),
-            ProjectionPairWeights::Concatenated(p) => {
-                Self::Concatenated(checked(p, width)?, first, second)
-            }
-            ProjectionPairWeights::GroupedFields {
-                projection,
-                groups,
-                first: a,
-                second: b,
-            } => {
-                let sum =
-                    |fields: &[usize]| fields.iter().try_fold(0usize, |s, &n| s.checked_add(n));
-                if a.is_empty()
-                    || b.is_empty()
-                    || sum(&a).and_then(|n| n.checked_mul(groups)) != Some(first)
-                    || sum(&b).and_then(|n| n.checked_mul(groups)) != Some(second)
-                {
-                    return Err(invalid(
-                        "grouped projection fields must cover the exact first/second semantic affine extents; supply the original per-group layout",
-                    ));
-                }
-                let first_fields = a.len();
-                let mut fields = a;
-                fields.extend(b);
-                Self::GroupedFields(
-                    GroupedProjection::new(checked(projection, width)?, groups, fields)?,
-                    first_fields,
-                )
-            }
-        })
-    }
-    fn forward(&self, op: &mut OpBuilder<'_>, input: &Value) -> Result<(Value, Value)> {
-        match self {
-            Self::Separate(a, b) => {
-                Ok((a.forward(op, input.clone())?, b.forward(op, input.clone())?))
-            }
-            Self::Concatenated(linear, a, b) => {
-                let value = linear.forward(op, input.clone())?;
-                Ok((
-                    slice_last(op, &value, 0, *a)?,
-                    slice_last(op, &value, *a, *a + *b)?,
-                ))
-            }
-            Self::GroupedFields(projection, first_count) => {
-                let mut fields = projection.forward(op, input.clone())?;
-                let second = fields.split_off(*first_count);
-                let concat = |op: &mut OpBuilder<'_>, values: Vec<Value>| -> Result<Value> {
-                    if values.len() == 1 {
-                        return values
-                            .into_iter()
-                            .next()
-                            .ok_or_else(|| invalid("validated grouped pair field missing"));
-                    }
-                    let inputs = values.iter().map(Input::Value).collect::<Vec<_>>();
-                    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])
-                };
-                Ok((concat(op, fields)?, concat(op, second)?))
-            }
-        }
-    }
 }
 pub struct GatedDeltaMixerWeights {
     /// First = Q,K,V concatenation; second = output gate Z.
@@ -184,18 +76,6 @@ pub struct GatedDeltaMixerOutputs {
     pub recurrent_state: Value,
     pub trajectory: Option<Value>,
 }
-fn slice_last(op: &mut OpBuilder<'_>, value: &Value, start: usize, end: usize) -> Result<Value> {
-    op.onnx(
-        "Slice",
-        &[
-            value.into(),
-            Input::Ints(&[start as i64]),
-            Input::Ints(&[end as i64]),
-            Input::Ints(&[-1]),
-        ],
-        &[],
-    )
-}
 impl GatedDeltaMixer {
     pub fn new(config: GatedDeltaMixerConfig, weights: GatedDeltaMixerWeights) -> Result<Self> {
         compute_dtype(config.dtype)?;
@@ -242,14 +122,14 @@ impl GatedDeltaMixer {
                 "gated delta convolution must have actual [2*Hk*Dk+Hv*Dv,K] depthwise geometry",
             ));
         }
-        let qkv_gate = ProjectionPair::new(
+        let qkv_gate = ProjectionPair::from_weights(
             weights.qkv_gate,
             config.hidden,
             conv_width,
             value_width,
             config.dtype,
         )?;
-        let beta_alpha = ProjectionPair::new(
+        let beta_alpha = ProjectionPair::from_weights(
             weights.beta_alpha,
             config.hidden,
             config.core.value_heads,
@@ -360,8 +240,8 @@ impl Module for GatedDeltaMixer {
                 ));
             }
         }
-        let (qkv, z) = self.qkv_gate.forward(op, &input.hidden)?;
-        let (b, a) = self.beta_alpha.forward(op, &input.hidden)?;
+        let (qkv, z) = self.qkv_gate.forward(op, input.hidden.clone())?;
+        let (b, a) = self.beta_alpha.forward(op, input.hidden.clone())?;
         let qkv = op.transpose(&qkv, &[0, 2, 1])?;
         let conv = self.convolution.forward(
             op,

@@ -79,6 +79,67 @@ impl<'a> AdmittedGgufGroup<'a> {
     pub fn sources(&self) -> &'a [AdmittedWeightSource] {
         self.sources
     }
+    /// Borrow one original tensor from its actual admitted member mapping.
+    ///
+    /// The canonical complete-group index determines both the original caller's
+    /// member ordinal and the exact payload window. No pathname is reopened,
+    /// member is reparsed or packed data is decoded. The returned view borrows
+    /// this group and its retained source owners; header-only indexes do not
+    /// provide this payload authority. Semantic value checks belong to callers.
+    pub fn tensor_view(
+        &self,
+        original_key: &str,
+    ) -> Result<crate::KeyedTensorView<'_>, LoaderError> {
+        let missing = |detail: &str| {
+            LoaderError::GraphBuild(format!(
+                "admitted GGUF tensor {original_key:?}: {detail}; original group members [{}]; select an existing original tensor key from this complete source group",
+                self.sources
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, source)| format!(
+                        "member {ordinal}: {:?} at '{}'",
+                        source.source().logical_label(),
+                        source.source().path().display()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        };
+        let tensor = self
+            .index
+            .index
+            .tensors
+            .get(original_key)
+            .ok_or_else(|| missing("key is absent from the original tensor inventory"))?;
+        let ordinal = *self.index.tensor_sources.get(original_key)
+            .ok_or_else(|| missing("canonical tensor has no original member ordinal; rebuild the group from its admitted sources"))?;
+        let source = self.sources.get(ordinal)
+            .ok_or_else(|| missing("canonical member ordinal is outside the retained source group; rebuild the group from its admitted sources"))?;
+        let storage = &tensor.storage;
+        let range_error = |detail: &str| {
+            LoaderError::GraphBuild(format!(
+                "admitted GGUF tensor {original_key:?}, member {ordinal} {:?} at '{}', byte offset {} and length {}: {detail}; restore the complete original member and rebuild its admitted group before reading tensor values",
+                source.source().logical_label(),
+                source.source().path().display(),
+                storage.offset,
+                storage.bytes
+            ))
+        };
+        let end = storage
+            .offset
+            .checked_add(storage.bytes)
+            .ok_or_else(|| range_error("payload range exceeds host indices"))?;
+        let data = source.bytes().get(storage.offset..end).ok_or_else(|| {
+            range_error("payload range exceeds the actual retained member mapping")
+        })?;
+        Ok(crate::KeyedTensorView {
+            dtype: storage.dtype,
+            shape: storage.shape.clone(),
+            packed_format: tensor.packed_format,
+            decoded_shape: tensor.decoded_shape.clone(),
+            data,
+        })
+    }
     pub fn keyed_files(&self) -> Vec<crate::KeyedWeightFile> {
         self.index
             .source_order

@@ -412,7 +412,11 @@ pub(crate) fn feed_forward(
             )?;
             let width = gate.output_width();
             Ok((
-                FeedForwardModule::Gated(GatedMlp::new(gate, up, down, activation)?),
+                FeedForwardModule::Gated(GatedMlp::new(
+                    crate::nn::ProjectionPair::separate(gate, up)?,
+                    down,
+                    activation,
+                )?),
                 width,
             ))
         }

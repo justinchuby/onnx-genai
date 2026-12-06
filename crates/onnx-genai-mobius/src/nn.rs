@@ -258,24 +258,21 @@ impl Module for LayerNorm {
 
 #[derive(Clone)]
 pub struct GatedMlp {
-    gate: Linear,
-    up: Linear,
+    pair: ProjectionPair,
     down: Linear,
     activation: Activation,
 }
 impl GatedMlp {
-    pub fn new(gate: Linear, up: Linear, down: Linear, activation: Activation) -> Result<Self> {
-        if gate.input_width() != up.input_width()
-            || gate.output_width() != up.output_width()
-            || down.input_width() != gate.output_width()
-        {
-            return Err(invalid(
-                "gated MLP requires matching gate/up geometry and a compatible final projection",
-            ));
+    pub fn new(pair: ProjectionPair, down: Linear, activation: Activation) -> Result<Self> {
+        let widths = pair.output_widths();
+        if widths[0] != widths[1] || down.input_width() != widths[0] {
+            return Err(invalid(format!(
+                "gated MLP requires matching gate/up geometry and a compatible final projection: pair output widths {widths:?}, down input width {}",
+                down.input_width()
+            )));
         }
         Ok(Self {
-            gate,
-            up,
+            pair,
             down,
             activation,
         })
@@ -286,9 +283,8 @@ impl Module for GatedMlp {
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
-        let gate = self.gate.forward(op, input.clone())?;
+        let (gate, up) = self.pair.forward(op, input)?;
         let gate = self.activation.forward(op, gate)?;
-        let up = self.up.forward(op, input)?;
         let product = op.mul(&gate, &up)?;
         self.down.forward(op, product)
     }
@@ -360,8 +356,8 @@ pub use gated_delta::{GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, GatedD
 mod gated_delta_mixer;
 pub use gated_delta_mixer::{
     GatedDeltaMixer, GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerOutputs,
-    GatedDeltaMixerWeights, GatedDeltaOutputGate, ProjectionPairWeights, RmsNormGated,
-    RmsNormGatedInputs, RmsNormGatedOutputs, ValueHeadLayout,
+    GatedDeltaMixerWeights, GatedDeltaOutputGate, RmsNormGated, RmsNormGatedInputs,
+    RmsNormGatedOutputs, ValueHeadLayout,
 };
 
 pub mod rank_to_physical;
@@ -394,7 +390,7 @@ mod attention_window;
 pub use attention_window::{SlidingWindowMask, WindowInputs};
 
 mod projection;
-pub use projection::{Projection3, ProjectionValues};
+pub use projection::{Projection3, ProjectionPair, ProjectionPairWeights, ProjectionValues};
 
 mod softcap;
 pub use softcap::Softcap;

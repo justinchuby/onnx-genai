@@ -185,8 +185,11 @@ impl Modules {
             linear: up.clone(),
             mlp: Mlp::new(up.clone(), down.clone(), Activation::Silu).unwrap(),
             gated: GatedMlp::new(
-                Linear::new(f.parameter("gate"), None, DataType::Float32).unwrap(),
-                up,
+                onnx_genai_mobius::nn::ProjectionPair::separate(
+                    Linear::new(f.parameter("gate"), None, DataType::Float32).unwrap(),
+                    up,
+                )
+                .unwrap(),
                 down,
                 Activation::Silu,
             )
@@ -694,4 +697,186 @@ fn original_f32_activation_views_match_independent_scalar() {
 #[test]
 fn original_half_activation_views_match_rounded_scalar() {
     original_activation_views(DataType::Float16);
+}
+
+#[test]
+fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
+    use onnx_genai_mobius::nn::ProjectionPair;
+    let mut fixture = Fixture::new(DataType::Float32);
+    let mut insert = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
+        let bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        fixture.values.insert(
+            name.into(),
+            Stored {
+                shape,
+                values,
+                bytes,
+            },
+        );
+    };
+    insert("gate_bias", vec![3], vec![0.43, -0.18, 0.27]);
+    let mut whole_weight = fixture.values["gate"].values.clone();
+    whole_weight.extend_from_slice(&fixture.values["up"].values);
+    let mut whole_bias = fixture.values["gate_bias"].values.clone();
+    whole_bias.extend_from_slice(&fixture.values["up_bias"].values);
+    fixture.values.insert(
+        "original_gate_up".into(),
+        Stored {
+            shape: vec![6, 2],
+            bytes: whole_weight.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            values: whole_weight,
+        },
+    );
+    fixture.values.insert(
+        "original_gate_up_bias".into(),
+        Stored {
+            shape: vec![6],
+            bytes: whole_bias.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            values: whole_bias,
+        },
+    );
+    let affine = |name: &str, bias: &str| {
+        Linear::new(
+            fixture.parameter(name),
+            Some(fixture.parameter(bias)),
+            DataType::Float32,
+        )
+        .unwrap()
+    };
+    let separate = GatedMlp::new(
+        ProjectionPair::separate(affine("gate", "gate_bias"), affine("up", "up_bias")).unwrap(),
+        affine("down", "down_bias"),
+        Activation::Silu,
+    )
+    .unwrap();
+    assert!(
+        ProjectionPair::concatenated(affine("original_gate_up", "original_gate_up_bias"), [3, 2])
+            .is_err()
+    );
+    assert!(
+        ProjectionPair::concatenated(affine("original_gate_up", "original_gate_up_bias"), [0, 6])
+            .is_err()
+    );
+    assert!(
+        ProjectionPair::concatenated(
+            affine("original_gate_up", "original_gate_up_bias"),
+            [usize::MAX, 1]
+        )
+        .is_err()
+    );
+    let fused = GatedMlp::new(
+        ProjectionPair::concatenated(affine("original_gate_up", "original_gate_up_bias"), [3, 3])
+            .unwrap(),
+        affine("down", "down_bias"),
+        Activation::Silu,
+    )
+    .unwrap();
+    // Expected math reads the actual separate original scalar rows/biases,
+    // never the new pair module or concatenated activation implementation.
+    let gate = fixture.linear(&INPUT, "gate", Some("gate_bias"));
+    let up = fixture.linear(&INPUT, "up", Some("up_bias"));
+    let product = gate
+        .iter()
+        .zip(up)
+        .map(|(&g, u)| g / (1. + (-g).exp()) * u)
+        .collect::<Vec<_>>();
+    let expected = fixture.linear(&product, "down", Some("down_bias"));
+    let unbiased_gate = fixture.linear(&INPUT, "gate", None);
+    let wrong = unbiased_gate
+        .iter()
+        .zip(fixture.linear(&INPUT, "up", Some("up_bias")))
+        .map(|(&g, u)| g / (1. + (-g).exp()) * u)
+        .collect::<Vec<_>>();
+    let wrong = fixture.linear(&wrong, "down", Some("down_bias"));
+    assert!(
+        expected
+            .iter()
+            .zip(&wrong)
+            .any(|(a, b)| (a - b).abs() > 3e-5),
+        "gate bias must be numerically observed"
+    );
+    let unbiased_up = fixture.linear(&INPUT, "up", None);
+    let wrong_up = gate
+        .iter()
+        .zip(unbiased_up)
+        .map(|(&g, u)| g / (1. + (-g).exp()) * u)
+        .collect::<Vec<_>>();
+    let wrong_up = fixture.linear(&wrong_up, "down", Some("down_bias"));
+    assert!(
+        expected
+            .iter()
+            .zip(&wrong_up)
+            .any(|(a, b)| (a - b).abs() > 3e-5),
+        "up bias must be numerically observed"
+    );
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 200,
+        max_inline_bytes: 4096,
+    });
+    let input = graph
+        .input("input", DataType::Float32, vec![2.into(), 2.into()])
+        .unwrap();
+    for (name, module) in [
+        ("separate0", &separate),
+        ("fused0", &fused),
+        ("separate1", &separate),
+        ("fused1", &fused),
+    ] {
+        let value = module.forward(&mut graph.ops(), input.clone()).unwrap();
+        graph.output(name, &value).unwrap();
+    }
+    let graph = graph.finish().unwrap();
+    let actual_names = graph
+        .initializers
+        .iter()
+        .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+        .map(|(id, _)| graph.value(*id).name.clone().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let names = [
+        "gate",
+        "gate_bias",
+        "up",
+        "up_bias",
+        "down",
+        "down_bias",
+        "original_gate_up",
+        "original_gate_up_bias",
+    ];
+    assert_eq!(actual_names, names.into_iter().map(String::from).collect());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("whole-original.safetensors");
+    fixture.write(&path);
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let mut owner = None;
+    for name in names {
+        let store = session.initializer_store();
+        let weight = store.named_initializer(name).unwrap();
+        let mapping = store
+            .external_mmap_provenance(weight.weight())
+            .expect("each complete original affine/bias retains source mmap")
+            .0;
+        if let Some(prior) = owner {
+            assert_eq!(prior, mapping);
+        } else {
+            owner = Some(mapping);
+        }
+    }
+    let input = Tensor::from_f32(&[2, 2], &INPUT).unwrap();
+    let outputs = session.run(&[("input", &input)]).unwrap();
+    assert_eq!(outputs.len(), 4);
+    for output in outputs {
+        let values = output.to_vec_f32();
+        assert_eq!(values.len(), expected.len());
+        for (a, b) in values.iter().zip(&expected) {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() < 3e-5,
+                "actual={a} expected={b}"
+            );
+        }
+    }
 }
