@@ -519,6 +519,9 @@ impl ExecutionProvider for DriftProvider {
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs.len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            if constant_fill(node, opset).is_some() {
+                return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
+            }
             if let Some(select) = SelectOp::for_node(node, opset) {
                 return dtypes == select.inputs() && select_shape(shapes).is_some();
             }
@@ -577,6 +580,17 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some(value) = constant_fill(node, opset) {
+            let rank = fill_rank(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot fill a constant for {shapes:?}"))
+            })?;
+            return Ok(Box::new(FillKernel {
+                backend: Arc::clone(&self.backend),
+                rank,
+                value,
+                compiled: Mutex::new(None),
+            }));
+        }
         if let Some(select) = SelectOp::for_node(node, opset) {
             let (output_shape, input_dims, output_dims) =
                 select_shape(shapes).ok_or_else(|| {
@@ -869,6 +883,139 @@ impl ExecutionProvider for DriftProvider {
         self.host.copy_async(src, dst, size)
     }
     fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
+    if !node.is_default_domain()
+        || node.op_type != "ConstantOfShape"
+        || opset < 9
+        || !matches!(node.inputs.as_slice(), [Some(_)])
+        || node.outputs.len() != 1
+        || node.attributes.len() > 1
+    {
+        return None;
+    }
+    if node.attributes.is_empty() {
+        return Some(0.0);
+    }
+    let onnx_runtime_ir::Attribute::Tensor(value) = node.attr("value")? else {
+        return None;
+    };
+    if value.dtype != DataType::Float32 || value.dims != [1] {
+        return None;
+    }
+    Some(f32::from_le_bytes((&value.data[..]).try_into().ok()?))
+}
+
+fn fill_rank(shapes: &[Vec<usize>]) -> Option<usize> {
+    let [shape] = shapes else { return None };
+    let [rank] = shape.as_slice() else {
+        return None;
+    };
+    (*rank <= 4).then_some(*rank)
+}
+
+struct FillKernel {
+    backend: Arc<Backend>,
+    rank: usize,
+    value: f32,
+    compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
+}
+
+impl Kernel for FillKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([shape], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape requires one shape and one output".into(),
+            ));
+        };
+        let source = shape.data_ptr::<i64>();
+        if shape.dtype != DataType::Int64
+            || shape.shape != [self.rank]
+            || !shape.device.device_type.is_host_accessible()
+            || !shape.is_contiguous()
+            || shape.is_absent()
+            || (self.rank > 0 && (source.is_null() || !source.is_aligned()))
+            || output.shape.len() != self.rank
+            || output.dtype != DataType::Float32
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape requires dense INT64 shape and FP32 output".into(),
+            ));
+        }
+        let values = if self.rank == 0 {
+            &[]
+        } else {
+            // SAFETY: the validated shape view spans the compiled number of INT64 values.
+            unsafe { std::slice::from_raw_parts(source, self.rank) }
+        };
+        if !values
+            .iter()
+            .zip(output.shape)
+            .all(|(&requested, &actual)| usize::try_from(requested) == Ok(actual))
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape output does not match requested dimensions".into(),
+            ));
+        }
+        if output.shape.contains(&0) {
+            return Ok(());
+        }
+        let dims = bhwc(output.shape).ok_or_else(|| {
+            EpError::KernelFailed(format!("ML Drift cannot fill output {:?}", output.shape))
+        })?;
+        let destination = output.data_ptr_mut::<f32>();
+        if destination.is_null() || !destination.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape output is null or unaligned".into(),
+            ));
+        }
+        let mut cache = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift ConstantOfShape graph lock was poisoned".into())
+        })?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((shape, graph)) if *shape == dims => graph,
+            _ => {
+                // SAFETY: the scalar and output descriptors each contain four positive extents.
+                let handle = unsafe {
+                    (self.backend.compile_expand)(
+                        [1; 4].as_ptr(),
+                        dims.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &cache
+                    .insert((
+                        dims,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile ConstantOfShape", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: the fill scalar and the validated output view remain live throughout the call.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [std::ptr::from_ref(&self.value).cast::<c_void>()].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute ConstantOfShape", &error));
+        }
         Ok(())
     }
 }

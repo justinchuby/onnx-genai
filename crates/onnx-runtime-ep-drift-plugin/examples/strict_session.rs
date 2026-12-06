@@ -622,6 +622,35 @@ fn main() -> anyhow::Result<()> {
         "PASS: strict FP32 Slice specializes different runtime bounds with the same output shape"
     );
 
+    let mut fill = Graph::new();
+    fill.opset_imports.insert(String::new(), 14);
+    let shape = fill.create_named_value("shape", DataType::Int64, static_shape([2]));
+    let output = fill.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+    fill.add_input(shape);
+    fill.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "ConstantOfShape",
+        vec![Some(shape)],
+        vec![output],
+    );
+    node.attributes.insert(
+        "value".into(),
+        onnx_runtime_ir::Attribute::Tensor(onnx_runtime_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            (-f32::MAX).to_le_bytes().to_vec(),
+        )),
+    );
+    fill.insert_node(node);
+    let shape = Tensor::from_i64(&[2], &[2, 3])?;
+    let actual = build(fill)?.run(&[("shape", &shape)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [-f32::MAX; 6],
+        "strict FP32 ConstantOfShape values differ"
+    );
+    println!("PASS: strict FP32 ConstantOfShape fills a runtime shape");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(
