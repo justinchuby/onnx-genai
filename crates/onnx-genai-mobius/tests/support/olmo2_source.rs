@@ -46,6 +46,14 @@ impl Fixture {
         f
     }
     pub fn olmo2_bytes(&self, fused: bool) -> Vec<u8> {
+        self.olmo2_bytes_with_facts(fused, &[])
+    }
+    /// Opt-in authored tokenizer only; the default writer remains unchanged.
+    #[allow(dead_code)] // Numerical-only consumers keep their original tokenizer-free bytes.
+    pub fn olmo2_bytes_with_tokenizer(&self, fused: bool) -> Vec<u8> {
+        self.olmo2_bytes_with_facts(fused, &wire::engine_tokenizer_facts(self.vocab))
+    }
+    fn olmo2_bytes_with_facts(&self, fused: bool, extra: &[wire::Fact]) -> Vec<u8> {
         let mut tensors = self.wire.clone();
         if fused {
             for l in 0..self.head_dims.len() {
@@ -93,6 +101,7 @@ impl Fixture {
             6,
             10000f32.to_le_bytes().to_vec(),
         ));
+        facts.extend_from_slice(extra);
         wire::container(&facts, &tensors)
     }
 }

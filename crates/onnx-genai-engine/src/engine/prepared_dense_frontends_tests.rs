@@ -1,0 +1,311 @@
+// Authored tiny original GGUF Engine boundaries; scalar math stays in source fixtures.
+#[allow(dead_code)]
+mod dense_frontend_engine_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/gptneox_fixture.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/stablelm_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/olmo2_source.rs"
+    ));
+}
+#[allow(dead_code)]
+mod routed_frontend_engine_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen2moe_fixture.rs"
+    ));
+}
+struct DenseFrontendEngineCase<F> {
+    label: &'static str,
+    original: Vec<u8>,
+    wrapped: Vec<u8>,
+    source_context: usize,
+    vocab: usize,
+    destructive_recurrent: bool,
+    tolerance: f32,
+    expected_logits: F,
+}
+fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
+    case: DenseFrontendEngineCase<F>,
+) -> anyhow::Result<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let original_before = case.original.clone();
+    let original = onnx_runtime_loader::gguf_index(&case.original, case.original.len() as u64)?;
+    let wrapped = onnx_runtime_loader::gguf_index(&case.wrapped, case.wrapped.len() as u64)?;
+    assert_eq!(
+        original.tensors.len(),
+        wrapped.tensors.len(),
+        "{} tokenizer adds no tensors",
+        case.label
+    );
+    let embedding = &original.tensors["token_embd.weight"];
+    assert_eq!(embedding.storage.shape[0], case.vocab);
+    assert_eq!(case.vocab, 7, "explicit seven-token fixture contract");
+    for (name, tensor) in &original.tensors {
+        let other = &wrapped.tensors[name];
+        assert_eq!(
+            tensor.storage.dtype, other.storage.dtype,
+            "{} {name}",
+            case.label
+        );
+        assert_eq!(
+            tensor.storage.shape, other.storage.shape,
+            "{} {name}",
+            case.label
+        );
+        assert_eq!(
+            tensor.decoded_shape, other.decoded_shape,
+            "{} {name}",
+            case.label
+        );
+        assert_eq!(
+            tensor.packed_format, other.packed_format,
+            "{} {name}",
+            case.label
+        );
+        assert_eq!(
+            tensor.storage.bytes, other.storage.bytes,
+            "{} {name}",
+            case.label
+        );
+        let a = &case.original[tensor.storage.offset..tensor.storage.offset + tensor.storage.bytes];
+        let b = &case.wrapped[other.storage.offset..other.storage.offset + other.storage.bytes];
+        assert_eq!(
+            a, b,
+            "{} original {name} payload must not change",
+            case.label
+        );
+    }
+    for (name, value) in &original.metadata {
+        let other = wrapped.metadata.get(name).unwrap();
+        use onnx_runtime_loader::GgufMetadataValue as M;
+        let unchanged = match (*value, *other) {
+            (M::String(a), M::String(b)) => a == b,
+            (M::Uint32(a), M::Uint32(b)) => a == b,
+            (M::Float32(a), M::Float32(b)) => a.to_bits() == b.to_bits(),
+            (M::Bool(a), M::Bool(b)) => a == b,
+            _ => false,
+        };
+        assert!(
+            unchanged,
+            "{} original scalar fact {name} must remain exact",
+            case.label
+        );
+    }
+    assert!(!original.metadata.contains_key("tokenizer.huggingface.json"));
+    assert!(wrapped.metadata.contains_key("tokenizer.huggingface.json"));
+    assert!(case.source_context > 7);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("original-tokenizer-opt-in.gguf");
+    std::fs::write(&path, &case.wrapped)?;
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(6);
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+    onnx_genai_metadata::validate(prepared.inference_metadata().unwrap()).map_err(|errors| {
+        anyhow::anyhow!(
+            "{} prepared inference metadata invalid: {}",
+            case.label,
+            errors.join("; ")
+        )
+    })?;
+    let imported = prepared.import().unwrap();
+    assert_eq!(imported.source_context, case.source_context);
+    assert_eq!(imported.effective_context, 6);
+    assert_eq!(imported.sources.len(), 1);
+    assert_eq!(
+        imported.sources[0].mapping().bytes(),
+        case.wrapped.as_slice()
+    );
+    let mut mismatch = policy.clone();
+    mismatch.context_limit = std::num::NonZeroUsize::new(7);
+    let error = match Engine::from_prepared(prepared.clone(), mismatch) {
+        Ok(_) => anyhow::bail!("{} stale context capability accepted", case.label),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{error:#}").contains("effective context"),
+        "{error:#}"
+    );
+    let ids = [1u32, 3, 2, 5, 4, 2];
+    let compare = |actual: &crate::LogitsBatch, end: usize, start: usize| {
+        let expected = (case.expected_logits)(&ids[..end]);
+        assert_eq!(expected.len(), end * case.vocab);
+        assert_eq!(actual.len(), end - start);
+        assert!(actual.iter().all(|row| row.len() == case.vocab));
+        let actual = actual.iter().flatten().copied().collect::<Vec<_>>();
+        let expected = &expected[start * case.vocab..];
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= case.tolerance * (1. + b.abs()),
+                "{} full logits {i}: Native {a}, scalar {b}",
+                case.label
+            );
+        }
+    };
+    let mut comparisons = 0;
+    for chunks in [vec![6usize], vec![2, 1, 2, 1]] {
+        let mut engine = Engine::from_prepared(prepared.clone(), policy.clone())?;
+        let mut end = 0;
+        for count in chunks {
+            let start = end;
+            end += count;
+            let session = engine.native_decode_session_mut().unwrap();
+            assert_eq!(
+                session.has_recurrent_state_public(),
+                case.destructive_recurrent
+            );
+            assert_eq!(session.current_len(), start);
+            let actual = session.decode(&ids[start..end], start)?;
+            assert_eq!(session.current_len(), end);
+            compare(&actual, end, start);
+            comparisons += (end - start) * case.vocab;
+        }
+        let session = engine.native_decode_session_mut().unwrap();
+        session.reset()?;
+        assert_eq!(session.current_len(), 0);
+        let actual = session.decode(&ids, 0)?;
+        assert_eq!(session.current_len(), 6);
+        compare(&actual, 6, 0);
+        comparisons += 6 * case.vocab;
+    }
+    // Logical generation admission is separate from prepared identity and raw decode.
+    let mut engine = Engine::from_prepared(prepared.clone(), policy)?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let request = |tokens: Vec<u32>| {
+        let mut request = crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(tokens));
+        request.options = crate::GenerateOptions {
+            max_new_tokens: 1,
+            max_context: Some(64),
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        };
+        let seen = Arc::clone(&forwards);
+        crate::PipelineGenerateRequest::new(request).with_generation_control(
+            crate::GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == crate::GenerationBoundary::AfterDecoderForward {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }),
+        )
+    };
+    let before = engine.native_decode_session_mut().unwrap().current_len();
+    let error = engine
+        .generate_with_pipeline_request(request(vec![1; 7]))
+        .unwrap_err();
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<crate::ContextLimitError>()),
+        "{} {error:#}",
+        case.label
+    );
+    assert_eq!(
+        forwards.load(Ordering::SeqCst),
+        0,
+        "{} cap refuses before actual forward",
+        case.label
+    );
+    assert_eq!(
+        engine.native_decode_session_mut().unwrap().current_len(),
+        before
+    );
+    let retry = engine.generate_with_pipeline_request(request(vec![1, 3]))?;
+    assert_eq!(retry.token_ids.len(), 1);
+    assert!(
+        forwards.load(Ordering::SeqCst) > 0,
+        "{} retry executes",
+        case.label
+    );
+    assert!(engine.native_decode_session_mut().unwrap().current_len() >= 2);
+    drop(engine);
+    drop(prepared);
+    assert_eq!(std::fs::read(&path)?, case.wrapped);
+    assert_eq!(case.original, original_before);
+    Ok(
+        serde_json::json!({"label":case.label,"original_sha256":format!("{:x}",Sha256::digest(&case.original)),"wrapped_sha256":format!("{:x}",Sha256::digest(&case.wrapped)),"original_bytes":case.original.len(),"wrapped_bytes":case.wrapped.len(),"source_context":case.source_context,"effective_context":6,"vocab":case.vocab,"whole_cached_reset_logits_compared":comparisons,"fixed_tolerance":case.tolerance,"request_refusal_before_forward":true,"healthy_retry_forwards":forwards.load(Ordering::SeqCst),"scope":"authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"}),
+    )
+}
+#[test]
+fn original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for parallel in [false, true] {
+        let fixture = dense_frontend_engine_source::Fixture::gptneox(parallel, 2, Some(4), 23);
+        let original = fixture.gptneox_bytes();
+        let wrapped = fixture.gptneox_bytes_with_tokenizer();
+        let vocab = fixture.vocab;
+        records.push(check_prepared_native_frontend_source(DenseFrontendEngineCase{label:if parallel{"neox-dual-parallel"}else{"neox-sequential"},original,wrapped,source_context:19,vocab,destructive_recurrent:false,tolerance:0.00015,expected_logits:move |ids:&[u32]|fixture.reference(&ids.iter().map(|v|*v as usize).collect::<Vec<_>>(),1.,1)["logits"].clone()})?);
+    }
+    for (parallel, qk, fused) in [(false, false, false), (true, true, true)] {
+        let fixture = dense_frontend_engine_source::Fixture::stablelm(parallel, qk);
+        let original = fixture.stablelm_bytes(fused);
+        let wrapped = fixture.stablelm_bytes_with_tokenizer(fused);
+        let vocab = fixture.vocab;
+        records.push(check_prepared_native_frontend_source(DenseFrontendEngineCase{label:if parallel{"stablelm-parallel-head-layernorm-fused"}else{"stablelm-sequential-plain"},original,wrapped,source_context:64,vocab,destructive_recurrent:false,tolerance:0.00015,expected_logits:move |ids:&[u32]|fixture.reference(&ids.iter().map(|v|*v as usize).collect::<Vec<_>>(),1.,1)["logits"].clone()})?);
+    }
+    for fused in [false, true] {
+        let fixture = routed_frontend_engine_source::Fixture::new(fused, fused, true, false);
+        let original = fixture.bytes();
+        let wrapped = fixture.bytes_with_tokenizer();
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label: if fused {
+                    "qwen2moe-fused-qkv-experts"
+                } else {
+                    "qwen2moe-separate-qkv-experts"
+                },
+                original,
+                wrapped,
+                source_context: 19,
+                vocab: routed_frontend_engine_source::V,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.expected(
+                        &ids.iter().map(|v| i64::from(*v)).collect::<Vec<_>>(),
+                        &(0..ids.len()).map(|v| v as i64).collect::<Vec<_>>(),
+                        routed_frontend_engine_source::Wrong::default(),
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    for fused in [false, true] {
+        let fixture = dense_frontend_engine_source::Fixture::olmo2();
+        let vocab = fixture.vocab;
+        let original = fixture.olmo2_bytes(fused);
+        let wrapped = fixture.olmo2_bytes_with_tokenizer(fused);
+        records.push(check_prepared_native_frontend_source(DenseFrontendEngineCase{label:if fused{"olmo2-post-only-full-qk-fused"}else{"olmo2-post-only-full-qk-separate"},original,wrapped,source_context:64,vocab,destructive_recurrent:false,tolerance:0.00015,expected_logits:move |ids:&[u32]|fixture.reference(&ids.iter().map(|v|*v as usize).collect::<Vec<_>>(),1.,1)["logits"].clone()})?);
+    }
+    assert_eq!(records.len(), 8);
+    if let Some(path) = std::env::var_os("NXRT_DENSE_FRONTENDS_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"eight authored GGUF Native Engine boundary cases","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}

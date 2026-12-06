@@ -2804,3 +2804,5 @@ fn qwen3next_prepared_native_engine_grouped_source_zero_conv_commit_reset_retry(
         check_prepared_hybrid_native_engine(fixture);
     }
 }
+
+include!("prepared_dense_frontends_tests.rs");

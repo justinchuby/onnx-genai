@@ -146,6 +146,14 @@ impl Fixture {
         f
     }
     pub fn bytes(&self) -> Vec<u8> {
+        self.bytes_with_facts(&[])
+    }
+    /// Opt-in authored tokenizer only; the default writer remains unchanged.
+    #[allow(dead_code)] // Numerical-only consumers keep their original tokenizer-free bytes.
+    pub fn bytes_with_tokenizer(&self) -> Vec<u8> {
+        self.bytes_with_facts(&wire::engine_tokenizer_facts(V))
+    }
+    fn bytes_with_facts(&self, extra: &[wire::Fact]) -> Vec<u8> {
         let mut facts = vec![("general.architecture".into(), 8, wire::string("qwen2moe"))];
         for (name, value) in [
             ("vocab_size", V),
@@ -175,6 +183,7 @@ impl Fixture {
         ] {
             facts.push((format!("qwen2moe.{name}"), 6, value.to_le_bytes().to_vec()));
         }
+        facts.extend_from_slice(extra);
         wire::container(&facts, &self.wire)
     }
     fn linear(&self, x: &[f32], stem: &str, rows: usize) -> Vec<f32> {

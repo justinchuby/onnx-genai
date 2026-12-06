@@ -33,3 +33,37 @@ pub fn container(facts: &[Fact], tensors: &[Tensor]) -> Vec<u8> {
     bytes.extend(payload);
     bytes
 }
+
+/// Explicit seven-token loader fixture, never a pretrained tokenizer claim.
+#[allow(dead_code)] // Shared writer also serves numerical-only fixture tests.
+pub fn engine_tokenizer_facts(vocab: usize) -> Vec<Fact> {
+    assert_eq!(
+        vocab, 7,
+        "this authored tokenizer requires exactly seven source rows"
+    );
+    let tokenizer = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":6,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5,"[EOS]":6},"unk_token":"[UNK]"}}"#;
+
+    vec![
+        ("tokenizer.huggingface.json".into(), 8, string(tokenizer)),
+        (
+            "tokenizer.ggml.eos_token_id".into(),
+            4,
+            6u32.to_le_bytes().to_vec(),
+        ),
+        (
+            "tokenizer.ggml.bos_token_id".into(),
+            4,
+            0u32.to_le_bytes().to_vec(),
+        ),
+        (
+            "tokenizer.ggml.seperator_token_id".into(),
+            4,
+            2u32.to_le_bytes().to_vec(),
+        ),
+        (
+            "tokenizer.chat_template".into(),
+            8,
+            string("{% for message in messages %}{{ message.content }}{% endfor %}"),
+        ),
+    ]
+}

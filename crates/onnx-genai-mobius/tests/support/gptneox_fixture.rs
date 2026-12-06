@@ -53,6 +53,14 @@ impl Fixture {
         f
     }
     pub fn gptneox_bytes(&self) -> Vec<u8> {
+        self.gptneox_bytes_with_facts(&[])
+    }
+    /// Opt-in authored tokenizer only; the default writer remains unchanged.
+    #[allow(dead_code)] // Numerical-only consumers keep their original tokenizer-free bytes.
+    pub fn gptneox_bytes_with_tokenizer(&self) -> Vec<u8> {
+        self.gptneox_bytes_with_facts(&wire::engine_tokenizer_facts(self.vocab))
+    }
+    fn gptneox_bytes_with_facts(&self, extra: &[wire::Fact]) -> Vec<u8> {
         let mut tensors = self.wire.clone();
         for layer in 0..2 {
             for suffix in ["weight", "bias"] {
@@ -135,6 +143,7 @@ impl Fixture {
                 (width as u32).to_le_bytes().to_vec(),
             ));
         }
+        facts.extend_from_slice(extra);
         wire::container(&facts, &tensors)
     }
     pub fn neox_wrong_interleaved_rows(&mut self) {
