@@ -28,11 +28,11 @@ public:
           inference_.InitFromGpuModel(options, &model, &environment_));
   }
 
-  void Run(const std::vector<InputPort>& input_ports,
-           const std::vector<ml_drift::BHWC>& output_shapes,
+  void Run(const std::vector<TensorPort>& input_ports,
+           const std::vector<TensorPort>& output_ports,
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
-           const void *const *inputs, float *const *outputs) override {
+           const void *const *inputs, void *const *outputs) override {
     auto *queue = environment_.queue();
     for (size_t i = 0; i < input_ids.size(); ++i) {
       const auto& port = input_ports[i];
@@ -44,12 +44,10 @@ public:
     }
     Check("Enqueue ML Drift OpenCL graph", inference_.AddToQueue(queue));
     Check("Wait for ML Drift OpenCL graph", queue->WaitForCompletion());
-    ml_drift::TensorFloat32 tensor;
     for (size_t i = 0; i < output_ids.size(); ++i) {
-      tensor.shape = output_shapes[i];
-      Check("Read ML Drift OpenCL output",
-            inference_.GetOutputTensor(output_ids[i], queue, &tensor));
-      CopyOutput(output_shapes[i], tensor, outputs[i]);
+      Download(output_ports[i], outputs[i],
+               [&](auto* tensor) { return inference_.GetOutputTensor(output_ids[i], queue, tensor); },
+               "Read ML Drift OpenCL output");
     }
   }
 

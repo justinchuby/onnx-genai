@@ -214,6 +214,83 @@ fn main() -> anyhow::Result<()> {
         println!("PASS: strict {op}");
     }
 
+    let mut unsqueeze = Graph::new();
+    unsqueeze.opset_imports.insert(String::new(), 14);
+    let data = unsqueeze.create_named_value("data", DataType::Int64, static_shape([3]));
+    let axes = unsqueeze.create_named_value("axes", DataType::Int64, static_shape([1]));
+    let output = unsqueeze.create_named_value("output", DataType::Int64, static_shape([3, 1]));
+    unsqueeze.add_input(data);
+    unsqueeze.add_output(output);
+    unsqueeze.set_initializer(
+        axes,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                (-1i64).to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    unsqueeze.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(data), Some(axes)],
+        vec![output],
+    ));
+    let values = [i64::MIN, 0x7fc0_0001_ffff_ffff, i64::MAX];
+    let data = Tensor::from_i64(&[3], &values)?;
+    let actual = build(unsqueeze)?.run(&[("data", &data)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_i64() == values,
+        "incorrect ML Drift INT64 Unsqueeze bits"
+    );
+    println!("PASS: strict INT64 Unsqueeze preserves all bits");
+
+    for empty_past in [false, true] {
+        let mut concat = Graph::new();
+        concat.opset_imports.insert(String::new(), 14);
+        let past_tokens = usize::from(!empty_past);
+        let past = concat.create_named_value(
+            "past",
+            DataType::Float32,
+            static_shape([1, 2, past_tokens, 2]),
+        );
+        let current =
+            concat.create_named_value("current", DataType::Float32, static_shape([1, 2, 1, 2]));
+        let output = concat.create_named_value(
+            "output",
+            DataType::Float32,
+            static_shape([1, 2, past_tokens + 1, 2]),
+        );
+        concat.add_input(past);
+        concat.add_input(current);
+        concat.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(past), Some(current)],
+            vec![output],
+        );
+        node.attributes
+            .insert("axis".into(), onnx_runtime_ir::Attribute::Int(-2));
+        concat.insert_node(node);
+        let past_values: &[f32] = if empty_past { &[] } else { &[1., 2., 3., 4.] };
+        let past = Tensor::from_f32(&[1, 2, past_tokens, 2], past_values)?;
+        let current = Tensor::from_f32(&[1, 2, 1, 2], &[5., 6., 7., 8.])?;
+        let actual = build(concat)?.run(&[("past", &past), ("current", &current)])?;
+        let expected: &[f32] = if empty_past {
+            &[5., 6., 7., 8.]
+        } else {
+            &[1., 2., 5., 6., 3., 4., 7., 8.]
+        };
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "incorrect strict Concat with past length {past_tokens}"
+        );
+    }
+    println!("PASS: strict FP32 KV Concat for empty and populated past");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(

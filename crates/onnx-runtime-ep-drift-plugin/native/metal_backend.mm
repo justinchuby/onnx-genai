@@ -53,11 +53,11 @@ public:
     }
   }
 
-  void Run(const std::vector<InputPort>& input_ports,
-           const std::vector<ml_drift::BHWC>& output_shapes,
+  void Run(const std::vector<TensorPort>& input_ports,
+           const std::vector<TensorPort>& output_ports,
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
-           const void *const *inputs, float *const *outputs) override {
+           const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
@@ -79,12 +79,10 @@ public:
             std::string("Execute ML Drift Metal graph: ") +
             (detail ? detail : "command did not complete"));
       }
-      ml_drift::TensorFloat32 tensor;
       for (size_t i = 0; i < output_ids.size(); ++i) {
-        tensor.shape = output_shapes[i];
-        Check("Read ML Drift Metal output",
-              inference_.GetOutputTensor(output_ids[i], &tensor));
-        CopyOutput(output_shapes[i], tensor, outputs[i]);
+        Download(output_ports[i], outputs[i],
+                 [&](auto* tensor) { return inference_.GetOutputTensor(output_ids[i], tensor); },
+                 "Read ML Drift Metal output");
       }
     }
   }

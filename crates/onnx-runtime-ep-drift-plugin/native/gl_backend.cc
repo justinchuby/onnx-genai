@@ -144,11 +144,11 @@ class GlBackend final : public Backend {
     });
   }
 
-  void Run(const std::vector<InputPort>& input_ports,
-           const std::vector<ml_drift::BHWC>& output_shapes,
+  void Run(const std::vector<TensorPort>& input_ports,
+           const std::vector<TensorPort>& output_ports,
            const std::vector<ml_drift::ValueId>& input_ids,
            const std::vector<ml_drift::ValueId>& output_ids,
-           const void* const* inputs, float* const* outputs) override {
+           const void* const* inputs, void* const* outputs) override {
     worker_->Invoke([&](auto&) {
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
@@ -163,11 +163,9 @@ class GlBackend final : public Backend {
       Check("Complete ML Drift OpenGL ES graph",
             ml_drift::gl::GetOpenGlErrors());
       for (size_t i = 0; i < output_ids.size(); ++i) {
-        ml_drift::TensorFloat32 tensor;
-        tensor.shape = output_shapes[i];
-        Check("Read ML Drift OpenGL ES output",
-              inference_->GetOutputTensor(output_ids[i], &tensor));
-        CopyOutput(output_shapes[i], tensor, outputs[i]);
+        Download(output_ports[i], outputs[i],
+                 [&](auto* tensor) { return inference_->GetOutputTensor(output_ids[i], tensor); },
+                 "Read ML Drift OpenGL ES output");
       }
     });
   }

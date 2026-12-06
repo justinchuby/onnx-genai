@@ -1,7 +1,9 @@
 #ifndef NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 #define NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 
+#include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -12,7 +14,7 @@
 
 namespace nxrt_drift {
 
-struct InputPort {
+struct TensorPort {
   ml_drift::BHWC shape;
   ml_drift::DataType dtype = ml_drift::DataType::kFloat32;
 };
@@ -23,11 +25,11 @@ public:
   virtual const ml_drift::GpuInfo &Info() const = 0;
   virtual void Compile(const ml_drift::CreateGpuModelInfo &,
                        ml_drift::GpuModel &) = 0;
-  virtual void Run(const std::vector<InputPort> &input_ports,
-                   const std::vector<ml_drift::BHWC> &output_shapes,
+  virtual void Run(const std::vector<TensorPort> &input_ports,
+                   const std::vector<TensorPort> &output_ports,
                    const std::vector<ml_drift::ValueId> &input_ids,
                    const std::vector<ml_drift::ValueId> &output_ids,
-                   const void *const *inputs, float *const *outputs) = 0;
+                   const void *const *inputs, void *const *outputs) = 0;
 };
 
 // Each shared library links exactly one implementation of CreateBackend.
@@ -37,8 +39,22 @@ ml_drift::TensorFloat32 InputTensor(const ml_drift::BHWC &shape,
                                     const void *input);
 ml_drift::TensorInt32 IndexTensor(const ml_drift::BHWC &shape,
                                   const void *input);
-void CopyOutput(const ml_drift::BHWC &shape,
-                const ml_drift::TensorFloat32 &tensor, float *output);
+template <class Read>
+void Download(const TensorPort &port, void *output, Read read,
+              const char *action) {
+  const auto copy = [&](auto tensor) {
+    tensor.shape = port.shape;
+    Check(action, read(&tensor));
+    if (tensor.data.size() != static_cast<size_t>(port.shape.DimensionsProduct()))
+      throw std::runtime_error("ML Drift output has an unexpected element count");
+    std::memcpy(output, tensor.data.data(),
+                tensor.data.size() * sizeof(*tensor.data.data()));
+  };
+  if (port.dtype == ml_drift::DataType::kInt32)
+    copy(ml_drift::TensorInt32{});
+  else
+    copy(ml_drift::TensorFloat32{});
+}
 
 } // namespace nxrt_drift
 #endif

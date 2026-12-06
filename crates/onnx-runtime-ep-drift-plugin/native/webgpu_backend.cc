@@ -39,11 +39,11 @@ public:
     CheckDevice();
   }
 
-  void Run(const std::vector<InputPort>& input_ports,
-           const std::vector<ml_drift::BHWC>& output_shapes,
+  void Run(const std::vector<TensorPort>& input_ports,
+           const std::vector<TensorPort>& output_ports,
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
-           const void *const *inputs, float *const *outputs) override {
+           const void *const *inputs, void *const *outputs) override {
     CheckDevice();
     for (size_t i = 0; i < input_ids.size(); ++i) {
       const auto& port = input_ports[i];
@@ -54,13 +54,11 @@ public:
                 : upload(InputTensor(port.shape, inputs[i])));
     }
     Check("Enqueue ML Drift WebGPU graph", inference_.Execute(environment_));
-    ml_drift::TensorFloat32 tensor;
     for (size_t i = 0; i < output_ids.size(); ++i) {
-      tensor.shape = output_shapes[i];
-      Check("Read ML Drift WebGPU output",
-            inference_.GetOutputTensor(environment_, output_ids[i], &tensor));
+      Download(output_ports[i], outputs[i],
+               [&](auto* tensor) { return inference_.GetOutputTensor(environment_, output_ids[i], tensor); },
+               "Read ML Drift WebGPU output");
       CheckDevice();
-      CopyOutput(output_shapes[i], tensor, outputs[i]);
     }
   }
 

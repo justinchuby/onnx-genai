@@ -75,13 +75,22 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
                          char *error, size_t error_size);
 
+// Compile concatenation of positive-size FP32 BHWC inputs.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
+                          int32_t axis, char *error, size_t error_size);
+
+// Compile a bit-preserving GPU copy of contiguous 32-bit words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
+
 // Input pointers address full dense tensors in the compiled input types.
-// Outputs are dense FP32 tensors.
+// Outputs use the compiled dense output types.
 // Input and output arrays have the counts supplied to compile.
 // A single compiled graph can be reused. Runs on that graph are serialized.
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
-                                     float *const *outputs, char *error,
+                                     void *const *outputs, char *error,
                                      size_t error_size);
 NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);
 
