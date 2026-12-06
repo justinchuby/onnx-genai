@@ -25,6 +25,10 @@ mod dense_frontend_engine_source {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/phi3_source.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/orion_source.rs"
+    ));
 }
 #[allow(dead_code)]
 mod routed_frontend_engine_source {
@@ -637,6 +641,72 @@ fn phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_c
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"five loaded Phi3 authored original GGUF Engine sources; explicit test tokenizer, not a pretrained checkpoint","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (label, kv, ff, fused, bias, defaults, factor) in [
+        (
+            "orion-mha-separate-bias0-defaults",
+            4,
+            40,
+            false,
+            false,
+            true,
+            1.,
+        ),
+        ("orion-mha-fused-bias1", 4, 40, true, true, false, 1.),
+        ("orion-gqa-separate-bias1", 2, 37, false, true, false, 1.),
+        (
+            "orion-gqa-fused-bias0-linear2",
+            2,
+            37,
+            true,
+            false,
+            false,
+            2.,
+        ),
+    ] {
+        let source = dense_frontend_engine_source::OrionSource::new(kv, ff, bias, defaults);
+        let original = source.bytes(fused, factor);
+        let wrapped = source.bytes_with_tokenizer(fused, factor);
+        let fixture = source.canonical;
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                effective_context: 6,
+                inactive_sources: Vec::new(),
+                vocab: fixture.vocab,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.reference(
+                        &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                        factor,
+                        1,
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 4);
+    if let Some(path) = std::env::var_os("NXRT_ORION_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"four authored original Orion GGUF sources with explicit test tokenizer Native Engine boundary; not a pretrained checkpoint or tokenizer","cases":records}),
             )?,
         )?;
     }

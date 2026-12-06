@@ -1,0 +1,598 @@
+{
+  "status": "verified actual Orion execution evidence; publisher executed no model/reference/Cargo",
+  "actual_receipt_sha256": "98f684f1fc94c85f595d3440e1fdaa891805b9a163566853680e64f6d38d6382",
+  "head": "bb201aa64333a99200ec8541efffca310bda7600",
+  "tree": "7e3681b8fe73e92eca27847650d958379f41e92c",
+  "source_fence": {
+    "count": 9654,
+    "canonical_sha256": "50d3d2bd7cdc9d5f0e031030b0a20c42ec527a7170ddb406e5d6cab7dd8c8528"
+  },
+  "five_source_join": {
+    "count": 5,
+    "canonical_sha256": "b8a6e5a59499d032f5ad79e1ef27fa38bcbad1421a8afa4f6d62b3b28ad31ad7"
+  },
+  "package_manifest_pins": {
+    "/private/tmp/nxrt-orion-targeted-gate-source-r1": "9ff3ea973e88f479aad39478a0400c519cd0d30978e506de11bdccfdb1e671c7",
+    "/private/tmp/nxrt-orion-source-r1": "688f25b712e47a8ea1dcec80b0eae11462efe8f547ee3682a065d1c7ea720326",
+    "/private/tmp/nxrt-orion-reference-source-r1": "8a56091e921677730d4c9a6ade83d1b518a06a56157a9bed29f12e51809fdcb6"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/metadata.log",
+      "sha256": "751dcc2956223524f2a130c446b516f31d0ec56a3a523ef02fe2a9541e1910af"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-loader-engine-mobius-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-runtime-loader",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/strict-loader-engine-mobius-all-targets.log",
+      "sha256": "f40d14b73ae5e59b31a8a53e9fc3b2b885d8c750239ed630e8ff8947bf31547e"
+    },
+    {
+      "name": "orion-shared-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "nn_modules_native",
+        "--test",
+        "orion_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/orion-shared-native-discover.log",
+      "sha256": "dbe5a33f53053c4575806cfe95117e6fed26eca4e5984751a26830c4c16d3e55"
+    },
+    {
+      "name": "orion-shared-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--test",
+        "nn_modules_native",
+        "--test",
+        "orion_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/orion-shared-native-execute.log",
+      "sha256": "d79cf0a10504b47102a12dc3f05d9b0ae0d3f1309f52fd5194cd8ca945b43da1"
+    },
+    {
+      "name": "reference-orion-mha-separate-bias0-defaults",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-orion-reference-source-r1/orion_reference.py",
+        "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-separate-bias0-defaults",
+        "--gguf",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-mha-separate-bias0-defaults.gguf",
+        "--native",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-mha-separate-bias0-defaults-native.json",
+        "--cohort",
+        "orion-mha-separate-bias0-defaults"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-separate-bias0-defaults.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-orion-mha-fused-bias1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-orion-reference-source-r1/orion_reference.py",
+        "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-fused-bias1",
+        "--gguf",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-mha-fused-bias1.gguf",
+        "--native",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-mha-fused-bias1-native.json",
+        "--cohort",
+        "orion-mha-fused-bias1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-fused-bias1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-orion-gqa-separate-bias1",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-orion-reference-source-r1/orion_reference.py",
+        "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-separate-bias1",
+        "--gguf",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-gqa-separate-bias1.gguf",
+        "--native",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-gqa-separate-bias1-native.json",
+        "--cohort",
+        "orion-gqa-separate-bias1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-separate-bias1.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-orion-gqa-fused-bias0-linear2",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-orion-reference-source-r1/orion_reference.py",
+        "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-fused-bias0-linear2",
+        "--gguf",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-gqa-fused-bias0-linear2.gguf",
+        "--native",
+        "/private/tmp/nxrt-orion-native-r141/original-gguf/orion-gqa-fused-bias0-linear2-native.json",
+        "--cohort",
+        "orion-gqa-fused-bias0-linear2"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-fused-bias0-linear2.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "orion-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/orion-engine-discover.log",
+      "sha256": "2c23034df6dd47f74ec9c7cb5e63300b249f13b9d3bcb139f2dab82ee72849e5"
+    },
+    {
+      "name": "orion-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/orion-engine-execute.log",
+      "sha256": "c256721601fb4a64cd05cfe8bb5b173b7bfecb7ca5fa050c5ebe1f67a09f785b"
+    },
+    {
+      "name": "phi3-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/phi3-engine-discover.log",
+      "sha256": "56f30aea2ad41efd111f9951d1de434f26744abdd0662c25aef40e1d0edcfd91"
+    },
+    {
+      "name": "phi3-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-orion-native-r141/phi3-engine-execute.log",
+      "sha256": "e40704f3871222fe1defca96231174160fb95d8f3e52faeea8a517dc4f7727da"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-orion-native-r141/metadata.log": "751dcc2956223524f2a130c446b516f31d0ec56a3a523ef02fe2a9541e1910af",
+    "/private/tmp/nxrt-orion-native-r141/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-orion-native-r141/strict-loader-engine-mobius-all-targets.log": "f40d14b73ae5e59b31a8a53e9fc3b2b885d8c750239ed630e8ff8947bf31547e",
+    "/private/tmp/nxrt-orion-native-r141/orion-shared-native-discover.log": "dbe5a33f53053c4575806cfe95117e6fed26eca4e5984751a26830c4c16d3e55",
+    "/private/tmp/nxrt-orion-native-r141/orion-shared-native-execute.log": "d79cf0a10504b47102a12dc3f05d9b0ae0d3f1309f52fd5194cd8ca945b43da1",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-separate-bias0-defaults.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-fused-bias1.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-separate-bias1.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-fused-bias0-linear2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-orion-native-r141/orion-engine-discover.log": "2c23034df6dd47f74ec9c7cb5e63300b249f13b9d3bcb139f2dab82ee72849e5",
+    "/private/tmp/nxrt-orion-native-r141/orion-engine-execute.log": "c256721601fb4a64cd05cfe8bb5b173b7bfecb7ca5fa050c5ebe1f67a09f785b",
+    "/private/tmp/nxrt-orion-native-r141/phi3-engine-discover.log": "56f30aea2ad41efd111f9951d1de434f26744abdd0662c25aef40e1d0edcfd91",
+    "/private/tmp/nxrt-orion-native-r141/phi3-engine-execute.log": "e40704f3871222fe1defca96231174160fb95d8f3e52faeea8a517dc4f7727da",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-separate-bias0-defaults/receipt.json": "ca16d9a8460b03b1878a2293d5842cb8a3a2f87435be16b986d5d9a7d3ea4c94",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-mha-fused-bias1/receipt.json": "e5b637beb44c14f9b2e38f12badbf81bc461e36765fd5fecce1372398482eba0",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-separate-bias1/receipt.json": "8175a566b0ba87f695a9d5ed2955e693e8221312a2782c9a2b1c932e9ed98790",
+    "/private/tmp/nxrt-orion-native-r141/reference-orion-gqa-fused-bias0-linear2/receipt.json": "bba41cee4b32b8944861a0f43cde00a97c5e16bef3f720956603783bcc545754",
+    "/private/tmp/nxrt-orion-native-r141/engine-orion-four/receipt.json": "d21c1a2e36ab5dd8609696a5f8c7343e4b0453e3b6dffeee96a8b24822a315bc",
+    "/private/tmp/nxrt-orion-native-r141/engine-phi3-five/receipt.json": "50bf276712b8ec327df44fe17d7c1519b3e72ba6cbbc86622def2fdd7fa8bfc6"
+  },
+  "fresh_Native_count": 70,
+  "new_Orion_wrappers": 2,
+  "reference_cohorts": {
+    "orion-mha-separate-bias0-defaults": {
+      "source_sha256": "c137442cdb224f296194ef54d37cd59f851b2fbaa6cf8c5d8b1ae471a9eaf404",
+      "native_sha256": "7be7ddc886246dbdbd31deb50a196f1a33f674c764cfc488bf8cf5b6605ad7a2",
+      "reference_sha256": "ca16d9a8460b03b1878a2293d5842cb8a3a2f87435be16b986d5d9a7d3ea4c94",
+      "arrays": 102,
+      "max_abs": 2.51084566116333e-06,
+      "wrong_controls": {
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.02368682622909546
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.12049692869186401
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 1.3358185291290283
+        }
+      },
+      "actual_HF": {
+        "status": "not_applicable",
+        "array_count": 0,
+        "reason": "Official custom Orion implementation/state/cache compatibility unverified; no actual HF forward or substitute Mobius model."
+      }
+    },
+    "orion-mha-fused-bias1": {
+      "source_sha256": "73c5c6527188331b5cb403ff241f5cac3931ff599b93eb4ac720336a3b25b232",
+      "native_sha256": "2db2d2405aafde7ed10e7fc14ec07347d8d86107576f385dc3c033c81837bdb6",
+      "reference_sha256": "e5b637beb44c14f9b2e38f12badbf81bc461e36765fd5fecce1372398482eba0",
+      "arrays": 102,
+      "max_abs": 1.7099082469940186e-06,
+      "wrong_controls": {
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.021755486726760864
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.1001896858215332
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.8698830604553223
+        }
+      },
+      "actual_HF": {
+        "status": "not_applicable",
+        "array_count": 0,
+        "reason": "Official custom Orion implementation/state/cache compatibility unverified; no actual HF forward or substitute Mobius model."
+      }
+    },
+    "orion-gqa-separate-bias1": {
+      "source_sha256": "e1a6fc23624467a0a113ada28d695a2b010c025424c3aab3239697c172268966",
+      "native_sha256": "5ea8fb2cce1cf2a09c40dd5f7ae00271464962b74b7ef3f07572d58f70958df1",
+      "reference_sha256": "8175a566b0ba87f695a9d5ed2955e693e8221312a2782c9a2b1c932e9ed98790",
+      "arrays": 102,
+      "max_abs": 1.6093254089355469e-06,
+      "wrong_controls": {
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.020784705877304077
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.1019308865070343
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.2855664789676666
+        }
+      },
+      "actual_HF": {
+        "status": "not_applicable",
+        "array_count": 0,
+        "reason": "Official custom Orion implementation/state/cache compatibility unverified; no actual HF forward or substitute Mobius model."
+      }
+    },
+    "orion-gqa-fused-bias0-linear2": {
+      "source_sha256": "6ddeda92ee5e889a0af935b5241ae7c0646d613b4406e233ae1a9f8c4a764a26",
+      "native_sha256": "f48c7e8960c01fb6b3707f167f3cd5c1fb5f16aafa06410d9c64ea234a37c1ed",
+      "reference_sha256": "bba41cee4b32b8944861a0f43cde00a97c5e16bef3f720956603783bcc545754",
+      "arrays": 102,
+      "max_abs": 1.430511474609375e-06,
+      "wrong_controls": {
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.00367581844329834
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.11839233338832855
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-existing-Native-tolerance",
+          "max_abs": 0.4914686977863312
+        }
+      },
+      "actual_HF": {
+        "status": "not_applicable",
+        "array_count": 0,
+        "reason": "Official custom Orion implementation/state/cache compatibility unverified; no actual HF forward or substitute Mobius model."
+      }
+    }
+  },
+  "actual_Orion_NativeNP_arrays": 408,
+  "actual_Orion_HF_arrays": 0,
+  "fresh_Engine_case_count": 9,
+  "Orion_Engine_cases": [
+    {
+      "label": "orion-mha-separate-bias0-defaults",
+      "prepared_identity": "46d23f370abdff8e10061b32e231c12c7281acc644c919e2ed3adf22794c38d9",
+      "original_sha256": "c137442cdb224f296194ef54d37cd59f851b2fbaa6cf8c5d8b1ae471a9eaf404",
+      "wrapped_sha256": "c3f8e2bdba0996b73112a14a4c0867628fe3009b60ae87c4a18669996540156a",
+      "original_bytes": 45664,
+      "wrapped_bytes": 46336,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-mha-fused-bias1",
+      "prepared_identity": "cbbd1e1366ce03f82bbaca57ead025001d5453bdc01972fb6c56ee40318b5bdc",
+      "original_sha256": "73c5c6527188331b5cb403ff241f5cac3931ff599b93eb4ac720336a3b25b232",
+      "wrapped_sha256": "93c17ef093c336ec46ea57381b454aa18f695c5b268dc2ba59ba04b85226e8fd",
+      "original_bytes": 46336,
+      "wrapped_bytes": 46976,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-gqa-separate-bias1",
+      "prepared_identity": "37a4a6e506c3c4c55537e37d24f6caf5e91ef6b51a30f41aa9d4ae14aaa8a7f3",
+      "original_sha256": "e1a6fc23624467a0a113ada28d695a2b010c025424c3aab3239697c172268966",
+      "wrapped_sha256": "c9613f2ddb414741d669b237358ddd23175415f55d43a958b14077f6590e3b74",
+      "original_bytes": 40288,
+      "wrapped_bytes": 40960,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-gqa-fused-bias0-linear2",
+      "prepared_identity": "45f0b25705c74d2b838adbf24cd5fb60297ee113e2df00793134830b60c3ae21",
+      "original_sha256": "6ddeda92ee5e889a0af935b5241ae7c0646d613b4406e233ae1a9f8c4a764a26",
+      "wrapped_sha256": "ded2ea84b146ef119de2d74a9380484fcba48f305416508a3ea4325a49f86d72",
+      "original_bytes": 39392,
+      "wrapped_bytes": 40064,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ],
+  "retained_Phi3_Engine": {
+    "raw_sha256": "50bf276712b8ec327df44fe17d7c1519b3e72ba6cbbc86622def2fdd7fa8bfc6",
+    "cases": [
+      {
+        "label": "phi3-partial-gqa-cap6",
+        "prepared_identity": "35fd55b60a3979e2737754991d63524a7883f796947238a420bf5e426426050d",
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "short",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-partial-gqa-cap8",
+        "prepared_identity": "50d6cc15b22b20691697d28844efcdea40851a053e1a1b3f297fb32c4094bd0c",
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 8,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "short",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-partial-gqa-cap12",
+        "prepared_identity": "3f587fd48f024d3af73617ef3376c91a45de6f8aca4a0330fd3895ab0ea78e88",
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 12,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "long",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-full-mha-cap12",
+        "prepared_identity": "e7c6b4fa2b6f06e7d042a14cb76357211998ce658f5833c76c0f017bc72fccbd",
+        "original_sha256": "3e3ff0ba80e25fbfbc379c3996282743d9844b61b31212b844a8a5032060d7c1",
+        "wrapped_sha256": "2e9f7d9203f61f08d29d028b25fd6bdba6641e65480cc48e304abaa133af1949",
+        "original_bytes": 44940,
+        "wrapped_bytes": 45612,
+        "source_context": 19,
+        "effective_context": 12,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "long",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-ordinary-tied-cap6",
+        "prepared_identity": "ff8a5f6d8b6e7487b4de2bb03b23072788635853e9ce45382823024574890331",
+        "original_sha256": "ce16649aa6ff4925c32b334c8252fb5e84bf9397dfe8d9875d0a9027ef8065d9",
+        "wrapped_sha256": "e9c5ac9bed2253fb1c1a0f875c6d87fb64f6dbd1fef8379a24743f9251513812",
+        "original_bytes": 39392,
+        "wrapped_bytes": 40064,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": null,
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      }
+    ],
+    "raw_scope": "not duplicated in this archive"
+  },
+  "inherited_only_baselines": {
+    "R138": {
+      "receipt": "/private/tmp/nxrt-phi3-native-r138/receipt.json",
+      "sha256": "6a8d81892f671df2f498c1749f49c5e0c8d16bc000baf5eb8e2ae677d9c4dd88",
+      "steps_verified": 33
+    },
+    "R140": {
+      "receipt": "/private/tmp/nxrt-phi3-window-native-r140/receipt.json",
+      "sha256": "8195b8d00811ef0496c15032f33b6a1b977d5d3df2f0ef21de536cf40153bce0",
+      "steps_verified": 12
+    },
+    "scope": "full passed R138 and targeted passed R140 are verified, not rerun. No claim of other architecture refs, Loader unit execution, other Engine cases or LoRA rerun"
+  },
+  "parent_verified_bytepin_count": 88,
+  "parent_verified_bytepin_map_sha256": "39377a263a423c40df8b5b314e97d9b6c53916f965d2a58727ecccf380badafb",
+  "scope": "authored F32 original sources/NativeCPU; HF custom class N/A; no checkpoint/tokenizer/quantized family/GPU/performance claim"
+}

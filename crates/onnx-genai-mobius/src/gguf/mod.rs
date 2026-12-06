@@ -10,6 +10,7 @@ mod gpt2;
 mod gptneox;
 mod internlm2;
 mod linear_rope;
+mod orion;
 mod phi2;
 mod phi3;
 mod qwen2moe;
@@ -301,6 +302,7 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
@@ -362,6 +364,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
         ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
+        ("gguf/orion.rs", include_bytes!("orion.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
