@@ -283,6 +283,8 @@ fn compare(reference: &Outputs, actual: &Outputs) -> Result<f32> {
         return Err(invalid("ML Drift and CPU decoder output names differ").into());
     }
     let mut max_error: f32 = 0.0;
+    let mut mismatches = 0usize;
+    let mut first_mismatch = None;
     for (name, expected) in reference {
         let found = &actual[name];
         if expected.shape != found.shape || expected.dtype != found.dtype {
@@ -298,14 +300,21 @@ fn compare(reference: &Outputs, actual: &Outputs) -> Result<f32> {
             .enumerate()
         {
             let delta = (expected - found).abs();
+            max_error = max_error.max(if delta.is_finite() {
+                delta
+            } else {
+                f32::INFINITY
+            });
             if !delta.is_finite() || delta > 3.0e-4 + 3.0e-4 * expected.abs() {
-                return Err(invalid(format!(
-                    "decoder output {name:?}[{index}] differs: CPU {expected}, ML Drift {found}"
-                ))
-                .into());
+                mismatches += 1;
+                first_mismatch.get_or_insert((name, index, expected, found));
             }
-            max_error = max_error.max(delta);
         }
+    }
+    if let Some((name, index, expected, found)) = first_mismatch {
+        return Err(invalid(format!(
+            "{mismatches} decoder values exceeded tolerance (max absolute error {max_error:.6}). First mismatch at {name:?}[{index}]: CPU {expected}, EP {found}"
+        )).into());
     }
     Ok(max_error)
 }
@@ -335,9 +344,11 @@ fn next_token(outputs: &Outputs) -> Result<i64> {
 }
 
 fn report(phase: &str, reference: &Run, actual: &Run) -> Result<()> {
-    let error = compare(&reference.outputs, &actual.outputs)?;
     let cpu_token = next_token(&reference.outputs)?;
     let plugin_token = next_token(&actual.outputs)?;
+    let error = compare(&reference.outputs, &actual.outputs).map_err(|error| {
+        invalid(format!("{phase}: {error} (CPU greedy token {cpu_token}, EP greedy token {plugin_token}, host_nodes={})", actual.host_nodes))
+    })?;
     if cpu_token != plugin_token {
         return Err(invalid(format!(
             "{phase} greedy token differs: CPU {cpu_token}, plugin {plugin_token}"
