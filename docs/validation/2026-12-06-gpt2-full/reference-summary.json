@@ -1,0 +1,165 @@
+{
+  "status": "passed complete supplied-candidate/NumPy/HF numerical-history comparisons; Native execution/source/build identity external",
+  "runner_sha256": "5c0fe4e83f3699d8f3212785cdabe0a70388ce38e233d954a1ec452320572fff",
+  "pins_sha256": "2cdefdaa91db2082767ee4d78697b9651642396a254d383b2ae6151988b7d02d",
+  "atol": 0.0002,
+  "rtol": 0.0002,
+  "actual_runtime": {
+    "numpy": "2.3.4",
+    "gguf": "0.19.0",
+    "torch": "2.15.0",
+    "transformers": "5.16.0.dev0"
+  },
+  "Native_outputs_used_as_math_inputs": false,
+  "native_source_identity_verified": false,
+  "native_provenance_requirement": "Separate actual Root source SHA/size, binary/build identity and process command/exit receipt required; probe stdout only carries numerical/history fields",
+  "python": "3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 11:23:37) [Clang 14.0.6 ]",
+  "platform": "darwin",
+  "HF_vs_NumPy": [
+    {
+      "values": 50257,
+      "maximum_absolute_error": 7.62939453125e-05,
+      "maximum_error_over_allowed": 0.003331976996563932,
+      "rms_error": 1.6232533650197897e-05,
+      "failed_values": 0,
+      "first_failed": null,
+      "reference_argmax": 262,
+      "candidate_argmax": 262
+    },
+    {
+      "values": 50257,
+      "maximum_absolute_error": 8.392333984375e-05,
+      "maximum_error_over_allowed": 0.0038376032367601638,
+      "rms_error": 4.5369511161642994e-05,
+      "failed_values": 0,
+      "first_failed": null,
+      "reference_argmax": 262,
+      "candidate_argmax": 262
+    }
+  ],
+  "Native_vs_NumPy": {
+    "status": "passed complete same-history F32 row comparison",
+    "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+    "atol": 0.0002,
+    "rtol": 0.0002,
+    "reference_receipt_sha256": "8e81262b7a293292f89df1b30617c3319cf78d53081f0b937e5f95614afd87dc",
+    "reference_raw_sha256": "c868481bf36066249c0dd90f75950f7a949125b0bc2b95ea7034443cde2cde0b",
+    "native_stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+    "consumed_ids": [
+      [
+        464,
+        3139,
+        286,
+        4881,
+        318
+      ],
+      [
+        318
+      ]
+    ],
+    "context_lengths": [
+      5,
+      6
+    ],
+    "rows": [
+      {
+        "values": 50257,
+        "maximum_absolute_error": 0.00011444091796875,
+        "maximum_error_over_allowed": 0.005029189415366789,
+        "rms_error": 4.9191258571621434e-05,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262,
+        "row": 0,
+        "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step0.f32",
+        "native_sha256": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14"
+      },
+      {
+        "values": 50257,
+        "maximum_absolute_error": 0.00028228759765625,
+        "maximum_error_over_allowed": 0.012791432920515764,
+        "rms_error": 0.00010646452944137109,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262,
+        "row": 1,
+        "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step1.f32",
+        "native_sha256": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af"
+      }
+    ]
+  },
+  "Native_vs_HF": {
+    "status": "passed complete same-history F32 row comparison",
+    "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+    "atol": 0.0002,
+    "rtol": 0.0002,
+    "reference_receipt_sha256": "a683bb9723f23ed54033d8b2e774cbdce5f7805082cdb418023e803314f7664f",
+    "reference_raw_sha256": "6886c3308b843f347c03d65ee9375b3d2037a5039b8367838265087da485c5f2",
+    "native_stdout_sha256": "e0d6fdf5dccf6ff6faa1ef43a026906fa5648c78f7780d1423187d31630ebbe4",
+    "consumed_ids": [
+      [
+        464,
+        3139,
+        286,
+        4881,
+        318
+      ],
+      [
+        318
+      ]
+    ],
+    "context_lengths": [
+      5,
+      6
+    ],
+    "rows": [
+      {
+        "values": 50257,
+        "maximum_absolute_error": 0.0001068115234375,
+        "maximum_error_over_allowed": 0.0047120905916918305,
+        "rms_error": 4.4943114588577525e-05,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262,
+        "row": 0,
+        "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step0.f32",
+        "native_sha256": "32041a83f8aa262ed182549492dca2fa56d4148ea29cc38f90d6ad72534c2d14"
+      },
+      {
+        "values": 50257,
+        "maximum_absolute_error": 0.000244140625,
+        "maximum_error_over_allowed": 0.011062864728821528,
+        "rms_error": 6.762189710007846e-05,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 262,
+        "candidate_argmax": 262,
+        "row": 1,
+        "native_file": "/private/tmp/nxrt-real-gpt2-actual-r2/native.step1.f32",
+        "native_sha256": "b9f2cb78a95612175cc1d10573f38b92ff9483b8dacebba031e37ac3e5b3a9af"
+      }
+    ]
+  },
+  "greedy_ids_equal": true,
+  "source_unchanged": true,
+  "geometry": {
+    "hidden": 768,
+    "layers": 12,
+    "query_heads": 12,
+    "head_width": 64,
+    "ffn": 3072,
+    "source_context": 1024,
+    "vocabulary": 50257,
+    "explicit_untied_head": true
+  },
+  "retained_original_descriptor_identity": [
+    16777234,
+    358689175,
+    111285760,
+    1796547194725539974,
+    1796547194829098863
+  ]
+}

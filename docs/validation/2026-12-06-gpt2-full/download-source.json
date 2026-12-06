@@ -1,0 +1,204 @@
+{
+  "status": "passed verified download/source receipt only; no model or tokenizer acceptance",
+  "scope": "download source receipt only, not model/tokenizer numerical acceptance",
+  "script_sha256": "7f45f97f0ac35d47f9d8b1299a797a47968c6b6ab96b12dd642b7110bf5f1746",
+  "spec_sha256": "e478b4372bdc72d0b21e92cad0b6c4d008db36ba50ff97f96198397aea7c8769",
+  "checkpoint_repository": "RichardErkhov/openai-community_-_gpt2-gguf",
+  "checkpoint_revision": "03c7acbc523a4b358c8aad715da707e12c47ad6b",
+  "official_asset_revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+  "conversion_upstream_weight_revision": "not declared by converter; official asset revision is for tokenizer/config comparison, not a claimed source-weight conversion pin",
+  "command": [
+    "/private/tmp/nxrt-gpt2-download-source-r1/download.py",
+    "--execute",
+    "--max-seconds",
+    "600",
+    "--attempts",
+    "2"
+  ],
+  "attempts": [
+    {
+      "asset": "gpt2.Q4_K_M.gguf",
+      "attempt": 1,
+      "url": "https://huggingface.co/RichardErkhov/openai-community_-_gpt2-gguf/resolve/03c7acbc523a4b358c8aad715da707e12c47ad6b/gpt2.Q4_K_M.gguf",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "111285760",
+        "ETag": "\"8d059cf6a1cc1a4b9024f5dea627c32d49288652bb906418a556cc1a3197623b\""
+      },
+      "status": "published",
+      "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+      "bytes": 111285760
+    },
+    {
+      "asset": "official-config.json",
+      "attempt": 1,
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/config.json",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "665",
+        "ETag": "\"10c66461e4c109db5a2196bff4bb59be30396ed8\"",
+        "X-Repo-Commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+      },
+      "status": "published",
+      "sha256": "0daed7749b4f02b8f76240d5444551d7b08712dab4d0adb8239c56ba823bb7b4",
+      "bytes": 665
+    },
+    {
+      "asset": "official-tokenizer.json",
+      "attempt": 1,
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer.json",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "1355256",
+        "ETag": "\"4b988bccc9dc5adacd403c00b4704976196548f8\"",
+        "X-Repo-Commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+      },
+      "status": "published",
+      "sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+      "bytes": 1355256
+    },
+    {
+      "asset": "official-tokenizer_config.json",
+      "attempt": 1,
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer_config.json",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "26",
+        "ETag": "\"be4d21d94f3b4687e5a54d84bf6ab46ed0f8defd\"",
+        "X-Repo-Commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+      },
+      "status": "published",
+      "sha256": "5e04eb606e3a1583530a42e36c2a6b6615c86f34fe77e44d9ddeb43ff940931f",
+      "bytes": 26
+    },
+    {
+      "asset": "official-merges.txt",
+      "attempt": 1,
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/merges.txt",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "456318",
+        "ETag": "\"226b0752cac7789c48f0cb3ec53eda48b7be36cc\"",
+        "X-Repo-Commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+      },
+      "status": "published",
+      "sha256": "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+      "bytes": 456318
+    },
+    {
+      "asset": "official-vocab.json",
+      "attempt": 1,
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/vocab.json",
+      "http_status": 200,
+      "response_headers": {
+        "Content-Length": "1042301",
+        "ETag": "\"1f1d9aaca301414e7f6c9396df506798ff4eb9a6\"",
+        "X-Repo-Commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+      },
+      "status": "published",
+      "sha256": "196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783",
+      "bytes": 1042301
+    }
+  ],
+  "assets": [
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/gpt2.Q4_K_M.gguf",
+      "role": "original community-converted pretrained checkpoint",
+      "url": "https://huggingface.co/RichardErkhov/openai-community_-_gpt2-gguf/resolve/03c7acbc523a4b358c8aad715da707e12c47ad6b/gpt2.Q4_K_M.gguf",
+      "sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+      "bytes": 111285760,
+      "retained_fd_identity": [
+        16777234,
+        358689175,
+        111285760,
+        1796547194725539974,
+        1796547194829098863
+      ],
+      "reused_verified_file": false
+    },
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/official-config.json",
+      "role": "official upstream tokenizer/config comparison asset; never substitutes GGUF embedded tokenizer",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/config.json",
+      "sha256": "0daed7749b4f02b8f76240d5444551d7b08712dab4d0adb8239c56ba823bb7b4",
+      "bytes": 665,
+      "retained_fd_identity": [
+        16777234,
+        358689183,
+        665,
+        1796547194961008192,
+        1796547194962761948
+      ],
+      "reused_verified_file": false
+    },
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/official-tokenizer.json",
+      "role": "official upstream tokenizer/config comparison asset; never substitutes GGUF embedded tokenizer",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer.json",
+      "sha256": "8414cab924d8b9b33013f0d221c5862f365ee9be39c5c2bfae8a5a9e970478a6",
+      "bytes": 1355256,
+      "retained_fd_identity": [
+        16777234,
+        358689186,
+        1355256,
+        1796547195160205398,
+        1796547195167096216
+      ],
+      "reused_verified_file": false
+    },
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/official-tokenizer_config.json",
+      "role": "official upstream tokenizer/config comparison asset; never substitutes GGUF embedded tokenizer",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer_config.json",
+      "sha256": "5e04eb606e3a1583530a42e36c2a6b6615c86f34fe77e44d9ddeb43ff940931f",
+      "bytes": 26,
+      "retained_fd_identity": [
+        16777234,
+        358689189,
+        26,
+        1796547195318188367,
+        1796547195321181711
+      ],
+      "reused_verified_file": false
+    },
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/official-merges.txt",
+      "role": "official upstream tokenizer/config comparison asset; never substitutes GGUF embedded tokenizer",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/merges.txt",
+      "sha256": "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+      "bytes": 456318,
+      "retained_fd_identity": [
+        16777234,
+        358689193,
+        456318,
+        1796547195489575178,
+        1796547195496967372
+      ],
+      "reused_verified_file": false
+    },
+    {
+      "path": "/private/tmp/nxrt-gpt2-full-checkpoint-20261206-r1/official-vocab.json",
+      "role": "official upstream tokenizer/config comparison asset; never substitutes GGUF embedded tokenizer",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/vocab.json",
+      "sha256": "196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783",
+      "bytes": 1042301,
+      "retained_fd_identity": [
+        16777234,
+        358689196,
+        1042301,
+        1796547195696803081,
+        1796547195704129734
+      ],
+      "reused_verified_file": false
+    }
+  ],
+  "started_unix": 1796546796.418577,
+  "lock_identity": [
+    16777234,
+    350964014,
+    1,
+    501,
+    384
+  ],
+  "finished_unix": 1796547195.704579
+}

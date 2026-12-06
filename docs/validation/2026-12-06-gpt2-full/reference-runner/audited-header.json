@@ -1,0 +1,1165 @@
+{
+  "version": 3,
+  "tensor_count": 149,
+  "metadata_count": 17,
+  "header_bytes": 1775062,
+  "data_offset": 1775072,
+  "metadata": {
+    "general.architecture": "gpt2",
+    "general.name": "gpt2",
+    "gpt2.block_count": 12,
+    "gpt2.context_length": 1024,
+    "gpt2.embedding_length": 768,
+    "gpt2.feed_forward_length": 3072,
+    "gpt2.attention.head_count": 12,
+    "gpt2.attention.layer_norm_epsilon": 9.999999747378752e-06,
+    "general.file_type": 15,
+    "tokenizer.ggml.model": "gpt2",
+    "tokenizer.ggml.pre": "gpt-2",
+    "tokenizer.ggml.tokens": {
+      "items": 50257,
+      "first": [
+        "!",
+        "\"",
+        "#"
+      ],
+      "last": [
+        "Ġinformants",
+        "Ġgazed",
+        "<|endoftext|>"
+      ]
+    },
+    "tokenizer.ggml.token_type": {
+      "items": 50257,
+      "first": [
+        1,
+        1,
+        1
+      ],
+      "last": [
+        1,
+        1,
+        3
+      ]
+    },
+    "tokenizer.ggml.merges": {
+      "items": 50000,
+      "first": [
+        "Ġ t",
+        "Ġ a",
+        "h e"
+      ],
+      "last": [
+        "ĠColl ider",
+        "Ġinform ants",
+        "Ġg azed"
+      ]
+    },
+    "tokenizer.ggml.bos_token_id": 50256,
+    "tokenizer.ggml.eos_token_id": 50256,
+    "general.quantization_version": 2
+  },
+  "tensor_types": {
+    "0": 98,
+    "13": 12,
+    "12": 31,
+    "14": 7,
+    "1": 1
+  },
+  "tensors": {
+    "blk.0.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 0
+    },
+    "blk.0.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 9216
+    },
+    "blk.0.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1225728
+    },
+    "blk.0.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 1228800
+    },
+    "blk.0.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1560576
+    },
+    "blk.0.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1563648
+    },
+    "blk.0.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1566720
+    },
+    "blk.0.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1569792
+    },
+    "blk.0.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 1572864
+    },
+    "blk.0.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 1585152
+    },
+    "blk.0.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 2912256
+    },
+    "blk.0.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 2915328
+    },
+    "blk.1.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 4850688
+    },
+    "blk.1.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 4859904
+    },
+    "blk.1.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6076416
+    },
+    "blk.1.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 6079488
+    },
+    "blk.1.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6411264
+    },
+    "blk.1.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6414336
+    },
+    "blk.1.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6417408
+    },
+    "blk.1.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6420480
+    },
+    "blk.1.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 6423552
+    },
+    "blk.1.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 6435840
+    },
+    "blk.1.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 7762944
+    },
+    "blk.1.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 7766016
+    },
+    "blk.10.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 9093120
+    },
+    "blk.10.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 9102336
+    },
+    "blk.10.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10318848
+    },
+    "blk.10.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 10321920
+    },
+    "blk.10.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10653696
+    },
+    "blk.10.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10656768
+    },
+    "blk.10.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10659840
+    },
+    "blk.10.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10662912
+    },
+    "blk.10.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 10665984
+    },
+    "blk.10.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 10678272
+    },
+    "blk.10.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 12005376
+    },
+    "blk.10.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 12008448
+    },
+    "blk.11.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 13335552
+    },
+    "blk.11.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 13344768
+    },
+    "blk.11.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14561280
+    },
+    "blk.11.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 14564352
+    },
+    "blk.11.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14896128
+    },
+    "blk.11.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14899200
+    },
+    "blk.11.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14902272
+    },
+    "blk.11.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14905344
+    },
+    "blk.11.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 14908416
+    },
+    "blk.11.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 14920704
+    },
+    "blk.11.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 16247808
+    },
+    "blk.11.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 16250880
+    },
+    "blk.2.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 18186240
+    },
+    "blk.2.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 18195456
+    },
+    "blk.2.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19411968
+    },
+    "blk.2.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 19415040
+    },
+    "blk.2.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19746816
+    },
+    "blk.2.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19749888
+    },
+    "blk.2.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19752960
+    },
+    "blk.2.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19756032
+    },
+    "blk.2.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 19759104
+    },
+    "blk.2.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 19771392
+    },
+    "blk.2.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 21098496
+    },
+    "blk.2.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 21101568
+    },
+    "blk.3.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 22428672
+    },
+    "blk.3.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 22437888
+    },
+    "blk.3.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 23654400
+    },
+    "blk.3.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 23657472
+    },
+    "blk.3.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 23989248
+    },
+    "blk.3.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 23992320
+    },
+    "blk.3.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 23995392
+    },
+    "blk.3.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 23998464
+    },
+    "blk.3.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 24001536
+    },
+    "blk.3.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 24013824
+    },
+    "blk.3.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 25340928
+    },
+    "blk.3.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 25344000
+    },
+    "blk.4.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 26671104
+    },
+    "blk.4.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 26680320
+    },
+    "blk.4.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 27896832
+    },
+    "blk.4.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 27899904
+    },
+    "blk.4.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 28231680
+    },
+    "blk.4.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 28234752
+    },
+    "blk.4.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 28237824
+    },
+    "blk.4.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 28240896
+    },
+    "blk.4.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 28243968
+    },
+    "blk.4.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 28256256
+    },
+    "blk.4.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 29583360
+    },
+    "blk.4.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 29586432
+    },
+    "blk.5.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 31521792
+    },
+    "blk.5.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 31531008
+    },
+    "blk.5.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 32747520
+    },
+    "blk.5.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 32750592
+    },
+    "blk.5.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 33082368
+    },
+    "blk.5.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 33085440
+    },
+    "blk.5.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 33088512
+    },
+    "blk.5.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 33091584
+    },
+    "blk.5.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 33094656
+    },
+    "blk.5.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 33106944
+    },
+    "blk.5.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 34434048
+    },
+    "blk.5.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 34437120
+    },
+    "blk.6.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 35764224
+    },
+    "blk.6.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 35773440
+    },
+    "blk.6.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 36989952
+    },
+    "blk.6.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 36993024
+    },
+    "blk.6.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 37324800
+    },
+    "blk.6.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 37327872
+    },
+    "blk.6.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 37330944
+    },
+    "blk.6.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 37334016
+    },
+    "blk.6.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 37337088
+    },
+    "blk.6.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 37349376
+    },
+    "blk.6.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 38676480
+    },
+    "blk.6.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 38679552
+    },
+    "blk.7.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 40006656
+    },
+    "blk.7.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 40015872
+    },
+    "blk.7.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41232384
+    },
+    "blk.7.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 41235456
+    },
+    "blk.7.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41567232
+    },
+    "blk.7.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41570304
+    },
+    "blk.7.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41573376
+    },
+    "blk.7.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41576448
+    },
+    "blk.7.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 41579520
+    },
+    "blk.7.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 41591808
+    },
+    "blk.7.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 42918912
+    },
+    "blk.7.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 42921984
+    },
+    "blk.8.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 44857344
+    },
+    "blk.8.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 44866560
+    },
+    "blk.8.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46083072
+    },
+    "blk.8.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 46086144
+    },
+    "blk.8.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46417920
+    },
+    "blk.8.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46420992
+    },
+    "blk.8.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46424064
+    },
+    "blk.8.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46427136
+    },
+    "blk.8.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 46430208
+    },
+    "blk.8.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 46442496
+    },
+    "blk.8.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 47769600
+    },
+    "blk.8.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 47772672
+    },
+    "blk.9.attn_qkv.bias": {
+      "wire_shape": [
+        2304
+      ],
+      "ggml_type": 0,
+      "relative_offset": 49708032
+    },
+    "blk.9.attn_qkv.weight": {
+      "wire_shape": [
+        768,
+        2304
+      ],
+      "ggml_type": 13,
+      "relative_offset": 49717248
+    },
+    "blk.9.attn_output.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 50933760
+    },
+    "blk.9.attn_output.weight": {
+      "wire_shape": [
+        768,
+        768
+      ],
+      "ggml_type": 12,
+      "relative_offset": 50936832
+    },
+    "blk.9.attn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 51268608
+    },
+    "blk.9.attn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 51271680
+    },
+    "blk.9.ffn_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 51274752
+    },
+    "blk.9.ffn_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 51277824
+    },
+    "blk.9.ffn_up.bias": {
+      "wire_shape": [
+        3072
+      ],
+      "ggml_type": 0,
+      "relative_offset": 51280896
+    },
+    "blk.9.ffn_up.weight": {
+      "wire_shape": [
+        768,
+        3072
+      ],
+      "ggml_type": 12,
+      "relative_offset": 51293184
+    },
+    "blk.9.ffn_down.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 52620288
+    },
+    "blk.9.ffn_down.weight": {
+      "wire_shape": [
+        3072,
+        768
+      ],
+      "ggml_type": 14,
+      "relative_offset": 52623360
+    },
+    "output_norm.bias": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 54558720
+    },
+    "output_norm.weight": {
+      "wire_shape": [
+        768
+      ],
+      "ggml_type": 0,
+      "relative_offset": 54561792
+    },
+    "position_embd.weight": {
+      "wire_shape": [
+        768,
+        1024
+      ],
+      "ggml_type": 1,
+      "relative_offset": 54564864
+    },
+    "token_embd.weight": {
+      "wire_shape": [
+        768,
+        50257
+      ],
+      "ggml_type": 12,
+      "relative_offset": 56137728
+    },
+    "output.weight": {
+      "wire_shape": [
+        768,
+        50257
+      ],
+      "ggml_type": 14,
+      "relative_offset": 77848768
+    }
+  }
+}

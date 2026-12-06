@@ -1,0 +1,13 @@
+{
+  "schema": "gpt2-original-gguf-inputs-v1",
+  "model_sha256": "73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a",
+  "prompt": "The capital of France is",
+  "prompt_ids": [
+    464,
+    3139,
+    286,
+    4881,
+    318
+  ],
+  "context_ceiling": 64
+}
