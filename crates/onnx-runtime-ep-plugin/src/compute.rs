@@ -145,6 +145,10 @@ pub enum ShapeInference {
     Unsqueeze { axes: Vec<i64> },
     /// Reshape — output shape read from input[1] at Compute time.
     ReshapeData { allowzero: bool },
+    /// Pad — output shape from signed pads and optional axes.
+    Pad(onnx_runtime_ir::pad::Parameters),
+    /// Split — output shapes from the axis and static or runtime sizes.
+    Split(onnx_runtime_ir::split::Split),
     /// Slice — output shape derived from inputs[1..=4] at Compute time.
     SliceData,
     /// Two-dimensional pooling with explicit padding.
@@ -166,6 +170,8 @@ pub enum ShapeInference {
         keepdims: bool,
         noop_with_empty_axes: bool,
     },
+    /// NCHW transposed convolution with explicit spatial parameters.
+    ConvTranspose(onnx_runtime_ir::conv::Transpose2d),
     /// Conv with explicit spatial axis rules.
     Conv {
         out_channels: usize,
@@ -746,6 +752,25 @@ impl ShapeInference {
 
             // ── Slice ─────────────────────────────────────────────────────
             "Slice" => Self::SliceData,
+            "Pad" => {
+                match onnx_runtime_ir::pad::Parameters::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::Pad(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
+            "Split" => {
+                match onnx_runtime_ir::split::Split::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::Split(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
+
 
             "AveragePool" | "MaxPool" if num_outputs == 1 => {
                 match onnx_runtime_ir::pooling::Window2d::parse(node) {
@@ -778,6 +803,15 @@ impl ShapeInference {
             }
 
             // ── Conv ──────────────────────────────────────────────────────
+            "ConvTranspose" => {
+                match onnx_runtime_ir::conv::Transpose2d::parse(node) {
+                    Ok(spec) => Self::ConvTranspose(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
             "Conv" | "ConvInteger" => {
                 if let Some(conv) = build_conv(node, input_shapes) {
                     conv
@@ -2448,6 +2482,13 @@ fn host_operand_indices(strategy: &ShapeInference) -> &'static [usize] {
         ShapeInference::NativeRegistry { shape_operands, .. } => shape_operands,
         ShapeInference::SharedNative { fallback, .. } => host_operand_indices(fallback),
         ShapeInference::ReshapeData { .. } | ShapeInference::SqueezeFromInput => &[1],
+        ShapeInference::Pad(spec) if spec.axes_input => &[1, 3],
+        ShapeInference::Pad(spec) if spec.pads.is_none() => &[1],
+        ShapeInference::Split(spec)
+            if matches!(spec.parts, onnx_runtime_ir::split::Parts::Input) =>
+        {
+            &[1]
+        }
         ShapeInference::SliceData => &[1, 2, 3, 4],
         ShapeInference::ReductionFromInput { .. } => &[1],
         _ => &[],
@@ -5970,6 +6011,52 @@ fn infer_shapes(
             Ok(vec![out])
         }
 
+        ShapeInference::Pad(spec) => {
+            let input = inputs.first().ok_or("Pad requires data")?;
+            let pads = if spec.pads.is_none() {
+                Some(read_i64_vec(
+                    inputs.get(1).ok_or("Pad pads input is missing")?,
+                    "Pad pads",
+                )?)
+            } else {
+                None
+            };
+            let axes = if spec.axes_input {
+                Some(read_i64_vec(
+                    inputs.get(3).ok_or("Pad axes input is missing")?,
+                    "Pad axes",
+                )?)
+            } else {
+                None
+            };
+            Ok(vec![
+                spec.plan(input.shape, pads.as_deref(), axes.as_deref())?
+                    .into_iter()
+                    .map(|axis| axis.output)
+                    .collect(),
+            ])
+        }
+
+        ShapeInference::Split(spec) => {
+            use onnx_runtime_ir::split::Parts;
+            let input = inputs.first().ok_or("Split requires data")?;
+            let runtime = if matches!(spec.parts, Parts::Input) {
+                let sizes = inputs.get(1).ok_or("Split sizes input is missing")?;
+                Some(read_i64_vec(sizes, "Split sizes")?)
+            } else {
+                None
+            };
+            let (axis, sizes) = spec.plan(input.shape, runtime.as_deref())?;
+            Ok(sizes
+                .into_iter()
+                .map(|size| {
+                    let mut shape = input.shape.to_vec();
+                    shape[axis] = size;
+                    shape
+                })
+                .collect())
+        }
+
         ShapeInference::SliceData => {
             let [data, starts, ends, optional @ ..] = inputs else {
                 return Err("Slice: expected data, starts, and ends".into());
@@ -6054,6 +6141,13 @@ fn infer_shapes(
                 *keepdims,
                 *noop_with_empty_axes,
             )?])
+        }
+
+        ShapeInference::ConvTranspose(spec) => {
+            let [data, weights, ..] = inputs else {
+                return Err("ConvTranspose requires data and weights".into());
+            };
+            Ok(vec![spec.output_shape(data.shape, weights.shape)?.to_vec()])
         }
 
         ShapeInference::Conv {

@@ -92,6 +92,7 @@ pub mod roi_align;
 pub mod routed_moe;
 pub mod scatter;
 pub mod space_depth;
+pub mod split;
 pub mod standard_math;
 pub mod topk;
 pub mod trig;

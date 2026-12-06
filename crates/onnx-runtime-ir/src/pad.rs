@@ -99,3 +99,118 @@ pub fn packed_axis(
         output,
     })
 }
+
+/// ONNX padding parameters shared by a plugin's shape and compute paths.
+#[derive(Clone, Debug)]
+pub struct Parameters {
+    pub mode: Mode,
+    pub pads: Option<Vec<i64>>,
+    pub value: f32,
+    pub value_input: bool,
+    pub axes_input: bool,
+}
+
+impl Parameters {
+    pub fn parse(node: &crate::Node, opset: u64) -> Result<Self, &'static str> {
+        if node.op_type != "Pad"
+            || !node.is_default_domain()
+            || opset < 2
+            || !node.inputs.first().is_some_and(Option::is_some)
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return Err("Pad needs a data input and one tensor output");
+        }
+        let modern = opset >= 11;
+        if (modern && (node.inputs.len() > 4 || !node.inputs.get(1).is_some_and(Option::is_some)))
+            || (!modern && node.inputs.len() != 1)
+        {
+            return Err(
+                "Pad expects attribute pads before opset 11 and a pads input from opset 11",
+            );
+        }
+        let axes_input = node.inputs.get(3).is_some_and(Option::is_some);
+        if axes_input && opset < 18 {
+            return Err("Pad axes input requires opset 18 or later");
+        }
+        let mut mode = Mode::Constant;
+        let mut pads = None;
+        let mut fill = 0.0;
+        for (name, value) in &node.attributes {
+            match name.as_str() {
+                "mode" => {
+                    mode = match value.as_str() {
+                        Some("constant") => Mode::Constant,
+                        Some("reflect") => Mode::Reflect,
+                        Some("edge") => Mode::Edge,
+                        Some("wrap") if opset >= 19 => Mode::Wrap,
+                        _ => {
+                            return Err(
+                                "Pad mode must be constant, reflect, edge, or wrap at opset 19+",
+                            );
+                        }
+                    }
+                }
+                "pads" if !modern => {
+                    pads = Some(
+                        value
+                            .as_ints()
+                            .ok_or("Pad pads attribute must be an integer list")?
+                            .to_vec(),
+                    )
+                }
+                "value" if !modern => {
+                    fill = value
+                        .as_float()
+                        .ok_or("Pad value attribute must be floating point")?
+                }
+                _ => return Err("Pad attribute is invalid for the operator revision"),
+            }
+        }
+        if !modern && pads.is_none() {
+            return Err("Pad attribute pads is missing");
+        }
+        Ok(Self {
+            mode,
+            pads,
+            value: fill,
+            value_input: node.inputs.get(2).is_some_and(Option::is_some),
+            axes_input,
+        })
+    }
+
+    pub fn plan(
+        &self,
+        shape: &[usize],
+        runtime_pads: Option<&[i64]>,
+        axes: Option<&[i64]>,
+    ) -> Result<Vec<PackedAxis>, String> {
+        let pads = self
+            .pads
+            .as_deref()
+            .or(runtime_pads)
+            .ok_or("Pad requires padding values")?;
+        let selected = if self.axes_input {
+            crate::squeeze::normalize_axes(axes.ok_or("Pad axes input is missing")?, shape.len())
+                .map_err(|reason| format!("Pad: {reason}"))?
+        } else {
+            (0..shape.len()).collect()
+        };
+        if pads.len() != selected.len().saturating_mul(2) {
+            return Err(format!(
+                "Pad has {} pad entries for {} axes; supply a begin and end pad for each axis",
+                pads.len(),
+                selected.len()
+            ));
+        }
+        let mut bounds = vec![(0, 0); shape.len()];
+        for (index, axis) in selected.into_iter().enumerate() {
+            bounds[axis] = (pads[index], pads[index + pads.len() / 2]);
+        }
+        bounds
+            .into_iter()
+            .zip(shape)
+            .enumerate()
+            .map(|(axis, ((begin, end), &dim))| packed_axis(self.mode, axis, dim, begin, end))
+            .collect()
+    }
+}

@@ -376,6 +376,65 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+ml_drift::TensorHandle IndexedPad(ml_drift::GpuModelBuilder &builder,
+                             const ml_drift::TensorHandle &source,
+                             ml_drift::BHWC output_shape, const int32_t *pads, bool wrap) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("src", source.tensor_desc);
+  operation->AddDstTensor("dst", output.tensor_desc);
+  operation->args_.AddInt("wrap", wrap);
+  operation->args_.AddInt("pad_b", pads[0]);
+  operation->args_.AddInt("pad_h", pads[1]);
+  operation->args_.AddInt("pad_w", pads[2]);
+  operation->args_.AddInt("pad_c", pads[3]);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int x = linear / args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() || s >= args.dst.Slices()) return;
+  int src_b = b - args.pad_b;
+  int src_y = y - args.pad_h;
+  int src_x = x - args.pad_w;
+  if (args.wrap != 0) {
+    int n = args.src.Batch();
+    int h = args.src.Height();
+    int w = args.src.Width();
+    src_b = src_b < 0 ? (n - ((-src_b) % n)) % n : src_b % n;
+    src_y = src_y < 0 ? (h - ((-src_y) % h)) % h : src_y % h;
+    src_x = src_x < 0 ? (w - ((-src_x) % w)) % w : src_x % w;
+  } else {
+    src_b = clamp(src_b, 0, args.src.Batch() - 1);
+    src_y = clamp(src_y, 0, args.src.Height() - 1);
+    src_x = clamp(src_x, 0, args.src.Width() - 1);
+  }
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = s * 4 + lane;
+    if (channel < args.dst.Channels()) {
+      int src_c = channel - args.pad_c;
+      int c = args.src.Channels();
+      if (args.wrap != 0) {
+        src_c = src_c < 0 ? (c - ((-src_c) % c)) % c : src_c % c;
+      } else {
+        src_c = clamp(src_c, 0, c - 1);
+      }
+      float4 packed = args.src.Read(src_x, src_y, src_c / 4, src_b);
+      result[lane] = packed[src_c % 4];
+    }
+  }
+  args.dst.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(operation), "onnx_indexed_pad");
+  return output;
+}
+
 int Channels(const int32_t *shape, size_t rank) {
   int channels = 1;
   for (size_t i = 0; i < rank; ++i) {
@@ -719,6 +778,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
     const auto has_right = [](uint32_t op) {
       return IsBinary(op) || op == NXRT_DRIFT_REGION_MATMUL ||
              op == NXRT_DRIFT_REGION_CONCAT || op == NXRT_DRIFT_REGION_CONV2D ||
+             op == NXRT_DRIFT_REGION_PAD_CONSTANT ||
+             op == NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D ||
              op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
              op == NXRT_DRIFT_REGION_COMPARE_SELECT;
     };
@@ -741,7 +802,10 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op) &&
           !IsBinary(node.op) && node.op != NXRT_DRIFT_REGION_CONV2D &&
           (node.op < NXRT_DRIFT_REGION_MAX_POOL ||
-           node.op > NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD)) {
+           node.op > NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) &&
+          (node.op < NXRT_DRIFT_REGION_PAD_CONSTANT ||
+           node.op > NXRT_DRIFT_REGION_PAD_WRAP) &&
+          node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -946,6 +1010,35 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             operand = builder.Tile(operand, output_shape);
         }
         values.push_back(CompareSelect(builder, operands, output_shape));
+      } else if (node.op >= NXRT_DRIFT_REGION_PAD_CONSTANT &&
+                 node.op <= NXRT_DRIFT_REGION_PAD_WRAP) {
+        const auto source = left.tensor_desc.GetBHWCShape();
+        const int32_t source_dims[] = {source.b, source.h, source.w, source.c};
+        const auto *params = instruction.geometry;
+        for (int axis = 0; axis < 4; ++axis) {
+          if (params[axis] < 0 || params[axis + 4] < 0 ||
+              int64_t(source_dims[axis]) + params[axis] + params[axis + 4] != instruction.output[axis] ||
+              (node.op == NXRT_DRIFT_REGION_PAD_REFLECT &&
+               (params[axis] >= source_dims[axis] || params[axis + 4] >= source_dims[axis]))) {
+            throw std::invalid_argument("ML Drift Pad output geometry or reflection extent is invalid");
+          }
+        }
+        if (node.op == NXRT_DRIFT_REGION_PAD_WRAP || node.op == NXRT_DRIFT_REGION_PAD_EDGE) {
+          values.push_back(IndexedPad(builder, left, output_shape, params,
+                                      node.op == NXRT_DRIFT_REGION_PAD_WRAP));
+        } else {
+          PadAttributes attr;
+          attr.prepended = BHWC(params[0], params[1], params[2], params[3]);
+          attr.appended = BHWC(params[4], params[5], params[6], params[7]);
+          if (node.op == NXRT_DRIFT_REGION_PAD_CONSTANT) {
+            if (!scalar(node.right, &attr.constant_values)) {
+              throw std::invalid_argument("ML Drift constant Pad needs an immutable FP32 scalar");
+            }
+          } else {
+            attr.type = PaddingContentType::kReflect;
+          }
+          values.push_back(builder.Padding(left, attr));
+        }
       } else if (node.op >= NXRT_DRIFT_REGION_MAX_POOL &&
                  node.op <= NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) {
         const auto input_shape = left.tensor_desc.GetBHWCShape();
@@ -988,6 +1081,49 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         }
         values.push_back(builder.Transpose(builder.Pooling(sample, attr),
                                            BHWC(0, 3, 1, 2)));
+      } else if (node.op == NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D) {
+        const auto &right = values[node.right];
+        const auto source = left.tensor_desc.GetBHWCShape();
+        const auto weight = right.tensor_desc.GetBHWCShape();
+        const auto *params = instruction.geometry;
+        const int groups = output_shape.h / weight.h;
+        if (output_shape.h % weight.h || groups < 1 || source.h != weight.b ||
+            source.h % groups || output_shape.b != source.b ||
+            params[0] <= 0 || params[1] <= 0 || params[2] < 0 || params[3] < 0 ||
+            params[2] >= params[0] || params[3] >= params[1] ||
+            std::any_of(params + 4, params + 8, [](int v) { return v < 0; })) {
+          throw std::invalid_argument("ML Drift ConvTranspose has invalid grouping, strides, or padding");
+        }
+        const auto extent = [](int input, int kernel, int stride, int adjacent,
+                               int before, int after) {
+          const auto expanded = int64_t(input - 1) * stride + kernel + adjacent;
+          if (expanded > INT32_MAX || int64_t(before) + after >= expanded)
+            throw std::invalid_argument("ML Drift ConvTranspose output geometry exceeds backend capacity");
+          return int(expanded - before - after);
+        };
+        if (output_shape.w != extent(source.w, weight.w, params[0], params[2], params[4], params[6]) ||
+            output_shape.c != extent(source.c, weight.c, params[1], params[3], params[5], params[7])) {
+          throw std::invalid_argument("ML Drift ConvTranspose declared output shape differs from inferred geometry");
+        }
+        ConvolutionTransposedAttributes attr;
+        attr.stride = HW(params[0], params[1]);
+        attr.adjacent = HW(params[2], params[3]);
+        attr.padding.prepended = HW(params[4], params[5]);
+        attr.padding.appended = HW(params[6], params[7]);
+        const int input_channels = source.h / groups;
+        attr.weights.shape = OHWI(weight.h, weight.w, weight.c, input_channels);
+        const auto samples = builder.Split(builder.Transpose(left, BHWC(0, 2, 3, 1)),
+            Axis::kChannels, std::vector<int>(groups, input_channels));
+        const auto kernels = builder.Split(right, Axis::kBatch,
+            std::vector<int>(groups, input_channels));
+        std::vector<TensorHandle> outputs;
+        for (int group = 0; group < groups; ++group) {
+          outputs.push_back(builder.ConvolutionTransposed(
+              samples[group], builder.Transpose(kernels[group], BHWC(1, 2, 3, 0)), attr));
+        }
+        const auto convolution = groups == 1 ? outputs[0]
+            : builder.Concat(outputs, Axis::kChannels);
+        values.push_back(builder.Transpose(convolution, BHWC(0, 3, 1, 2)));
       } else if (node.op == NXRT_DRIFT_REGION_CONV2D) {
         const auto &right = values[node.right];
         const auto input = left.tensor_desc.GetBHWCShape();

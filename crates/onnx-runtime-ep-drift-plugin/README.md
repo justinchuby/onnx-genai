@@ -49,7 +49,12 @@ runtime weights, stride, dilation and optional bias. Windowed AveragePool
 and MaxPool support floor-mode two-dimensional kernels with explicit
 padding and unit dilation. The FP32 space/depth permutations support
 DCR and CRD order. GatherElements accepts INT32 and INT64 indices, and
-GatherND accepts INT64 tuples with batch dimensions.
+GatherND accepts INT64 tuples with batch dimensions. FP32 Split supports
+legacy split attributes, runtime split lengths and opset 18 `num_outputs` for
+nonempty outputs. FP32 Pad supports constant, reflect, edge and wrap modes,
+including signed cropping that leaves a nonempty input. FP32 ConvTranspose
+supports NCHW with explicit padding, unit dilation, runtime weights and
+optional bias.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

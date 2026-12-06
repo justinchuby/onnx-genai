@@ -965,6 +965,173 @@ fn check_window_pool(
     Ok(())
 }
 
+fn check_split(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let x = Tensor::from_f32(&[2, 5], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.])?;
+    let sizes = Tensor::from_i64(&[2], &[2, 3])?;
+    for (opset, desired, expected) in [
+        (
+            12,
+            vec![2, 3],
+            vec![vec![1., 2., 6., 7.], vec![3., 4., 5., 8., 9., 10.]],
+        ),
+        (
+            18,
+            vec![2, 3],
+            vec![vec![1., 2., 6., 7.], vec![3., 4., 5., 8., 9., 10.]],
+        ),
+        (
+            18,
+            vec![2, 2, 1],
+            vec![vec![1., 2., 6., 7.], vec![3., 4., 8., 9.], vec![5., 10.]],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
+        graph.add_input(input);
+        let mut inputs = vec![Some(input)];
+        let mut feeds = vec![("x", &x)];
+        let mut outputs = Vec::new();
+        for (index, &length) in desired.iter().enumerate() {
+            let output = graph.create_named_value(
+                format!("out_{index}"),
+                DataType::Float32,
+                static_shape([2, length]),
+            );
+            graph.add_output(output);
+            outputs.push(output);
+        }
+        if opset >= 13 && desired.len() == 2 {
+            let split_sizes = graph.create_named_value("sizes", DataType::Int64, static_shape([2]));
+            graph.add_input(split_sizes);
+            inputs.push(Some(split_sizes));
+            feeds.push(("sizes", &sizes));
+        }
+        let mut node = Node::new(NodeId(0), "Split", inputs, outputs);
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        if opset < 13 {
+            node.attributes
+                .insert("split".into(), Attribute::Ints(vec![2, 3]));
+        } else if desired.len() == 3 {
+            node.attributes
+                .insert("num_outputs".into(), Attribute::Int(3));
+        }
+        graph.insert_node(node);
+        let result = build(graph)?.run(&feeds)?;
+        let actual: Vec<_> = result.iter().map(Tensor::to_vec_f32).collect();
+        anyhow::ensure!(
+            actual == expected,
+            "strict Split opset={opset} sizes={desired:?}: expected {expected:?}, got {actual:?}"
+        );
+        println!("PASS: strict FP32 Split opset={opset} sizes={desired:?}");
+    }
+    Ok(())
+}
+
+fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let data = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    let axes_value = Tensor::from_i64(&[1], &[-1])?;
+    let fill_value = Tensor::from_f32(&[], &[9.])?;
+    for (mode, pads, width, expected) in [
+        (
+            "constant",
+            vec![-1, 2],
+            4,
+            vec![2., 3., 9., 9., 5., 6., 9., 9.],
+        ),
+        (
+            "reflect",
+            vec![0, 1, 0, 1],
+            5,
+            vec![2., 1., 2., 3., 2., 5., 4., 5., 6., 5.],
+        ),
+        (
+            "edge",
+            vec![0, 1, 0, 1],
+            5,
+            vec![1., 1., 2., 3., 3., 4., 4., 5., 6., 6.],
+        ),
+        (
+            "wrap",
+            vec![0, 4, 0, 2],
+            9,
+            vec![
+                3., 1., 2., 3., 1., 2., 3., 1., 2., 6., 4., 5., 6., 4., 5., 6., 4., 5.,
+            ],
+        ),
+    ] {
+        let pads_value = Tensor::from_i64(&[pads.len()], &pads)?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 19);
+        let x = graph.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+        let pads = graph.create_named_value("pads", DataType::Int64, static_shape([pads.len()]));
+        let y = graph.create_named_value("output", DataType::Float32, static_shape([2, width]));
+        let mut inputs = vec![Some(x), Some(pads)];
+        graph.add_input(x);
+        graph.add_input(pads);
+        graph.add_output(y);
+        let mut feeds = vec![("data", &data), ("pads", &pads_value)];
+        if mode == "constant" {
+            let value = graph.create_named_value("value", DataType::Float32, static_shape([]));
+            let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
+            graph.add_input(value);
+            graph.add_input(axes);
+            inputs.extend([Some(value), Some(axes)]);
+            feeds.extend([("value", &fill_value), ("axes", &axes_value)]);
+        }
+        let mut node = Node::new(NodeId(0), "Pad", inputs, vec![y]);
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        graph.insert_node(node);
+        let result = build(graph)?.run(&feeds)?;
+        let actual = result[0].to_vec_f32();
+        anyhow::ensure!(
+            actual == expected,
+            "strict Pad mode={mode}: expected {expected:?}, got {actual:?}"
+        );
+        println!("PASS: strict FP32 Pad mode={mode}");
+    }
+    Ok(())
+}
+
+fn check_conv_transpose(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let x = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
+    let w = Tensor::from_f32(&[1, 1, 2, 2], &[1.; 4])?;
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
+    let weight = graph.create_named_value("w", DataType::Float32, static_shape([1, 1, 2, 2]));
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 5, 5]));
+    graph.add_input(input);
+    graph.add_input(weight);
+    graph.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "ConvTranspose",
+        vec![Some(input), Some(weight)],
+        vec![output],
+    );
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+    node.attributes
+        .insert("output_padding".into(), Attribute::Ints(vec![1, 1]));
+    graph.insert_node(node);
+    let actual = build(graph)?.run(&[("x", &x), ("w", &w)])?;
+    let values = actual[0].to_vec_f32();
+    let expected = [
+        1., 1., 2., 2., 0., 1., 1., 2., 2., 0., 3., 3., 4., 4., 0., 3., 3., 4., 4., 0., 0., 0., 0.,
+        0., 0.,
+    ];
+    anyhow::ensure!(
+        values == expected,
+        "strict ConvTranspose output_padding differs: {values:?}"
+    );
+    println!("PASS: strict FP32 ConvTranspose with runtime weights and output padding");
+    Ok(())
+}
+
 fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 14);
@@ -1761,6 +1928,9 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 GatherND with batch dimensions and negative tuple indices");
 
+    check_split(build)?;
+    check_pad(build)?;
+    check_conv_transpose(build)?;
     check_trilu(build)?;
 
     let mut slice = Graph::new();

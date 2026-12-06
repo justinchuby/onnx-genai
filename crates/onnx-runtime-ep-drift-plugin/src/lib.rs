@@ -855,6 +855,19 @@ impl ExecutionProvider for DriftProvider {
                 return dtypes == [DataType::Float32, DataType::Int64]
                     && GatherNd::new(node, opset, shapes).is_some();
             }
+            if node.op_type == "Split" {
+                return onnx_runtime_ir::split::Split::parse(node, opset)
+                    .ok()
+                    .is_some_and(|spec| region::SplitKernel::admits(&spec, shapes, dtypes));
+            }
+            if node.op_type == "Pad" {
+                return onnx_runtime_ir::pad::Parameters::parse(node, opset)
+                    .ok()
+                    .is_some_and(|spec| region::PadKernel::admits(&spec, shapes, dtypes));
+            }
+            if node.op_type == "ConvTranspose" {
+                return float_inputs && region::Deconvolution::new(node, shapes).is_some();
+            }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
                 Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
@@ -884,7 +897,7 @@ impl ExecutionProvider for DriftProvider {
             workspace_planning: WorkspacePlanning::Metadata,
             cost: onnx_runtime_ep_api::Cost::ZERO,
             required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-            output_layouts: vec![TensorLayout::contiguous()],
+            output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
         }
     }
 
@@ -1055,6 +1068,19 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(gather_nd) = GatherNd::new(node, opset, shapes) {
             return gather_nd.compile(&self.backend, shapes);
+        }
+        if node.op_type == "Split" {
+            let spec = onnx_runtime_ir::split::Split::parse(node, opset)
+                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
+            return region::SplitKernel::new(Arc::clone(&self.backend), spec, shapes);
+        }
+        if node.op_type == "Pad" {
+            let spec = onnx_runtime_ir::pad::Parameters::parse(node, opset)
+                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
+            return region::PadKernel::new(Arc::clone(&self.backend), spec, shapes);
+        }
+        if let Some(transposed) = region::Deconvolution::new(node, shapes) {
+            return transposed.compile(&self.backend, shapes);
         }
         let lowering = opcode(node, opset).ok_or_else(|| {
             EpError::KernelFailed(format!(

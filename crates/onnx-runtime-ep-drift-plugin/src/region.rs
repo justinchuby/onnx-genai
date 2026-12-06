@@ -837,6 +837,21 @@ impl RegionProgram {
         result: u32,
         action: &str,
     ) -> Result<Box<dyn Kernel>> {
+        let handle = self.compile_handle(backend, &[result], action)?;
+        Ok(Box::new(super::DriftKernel {
+            handle,
+            output_shape: output,
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
+    }
+
+    fn compile_handle(
+        &self,
+        backend: &Arc<Backend>,
+        results: &[u32],
+        action: &str,
+    ) -> Result<NonNull<c_void>> {
         let constants: Vec<_> = self
             .constants
             .iter()
@@ -852,18 +867,13 @@ impl RegionProgram {
                 constants.as_ptr(),
                 self.nodes.as_ptr(),
                 self.nodes.len(),
-                &result,
-                1,
+                results.as_ptr(),
+                results.len(),
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        Ok(Box::new(super::DriftKernel {
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))?,
-            output_shape: output,
-            input_shapes: shapes.to_vec(),
-            backend: Arc::clone(backend),
-        }))
+        NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))
     }
 }
 
@@ -1642,5 +1652,513 @@ impl WindowPool {
         };
         let result = program.emit(op, 0, 0, output, [kh, kw, sh, sw, pt, pl, pb, pr]);
         program.compile(backend, shapes, self.output, result, "compile Pool")
+    }
+}
+
+pub(super) struct SplitKernel {
+    backend: Arc<Backend>,
+    spec: onnx_runtime_ir::split::Split,
+    input: Vec<usize>,
+    graph: Mutex<Option<(Vec<usize>, DeviceGraph)>>,
+}
+
+impl SplitKernel {
+    pub(super) fn admits(
+        spec: &onnx_runtime_ir::split::Split,
+        shapes: &[Vec<usize>],
+        types: &[DataType],
+    ) -> bool {
+        use onnx_runtime_ir::split::Parts;
+        let Some(input) = shapes.first() else {
+            return false;
+        };
+        if input.is_empty() || bhwc(input).is_none() {
+            return false;
+        }
+        if matches!(spec.parts, Parts::Input) {
+            return types == [DataType::Float32, DataType::Int64]
+                && shapes
+                    .get(1)
+                    .is_some_and(|shape| *shape == [spec.output_count]);
+        }
+        matches!(
+            types,
+            [DataType::Float32] | [DataType::Float32, DataType::Undefined]
+        ) && spec
+            .plan(input, None)
+            .is_ok_and(|(_, sizes)| !sizes.contains(&0))
+    }
+
+    pub(super) fn new(
+        backend: Arc<Backend>,
+        spec: onnx_runtime_ir::split::Split,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let input = shapes
+            .first()
+            .filter(|shape| bhwc(shape).is_some())
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Split needs a static FP32 input".into())
+            })?;
+        Ok(Box::new(Self {
+            backend,
+            spec,
+            input: input.clone(),
+            graph: Mutex::new(None),
+        }))
+    }
+}
+
+impl Kernel for SplitKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        use onnx_runtime_ir::split::Parts;
+        let malformed = || {
+            EpError::KernelFailed(
+            "ML Drift Split requires dense FP32 buffers and an INT64 vector when sizes are supplied".into()
+        )
+        };
+        let dense = |value: &TensorView| {
+            value.device.device_type.is_host_accessible()
+                && value.is_contiguous()
+                && !value.is_absent()
+        };
+        let input = inputs
+            .first()
+            .filter(|input| {
+                input.dtype == DataType::Float32 && input.shape == self.input && dense(input)
+            })
+            .ok_or_else(malformed)?;
+        let sizes = if matches!(self.spec.parts, Parts::Input) {
+            let value = inputs
+                .get(1)
+                .filter(|input| {
+                    input.dtype == DataType::Int64
+                        && input.shape == [self.spec.output_count]
+                        && dense(input)
+                })
+                .ok_or_else(malformed)?;
+            let pointer = value.data_ptr::<i64>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(malformed());
+            }
+            // SAFETY: the dense host sizes tensor covers the validated count.
+            Some(unsafe { std::slice::from_raw_parts(pointer, self.spec.output_count) })
+        } else {
+            None
+        };
+        let (axis, sizes) = self
+            .spec
+            .plan(&self.input, sizes)
+            .map_err(EpError::KernelFailed)?;
+        if sizes.len() != outputs.len() || sizes.contains(&0) {
+            return Err(EpError::KernelFailed(
+                "ML Drift Split needs one nonempty tensor for each output".into(),
+            ));
+        }
+        let source = input.data_ptr::<f32>();
+        if source.is_null() || !source.is_aligned() {
+            return Err(malformed());
+        }
+        let mut destinations = Vec::with_capacity(outputs.len());
+        let mut shapes = Vec::with_capacity(outputs.len());
+        for (output, &size) in outputs.iter_mut().zip(&sizes) {
+            let mut expected = self.input.clone();
+            expected[axis] = size;
+            let pointer = output.data_ptr_mut::<f32>();
+            if output.shape != expected
+                || output.dtype != DataType::Float32
+                || !output.device.device_type.is_host_accessible()
+                || !output.is_contiguous()
+                || output.is_absent()
+                || pointer.is_null()
+                || !pointer.is_aligned()
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift Split output requires dense FP32 shape {expected:?}, got {:?}",
+                    output.shape
+                )));
+            }
+            shapes.push(bhwc(&expected).ok_or_else(malformed)?);
+            destinations.push(pointer.cast::<c_void>());
+        }
+        let mut guard = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift Split graph cache lock was poisoned".into())
+        })?;
+        if !guard
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == sizes)
+        {
+            let mut program = RegionProgram::new(vec![bhwc(&self.input).ok_or_else(malformed)?]);
+            let mut result_ids = Vec::with_capacity(shapes.len());
+            let native_axis = axis + 4 - self.input.len();
+            let mut start = 0;
+            for shape in shapes {
+                let mut geometry = [0, 0, 0, 0, 1, 1, 1, 1];
+                geometry[native_axis] = start;
+                start += shape[native_axis];
+                result_ids.push(program.emit(SLICE, 0, 0, shape, geometry));
+            }
+            let handle = program.compile_handle(&self.backend, &result_ids, "compile Split")?;
+            *guard = Some((
+                sizes,
+                DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+            ));
+        }
+        let (_, graph) = guard.as_ref().ok_or_else(malformed)?;
+        let mut error = [0; 1024];
+        // SAFETY: validated input and disjoint outputs are borrowed only for the synchronous call.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                destinations.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Split", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct PadKernel {
+    backend: Arc<Backend>,
+    spec: onnx_runtime_ir::pad::Parameters,
+    input: Vec<usize>,
+    graph: Mutex<Option<(PadGeometry, DeviceGraph)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PadGeometry {
+    starts: [i32; 4],
+    cropped: [i32; 4],
+    padding: [i32; 8],
+    output: [i32; 4],
+    fill: u32,
+}
+
+impl PadKernel {
+    pub(super) fn admits(
+        spec: &onnx_runtime_ir::pad::Parameters,
+        shapes: &[Vec<usize>],
+        types: &[DataType],
+    ) -> bool {
+        if types.first() != Some(&DataType::Float32) {
+            return false;
+        }
+        let Some(input) = shapes.first().filter(|shape| bhwc(shape).is_some()) else {
+            return false;
+        };
+        if spec.pads.is_some() {
+            return spec.plan(input, None, None).is_ok_and(|axes| {
+                axes.iter()
+                    .all(|axis| axis.output != 0 && axis.cropped != 0)
+            });
+        }
+        let vector_len = |slot| match (types.get(slot), shapes.get(slot).map(Vec::as_slice)) {
+            (Some(DataType::Int64 | DataType::Int32), Some([count])) => Some(*count),
+            _ => None,
+        };
+        if spec.value_input
+            && (types.get(2) != Some(&DataType::Float32)
+                || shapes.get(2).is_none_or(|shape| !shape.is_empty()))
+        {
+            return false;
+        }
+        let axis_count = if spec.axes_input {
+            let Some(count) = vector_len(3) else {
+                return false;
+            };
+            count
+        } else {
+            input.len()
+        };
+        types.get(1) == Some(&DataType::Int64)
+            && axis_count <= input.len()
+            && vector_len(1) == Some(2 * axis_count)
+    }
+
+    pub(super) fn new(
+        backend: Arc<Backend>,
+        spec: onnx_runtime_ir::pad::Parameters,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let input = shapes
+            .first()
+            .filter(|shape| bhwc(shape).is_some())
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Pad needs a static rank-four-or-less input".into())
+            })?;
+        Ok(Box::new(Self {
+            backend,
+            spec,
+            input: input.clone(),
+            graph: Mutex::new(None),
+        }))
+    }
+}
+
+impl Kernel for PadKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        use onnx_runtime_ir::pad::Mode;
+        let dense = |input: &TensorView| {
+            input.device.device_type.is_host_accessible()
+                && input.is_contiguous()
+                && !input.is_absent()
+        };
+        let data = inputs
+            .first()
+            .filter(|input| {
+                dense(input) && input.dtype == DataType::Float32 && input.shape == self.input
+            })
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "ML Drift Pad data must be a dense host FP32 tensor of the compiled shape"
+                        .into(),
+                )
+            })?;
+        let values = |slot, name, int32| -> Result<Vec<i64>> {
+            let bad = || {
+                EpError::KernelFailed(format!(
+                    "ML Drift Pad {name} must be a dense host integer vector"
+                ))
+            };
+            let input: &TensorView = inputs.get(slot).ok_or_else(bad)?;
+            let [count] = input.shape else {
+                return Err(bad());
+            };
+            if !dense(input) {
+                return Err(bad());
+            }
+            if *count == 0 {
+                return Ok(Vec::new());
+            }
+            if input.dtype == DataType::Int64 {
+                let pointer = input.data_ptr::<i64>();
+                if pointer.is_null() || !pointer.is_aligned() {
+                    return Err(bad());
+                }
+                // SAFETY: the dense INT64 input spans the validated number of entries.
+                return Ok(unsafe { std::slice::from_raw_parts(pointer, *count) }.to_vec());
+            }
+            if int32 && input.dtype == DataType::Int32 {
+                let pointer = input.data_ptr::<i32>();
+                if pointer.is_null() || !pointer.is_aligned() {
+                    return Err(bad());
+                }
+                // SAFETY: the dense INT32 input spans the validated number of entries.
+                return Ok(unsafe { std::slice::from_raw_parts(pointer, *count) }
+                    .iter()
+                    .map(|&value| i64::from(value))
+                    .collect());
+            }
+            Err(bad())
+        };
+        let pads = self
+            .spec
+            .pads
+            .is_none()
+            .then(|| values(1, "pads", false))
+            .transpose()?;
+        let axes = self
+            .spec
+            .axes_input
+            .then(|| values(3, "axes", true))
+            .transpose()?;
+        let mut fill = self.spec.value;
+        if self.spec.mode == Mode::Constant && self.spec.value_input {
+            let bad = || {
+                EpError::KernelFailed(
+                    "ML Drift Pad constant value must be a dense host FP32 scalar".into(),
+                )
+            };
+            let scalar = inputs
+                .get(2)
+                .filter(|value| {
+                    dense(value) && value.dtype == DataType::Float32 && value.shape.is_empty()
+                })
+                .ok_or_else(bad)?;
+            let pointer = scalar.data_ptr::<f32>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(bad());
+            }
+            // SAFETY: the validated scalar addresses one FP32 element.
+            fill = unsafe { pointer.read() };
+        }
+        let plan = self
+            .spec
+            .plan(&self.input, pads.as_deref(), axes.as_deref())
+            .map_err(EpError::KernelFailed)?;
+        let expected: Vec<_> = plan.iter().map(|axis| axis.output).collect();
+        let invalid_geometry = || {
+            EpError::KernelFailed(
+            "ML Drift Pad requires nonempty cropped and padded tensors within GPU index capacity".into(),
+        )
+        };
+        let cropped: Vec<_> = plan.iter().map(|axis| axis.cropped).collect();
+        let mut geometry = PadGeometry {
+            starts: [0; 4],
+            cropped: bhwc(&cropped).ok_or_else(invalid_geometry)?,
+            padding: [0; 8],
+            output: bhwc(&expected).ok_or_else(invalid_geometry)?,
+            fill: fill.to_bits(),
+        };
+        let shift = 4 - self.input.len();
+        for (axis, entry) in plan.iter().enumerate() {
+            let before = i32::try_from(entry.pad_begin).map_err(|_| invalid_geometry())?;
+            let after = geometry.output[axis + shift] - geometry.cropped[axis + shift] - before;
+            if after < 0 {
+                return Err(invalid_geometry());
+            }
+            geometry.starts[axis + shift] =
+                i32::try_from(entry.crop_start).map_err(|_| invalid_geometry())?;
+            geometry.padding[axis + shift] = before;
+            geometry.padding[axis + shift + 4] = after;
+        }
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Pad requires one output".into(),
+            ));
+        };
+        let source = data.data_ptr::<f32>();
+        let destination = output.data_ptr_mut::<f32>();
+        if output.dtype != DataType::Float32
+            || output.shape != expected
+            || !output.is_contiguous()
+            || output.is_absent()
+            || !output.device.device_type.is_host_accessible()
+            || source.is_null()
+            || !source.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Pad requires dense FP32 output with shape {expected:?}, got {:?}",
+                output.shape
+            )));
+        }
+        let mut guard = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift Pad graph cache lock was poisoned".into())
+        })?;
+        if !guard
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == geometry)
+        {
+            let input = bhwc(&self.input).ok_or_else(invalid_geometry)?;
+            let mut program = RegionProgram::new(vec![input]);
+            let fill_id = if self.spec.mode == Mode::Constant {
+                program.constant(fill)
+            } else {
+                0
+            };
+            let crop = if geometry.cropped != input {
+                let [b, h, w, c] = geometry.starts;
+                program.emit(SLICE, 0, 0, geometry.cropped, [b, h, w, c, 1, 1, 1, 1])
+            } else {
+                0
+            };
+            let operation = match self.spec.mode {
+                Mode::Constant => 52,
+                Mode::Reflect => 53,
+                Mode::Edge => 54,
+                Mode::Wrap => 55,
+            };
+            let result = if geometry.padding == [0; 8] {
+                program.pointwise(RESHAPE, crop, 0, geometry.output)
+            } else {
+                program.emit(operation, crop, fill_id, geometry.output, geometry.padding)
+            };
+            let handle = program.compile_handle(&self.backend, &[result], "compile Pad")?;
+            *guard = Some((
+                geometry,
+                DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+            ));
+        }
+        let (_, graph) = guard.as_ref().ok_or_else(invalid_geometry)?;
+        let mut error = [0; 1024];
+        // SAFETY: buffers span the checked graph geometry through the synchronous run.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                [destination.cast()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Pad", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Deconvolution {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    geometry: [i32; 8],
+}
+
+impl Deconvolution {
+    pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !matches!(node.outputs.as_slice(), [Some(_)])
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let [input, weights, bias @ ..] = shapes else {
+            return None;
+        };
+        let spec = onnx_runtime_ir::conv::Transpose2d::parse(node).ok()?;
+        let output = spec.output_shape(input, weights).ok()?;
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[output[1]]) {
+            return None;
+        }
+        bhwc(&output)?;
+        let [sh, sw] = spec.strides;
+        let [oh, ow] = spec.output_padding;
+        let [pt, pl, pb, pr] = spec.pads;
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output: output.to_vec(),
+            geometry: [sh, sw, oh, ow, pt, pl, pb, pr],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift ConvTranspose output exceeds backend capacity".into())
+        })?;
+        let mut program = RegionProgram::new(self.inputs);
+        let conv = program.emit(56, 0, 1, output, self.geometry);
+        let result = if shapes.len() == 3 {
+            let bias = program.pointwise(RESHAPE, 2, 0, [1, output[1], 1, 1]);
+            program.pointwise(0, conv, bias, output)
+        } else {
+            conv
+        };
+        program.compile(
+            backend,
+            shapes,
+            self.output,
+            result,
+            "compile ConvTranspose",
+        )
     }
 }
