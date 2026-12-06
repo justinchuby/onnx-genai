@@ -13,6 +13,7 @@ mod linear_rope;
 mod orion;
 mod phi2;
 mod phi3;
+mod qwen;
 mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
@@ -302,6 +303,7 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
@@ -399,6 +401,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ),
         ("gguf/phi2.rs", include_bytes!("phi2.rs")),
         ("gguf/phi3.rs", include_bytes!("phi3.rs")),
+        ("gguf/qwen.rs", include_bytes!("qwen.rs")),
         ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
         (
             "nn/attention_window.rs",

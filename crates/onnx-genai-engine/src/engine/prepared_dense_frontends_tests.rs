@@ -29,6 +29,10 @@ mod dense_frontend_engine_source {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/orion_source.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen_source.rs"
+    ));
 }
 #[allow(dead_code)]
 mod routed_frontend_engine_source {
@@ -707,6 +711,72 @@ fn orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retr
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"four authored original Orion GGUF sources with explicit test tokenizer Native Engine boundary; not a pretrained checkpoint or tokenizer","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (label, hidden, ff, rotary, defaults, legacy, factor) in [
+        (
+            "qwen-full-defaults-legacy-epsilon",
+            24,
+            37,
+            6,
+            true,
+            true,
+            1.,
+        ),
+        (
+            "qwen-partial-explicit-rms-epsilon",
+            32,
+            43,
+            4,
+            false,
+            false,
+            1.,
+        ),
+        ("qwen-full-explicit-linear2", 24, 37, 6, false, false, 2.),
+    ] {
+        let source =
+            dense_frontend_engine_source::QwenSource::new(hidden, ff, rotary, defaults, legacy);
+        let original = source.bytes(factor);
+        let wrapped = source.bytes_with_tokenizer(factor);
+        let fixture = source.canonical;
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                effective_context: 6,
+                inactive_sources: Vec::new(),
+                vocab: fixture.vocab,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    fixture.reference(
+                        &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                        factor,
+                        1,
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 3);
+    if let Some(path) = std::env::var_os("NXRT_QWEN_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"three authored canonical Qwen-v1 GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained tokenizer, dynamic NTK/logn or actualHF claim","cases":records}),
             )?,
         )?;
     }
