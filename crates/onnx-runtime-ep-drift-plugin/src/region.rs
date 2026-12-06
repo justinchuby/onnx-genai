@@ -128,12 +128,13 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return None;
     }
     if let Some(layout) = WordLayout::for_node(node, opset) {
-        let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
-            return None;
+        let (data, values) = match node.inputs.as_slice() {
+            [Some(data), Some(parameter)] => (*data, constant_i64(graph, *parameter)?),
+            [Some(data)] => (*data, Vec::new()),
+            _ => return None,
         };
-        let input = fp32_shape(*data)?;
+        let input = fp32_shape(data)?;
         expand_bhwc(&input)?;
-        let values = constant_i64(graph, *parameter)?;
         return (layout.output_shape(&input, &values)? == output).then_some(Instruction {
             op: RESHAPE,
             first_operand: 0,

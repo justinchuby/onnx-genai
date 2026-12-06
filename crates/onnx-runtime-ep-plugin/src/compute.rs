@@ -131,6 +131,8 @@ pub enum ShapeInference {
     GatherBlockQuantized,
     /// Shape op — emits [len(dims[start:end])] as a 1-D int64 tensor.
     ShapeOp { start: i64, end: Option<i64> },
+    /// Flatten the dimensions before and after a split axis.
+    Flatten { axis: i64 },
     /// Squeeze: remove dimensions listed in an explicitly provided axes list.
     Squeeze { axes: Vec<i64> },
     /// Squeeze with absent axes: remove every unit dimension.
@@ -688,6 +690,8 @@ impl ShapeInference {
                 let end = int_attr("end");
                 Self::ShapeOp { start, end }
             }
+
+            "Flatten" => Self::Flatten { axis: int_attr("axis").unwrap_or(1) },
 
             // ── Squeeze ───────────────────────────────────────────────────
             "Squeeze" => {
@@ -5778,6 +5782,25 @@ fn infer_shapes(
             Ok(vec![vec![len]])
         }
 
+        ShapeInference::Flatten { axis } => {
+            let [input] = inputs else {
+                return Err("Flatten: expected one input".into());
+            };
+            let rank =
+                i64::try_from(input.shape.len()).map_err(|_| "Flatten: input rank is too large")?;
+            let axis = if *axis < 0 { axis + rank } else { *axis };
+            let split = usize::try_from(axis).ok();
+            let (before, after) = split
+                .and_then(|axis| input.shape.split_at_checked(axis))
+                .ok_or_else(|| format!("Flatten: axis must be within [-{rank}, {rank}]"))?;
+            let product = |dims: &[usize]| {
+                dims.iter()
+                    .try_fold(1usize, |total, &dim| total.checked_mul(dim))
+                    .ok_or("Flatten: output extent overflows usize")
+            };
+            Ok(vec![vec![product(before)?, product(after)?]])
+        }
+
         ShapeInference::Squeeze { axes } => {
             if inputs.is_empty() {
                 return Err("Squeeze: no inputs".into());
@@ -8650,6 +8673,18 @@ fn after() {}
         )
         .unwrap();
         assert_eq!(res, vec![vec![2]]); // dims [-2:] = [3,4] → 2 dims
+    }
+
+    #[test]
+    fn flatten_shape_accepts_negative_and_end_axes_and_rejects_invalid_axes() {
+        let shape = [2, 3, 5];
+        let strides = [15, 5, 1];
+        for (axis, expected) in [(-1, [6, 5]), (0, [1, 30]), (3, [30, 1])] {
+            let result =
+                infer(&ShapeInference::Flatten { axis }, &[view(&shape, &strides)]).unwrap();
+            assert_eq!(result, vec![expected.to_vec()]);
+        }
+        assert!(infer(&ShapeInference::Flatten { axis: -4 }, &[view(&shape, &strides)]).is_err());
     }
 
     // ── Squeeze / Unsqueeze ───────────────────────────────────────────────────

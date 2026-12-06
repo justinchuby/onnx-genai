@@ -827,6 +827,33 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 Squeeze with runtime negative axes");
 
+    for (op, output_shape, axis) in [
+        ("Flatten", vec![2, 5], Some(-1)),
+        ("Squeeze", vec![2, 5], None),
+        ("Identity", vec![1, 2, 1, 5], None),
+    ] {
+        let mut view = Graph::new();
+        view.opset_imports.insert(String::new(), 18);
+        let input = view.create_named_value("data", DataType::Float32, static_shape([1, 2, 1, 5]));
+        let output =
+            view.create_named_value("output", DataType::Float32, static_shape(output_shape));
+        view.add_input(input);
+        view.add_output(output);
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        view.insert_node(node);
+        let result = build(view)
+            .map_err(|error| anyhow::anyhow!("strict {op} Session: {error:#}"))?
+            .run(&[("data", &data)])?;
+        anyhow::ensure!(
+            result[0].to_vec_f32() == values,
+            "strict {op} changed tensor values"
+        );
+        println!("PASS: strict FP32 {op} with one input");
+    }
+
     check_trilu(build)?;
 
     let mut slice = Graph::new();

@@ -132,7 +132,7 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
   if (opcode >= NXRT_DRIFT_RECIPROCAL && opcode <= NXRT_DRIFT_ASINH) {
     const char *expressions[] = {
         "ucl::Init<float4>(1.0f) / in_value",
-        "in_value / (ucl::Init<float4>(1.0f) + abs(in_value))",
+        "in_value / (ucl::Init<float4>(1.0f) + fabs(in_value))",
         "tan(in_value)", "sinh(in_value)", "cosh(in_value)", "atan(in_value)", "asinh(in_value)",
     };
     ElementwiseDescriptor descriptor;

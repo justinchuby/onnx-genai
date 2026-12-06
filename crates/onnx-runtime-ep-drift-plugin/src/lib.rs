@@ -737,10 +737,19 @@ impl ExecutionProvider for DriftProvider {
                     && expand_input_shape(shapes).is_some();
             }
             if is_f32_cast(node, opset) {
-                return matches!(dtypes, [DataType::Int64 | DataType::Bool]) && cast_elements(shapes).is_some();
+                return matches!(dtypes, [DataType::Int64 | DataType::Bool])
+                    && cast_elements(shapes).is_some();
             }
             if let Some(layout) = WordLayout::for_node(node, opset) {
-                return matches!(dtypes, [data, DataType::Int64] if layout.word_count(shapes, *data).is_some());
+                return match dtypes {
+                    [data, DataType::Int64] if layout.has_parameters() => {
+                        layout.word_count(shapes, *data).is_some()
+                    }
+                    [data] if !layout.has_parameters() => {
+                        layout.word_count(shapes, *data).is_some()
+                    }
+                    _ => false,
+                };
             }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
@@ -889,7 +898,7 @@ impl ExecutionProvider for DriftProvider {
                 compiled: Mutex::new(None),
                 elements,
                 input_shape: shapes[0].clone(),
-                parameter_count: shapes[1][0],
+                parameter_count: layout.has_parameters().then(|| shapes[1][0]),
             }));
         }
         let lowering = opcode(node, opset).ok_or_else(|| {
@@ -1739,16 +1748,33 @@ impl Kernel for CastF32Kernel {
 enum WordLayout {
     Unsqueeze,
     Squeeze,
+    SqueezeAll,
+    Flatten { axis: i64 },
+    Identity,
     Reshape { allow_zero: bool },
 }
 
 impl WordLayout {
     fn for_node(node: &Node, opset: u64) -> Option<Self> {
-        if !node.is_default_domain()
-            || node.inputs.len() != 2
-            || node.inputs.iter().any(Option::is_none)
-            || node.outputs.len() != 1
-        {
+        if !node.is_default_domain() || node.outputs.len() != 1 {
+            return None;
+        }
+        if matches!(node.inputs.as_slice(), [Some(_)]) {
+            return match node.op_type.as_str() {
+                "Squeeze" if opset >= 1 && node.attributes.is_empty() => Some(Self::SqueezeAll),
+                "Identity" if opset >= 1 && node.attributes.is_empty() => Some(Self::Identity),
+                "Flatten" if opset >= 1 => {
+                    let axis = match node.attr("axis") {
+                        None if node.attributes.is_empty() => 1,
+                        Some(axis) if node.attributes.len() == 1 => axis.as_int()?,
+                        _ => return None,
+                    };
+                    Some(Self::Flatten { axis })
+                }
+                _ => None,
+            };
+        }
+        if !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
             return None;
         }
         match node.op_type.as_str() {
@@ -1769,21 +1795,34 @@ impl WordLayout {
         }
     }
 
+    fn has_parameters(self) -> bool {
+        matches!(self, Self::Unsqueeze | Self::Squeeze | Self::Reshape { .. })
+    }
+
     fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
         layout_words(self.elements(shapes)?, dtype)
     }
 
     fn elements(self, shapes: &[Vec<usize>]) -> Option<usize> {
-        let [data, params] = shapes else { return None };
-        let [count] = params.as_slice() else {
-            return None;
-        };
-        if matches!(self, Self::Unsqueeze) {
-            if *count == 0 {
-                return None;
+        let data = match (self.has_parameters(), shapes) {
+            (false, [data]) => {
+                self.output_shape(data, &[])?;
+                data
             }
-            i64::try_from(data.len().checked_add(*count)?).ok()?;
-        }
+            (true, [data, params]) => {
+                let [count] = params.as_slice() else {
+                    return None;
+                };
+                if matches!(self, Self::Unsqueeze) {
+                    if *count == 0 {
+                        return None;
+                    }
+                    i64::try_from(data.len().checked_add(*count)?).ok()?;
+                }
+                data
+            }
+            _ => return None,
+        };
         let elements = data.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
         layout_words(elements, DataType::Float32)?;
         Some(elements)
@@ -1806,6 +1845,26 @@ impl WordLayout {
                     .into_iter()
                     .map(|insert| if insert { Some(1) } else { dims.next() })
                     .collect()
+            }
+            Self::Identity => Some(input.to_vec()),
+            Self::SqueezeAll => Some(
+                input
+                    .iter()
+                    .copied()
+                    .filter(|&extent| extent != 1)
+                    .collect(),
+            ),
+            Self::Flatten { axis } => {
+                let rank = i64::try_from(input.len()).ok()?;
+                let axis = if axis < 0 {
+                    axis.checked_add(rank)?
+                } else {
+                    axis
+                };
+                let (before, after) = input.split_at_checked(usize::try_from(axis).ok()?)?;
+                let count =
+                    |extents: &[usize]| extents.iter().try_fold(1usize, |n, &x| n.checked_mul(x));
+                Some(vec![count(before)?, count(after)?])
             }
             Self::Squeeze => {
                 let axes = onnx_runtime_ir::squeeze::normalize_axes(params, input.len()).ok()?;
@@ -1878,35 +1937,55 @@ struct WordLayoutKernel {
     elements: usize,
     layout: WordLayout,
     input_shape: Vec<usize>,
-    parameter_count: usize,
+    parameter_count: Option<usize>,
 }
 
 impl Kernel for WordLayoutKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let ([data, params], [output]) = (inputs, outputs) else {
-            return Err(EpError::KernelFailed(
-                "ML Drift layout copy requires two inputs and one output".into(),
-            ));
-        };
         let valid = |input: &TensorView| {
             input.device.device_type.is_host_accessible()
                 && input.is_contiguous()
                 && !input.is_absent()
         };
-        let parameter_data = params.data_ptr::<i64>();
+        let arity_error = || {
+            EpError::KernelFailed(
+                "ML Drift layout copy input count does not match the compiled operator".into(),
+            )
+        };
+        let [output] = outputs else {
+            return Err(arity_error());
+        };
+        let (data, values) = match (self.parameter_count, inputs) {
+            (None, [data]) => (data, &[][..]),
+            (Some(count), [data, params]) => {
+                let pointer = params.data_ptr::<i64>();
+                if !valid(params)
+                    || params.dtype != DataType::Int64
+                    || params.shape != [count]
+                    || (count > 0 && (pointer.is_null() || !pointer.is_aligned()))
+                {
+                    return Err(EpError::KernelFailed(format!(
+                        "ML Drift layout copy requires a dense host INT64 parameter vector of length {count}"
+                    )));
+                }
+                let values = if count == 0 {
+                    &[]
+                } else {
+                    // SAFETY: the contiguous parameter tensor has the validated INT64 length.
+                    unsafe { std::slice::from_raw_parts(pointer, count) }
+                };
+                (data, values)
+            }
+            _ => return Err(arity_error()),
+        };
         let source = data.data_ptr::<u32>();
         let destination = output.data_ptr_mut::<u32>();
         if !valid(data)
-            || !valid(params)
-            || params.dtype != DataType::Int64
             || data.shape != self.input_shape
-            || params.shape != [self.parameter_count]
             || output.dtype != data.dtype
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
-            || (self.parameter_count > 0
-                && (parameter_data.is_null() || !parameter_data.is_aligned()))
             || source.is_null()
             || !source.is_aligned()
             || destination.is_null()
@@ -1916,12 +1995,6 @@ impl Kernel for WordLayoutKernel {
                 "ML Drift layout copy requires dense host tensors".into(),
             ));
         }
-        let values = if self.parameter_count == 0 {
-            &[]
-        } else {
-            // SAFETY: the host parameter view matches the compiled INT64 length.
-            unsafe { std::slice::from_raw_parts(parameter_data, self.parameter_count) }
-        };
         let expected = self
             .layout
             .output_shape(&self.input_shape, values)
