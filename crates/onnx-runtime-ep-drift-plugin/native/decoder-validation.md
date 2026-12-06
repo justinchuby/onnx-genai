@@ -137,6 +137,10 @@ synchronization. The current Drift partition dispatches and stages data
 for each of its operators, so one nxrt partition still entails many
 individual GPU submissions and transfers.
 
+Separately, a 32-token prefill followed by one decode also passed on Metal
+with one EP partition and zero host nodes in each stage. Maximum absolute
+logits/KV error was 1.37e-4 for prefill and 4.6e-5 for decode.
+
 ```sh
 cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib \
   -p onnx-runtime-session --example ml_drift_decoder
