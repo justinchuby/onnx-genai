@@ -387,28 +387,83 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
 
-    let mut expand = Graph::new();
-    expand.opset_imports.insert(String::new(), 14);
-    let data = expand.create_named_value("data", DataType::Float32, static_shape([2, 1]));
-    let target = expand.create_named_value("target", DataType::Int64, static_shape([3]));
-    let output = expand.create_named_value("output", DataType::Float32, static_shape([3, 2, 2]));
-    expand.add_input(data);
-    expand.add_input(target);
-    expand.add_output(output);
-    expand.insert_node(Node::new(
+    for (input_shape, target_shape, result_shape) in [
+        (&[2, 1][..], &[3, 1, 2][..], &[3, 2, 2][..]),
+        (
+            &[1, 1, 1, 2, 1][..],
+            &[1, 1, 3, 1, 2][..],
+            &[1, 1, 3, 2, 2][..],
+        ),
+    ] {
+        let mut expand = Graph::new();
+        expand.opset_imports.insert(String::new(), 14);
+        let data = expand.create_named_value(
+            "data",
+            DataType::Float32,
+            static_shape(input_shape.iter().copied()),
+        );
+        let target = expand.create_named_value(
+            "target",
+            DataType::Int64,
+            static_shape([target_shape.len()]),
+        );
+        let output = expand.create_named_value(
+            "output",
+            DataType::Float32,
+            static_shape(result_shape.iter().copied()),
+        );
+        expand.add_input(data);
+        expand.add_input(target);
+        expand.add_output(output);
+        expand.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(data), Some(target)],
+            vec![output],
+        ));
+        let data = Tensor::from_f32(input_shape, &[1., 2.])?;
+        let target = Tensor::from_i64(&[target_shape.len()], target_shape)?;
+        let actual = build(expand)?.run(&[("data", &data), ("target", &target)])?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == [1., 1., 2., 2.].repeat(3),
+            "incorrect strict FP32 Expand with target {target_shape:?}"
+        );
+    }
+    println!("PASS: strict FP32 Expand with multidirectional and rank-five broadcasting");
+
+    let mut selection = Graph::new();
+    selection.opset_imports.insert(String::new(), 14);
+    let left = selection.create_named_value("left", DataType::Float32, static_shape([2, 2]));
+    let right = selection.create_named_value("right", DataType::Float32, static_shape([2]));
+    let x = selection.create_named_value("x", DataType::Float32, static_shape([]));
+    let cond = selection.create_named_value("cond", DataType::Bool, static_shape([2, 2]));
+    let output = selection.create_named_value("output", DataType::Float32, static_shape([2, 2]));
+    selection.add_input(left);
+    selection.add_input(right);
+    selection.add_input(x);
+    selection.add_output(output);
+    selection.insert_node(Node::new(
         NodeId(0),
-        "Expand",
-        vec![Some(data), Some(target)],
+        "Equal",
+        vec![Some(left), Some(right)],
+        vec![cond],
+    ));
+    selection.insert_node(Node::new(
+        NodeId(1),
+        "Where",
+        vec![Some(cond), Some(x), Some(left)],
         vec![output],
     ));
-    let data = Tensor::from_f32(&[2, 1], &[1., 2.])?;
-    let target = Tensor::from_i64(&[3], &[3, 1, 2])?;
-    let actual = build(expand)?.run(&[("data", &data), ("target", &target)])?;
+    let left = Tensor::from_f32(&[2, 2], &[-0.0, 3.0, 4.0, f32::NAN])?;
+    let right = Tensor::from_f32(&[2], &[0.0, f32::NAN])?;
+    let x = Tensor::from_f32(&[], &[-9.0])?;
+    let actual = build(selection)?.run(&[("left", &left), ("right", &right), ("x", &x)])?;
+    let actual = actual[0].to_vec_f32();
     anyhow::ensure!(
-        actual[0].to_vec_f32() == [1., 1., 2., 2.].repeat(3),
-        "incorrect strict FP32 Expand with multidirectional broadcasting"
+        actual[..3] == [-9., 3., 4.] && actual[3].is_nan(),
+        "strict FP32 Equal/Where selection mismatch"
     );
-    println!("PASS: strict FP32 Expand with multidirectional broadcasting");
+    println!("PASS: strict broadcast FP32 Equal/Where with BOOL intermediate");
 
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),

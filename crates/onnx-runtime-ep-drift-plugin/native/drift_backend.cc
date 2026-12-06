@@ -348,6 +348,95 @@ nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+                         const int32_t *output, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (where > 1 || !shapes || !output) {
+      throw std::invalid_argument("ML Drift Equal/Where requires input and output shapes");
+    }
+    const size_t count = where ? 3 : 2;
+    Channels(output, 4);
+    const BHWC output_shape(output[0], output[1], output[2], output[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    std::vector<TensorHandle> expanded;
+    for (size_t index = 0; index < count; ++index) {
+      const auto *dims = shapes + 4 * index;
+      Channels(dims, 4);
+      for (int axis = 0; axis < 4; ++axis) {
+        if (dims[axis] != 1 && dims[axis] != output[axis]) {
+          throw std::invalid_argument("ML Drift Equal/Where cannot broadcast an input");
+        }
+      }
+      const BHWC shape(dims[0], dims[1], dims[2], dims[3]);
+      const auto dtype = where && index == 0 ? DataType::kInt32 : DataType::kFloat32;
+      const auto value = builder.AddTensor(shape, dtype);
+      graph->inputs.push_back(value.id);
+      graph->input_ports.push_back({shape, dtype});
+      expanded.push_back(shape == output_shape ? value : builder.Tile(value, output_shape));
+    }
+    const auto result_dtype = where ? DataType::kFloat32 : DataType::kInt32;
+    const auto result = builder.AddTensor(output_shape, result_dtype);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("left", expanded[0].tensor_desc);
+    op->AddSrcTensor("right", expanded[1].tensor_desc);
+    if (where) {
+      op->AddSrcTensor("other", expanded[2].tensor_desc);
+    }
+    op->AddDstTensor("output", result.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) {
+    return;
+  }
+  args.left::type a = args.left.Read(x, y, s, b);
+  args.right::type c = args.right.Read(x, y, s, b);
+  args.output::type result;
+)";
+    op->code_ += where ? R"(
+  args.other::type d = args.other.Read(x, y, s, b);
+  result.x = a.x != 0 ? c.x : d.x;
+  result.y = a.y != 0 ? c.y : d.y;
+  result.z = a.z != 0 ? c.z : d.z;
+  result.w = a.w != 0 ? c.w : d.w;
+)" : R"(
+  result.x = a.x == c.x ? 1 : 0;
+  result.y = a.y == c.y ? 1 : 0;
+  result.z = a.z == c.z ? 1 : 0;
+  result.w = a.w == c.w ? 1 : 0;
+)";
+    op->code_ += R"(
+  args.output.Write(result, x, y, s, b);
+}
+)";
+    builder.AddGpuOperation(expanded, result, std::move(op),
+                            where ? "onnx_where" : "onnx_equal");
+    graph->outputs = {result.id};
+    graph->output_ports = {{output_shape, result_dtype}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Equal/Where",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size) {
   try {

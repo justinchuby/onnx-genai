@@ -77,6 +77,10 @@ nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
 
 // Compile concatenation of positive-size FP32 BHWC inputs.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+                         const int32_t *output, char *error, size_t error_size);
+
+NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
 
