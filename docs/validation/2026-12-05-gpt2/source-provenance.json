@@ -1,0 +1,70 @@
+[
+  {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/gpt2.cpp",
+    "sha256": "ecee8fe211d7dbbb3a69f57d306a5a38398f13336dbf754d0109f9eaaf2fa630"
+  },
+  {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/gpt2.py",
+    "sha256": "d597062ac4a27266dd6c42e908e162ac7a49e91b7ebd6839901ce502e067a5ba"
+  },
+  {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp",
+    "sha256": "6ba334466877545bb99fa90a60205afbc4f32ad91e860f258f121258111e7ebd"
+  },
+  {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/vec.h",
+    "sha256": "438716d27a30d8229ce6107ee0bd25741ed146fb4b7fdb8cf9e29cac03b3212a"
+  },
+  {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py",
+    "sha256": "88d87ef179f3a8e154a685b9d09e0f37d82f0bc9bd6e3ae8d71cc879c197cdb7"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/models/gpt2.py",
+    "sha256": "3188eb9539cd22fe0517a5e22b1262edfe68c33a772f853860f0d698b5fbe37e"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/components/_attention.py",
+    "sha256": "adee5a09086798345486558186a9543b061fea73394ce45f5bf2830a9f7261bf"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_arch_registry.py",
+    "sha256": "fa0c897a304b8c1f55819860530d0283f1fccd5e384acf5fef99686943c112bb"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_config_mapping.py",
+    "sha256": "35e7dd04aff3dbee9b66236ee77fc0eccb214bc8d67c60501dcc5dec890e01e1"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_tensor_mapping.py",
+    "sha256": "baf1e5211895e9d56f5b41ab955e23de0c93eb3821ccf8e4591df84df828cb90"
+  },
+  {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_tensor_processors.py",
+    "sha256": "8c8ede9108a76ae92c1d59890ca50b8f3c32a213025872ebd684af46b8733171"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/gpt2/modeling_gpt2.py",
+    "sha256": "2d77d6a0260f1ee3779e418fef228d98914a32f33b35198be0fd3ebec9700b1a"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/gpt2/configuration_gpt2.py",
+    "sha256": "89534907f56552b9a31ac4dfc3dafb365526e229402735f5c868173667cee3d5"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/pytorch_utils.py",
+    "sha256": "a86710d0766909996a3a3ebc1631492c25ea3a2ccc985b55782561cf09bbe8f3"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/activations.py",
+    "sha256": "5b20c0a3625edc0001a98f09ce3c6b5baa1100e1d7ad8dee649e4d45c8468665"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/cache_utils.py",
+    "sha256": "4b284431cb3a881b6e6f8b8c6430df6f2efdcb3366a2484c7984ae88c612c61a"
+  },
+  {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/masking_utils.py",
+    "sha256": "c159cd91c2a7fcafce04a8b6cbca55c320ce904b8ebf634383c97da5d9313ce3"
+  }
+]

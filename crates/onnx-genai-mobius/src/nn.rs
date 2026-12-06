@@ -396,3 +396,6 @@ pub use projection::{Projection3, ProjectionValues};
 
 mod softcap;
 pub use softcap::Softcap;
+
+mod learned_position;
+pub use learned_position::LearnedAbsolutePosition;

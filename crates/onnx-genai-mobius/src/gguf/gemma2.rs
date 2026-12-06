@@ -361,9 +361,12 @@ pub(super) fn resolve(
                 .map(|value| integer(*value, "gemma2.vocab_size"))
                 .transpose()?,
             epsilon: number(index, "gemma2.attention.layer_norm_rms_epsilon", None)? as f32,
-            rotary_base: base,
-            rotary_scale: 1.0,
-            rotary_layout: RotaryLayout::SplitHalves,
+            position: crate::models::dense::PositionEncoding::Rotary {
+                base,
+                scale: 1.0,
+                layout: RotaryLayout::SplitHalves,
+                factors: None,
+            },
             attention_scale: scale,
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
@@ -374,7 +377,6 @@ pub(super) fn resolve(
                     weight: "token_embd.weight".into(),
                     bias: None,
                 },
-                rotary_factors: None,
             },
             layers,
             tensors,

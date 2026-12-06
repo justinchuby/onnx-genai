@@ -411,9 +411,6 @@ pub(super) fn resolve_dense(
                 bias: None,
             }
         },
-        rotary_factors: tensors
-            .contains_key("rope_freqs.weight")
-            .then(|| "rope_freqs.weight".into()),
     };
     if matches!(profile, DenseProfile::Gemma) {
         require(
@@ -445,12 +442,18 @@ pub(super) fn resolve_dense(
             .map(|v| integer(*v, &key("vocab_size")))
             .transpose()?,
         epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)? as f32,
-        rotary_base: number(index, &key("rope.freq_base"), Some(10000.))?,
-        rotary_scale: number(
-            index,
-            &key("rope.scaling.factor"),
-            Some(number(index, &key("rope.scale_linear"), Some(1.))?),
-        )? as f32,
+        position: dense::PositionEncoding::Rotary {
+            base: number(index, &key("rope.freq_base"), Some(10000.))?,
+            scale: number(
+                index,
+                &key("rope.scaling.factor"),
+                Some(number(index, &key("rope.scale_linear"), Some(1.))?),
+            )? as f32,
+            layout: profile.rotary_layout(),
+            factors: tensors
+                .contains_key("rope_freqs.weight")
+                .then(|| "rope_freqs.weight".into()),
+        },
         attention_scale: index
             .metadata
             .get(key("attention.scale").as_str())
@@ -458,7 +461,6 @@ pub(super) fn resolve_dense(
             .transpose()?
             .filter(|v| *v != 0.),
         cache_dtype,
-        rotary_layout: profile.rotary_layout(),
         weights,
         layers,
         tensors,

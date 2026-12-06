@@ -5,6 +5,7 @@ pub use companion::CompanionModelConfig;
 mod dense;
 mod gemma2;
 mod gemma2_companion;
+mod gpt2;
 mod phi2;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
@@ -135,6 +136,9 @@ fn resolve_dense(
     companion: Option<&CompanionModelConfig>,
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String("gpt2")) => {
+            model::DenseDecoder::new(gpt2::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("gemma2")) => {
             model::DenseDecoder::new(gemma2::resolve(index, options, companion)?, options.max_inline_bytes)
         }
@@ -180,6 +184,11 @@ fn resolve_dense(
 pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
+        ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
+        (
+            "nn/learned_position.rs",
+            include_bytes!("../nn/learned_position.rs"),
+        ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
         ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
         ("gguf/companion.rs", include_bytes!("companion.rs")),
