@@ -133,9 +133,9 @@ Each EP executed one nxrt partition per stage, and each plan reported
 `host_nodes=0`. Both returned greedy tokens 357 and 253. Maximum absolute
 logits/KV error versus standalone nxrt CPU was 7.3e-5 and 3.4e-5 for Drift,
 and 6.9e-5 and 3.8e-5 for MLX. Timings include host staging and GPU
-synchronization. The current Drift partition dispatches and stages data
-for each of its operators, so one nxrt partition still entails many
-individual GPU submissions and transfers.
+synchronization. In this baseline the Drift partition dispatched and staged data for each
+of its operators. One nxrt partition therefore entailed many individual GPU
+submissions and transfers.
 
 Separately, a 32-token prefill followed by one decode also passed on Metal
 with one EP partition and zero host nodes in each stage. Maximum absolute
@@ -161,3 +161,29 @@ NXRT_DECODER_REQUIRE_FULL_EP=1 \
   target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
   /absolute/path/libonnxruntime_mlx_ep.dylib 1,42,314 5 mlx
 ```
+
+### Release comparison after GPU region compilation
+
+The same M1 Max, model, token IDs and five-repeat serial procedure were
+used after adding multi-output Drift regions and resident initializer
+bindings. Metal copies host-visible packed inputs directly into shared
+buffers and encodes other buffer uploads in the graph's command buffer.
+
+| Stage | Drift before | Drift with regions | Drift speedup | MLX rerun | Drift / MLX latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Three-token prefill | 5,188.440 ms | 395.290 ms | 13.1× | 13.988 ms | 28.3× |
+| Cached one-token decode | 5,244.805 ms | 383.355 ms | 13.7× | 8.215 ms | 46.7× |
+
+Both EPs reported zero host nodes and returned the same greedy tokens
+as nxrt CPU. Drift's maximum absolute logits/KV differences were
+7.8e-5 and 3.5e-5. The 32-token prefill and its cached decode also passed
+with zero host nodes and maximum absolute differences of 1.64e-4 and
+4.9e-5. A separate instrumented three-token run compiled six Drift
+region graphs across both Sessions, covering 3,882 ONNX operations and
+embedding 562 immutable initializer bindings.
+
+Each region keeps intermediates on the device, including a KV result
+consumed by another operation inside the same region. The current nxrt
+plugin bridge requires host-accessible Session inputs and outputs, so
+the cache passed between prefill and decode in this benchmark still
+crosses the host boundary.

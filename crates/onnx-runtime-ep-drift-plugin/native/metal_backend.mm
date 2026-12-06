@@ -8,7 +8,9 @@
 #include <stdexcept>
 
 #include "ml_drift/metal/environment.h"
+#include "ml_drift/metal/gpu_object.h"
 #include "ml_drift/metal/inference_context.h"
+#include "ml_drift/metal/metal_spatial_tensor.h"
 
 namespace nxrt_drift {
 namespace {
@@ -37,6 +39,13 @@ std::shared_ptr<MetalDevice> SharedMetalDevice() {
   return device;
 }
 
+struct MetalUpload {
+  id<MTLBuffer> source;
+  id<MTLBuffer> destination;
+  size_t offset;
+  size_t bytes;
+};
+
 class MetalBackend final : public Backend {
 public:
   MetalBackend() : device_(SharedMetalDevice()), environment_(device_->device) {}
@@ -59,17 +68,80 @@ public:
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
+      std::vector<MetalUpload> uploads;
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
-        auto upload = [&](const auto& tensor) { return inference_.SetInputTensor(input_ids[i], tensor); };
-        Check("Upload ML Drift Metal input",
-              port.dtype == ml_drift::DataType::kInt32
-                  ? upload(IndexTensor(port.shape, inputs[i]))
-                  : upload(InputTensor(port.shape, inputs[i])));
+        auto *tensor = inference_.GetTensor(input_ids[i]);
+        if (!tensor) {
+          throw std::runtime_error(
+              "ML Drift Metal has no allocated tensor for an input");
+        }
+        auto descriptor = tensor->GetDescriptor();
+        if (port.dtype == ml_drift::DataType::kInt32) {
+          descriptor.UploadData(IndexTensor(port.shape, inputs[i]));
+        } else {
+          descriptor.UploadData(InputTensor(port.shape, inputs[i]));
+        }
+        if (tensor->GetStorageType() != ml_drift::TensorStorageType::kBuffer) {
+          Check("Upload ML Drift Metal texture input",
+                tensor->UploadDescriptorData(descriptor, device_->queue, true));
+          continue;
+        }
+        ml_drift::metal::GPUResourcesWithValue resources;
+        Check("Resolve ML Drift Metal input buffer",
+              tensor->GetGPUResources(&descriptor, &resources));
+        const auto packed = descriptor.GetData();
+        if (resources.buffers.size() != 1 ||
+            packed.size() != tensor->GetMemorySizeInBytes()) {
+          throw std::runtime_error("ML Drift Metal input buffer or packed size "
+                                   "disagrees with its descriptor");
+        }
+        const auto &target = resources.buffers.front().second;
+        if (!target.handle || target.offset > target.handle.length ||
+            packed.size() > target.handle.length - target.offset) {
+          throw std::runtime_error(
+              "ML Drift Metal input does not fit its allocated buffer");
+        }
+        if (target.handle.storageMode == MTLStorageModeShared &&
+            target.handle.contents) {
+          // Native Run serializes the graph and waits for the previous
+          // submission. Shared storage is CPU/GPU coherent and this tensor is
+          // live at graph entry.
+          std::memcpy(static_cast<uint8_t *>(target.handle.contents) +
+                          target.offset,
+                      packed.data(), packed.size());
+        } else {
+          id<MTLBuffer> staging =
+              [device_->device newBufferWithBytes:packed.data()
+                                           length:packed.size()
+                                          options:MTLResourceStorageModeShared];
+          if (!staging) {
+            throw std::runtime_error("Metal could not allocate staging storage "
+                                     "for an ML Drift input");
+          }
+          uploads.push_back({staging, target.handle,
+                             static_cast<size_t>(target.offset),
+                             packed.size()});
+        }
       }
       id<MTLCommandBuffer> commands = [device_->queue commandBuffer];
       if (!commands)
         throw std::runtime_error("Metal could not create a command buffer");
+      if (!uploads.empty()) {
+        id<MTLBlitCommandEncoder> encoder = [commands blitCommandEncoder];
+        if (!encoder) {
+          throw std::runtime_error(
+              "Metal could not encode ML Drift input transfers");
+        }
+        for (const auto &upload : uploads) {
+          [encoder copyFromBuffer:upload.source
+                     sourceOffset:0
+                         toBuffer:upload.destination
+                destinationOffset:upload.offset
+                             size:upload.bytes];
+        }
+        [encoder endEncoding];
+      }
       inference_.EncodeWithCommandBuffer(commands);
       [commands commit];
       [commands waitUntilCompleted];

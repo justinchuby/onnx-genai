@@ -12,6 +12,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
+mod region;
 mod slice;
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
@@ -55,9 +56,22 @@ type Run = unsafe extern "C" fn(
 ) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+type CompileRegion = unsafe extern "C" fn(
+    *const i32,
+    usize,
+    *const *const f32,
+    *const region::RegionNode,
+    usize,
+    *const u32,
+    usize,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+
 struct Backend {
     name: String,
     compile: Compile,
+    compile_region: CompileRegion,
     compile_matmul: CompileMatMul,
     compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
@@ -104,6 +118,9 @@ impl Backend {
             let name = CStr::from_ptr(name).to_string_lossy().into_owned();
             Ok(Self {
                 name,
+                compile_region: *library
+                    .get(b"nxrt_drift_compile_region")
+                    .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_matmul: *library
                     .get(b"nxrt_drift_compile_matmul")
@@ -502,6 +519,28 @@ impl ExecutionProvider for DriftProvider {
     }
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        vec![Box::new(region::FuseRegions)]
+    }
+
+    fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
+        Ok(graph
+            .nodes
+            .values()
+            .filter(|node| region::is_region(node))
+            .map(|node| node.id)
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        _: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        region::compile(&self.backend, request.graph, request.node, shapes)
     }
 
     fn supports_op(

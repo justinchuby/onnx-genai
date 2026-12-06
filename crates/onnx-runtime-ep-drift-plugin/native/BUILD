@@ -31,7 +31,9 @@ objc_library(
     deps = [
         ":drift_backend",
         "//ml_drift/metal:environment",
+        "//ml_drift/metal:gpu_object",
         "//ml_drift/metal:inference_context",
+        "//ml_drift/metal:metal_spatial_tensor",
         "//third_party/apple_frameworks:Metal",
     ],
 )

@@ -134,6 +134,17 @@ fn main() -> anyhow::Result<()> {
         .next()
         .and_then(|value| value.into_string().ok())
         .unwrap_or_else(|| "metal".into());
+    // SAFETY: both symbols use the plugin's published zero-argument diagnostics ABI.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let region_count = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_compiled_regions")?
+    };
+    let regions = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_region_operations")?
+    };
+    let weights = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
+    };
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
@@ -154,6 +165,8 @@ fn main() -> anyhow::Result<()> {
     };
 
     for channels in [5, 16] {
+        // SAFETY: diagnostic symbols remain backed by the live library.
+        let before = unsafe { (region_count(), regions()) };
         let mut session = build(graph(channels, "Mul"))?;
         let nodes = &session.graph().nodes;
         anyhow::ensure!(
@@ -177,6 +190,10 @@ fn main() -> anyhow::Result<()> {
                 "incorrect ML Drift output"
             );
         }
+        anyhow::ensure!(
+            unsafe { (region_count(), regions()) } == (before.0 + 1, before.1 + 2),
+            "expected two ONNX operations compiled together once across three runs"
+        );
         println!("PASS: {channels} channels, 3 strict nxrt Session runs");
     }
 
@@ -206,6 +223,66 @@ fn main() -> anyhow::Result<()> {
         "incorrect ML Drift batched MatMul output: {:?}",
         actual[0].to_vec_f32()
     );
+    let mut multiple = graph(4, "Mul");
+    let intermediate = multiple.node(NodeId(0)).outputs[0].unwrap();
+    multiple.add_output(intermediate);
+    // SAFETY: the diagnostic symbol remains backed by the live plugin.
+    let before = unsafe { regions() };
+    let actual = build(multiple)?.run(&[
+        ("left", &Tensor::from_f32(&[1, 4], &[1., 2., 3., 4.])?),
+        ("right", &Tensor::from_f32(&[1, 4], &[2., 3., 4., 5.])?),
+    ])?;
+    anyhow::ensure!(actual[0].to_vec_f32() == [6., 15., 28., 45.]);
+    anyhow::ensure!(actual[1].to_vec_f32() == [3., 5., 7., 9.]);
+    anyhow::ensure!(
+        unsafe { regions() } == before + 2,
+        "expected one region with both the externally visible intermediate and final output"
+    );
+    println!("PASS: strict internal dependency with two ordered graph outputs");
+
+    let mut projection = Graph::new();
+    projection.opset_imports.insert(String::new(), 14);
+    let x = projection.create_named_value("x", DataType::Float32, static_shape([1, 2]));
+    let w = projection.create_named_value("w", DataType::Float32, static_shape([2, 2]));
+    let product = projection.create_named_value("product", DataType::Float32, static_shape([1, 2]));
+    let output = projection.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+    projection.add_input(x);
+    projection.add_output(output);
+    let data: Vec<_> = [1.0f32, 0.0, 0.0, 2.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    projection.set_initializer(
+        w,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Float32, vec![2, 2], data).into(),
+        ),
+    );
+    projection.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![product],
+    ));
+    projection.insert_node(Node::new(
+        NodeId(1),
+        "Neg",
+        vec![Some(product)],
+        vec![output],
+    ));
+    // SAFETY: diagnostic symbols remain backed by the live library.
+    let before = unsafe { (regions(), weights()) };
+    let mut session = build(projection)?;
+    for value in [2.0, 5.0] {
+        let feed = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
+        let outputs = session.run(&[("x", &feed)])?;
+        anyhow::ensure!(outputs[0].to_vec_f32() == [-value, -6.0]);
+    }
+    anyhow::ensure!(
+        unsafe { (regions(), weights()) } == (before.0 + 2, before.1 + 1),
+        "MatMul and Neg should compile once together and bind their immutable matrix once"
+    );
+    println!("PASS: strict MatMul region reuses one resident weight with changing inputs");
     println!("PASS: strict batched MatMul with shared right matrix");
 
     let mut gather = Graph::new();

@@ -46,6 +46,31 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
                    const uint32_t *outputs, size_t output_count, char *error,
                    size_t error_size);
 
+// Region shapes use BHWC. Nonnull constant inputs are copied during compile
+// and omitted from the run argument array.
+enum {
+  NXRT_DRIFT_REGION_MATMUL = 9,
+  NXRT_DRIFT_REGION_RESHAPE = 10,
+  NXRT_DRIFT_REGION_TRANSPOSE = 11,
+  NXRT_DRIFT_REGION_SOFTMAX = 12,
+  NXRT_DRIFT_REGION_MEAN = 13,
+  NXRT_DRIFT_REGION_EXPAND = 14,
+  NXRT_DRIFT_REGION_CONCAT = 15,
+  NXRT_DRIFT_REGION_SLICE = 16,
+};
+typedef struct NxrtDriftRegionNode {
+  NxrtDriftNode node;
+  int32_t output[4];
+  int32_t geometry[8];
+} NxrtDriftRegionNode;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+                          const float *const *constant_data,
+                          const NxrtDriftRegionNode *nodes, size_t node_count,
+                          const uint32_t *outputs, size_t output_count,
+                          char *error, size_t error_size);
+
 // Shapes are four positive BHWC dimensions. Singleton dimensions broadcast.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],

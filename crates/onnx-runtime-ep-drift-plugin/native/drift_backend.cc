@@ -68,6 +68,28 @@ ml_drift::OperationType BinaryOperation(uint32_t op) {
   }
 }
 
+ml_drift::OperationType UnaryOperation(uint32_t op) {
+  using ml_drift::OperationType;
+  switch (op) {
+  case NXRT_DRIFT_COS:
+    return OperationType::kCos;
+  case NXRT_DRIFT_SIN:
+    return OperationType::kSin;
+  case NXRT_DRIFT_NEG:
+    return OperationType::kNeg;
+  case NXRT_DRIFT_SIGMOID:
+    return OperationType::kSigmoid;
+  case NXRT_DRIFT_SQRT:
+    return OperationType::kSqrt;
+  default:
+    throw std::invalid_argument("ML Drift unary operation is unsupported");
+  }
+}
+
+bool IsUnary(uint32_t op) {
+  return op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT;
+}
+
 int Channels(const int32_t *shape, size_t rank) {
   int channels = 1;
   for (size_t i = 0; i < rank; ++i) {
@@ -80,6 +102,95 @@ int Channels(const int32_t *shape, size_t rank) {
   }
   return channels;
 }
+ml_drift::TensorHandle LowerSlice(ml_drift::GpuModelBuilder &builder,
+                                  const ml_drift::TensorHandle &source,
+                                  const int32_t *starts, const int32_t *strides,
+                                  const int32_t *counts) {
+  using namespace ml_drift;
+  const BHWC shape = source.tensor_desc.GetBHWCShape();
+  const int32_t input[] = {shape.b, shape.h, shape.w, shape.c};
+  std::array<int, 4> bases, ends, steps;
+  for (int axis = 0; axis < 4; ++axis) {
+    const int64_t start = starts[axis];
+    const int64_t step = strides[axis];
+    const int64_t last = start + step * (counts[axis] - 1);
+    if (step == 0 || start < 0 || start >= input[axis] || last < 0 ||
+        last >= input[axis]) {
+      throw std::invalid_argument("ML Drift Slice axis " +
+                                  std::to_string(axis) +
+                                  " selects coordinates outside the input");
+    }
+    if (step > 0 || counts[axis] == 1) {
+      bases[axis] = start;
+      ends[axis] = last + 1;
+      steps[axis] = counts[axis] == 1 ? 1 : step;
+    } else {
+      // Drift uses the end field as the first read coordinate for reversal.
+      // A zero end is relative to the dimension, so represent index zero
+      // as -input[axis].
+      bases[axis] = start;
+      ends[axis] = start == 0 ? -int64_t(input[axis]) : start;
+      steps[axis] = step;
+    }
+  }
+
+  auto value = source;
+  const BHWC swap_width_channel(0, 1, 3, 2);
+  // StridedSlice reads full channel vectors. For a negative channel stride
+  // the final padding lanes could read before zero, so make that axis spatial
+  // before slicing whenever the output channel count is not vec4-aligned.
+  const bool swap_axes = steps[3] < 0 && counts[3] % 4 != 0;
+  if (swap_axes) {
+    value = builder.Transpose(value, swap_width_channel);
+    std::swap(bases[2], bases[3]);
+    std::swap(ends[2], ends[3]);
+    std::swap(steps[2], steps[3]);
+  }
+  const BHWC output_shape(counts[0], counts[1], counts[2], counts[3]);
+  const auto bhwc = [](const auto &values) {
+    return BHWC(values[0], values[1], values[2], values[3]);
+  };
+  SliceAttributes attr;
+  attr.starts = bhwc(bases);
+  attr.ends = bhwc(ends);
+  attr.strides = bhwc(steps);
+  const int output_channels = swap_axes ? counts[2] : counts[3];
+  const int64_t padded_channel = ((int64_t(output_channels) + 3) / 4) * 4 - 1;
+  if (steps[3] > 0 &&
+      padded_channel * steps[3] + bases[3] > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        "ML Drift Slice channel stride exceeds the padded GPU index range");
+  }
+  const bool reverse = std::any_of(steps.begin(), steps.end(),
+                                   [](int step) { return step < 0; });
+  TensorHandle result;
+  if (reverse) {
+    // Drift's builder infers slice sizes with a positive-stride rounding
+    // helper. Provide the already-resolved output descriptor for reversals.
+    const BHWC reversed_shape =
+        swap_axes ? BHWC(counts[0], counts[1], counts[3], counts[2])
+                  : output_shape;
+    result = builder.AddTensor(reversed_shape, DataType::kFloat32);
+    OperationDef definition;
+    definition.src_tensors = {value.tensor_desc};
+    definition.dst_tensors = {result.tensor_desc};
+    auto operation =
+        std::make_unique<StridedSlice>(CreateStridedSlice(definition, attr));
+    builder.AddGpuOperation({value}, result, std::move(operation),
+                            "strided_slice");
+  } else {
+    result = builder.StridedSlice(value, attr);
+  }
+  if (swap_axes)
+    result = builder.Transpose(result, swap_width_channel);
+  if (result.tensor_desc.GetBHWCShape() != output_shape) {
+    throw std::runtime_error("ML Drift Slice produced geometry " +
+                             ToString(result.tensor_desc.GetBHWCShape()) +
+                             " instead of " + ToString(output_shape));
+  }
+  return result;
+}
+
 } // namespace
 
 extern "C" NxrtDriftGraph *
@@ -108,38 +219,9 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
     }
     for (size_t i = 0; i < node_count; ++i) {
       const auto &node = nodes[i];
-      OperationType op;
-      bool unary = false;
-      switch (node.op) {
-      case NXRT_DRIFT_ADD:
-      case NXRT_DRIFT_MUL:
-      case NXRT_DRIFT_DIV:
-      case NXRT_DRIFT_POW:
-        op = BinaryOperation(node.op);
-        break;
-      case NXRT_DRIFT_COS:
-        op = OperationType::kCos;
-        unary = true;
-        break;
-      case NXRT_DRIFT_SIN:
-        op = OperationType::kSin;
-        unary = true;
-        break;
-      case NXRT_DRIFT_NEG:
-        op = OperationType::kNeg;
-        unary = true;
-        break;
-      case NXRT_DRIFT_SIGMOID:
-        op = OperationType::kSigmoid;
-        unary = true;
-        break;
-      case NXRT_DRIFT_SQRT:
-        op = OperationType::kSqrt;
-        unary = true;
-        break;
-      default:
-        throw std::invalid_argument("ML Drift node operation is unsupported");
-      }
+      const bool unary = IsUnary(node.op);
+      const auto op =
+          unary ? UnaryOperation(node.op) : BinaryOperation(node.op);
       if (node.left >= values.size() || (!unary && node.right >= values.size())) {
         throw std::invalid_argument(
             "ML Drift node input must refer to an earlier value");
@@ -161,6 +243,201 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
     GpuModel model;
     nxrt_drift::Check(
         "Lower ML Drift graph",
+        builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+                          const float *const *constant_data,
+                          const NxrtDriftRegionNode *nodes, size_t node_count,
+                          const uint32_t *outputs, size_t output_count,
+                          char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!inputs || !input_count || !constant_data || !nodes || !node_count ||
+        !outputs || !output_count ||
+        node_count > std::numeric_limits<uint32_t>::max() ||
+        input_count > std::numeric_limits<uint32_t>::max() - node_count) {
+      throw std::invalid_argument(
+          "ML Drift region requires inputs and operations");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto shape_of = [](const int32_t *dims) {
+      Channels(dims, 4);
+      return BHWC(dims[0], dims[1], dims[2], dims[3]);
+    };
+    std::vector<TensorHandle> values;
+    values.reserve(input_count + node_count);
+    for (size_t i = 0; i < input_count; ++i) {
+      const auto shape = shape_of(inputs + 4 * i);
+      if (constant_data[i]) {
+        values.push_back(builder.AddConstantTensor(
+            nxrt_drift::InputTensor(shape, constant_data[i]),
+            DataType::kFloat32));
+        continue;
+      }
+      values.push_back(builder.AddTensor(shape, DataType::kFloat32));
+      graph->inputs.push_back(values.back().id);
+      graph->input_ports.push_back({shape});
+    }
+    const auto reshape = [&](const TensorHandle &value, BHWC shape) {
+      const auto previous = value.tensor_desc.GetBHWCShape();
+      if (previous.DimensionsProduct() != shape.DimensionsProduct()) {
+        throw std::invalid_argument(
+            "ML Drift region reshape changes the element count");
+      }
+      return previous == shape ? value : builder.Reshape(value, shape);
+    };
+    for (size_t i = 0; i < node_count; ++i) {
+      const auto &instruction = nodes[i];
+      const auto &node = instruction.node;
+      const auto output_shape = shape_of(instruction.output);
+      const bool binary = node.op <= NXRT_DRIFT_POW ||
+                          node.op == NXRT_DRIFT_REGION_MATMUL ||
+                          node.op == NXRT_DRIFT_REGION_CONCAT;
+      if (node.left >= values.size() ||
+          (binary && node.right >= values.size())) {
+        throw std::invalid_argument(
+            "ML Drift region input must name an earlier value");
+      }
+      const auto left = values[node.left];
+      const auto broadcasts = [&](const TensorHandle &value) {
+        const auto shape = value.tensor_desc.GetBHWCShape();
+        return (shape.b == 1 || shape.b == output_shape.b) &&
+               (shape.h == 1 || shape.h == output_shape.h) &&
+               (shape.w == 1 || shape.w == output_shape.w) &&
+               (shape.c == 1 || shape.c == output_shape.c);
+      };
+      if (node.op == NXRT_DRIFT_REGION_SLICE) {
+        values.push_back(LowerSlice(builder, left, instruction.geometry,
+                                    instruction.geometry + 4,
+                                    instruction.output));
+      } else if (node.op == NXRT_DRIFT_REGION_EXPAND) {
+        if (!broadcasts(left)) {
+          throw std::invalid_argument(
+              "ML Drift region Expand has incompatible geometry");
+        }
+        values.push_back(left.tensor_desc.GetBHWCShape() == output_shape
+                             ? left
+                             : builder.Tile(left, output_shape));
+      } else if (node.op == NXRT_DRIFT_REGION_CONCAT) {
+        const int32_t axis = instruction.geometry[0];
+        if (axis < 0 || axis >= 4) {
+          throw std::invalid_argument(
+              "ML Drift region Concat axis must be in [0, 4)");
+        }
+        const auto right = values[node.right];
+        const auto l = left.tensor_desc.GetBHWCShape();
+        const auto r = right.tensor_desc.GetBHWCShape();
+        const int32_t left_dims[] = {l.b, l.h, l.w, l.c};
+        const int32_t right_dims[] = {r.b, r.h, r.w, r.c};
+        for (int dim = 0; dim < 4; ++dim) {
+          if (dim != axis && left_dims[dim] != right_dims[dim]) {
+            throw std::invalid_argument(
+                "ML Drift region Concat inputs differ on a non-axis dimension");
+          }
+        }
+        const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth,
+                             Axis::kChannels};
+        values.push_back(builder.Concat(left, right, axes[axis]));
+      } else if (node.op == NXRT_DRIFT_REGION_RESHAPE) {
+        values.push_back(reshape(left, output_shape));
+      } else if (node.op == NXRT_DRIFT_REGION_TRANSPOSE) {
+        const auto *perm = instruction.geometry;
+        const std::array<int32_t, 4> permutation{perm[0], perm[1], perm[2],
+                                                 perm[3]};
+        const std::array<int32_t, 4> axes{0, 1, 2, 3};
+        if (!std::is_permutation(permutation.begin(), permutation.end(),
+                                 axes.begin())) {
+          throw std::invalid_argument(
+              "ML Drift region Transpose requires a four-axis permutation");
+        }
+        values.push_back(
+            builder.Transpose(left, BHWC(perm[0], perm[1], perm[2], perm[3])));
+      } else if (node.op == NXRT_DRIFT_REGION_SOFTMAX) {
+        values.push_back(builder.Softmax(left));
+      } else if (node.op == NXRT_DRIFT_REGION_MEAN) {
+        values.push_back(reshape(
+            builder.Reduce(left, Reduce::Type::kMean, {Axis::kChannels}),
+            output_shape));
+      } else if (IsUnary(node.op)) {
+        if (left.tensor_desc.GetBHWCShape() != output_shape) {
+          throw std::invalid_argument(
+              "ML Drift unary output must match its input shape");
+        }
+        values.push_back(builder.Elementwise(left, UnaryOperation(node.op)));
+      } else if (node.op == NXRT_DRIFT_REGION_MATMUL) {
+        const auto *matrix = instruction.geometry;
+        const int32_t batch = matrix[0], right_batch = matrix[1];
+        const int32_t rows = matrix[2], inner = matrix[3], columns = matrix[4];
+        if (right_batch != 1 && right_batch != batch) {
+          throw std::invalid_argument("ML Drift region MatMul requires equal "
+                                      "batches or shared weights");
+        }
+        const int32_t left_dims[] = {1, batch, rows, inner};
+        const int32_t right_dims[] = {1, right_batch, inner, columns};
+        const auto result = builder.BatchedMatMul(
+            reshape(left, shape_of(left_dims)),
+            reshape(values[node.right], shape_of(right_dims)));
+        nxrt_drift::Check("Lower ML Drift region MatMul", result.status());
+        values.push_back(reshape(*result, output_shape));
+      } else if (binary) {
+        const auto right = values[node.right];
+        if (!broadcasts(left) || !broadcasts(right)) {
+          throw std::invalid_argument(
+              "ML Drift region inputs cannot broadcast to the output");
+        }
+        const auto expanded = left.tensor_desc.GetBHWCShape() == output_shape
+                                  ? left
+                                  : builder.Tile(left, output_shape);
+        values.push_back(
+            builder.Elementwise(expanded, right, BinaryOperation(node.op)));
+      } else {
+        throw std::invalid_argument(
+            "ML Drift region instruction is unsupported");
+      }
+      if (values.back().tensor_desc.GetBHWCShape() != output_shape) {
+        throw std::invalid_argument("ML Drift region instruction output shape "
+                                    "disagrees with its descriptor");
+      }
+    }
+    if (graph->inputs.empty()) {
+      throw std::invalid_argument(
+          "ML Drift region needs at least one runtime input");
+    }
+    for (size_t i = 0; i < output_count; ++i) {
+      if (outputs[i] < input_count || outputs[i] >= values.size()) {
+        throw std::invalid_argument(
+            "ML Drift region output must name a computed value");
+      }
+      auto output = values[outputs[i]];
+      const auto shape = output.tensor_desc.GetBHWCShape();
+      if (std::find(graph->inputs.begin(), graph->inputs.end(), output.id) !=
+              graph->inputs.end() ||
+          std::find(graph->outputs.begin(), graph->outputs.end(), output.id) !=
+              graph->outputs.end()) {
+        const auto copy = builder.AddTensor(shape, DataType::kFloat32);
+        builder.Copy(output, copy);
+        output = copy;
+      }
+      graph->outputs.push_back(output.id);
+      graph->output_ports.push_back({shape});
+    }
+    GpuModel model;
+    nxrt_drift::Check(
+        "Finalize ML Drift region",
         builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -562,85 +839,13 @@ nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
     }
     Channels(input, 4);
     Channels(counts, 4);
-    std::array<int, 4> bases, ends, steps;
-    for (int axis = 0; axis < 4; ++axis) {
-      const int64_t start = starts[axis];
-      const int64_t step = strides[axis];
-      const int64_t last = start + step * (counts[axis] - 1);
-      if (step == 0 || start < 0 || start >= input[axis] || last < 0 || last >= input[axis]) {
-        throw std::invalid_argument("ML Drift Slice axis " + std::to_string(axis) +
-                                    " selects coordinates outside the input");
-      }
-      if (step > 0 || counts[axis] == 1) {
-        bases[axis] = start;
-        ends[axis] = last + 1;
-        steps[axis] = counts[axis] == 1 ? 1 : step;
-      } else {
-        // Drift uses the end field as the first read coordinate for reversal.
-        // A zero end is relative to the dimension, so represent index zero
-        // as -input[axis].
-        bases[axis] = start;
-        ends[axis] = start == 0 ? -int64_t(input[axis]) : start;
-        steps[axis] = step;
-      }
-    }
-
     const BHWC input_shape(input[0], input[1], input[2], input[3]);
     const BHWC output_shape(counts[0], counts[1], counts[2], counts[3]);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     const auto source = builder.AddTensor(input_shape, DataType::kFloat32);
-    auto value = source;
-    const BHWC swap_width_channel(0, 1, 3, 2);
-    // StridedSlice reads full channel vectors. For a negative channel stride
-    // the final padding lanes could read before zero, so make that axis spatial
-    // before slicing whenever the output channel count is not vec4-aligned.
-    const bool swap_axes = steps[3] < 0 && counts[3] % 4 != 0;
-    if (swap_axes) {
-      value = builder.Transpose(value, swap_width_channel);
-      std::swap(bases[2], bases[3]);
-      std::swap(ends[2], ends[3]);
-      std::swap(steps[2], steps[3]);
-    }
-    const auto bhwc = [](const auto &values) {
-      return BHWC(values[0], values[1], values[2], values[3]);
-    };
-    SliceAttributes attr;
-    attr.starts = bhwc(bases);
-    attr.ends = bhwc(ends);
-    attr.strides = bhwc(steps);
-    const int output_channels = swap_axes ? counts[2] : counts[3];
-    const int64_t padded_channel = ((int64_t(output_channels) + 3) / 4) * 4 - 1;
-    if (steps[3] > 0 &&
-        padded_channel * steps[3] + bases[3] > std::numeric_limits<int>::max()) {
-      throw std::invalid_argument("ML Drift Slice channel stride exceeds the padded GPU index range");
-    }
-    const bool reverse = std::any_of(steps.begin(), steps.end(),
-                                     [](int step) { return step < 0; });
-    TensorHandle result;
-    if (reverse) {
-      // Drift's builder infers slice sizes with a positive-stride rounding
-      // helper. Provide the already-resolved output descriptor for reversals.
-      const BHWC reversed_shape = swap_axes
-            ? BHWC(counts[0], counts[1], counts[3], counts[2])
-            : output_shape;
-      result = builder.AddTensor(reversed_shape, DataType::kFloat32);
-      OperationDef definition;
-      definition.src_tensors = {value.tensor_desc};
-      definition.dst_tensors = {result.tensor_desc};
-      auto operation = std::make_unique<StridedSlice>(
-          CreateStridedSlice(definition, attr));
-      builder.AddGpuOperation({value}, result, std::move(operation), "strided_slice");
-    } else {
-      result = builder.StridedSlice(value, attr);
-    }
-    if (swap_axes) result = builder.Transpose(result, swap_width_channel);
-    if (result.tensor_desc.GetBHWCShape() != output_shape) {
-      throw std::runtime_error("ML Drift Slice produced geometry " +
-                               ToString(result.tensor_desc.GetBHWCShape()) +
-                               " instead of " + ToString(output_shape));
-    }
+    const auto result = LowerSlice(builder, source, starts, strides, counts);
 
     graph->inputs = {source.id};
     graph->outputs = {result.id};

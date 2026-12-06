@@ -21,9 +21,19 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
 
 The example requires `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
-compares six runs to a host calculation, and checks that an unsupported Sub
-causes Session construction to fail. Plugin Compute currently dispatches one
-Drift graph per supported node within the nxrt partition.
+compares six runs to a host calculation, and checks that an unsupported Sub causes Session construction to fail.
+The strict example also checks that multiple operations compile together,
+that a region can expose both an intermediate and its final result, and
+that a compiled region reuses an immutable matrix across runs.
+
+Within an nxrt partition, the plugin groups eligible static FP32 operations
+into Drift graphs. A region submits once and keeps its intermediate tensors
+within the native backend. ONNX initializers embedded during the first
+region execution remain resident for the lifetime of the compiled graph.
+The current plugin ABI exposes host buffers at the region and Session
+boundaries. A KV output can feed another operation in the same region on
+the device, and passing a cache from one Session run to the next still
+uses the host-facing tensor path.
 
 The plugin builds as a separate library, so building nxrt's default Session
 does not require Bazel, a GPU SDK, or an ML Drift checkout.
