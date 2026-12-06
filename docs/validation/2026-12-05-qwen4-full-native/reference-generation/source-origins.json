@@ -1,0 +1,86 @@
+{
+  "scope": "audited origin locators and exact content pins; no downloads performed by this package preparation",
+  "roles": {
+    "frozen": {
+      "repository": "justinchuby/onnx-genai",
+      "revision": "ab848e6a511106e411e21ad36202d5ab109e4ef8",
+      "path": "crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py",
+      "url": "https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py",
+      "sha256": "103aaf428fad3962dc59ef0cdbb019f90af2267d64e0a5a3e8a9a563fc47473c",
+      "local_source_evidence": "exact git object bytes verified, no network request in publication preparation"
+    },
+    "mixed": {
+      "repository": "justinchuby/onnx-genai",
+      "revision": "ab848e6a511106e411e21ad36202d5ab109e4ef8",
+      "path": "crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py",
+      "url": "https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py",
+      "sha256": "ec2e35bded386eae149015ffb88c95d4d3f5c475762657e87fad5c6dc682febc",
+      "local_source_evidence": "exact git object bytes verified, no network request in publication preparation"
+    },
+    "gguf_reader": {
+      "distribution": "gguf",
+      "version": "0.19.0",
+      "release_url": "https://pypi.org/project/gguf/0.19.0/",
+      "path": "gguf/gguf_reader.py",
+      "sha256": "91cb9e81f1a67f5856f012cf3f526ad9ffdb6b887d2aa66e2593ee6f63764aad",
+      "local_source_evidence": "actual executed reference runtime and installed distribution metadata; verify exact source file hash after installation, no Git commit inferred from package version"
+    },
+    "gguf_quants": {
+      "distribution": "gguf",
+      "version": "0.19.0",
+      "release_url": "https://pypi.org/project/gguf/0.19.0/",
+      "path": "gguf/quants.py",
+      "sha256": "db403c3b2292d3f2c5cfef4109d4b5745f437b5599c7afc94d4b97feca7e9247",
+      "local_source_evidence": "actual executed reference runtime and installed distribution metadata; verify exact source file hash after installation, no Git commit inferred from package version"
+    },
+    "primary_hf_model": {
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py",
+      "revision": "08641c5b43aff7e606734299c606e3a62171bc5f",
+      "sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164",
+      "local_source_evidence": "previous actual primary-source fetch receipt"
+    },
+    "primary_cpp_model": {
+      "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/qwen4exp.cpp",
+      "revision": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d",
+      "sha256": "8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c",
+      "local_source_evidence": "previous actual primary-source fetch receipt"
+    },
+    "primary_converter": {
+      "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/qwen4exp.py",
+      "revision": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d",
+      "sha256": "7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9",
+      "local_source_evidence": "previous actual primary-source fetch receipt"
+    },
+    "primary_hf_config": {
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/config.json",
+      "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+      "local_source_evidence": "actual config response x-repo-commit and actual-config-facts audit; distinct from transformers configuration_qwen4_moe.py"
+    }
+  },
+  "checkpoint": {
+    "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+    "files": [
+      {
+        "file": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "bytes": 10948032,
+        "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+      },
+      {
+        "file": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        "bytes": 27989660224,
+        "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+      },
+      {
+        "file": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        "bytes": 4897230240,
+        "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+      }
+    ]
+  }
+}

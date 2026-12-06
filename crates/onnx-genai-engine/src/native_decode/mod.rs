@@ -718,6 +718,13 @@ impl NativeDecodeSession {
     pub(crate) fn logits_output_name(&self) -> &str {
         &self.logits
     }
+    /// Immutable graph actually compiled by the selected Native provider.
+    /// Inspect fusion and placement before forwarding inputs without exposing
+    /// mutable executor or weight ownership.
+    pub fn compiled_graph(&self) -> &onnx_runtime_ir::Graph {
+        self.session.graph()
+    }
+
     pub(crate) fn inference_session(&self) -> &InferenceSession {
         &self.session
     }

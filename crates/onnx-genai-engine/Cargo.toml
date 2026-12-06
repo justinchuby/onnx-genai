@@ -186,3 +186,7 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[[example]]
+name = "native_checkpoint_probe"
+required-features = ["native-backend"]

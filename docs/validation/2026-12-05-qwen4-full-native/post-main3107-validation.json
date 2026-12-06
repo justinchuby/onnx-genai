@@ -1,0 +1,103 @@
+{
+  "status": "passed actual Native numerical and CLI/HTTP acceptance after PR3107 rebase",
+  "compiled_source_head": "57334deab9825d6abe1f136d3f6be2fb00ac4ce0",
+  "source_base": "ab848e6a511106e411e21ad36202d5ab109e4ef8",
+  "source_unchanged_during_build": true,
+  "publication_only_changes_after_build": true,
+  "compiled_source_fence_sha256": "e2ae8740d93f2b2f419a7d007416f7333f41b6019163d905ff9aba9d1b3392b1",
+  "binaries": {
+    "native_checkpoint_probe": {
+      "sha256": "6af38ec2035dfca7bab9561ba691eefbcf3f9c0c711fc1b174827750de32b73b"
+    },
+    "onnx-genai": {
+      "sha256": "5cfd6a0adb9fcdec8a6b2bc033c5a607354be4ad3cd71d44a17591e20fbed3eb"
+    }
+  },
+  "build_steps": [
+    {
+      "name": "format",
+      "exit": 0,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-native-probe",
+      "exit": 0,
+      "log_sha256": "6a8c72b42909a9584eb2ee75ee84243040abd7a6343f6a8a192cc3f2e8605302"
+    },
+    {
+      "name": "strict-header-preflight",
+      "exit": 0,
+      "log_sha256": "883814a692cc274f40845950c91c3667e5816385357a859f28de7e1cecc83f09"
+    },
+    {
+      "name": "release-native-tools",
+      "exit": 0,
+      "log_sha256": "424aa39f3845e78e4c24364dad6ec27b94795a4304002086f47f94563167d6ff"
+    },
+    {
+      "name": "cli-generate-help",
+      "exit": 0,
+      "log_sha256": "edf2f8c926ad0d1fe4c04d2063c51bab9aefb7a5a8484434a209a7ea889547dc"
+    }
+  ],
+  "comparison": "comparison-main3107.json",
+  "http": {
+    "scope": "Real original GGUF CLI and localhost HTTP smoke; static frontend assets only, no browser interaction/model-quality/GPU/performance claim",
+    "binary_sha256": "5cfd6a0adb9fcdec8a6b2bc033c5a607354be4ad3cd71d44a17591e20fbed3eb",
+    "steps": [
+      {
+        "name": "actual-native-cli-original-gguf",
+        "exit": 0,
+        "stdout_bytes": 2,
+        "stdout_sha256": "beadba836315747fc95ae304452514b72fe122a6e345974638d70c4e8ebace6a",
+        "stderr_sha256": "1a6e95090a24e4c0f8d8666efd54e19de93e58f5e9e153861dd437fe6d2dcdfe"
+      },
+      {
+        "name": "actual-native-http-chat-original-gguf",
+        "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 1,
+          "total_tokens": 24
+        },
+        "finish_reason": "length",
+        "response_sha256": "8bc672509c1235283d3c32306d451047faae0e300f0227aed357f0264f282273"
+      },
+      {
+        "name": "official-frontend-and-props",
+        "n_ctx": 256,
+        "root_sha256": "555614444f4a2fd115b62e00bf221a85c53de26a453dd4b7900906531503ceb7",
+        "script_assets": [
+          {
+            "path": "/_app/immutable/entry/start.CJOmiUY4.js",
+            "bytes": 522,
+            "sha256": "6a5649da193c81236ed2fdeb1e35457b855e7dda6539d9856db2a6d6ceb23e35"
+          },
+          {
+            "path": "/_app/immutable/entry/app.Bs9SSLLD.js",
+            "bytes": 2043,
+            "sha256": "bbe3d4828b9e0c7fa52759544047192acef7597facbd5260ea852ed6c30f1e13"
+          }
+        ]
+      },
+      {
+        "name": "actual-native-http-sse-original-gguf",
+        "events": 5,
+        "sha256": "4a8699c6d156e499e6b76ad31ca993f7d92b4c247d3a8e146aa8f9b2354c358d"
+      },
+      {
+        "name": "actual-native-legacy-completion-original-gguf",
+        "sha256": "4d40c67508d144a61d9d045bab9cba8e412730c79f0ec9c5941921e01cbdae4a"
+      }
+    ],
+    "owned_server_exit": 0,
+    "server_log_sha256": "a93fc4d42ecb0508048d3055491f9460d9ca1487f85cd0f5bea7d913f16c3ff7",
+    "watchdog_exit": 0
+  },
+  "limitations": [
+    "Native CPU macOS aarch64; no GPU or performance claim",
+    "Official static assets and actual APIs checked; browser interaction not rerun",
+    "17+1 EOS/header runtime records retain their original execution scope",
+    "No full-model C++ causal attribution or bitwise parity claimed"
+  ]
+}

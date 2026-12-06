@@ -104,3 +104,10 @@ crates/onnx-genai-regex-automata/testdata/fowler/nullsubexpr.toml whitespace=-bl
 crates/onnx-genai-regex-automata/testdata/fowler/repetition.toml whitespace=-blank-at-eof
 crates/onnx-genai-tokenizers/CHANGELOG.md whitespace=-blank-at-eol
 crates/onnx-genai-tokenizers/Cargo.toml whitespace=-blank-at-eof
+
+# Preserve published full-checkpoint reference/source byte pins across checkouts.
+docs/validation/2026-12-05-qwen4-full-native/** -text
+crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py text eol=lf
+crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py text eol=lf
+scripts/compare_checkpoint_logits.py text eol=lf
+scripts/test_compare_checkpoint_logits.py text eol=lf

@@ -1,0 +1,207 @@
+{
+  "status": "actual validation evidence; broader goal incomplete",
+  "weight_repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "source_files": [
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "independent_reference": {
+    "runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+    "source_inputs": {
+      "frozen": {
+        "sha256": "103aaf428fad3962dc59ef0cdbb019f90af2267d64e0a5a3e8a9a563fc47473c"
+      },
+      "mixed": {
+        "sha256": "ec2e35bded386eae149015ffb88c95d4d3f5c475762657e87fad5c6dc682febc"
+      },
+      "gguf_reader": {
+        "sha256": "91cb9e81f1a67f5856f012cf3f526ad9ffdb6b887d2aa66e2593ee6f63764aad"
+      },
+      "gguf_quants": {
+        "sha256": "db403c3b2292d3f2c5cfef4109d4b5745f437b5599c7afc94d4b97feca7e9247"
+      },
+      "primary_hf_model": {
+        "sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
+      },
+      "primary_hf_config": {
+        "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+      },
+      "primary_cpp_model": {
+        "sha256": "8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c"
+      },
+      "primary_converter": {
+        "sha256": "7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9"
+      }
+    },
+    "raw_logits_sha256": "8af0712c798ec153a624392089d4ac8e03c5009bedd88a0378dbdb308476a4f2"
+  },
+  "native": {
+    "status": "passed complete same-history F32 row comparison",
+    "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+    "atol": 0.0002,
+    "rtol": 0.0002,
+    "reference_receipt_sha256": "b2dc78deb4b6060aa3516db20212719f6b6b6c99e0dc913676c18641e0737d67",
+    "reference_raw_sha256": "8af0712c798ec153a624392089d4ac8e03c5009bedd88a0378dbdb308476a4f2",
+    "native_stdout_sha256": "0fa8ce127e1a6d37274e543f0f082010dfcf6c420d52cdbec04d1d8c32db5435",
+    "consumed_ids": [
+      [
+        100,
+        200,
+        300
+      ],
+      [
+        300
+      ]
+    ],
+    "context_lengths": [
+      3,
+      4
+    ],
+    "rows": [
+      {
+        "values": 248320,
+        "maximum_absolute_error": 4.3392181396484375e-05,
+        "maximum_error_over_allowed": 0.16530954473486661,
+        "rms_error": 7.331482010057634e-06,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 74,
+        "candidate_argmax": 74,
+        "row": 0,
+        "native_file": "native.step0.f32",
+        "native_sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa"
+      },
+      {
+        "values": 248320,
+        "maximum_absolute_error": 4.1484832763671875e-05,
+        "maximum_error_over_allowed": 0.15720223214946583,
+        "rms_error": 8.841243185042584e-06,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 220,
+        "candidate_argmax": 220,
+        "row": 1,
+        "native_file": "native.step1.f32",
+        "native_sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae"
+      }
+    ]
+  },
+  "compiled_plan": {
+    "status": "passed actual compiled full original Native plan admission before forward",
+    "plan_sha256": "b16a306363cfce9eff78dc6cc0450f52ec4b7d67fccfebbfa17d1c7dfc25e58a",
+    "provider": "native",
+    "context": 16,
+    "PLE_selected_rows": {
+      "source": "per_layer_token_embd.weight",
+      "packed_bytes": 11520258048,
+      "logical_shape": [
+        160003584,
+        128
+      ]
+    },
+    "original_distinct_expert_banks": 120,
+    "packed_expert_banks": 120,
+    "stream_decoded_dense_Q8_matrices": 303,
+    "remaining_full_DequantizePacked": 0,
+    "original_source_index_match": true,
+    "forward_executed": false
+  },
+  "http": "passed Native originalGGUF CLI, chat, SSE, legacycompletion, props and static bootstrap assets; browser interaction not run",
+  "cpu_scope": "Native CPU on macOS aarch64, four configured CPU workers; one numerical run contended with unrelated build; no performance conclusion",
+  "cpp_scope": "Separate pinned llama.cppCPU output differs; NativeFloat32activation semantics match ideal reference, not bitwise CPPquantizedactivation parity",
+  "pending": [
+    "local pinnedCpp same-input activation diagnostic"
+  ],
+  "native_17_eos": {
+    "status": "passed complete same-history F32 row comparison",
+    "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+    "atol": 0.0002,
+    "rtol": 0.0002,
+    "reference_receipt_sha256": "3fa271845fec194d61e3e1302512c06109af0f82ce804d731c3886e1b28e8092",
+    "reference_raw_sha256": "136adb2612d52837ab6071d30bd7e879cbf0323f15c3522a7a5bf416d77dac67",
+    "native_stdout_sha256": "a5781af19031f125cb9ba8f332523816c86f5fe86883f21ef3e504feb578df53",
+    "consumed_ids": [
+      [
+        100,
+        200,
+        300,
+        400,
+        248044,
+        500,
+        600,
+        700,
+        800,
+        900,
+        1000,
+        1100,
+        1200,
+        1300,
+        1400,
+        1500,
+        248044
+      ],
+      [
+        248044
+      ]
+    ],
+    "context_lengths": [
+      17,
+      18
+    ],
+    "rows": [
+      {
+        "values": 248320,
+        "maximum_absolute_error": 3.9577484130859375e-05,
+        "maximum_error_over_allowed": 0.1347760189405927,
+        "rms_error": 6.637985891810043e-06,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 2,
+        "candidate_argmax": 2,
+        "row": 0,
+        "native_file": "native-17-eos.step0.f32",
+        "native_sha256": "0fae210be51642f9ad2f43841eafd2b128e79d7e89fd598ff753ffc10cbc2246"
+      },
+      {
+        "values": 248320,
+        "maximum_absolute_error": 3.170967102050781e-05,
+        "maximum_error_over_allowed": 0.12004856259558375,
+        "rms_error": 5.525863278683e-06,
+        "failed_values": 0,
+        "first_failed": null,
+        "reference_argmax": 258,
+        "candidate_argmax": 258,
+        "row": 1,
+        "native_file": "native-17-eos.step1.f32",
+        "native_sha256": "4e6f4ed872a7b45944203365956fdd2d69b13dd7d9531bc05250666e6f4aee25"
+      }
+    ],
+    "publication_comparison": "comparison-17-eos.json"
+  },
+  "header_preflight": {
+    "status": "passed actual full original header-only CPU rewrite; no weight payload or model session",
+    "receipt": "header-preflight.json",
+    "source_unchanged": true
+  },
+  "http_receipt": "http-smoke.json",
+  "reference_generation_publication": {
+    "executed_runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+    "portable_runner_is_new_source_only": "optional external owner-manifest pointer+hash; numerical equations unchanged, not a claim of new full reference execution",
+    "helper_test": "authored tiny descriptor/metadata path only; no model execution"
+  },
+  "published_numeric_comparison_replayed": true
+}
