@@ -37,42 +37,31 @@ headers use C++20. For direct Bazel invocations against these headers, pass
 Browser WebGPU requires an async host integration and a browser-compatible
 nxrt build.
 
-## Cross-platform acceptance
+## Session integration
 
-Keep ONNX validation and lowering semantics shared across the upstream Metal,
-OpenCL, OpenGL ES, and WebGPU backends. Select a backend explicitly, and report
-device discovery and capability failures before claiming a partition. Validate
-each backend on a system that exposes it, including Android for OpenCL and
-OpenGL ES, Apple targets for Metal, and Dawn native and browser configurations
-for WebGPU. A platform-independent C interface still needs an appropriate
-deployment path on each target, including static integration on targets where
-native shared-library loading is unavailable. Backend source coverage does
-not imply a given operating system or driver has passed the probe.
+The [nxrt plugin](../../crates/onnx-runtime-ep-drift-plugin/README.md) loads the
+selected backend library. To package a backend, pass an output-library path
+as the third argument. Additional Bazel flags may follow `--`, for example
+`-- --config=android_arm64` with the upstream Android toolchain configured.
+Target-specific GPU SDKs and drivers are supplied by the deployment
+environment.
 
-## Integration and acceptance
+The strict Session example checks partition coverage with CPU fallback
+disabled. The [decoder validation](decoder-validation.md) measures a mixed
+execution plan and compares prefill and cached decode logits and KV outputs
+against nxrt CPU. The current plugin compiles static equal-shape FP32 Add and
+Mul. The remaining decoder operators and KV state are on the host.
 
-1. Export an ORT-style EP plugin and load it through nxrt's
-   `PluginExecutionPlan` and `PluginFusionPass`. The existing compile path can
-   deliver a fused claim as one subgraph. Use its declared inputs, outputs,
-   and initializer access to build the Drift model at Compile time.
-2. Start with static FP32 elementwise operators and a host tensor boundary.
-   Check standard domain, opset, rank, shape, dtype, and broadcasting before
-   claiming a node. Keep one shared claim/lowering support definition.
-   Check declared output descriptors and serialize access to a mutable
-   inference context until per-run bindings and workspace ownership support
-   concurrent encoding. Surface upstream compile and Metal command errors.
-3. Run a two-node ONNX graph through nxrt with fallback disabled and confirm
-   one compiled plugin artifact and physically completed Metal work. Compare
-   against nxrt CPU across aligned and padded shapes. Also exercise a graph
-   with an unsupported op and verify both explicit fallback and rejection.
-4. Add a static projection subgraph and measure compile time, host staging,
-   GPU execution, and end-to-end latency. Verify buffer layout before using
-   Metal shared buffers. Rebinding, alignment, offset, allocator ownership,
-   command completion, and host-memory accounting all need explicit tests.
-5. Validate on a representative ONNX decoder. Report prefill and decode
-   separately, including KV state placement, fallback nodes, transfers,
-   throughput, and peak memory. Other Drift backends can reuse graph lowering
-   when their tensor layout and ownership contracts have been verified.
+## Platform evidence
 
-The probe covers the upstream Metal compile and execution prerequisite.
-Run steps 3–5 to establish nxrt execution, correctness, and performance.
+| Execution configuration | Evidence |
+| --- | --- |
+| macOS arm64, Metal | Physical M1 Max strict Session and ONNX decoder parity |
+| macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| Linux, Windows, Android and iOS | Native device validation pending. The macOS-to-Windows Rust check could not enter the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
+| Browser | The native Dawn adapter depends on synchronous readback and shared-library loading. Browser support requires a browser host integration with asynchronous WebGPU readback. |
+
+Metal shared-buffer interop also needs verification of layout, alignment,
+offset, allocator ownership, and command completion before bypassing host
+staging. An nxrt partition may currently contain multiple Drift submissions.
