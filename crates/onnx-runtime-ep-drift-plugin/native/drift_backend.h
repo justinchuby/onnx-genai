@@ -75,12 +75,13 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
                          char *error, size_t error_size);
 
-// Compile concatenation of positive-size FP32 BHWC inputs.
+// Equal has two FP32 inputs and writes INT32 predicate lanes. Where takes
+// an INT32 predicate and two FP32 values. Shapes are positive BHWC.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
 
-NxrtDriftGraph *
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
 
@@ -90,11 +91,12 @@ nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
                         const int32_t *strides, const int32_t *counts,
                         char *error, size_t error_size);
 
-NxrtDriftGraph *
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size);
 
-NxrtDriftGraph *
+// Compile concatenation of positive-size FP32 BHWC inputs.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
                           int32_t axis, char *error, size_t error_size);
 

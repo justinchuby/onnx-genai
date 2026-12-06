@@ -48,10 +48,9 @@ Target-specific GPU SDKs and drivers are supplied by the deployment
 environment.
 
 The strict Session example checks partition coverage with CPU fallback
-disabled. The [decoder validation](decoder-validation.md) measures a mixed
-execution plan and compares prefill and cached decode logits and KV outputs
-against nxrt CPU. The plugin compiles static FP32 elementwise operations and MatMul for
-supported shapes. The remaining decoder operators and KV state are on the host.
+disabled. The [decoder validation](decoder-validation.md) compares ONNX
+prefill and cached decode logits and KV outputs against nxrt CPU, with
+an option to require every runtime node to execute through the EP.
 
 ## Platform evidence
 

@@ -39,6 +39,7 @@ objc_library(
 cc_library(
     name = "opencl_backend",
     srcs = ["opencl_backend.cc"],
+    copts = exceptions,
     local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     deps = [
         ":drift_backend",
@@ -60,9 +61,10 @@ cc_library(
         "//ml_drift/gl:gl_inference_context",
         "//ml_drift/gl:portable",
     ],
-    linkopts = ["-lEGL", "-lGLESv2"] + select({
-        "@platforms//os:android": ["-lGLESv3"],
-        "//conditions:default": [],
+    linkopts = select({
+        "@platforms//os:android": ["-lEGL", "-lGLESv2", "-lGLESv3"],
+        "@platforms//os:windows": ["libEGL.lib", "libGLESv2.lib"],
+        "//conditions:default": ["-lEGL", "-lGLESv2"],
     }),
 )
 

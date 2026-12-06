@@ -95,23 +95,23 @@ Both configurations returned the same greedy tokens as CPU. These are
 mixed-plan latency measurements with different operator coverage and
 partitioning. They do not measure equivalent full-GPU plans.
 
-Pass device label `mlx` to the existing decoder harness to load an MLX
-plugin instead of Drift. Set `NXRT_DECODER_REQUIRE_FULL_EP=1` to enable
-basic compile-time folding and reject runtime host fallback. The embedding
-`Gather` now runs through Drift, with signed indices checked before GPU upload.
-Strict SmolLM2 admission next rejects `/model/rotary_emb/Unsqueeze_1`,
-which operates on the runtime INT64 position IDs.
-
-The export contains 2,844 nodes across 28 operator families. Drift admits
-supported variants of Add, Mul, Div, Pow, Cos, Sin, Neg, Sigmoid, Sqrt,
-MatMul, row-wise FP32 table Gather, Transpose, Softmax, and ReduceMean.
-Full coverage still needs shape/index transformations, additional dtype
-and shape combinations, and lowerings for Cast, Concat, ConstantOfShape,
-Equal, Expand, Greater, Range, Reshape, ScatterND, Shape, Slice, Trilu,
-Unsqueeze, and Where. The Gather implementation covers FP32 tables
-and does not cover Gather from an integer shape tensor.
-
 The prior build before adding broadcast/layout/reductions took 3,240.205 ms
 prefill and 3,149.031 ms decode, with 396 Drift partitions and 2,238 host
 nodes per stage. Offloading more of this graph increased end-to-end
 latency with the current host-staged kernel routing.
+
+### Strict placement
+
+Set `NXRT_DECODER_REQUIRE_FULL_EP=1` to run with basic compile-time
+optimization and reject any Session node outside the selected EP. The
+benchmark checks that all planned partitions run and compares logits, KV
+cache tensors, and greedy token IDs against standalone nxrt CPU. Pass
+`mlx` as the device label and an MLX EP library to run the same procedure
+with MLX. Use the same build profile, model, tokens, and repeat count for
+a direct comparison.
+
+Bounded constant evaluation resolves integer shape and mask construction.
+When constant indices prove that a ScatterND overwrites every element
+with the corresponding update, optimization bypasses the scatter.
+Runtime nodes such as embedding lookup, rotary position-ID casts, dynamic
+mask selection, and KV concatenation execute in the selected EP.
