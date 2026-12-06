@@ -210,38 +210,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             },
         });
     }
-    if !matches!(
-        index.metadata.get("phi2.rope.scaling.type"),
-        None | Some(M::String("none" | "linear"))
-    ) {
-        return Err(bad(
-            "phi2.rope.scaling.type",
-            "long/YaRN/other rotary scaling requires its actual structural implementation",
-        ));
-    }
-    let scale = match (
-        index.metadata.get("phi2.rope.scale_linear"),
-        index.metadata.get("phi2.rope.scaling.factor"),
-    ) {
-        (Some(_), Some(_)) => {
-            return Err(bad(
-                "phi2.rope.scaling.factor",
-                "two overlapping rotary scale declarations are ambiguous",
-            ));
-        }
-        (Some(_), None) => number(index, "phi2.rope.scale_linear", None)?,
-        _ => number(index, "phi2.rope.scaling.factor", Some(1.))?,
-    };
-    if matches!(
-        index.metadata.get("phi2.rope.scaling.type"),
-        Some(M::String("none"))
-    ) && scale != 1.
-    {
-        return Err(bad(
-            "phi2.rope.scaling.factor",
-            "none scaling conflicts with a non-unit factor",
-        ));
-    }
+    let scale = super::linear_rope::scale(index, "phi2")?;
     let declared_input_vocab = index
         .metadata
         .get("phi2.vocab_size")

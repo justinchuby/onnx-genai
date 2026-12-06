@@ -16,6 +16,7 @@ pub struct Fixture {
     pub rotary_width: Option<usize>,
     pub feed_forward_width: Option<usize>,
     pub parallel_shared_norm: bool,
+    pub parallel_dual_norm: bool,
     pub shared_norm_sequential_control: bool,
     pub layer_norm: bool,
     pub plain_mlp: bool,
@@ -51,6 +52,7 @@ impl Fixture {
             rotary_width: None,
             feed_forward_width: None,
             parallel_shared_norm: false,
+            parallel_dual_norm: false,
             shared_norm_sequential_control: false,
             layer_norm: false,
             plain_mlp: false,
@@ -342,7 +344,13 @@ impl Fixture {
                     .zip(&attn)
                     .map(|(&a, &b)| a + b)
                     .collect::<Vec<_>>();
-                let n = if self.parallel_shared_norm {
+                assert!(
+                    !(self.parallel_shared_norm && self.parallel_dual_norm),
+                    "scalar residual fixture must choose one explicit parallel normalization contract"
+                );
+                let n = if self.parallel_dual_norm {
+                    self.weighted_norm(&xs[t], &format!("{stem}.ffn_norm.weight"))
+                } else if self.parallel_shared_norm {
                     if self.shared_norm_sequential_control {
                         self.weighted_norm(&residual, &format!("{stem}.attn_norm.weight"))
                     } else {
@@ -406,7 +414,9 @@ impl Fixture {
                 } else {
                     down
                 };
-                xs[t] = if self.parallel_shared_norm && !self.shared_norm_sequential_control {
+                xs[t] = if self.parallel_dual_norm
+                    || (self.parallel_shared_norm && !self.shared_norm_sequential_control)
+                {
                     xs[t]
                         .iter()
                         .zip(attn)

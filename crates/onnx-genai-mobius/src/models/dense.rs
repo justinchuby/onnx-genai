@@ -71,6 +71,7 @@ pub enum QkvWeights {
 pub enum ResidualKind {
     Sequential,
     ParallelSharedNorm,
+    ParallelDualNorm,
 }
 /// Explicit per-head preprocessing of query/key projections, before RoPE.
 /// Scales refer to original source tensors, never transformed or inferred names.
@@ -648,12 +649,14 @@ pub fn resolve(
         require(
             "residual norm",
             match layer.residual {
-                ResidualKind::Sequential => w.feed_forward_norm.is_some(),
+                ResidualKind::Sequential | ResidualKind::ParallelDualNorm => {
+                    w.feed_forward_norm.is_some()
+                }
                 ResidualKind::ParallelSharedNorm => {
                     w.feed_forward_norm.is_none() && w.feed_forward_norm_bias.is_none()
                 }
             },
-            "sequential residual requires its own FFN norm; shared-norm parallel residual must reuse the actual attention-normalized Value, not a second norm",
+            "sequential and dual-norm parallel residuals require their own FFN norm; shared-norm parallel residual must reuse the actual attention-normalized Value, not a second norm",
         )?;
         validate_norm_bias(
             &def.tensors,
@@ -1069,9 +1072,15 @@ enum ResidualModule {
         pre: NormalizationModule,
         post: Option<NormalizationModule>,
     },
-    ParallelSharedNorm {
+    Parallel {
+        input: ParallelInput,
         post: Option<NormalizationModule>,
     },
+}
+#[derive(Clone)]
+enum ParallelInput {
+    SharedAttentionNormalized,
+    Independent(NormalizationModule),
 }
 #[derive(Clone)]
 struct DenseBlock {
@@ -1132,8 +1141,15 @@ impl Module for DenseBlock {
             ResidualModule::Sequential { pre, post } => {
                 sequential_finish(op, input.hidden, projected, pre, &self.mlp, post.as_ref())?
             }
-            ResidualModule::ParallelSharedNorm { post } => {
-                let ffn = self.mlp.forward(op, normalized)?;
+            ResidualModule::Parallel {
+                input: source,
+                post,
+            } => {
+                let ffn_input = match source {
+                    ParallelInput::SharedAttentionNormalized => normalized,
+                    ParallelInput::Independent(norm) => norm.forward(op, input.hidden.clone())?,
+                };
+                let ffn = self.mlp.forward(op, ffn_input)?;
                 let ffn = match post {
                     Some(norm) => norm.forward(op, ffn)?,
                     None => ffn,
@@ -1252,7 +1268,12 @@ impl DenseDecoder {
                 head_norm,
                 rotary,
                 residual: match layer.residual {
-                    ResidualKind::ParallelSharedNorm => ResidualModule::ParallelSharedNorm {
+                    ResidualKind::ParallelSharedNorm | ResidualKind::ParallelDualNorm => ResidualModule::Parallel {
+                        input: match layer.residual {
+                            ResidualKind::ParallelSharedNorm => ParallelInput::SharedAttentionNormalized,
+                            ResidualKind::ParallelDualNorm => ParallelInput::Independent(normalization(&c,weights.feed_forward_norm.as_deref().ok_or_else(||invalid("residual norm","validated independent parallel FFN norm is absent"))?,weights.feed_forward_norm_bias.as_deref())?),
+                            ResidualKind::Sequential => return Err(invalid("residual norm","sequential layer entered a parallel constructor; preserve validated residual capability")),
+                        },
                         post: weights
                             .feed_forward_post_norm
                             .as_ref()
