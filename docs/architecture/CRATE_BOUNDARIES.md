@@ -92,8 +92,9 @@ zero-overhead guarantee.
 
 ## Workspace inventory
 
-The workspace has 72 members after removal of the GenAI-config importer: the shared model-I/O and native exporter
-now have explicit owners, and the duplicate Python distribution is removed.
+The workspace has 72 members after removal of the GenAI-config importer.
+Shared model-I/O and native exporter contracts have explicit owners, and the
+duplicate Python distribution is removed.
 Manifest descriptions below identify responsibilities, not a guarantee of full
 operator, ABI or platform support. Integration limits above still apply.
 

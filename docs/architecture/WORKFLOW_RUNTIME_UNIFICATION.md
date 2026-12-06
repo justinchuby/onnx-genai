@@ -618,8 +618,10 @@ corrected the `sequence` cell's recurrence.
   same precondition, a composite package driven by the interpreter, and the
   fail test proving the legacy direct path cannot be selected from any of four
   entry points.
-* `real_model_workflow_corpus` (5) over the real packages this machine has,
-  which **fails** if it covered nothing.
+* Historical `real_model_workflow_corpus` (5) covered the then-supported
+  foreign configuration packages and failed when it covered nothing. This
+  importer-only harness was retired when GenAI-config support was removed;
+  it is not a current test target or evidence of foreign-format support.
 * The greedy goldens over five real foundry models are byte-identical across
   the whole change, which is the load-bearing evidence that retiring the
   serialized block changed no token.
