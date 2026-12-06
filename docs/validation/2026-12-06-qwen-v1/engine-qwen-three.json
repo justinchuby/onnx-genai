@@ -1,0 +1,53 @@
+{
+  "scope": "three authored canonical Qwen-v1 GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained tokenizer, dynamic NTK/logn or actualHF claim",
+  "cases": [
+    {
+      "label": "qwen-full-defaults-legacy-epsilon",
+      "prepared_identity": "4efad391383d2f67a6465d508333f4ad8ad4e13eed865f578e46d936cd650d45",
+      "original_sha256": "3afca52c922aed142c5f769b393b1fc3d42a700683b97f78a32f978015774991",
+      "wrapped_sha256": "6ad3629dad083db13d810e5ed3f805c47b098ce5771f1b138e80b8e396dbdca1",
+      "original_bytes": 43584,
+      "wrapped_bytes": 44256,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "qwen-partial-explicit-rms-epsilon",
+      "prepared_identity": "2e0b28030fca8cae8e773773bddb184f5aea40a286be2f14a89bffb691f147cb",
+      "original_sha256": "d31d55cec600cbdfa4ce6d96393cd5de9210c60cb9a450a115bad1123ed7b148",
+      "wrapped_sha256": "076bf818fffd01118ec7ac0e834a5195b42f1c4ef39e040a8c0ed445b6569cbb",
+      "original_bytes": 70624,
+      "wrapped_bytes": 71296,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "qwen-full-explicit-linear2",
+      "prepared_identity": "6392d3f5ab63df25b13d17dceda50ce43e7b035cb709e9dc50633c2bdbe8088a",
+      "original_sha256": "a6c3038f84a027ef87cc581d4b1efc68451543f96f4610a0b407aa1490dfd862",
+      "wrapped_sha256": "61192c8776faee2b5a629c3337fb254ad4bd67c1ac6dbde96430fb00ef403be4",
+      "original_bytes": 43872,
+      "wrapped_bytes": 44544,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ]
+}
