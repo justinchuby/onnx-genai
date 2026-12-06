@@ -99,6 +99,43 @@ pub(super) fn number(index: &GgufIndex<'_>, key: &str, default: Option<f64>) -> 
         .unwrap_or_else(|| default.ok_or_else(|| invalid(key, "required metadata is missing")))
 }
 
+/// Some original formats use the legacy LayerNorm epsilon spelling for RMS.
+/// This cold parser is opt-in per frontend; it does not broaden other profiles.
+pub(super) fn rms_epsilon(index: &GgufIndex<'_>, prefix: &str) -> Result<f32> {
+    let rms_key = format!("{prefix}.attention.layer_norm_rms_epsilon");
+    let legacy_key = format!("{prefix}.attention.layer_norm_epsilon");
+    let (epsilon, field) = match (
+        index.metadata.get(rms_key.as_str()),
+        index.metadata.get(legacy_key.as_str()),
+    ) {
+        (Some(_), Some(_)) => {
+            let rms = number(index, &rms_key, None)?;
+            let legacy = number(index, &legacy_key, None)?;
+            if rms != legacy {
+                return Err(invalid(
+                    &rms_key,
+                    format!(
+                        "conflicting RMS epsilon {rms} and legacy epsilon {legacy} from {legacy_key}; supply matching original normalization facts"
+                    ),
+                ));
+            }
+            (rms, rms_key.as_str())
+        }
+        (Some(_), None) => (number(index, &rms_key, None)?, rms_key.as_str()),
+        _ => (number(index, &legacy_key, None)?, legacy_key.as_str()),
+    };
+    let epsilon = epsilon as f32;
+    if !epsilon.is_finite() || epsilon <= 0. {
+        return Err(invalid(
+            field,
+            format!(
+                "resolved Float32 epsilon {epsilon:?}; supply finite positive representable RMS epsilon"
+            ),
+        ));
+    }
+    Ok(epsilon)
+}
+
 // This is the authored semantic fact contract for this one frontend profile.
 // Every accepted key below is actually read/validated during resolution. Adding
 // a new architecture fact requires implementing its graph behavior or an

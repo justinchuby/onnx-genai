@@ -96,33 +96,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         ));
     }
     let hidden = scalar(index, "qwen.embedding_length")?;
-    let rms_key = "qwen.attention.layer_norm_rms_epsilon";
-    let legacy_key = "qwen.attention.layer_norm_epsilon";
-    let epsilon = match (index.metadata.get(rms_key), index.metadata.get(legacy_key)) {
-        (Some(_), Some(_)) => {
-            let rms = number(index, rms_key, None)?;
-            let legacy = number(index, legacy_key, None)?;
-            if rms != legacy {
-                return Err(bad(
-                    "attention epsilon",
-                    &format!(
-                        "conflicting RMS epsilon {rms} and legacy epsilon {legacy}; supply matching original normalization facts"
-                    ),
-                ));
-            }
-            rms
-        }
-        (Some(_), None) => number(index, rms_key, None)?,
-        _ => number(index, legacy_key, None)?,
-    } as f32;
-    if !epsilon.is_finite() || epsilon <= 0. {
-        return Err(bad(
-            "attention epsilon",
-            &format!(
-                "resolved Float32 epsilon {epsilon:?}; supply finite positive representable RMS epsilon"
-            ),
-        ));
-    }
+    let epsilon = super::dense::rms_epsilon(index, "qwen")?;
     let rotary_scale = super::linear_rope::scale(index, "qwen")? as f32;
     if !rotary_scale.is_finite() || rotary_scale <= 0. {
         return Err(bad(
