@@ -1,0 +1,319 @@
+{
+  "status": "verified actual targeted nonbinding-window validation; publisher performs no model execution",
+  "actual_receipt_sha256": "8195b8d00811ef0496c15032f33b6a1b977d5d3df2f0ef21de536cf40153bce0",
+  "actual_head": "20b4434bf8cfc56eb460914189ba261dea31a582",
+  "source_join": {
+    "crates/onnx-genai-mobius/src/gguf/phi3.rs": "7fd072208f3c16b0261699ffb217b8f902555375ebb8329fe57240ff91e32d7d",
+    "crates/onnx-genai-mobius/tests/phi3_native.rs": "d41481d791c7dca4d9e01008168219e5f736f87cc9e80fe25ddef8e170d1f29f"
+  },
+  "source_manifest_sha256": "0cb432120b4a8dfdecd8e3c2a7fde44d840f43a9b7e031436b6c12fe14589c59",
+  "gate_manifest_sha256": "fb9d6dea9625ad801a9c2397f3b6be375fd3bd72e01a0da0a9b31e70534305f4",
+  "source_fence": {
+    "entries": 9639,
+    "canonical_map_sha256": "02e24287236a8942656112afe6c9575f0e8acdcc4d2a7716fcab806a0adafb49"
+  },
+  "fresh_actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/metadata.log",
+      "sha256": "67440f0d6ffe8870f5494ff9490e24e07ea69c7b3133cf58f1540fd49cd202a0"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-loader-engine-mobius-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-runtime-loader",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/strict-loader-engine-mobius-all-targets.log",
+      "sha256": "3a8551aa175b62e7aed5cbc57e1549117190465d2b0c6666ca53b1638e764eaf"
+    },
+    {
+      "name": "phi3-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--test",
+        "phi3_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/phi3-native-discover.log",
+      "sha256": "75b1ee62984e1c6ef3f2d5cf9c50380ee34299f40bb884892f328e84a37784c0"
+    },
+    {
+      "name": "phi3-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--test",
+        "phi3_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/phi3-native-execute.log",
+      "sha256": "949f6958f52bcc021ad9e0f102b22afa5b02461b61e28a507893845b392c9fa6"
+    },
+    {
+      "name": "reference-phi3-partial-gqa-below-high",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-phi3-reference-source-r2/phi3_reference.py",
+        "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-below-high",
+        "--gguf",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/S0.gguf",
+        "--native",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/partial-gqa-below-high-native.json",
+        "--cohort",
+        "partial-gqa-below-high"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-below-high.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-phi3-partial-gqa-equal-low",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-phi3-reference-source-r2/phi3_reference.py",
+        "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-equal-low",
+        "--gguf",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/S0.gguf",
+        "--native",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/partial-gqa-equal-low-native.json",
+        "--cohort",
+        "partial-gqa-equal-low"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-equal-low.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-phi3-partial-gqa-above-low",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-phi3-reference-source-r2/phi3_reference.py",
+        "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-above-low",
+        "--gguf",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/S0.gguf",
+        "--native",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/partial-gqa-above-low-native.json",
+        "--cohort",
+        "partial-gqa-above-low"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-above-low.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-phi3-full-mha-above-high",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-phi3-reference-source-r2/phi3_reference.py",
+        "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-full-mha-above-high",
+        "--gguf",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/S1.gguf",
+        "--native",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/full-mha-above-high-native.json",
+        "--cohort",
+        "full-mha-above-high"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-full-mha-above-high.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-phi3-ordinary-partial-gqa-tied",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-phi3-reference-source-r2/phi3_reference.py",
+        "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-ordinary-partial-gqa-tied",
+        "--gguf",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/S2.gguf",
+        "--native",
+        "/private/tmp/nxrt-phi3-window-native-r140/original-gguf/ordinary-partial-gqa-tied-native.json",
+        "--cohort",
+        "ordinary-partial-gqa-tied"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-ordinary-partial-gqa-tied.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "phi3-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/phi3-engine-discover.log",
+      "sha256": "acf382bb5075e3770f85a63285e5680c4cb74458bc96eb33edf07fa1ff9be822"
+    },
+    {
+      "name": "phi3-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-phi3-window-native-r140/phi3-engine-execute.log",
+      "sha256": "9696681058bbabf6987731e0525ccdf20941ac2335260bfea7d4963b63582909"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-phi3-window-native-r140/metadata.log": "67440f0d6ffe8870f5494ff9490e24e07ea69c7b3133cf58f1540fd49cd202a0",
+    "/private/tmp/nxrt-phi3-window-native-r140/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/strict-loader-engine-mobius-all-targets.log": "3a8551aa175b62e7aed5cbc57e1549117190465d2b0c6666ca53b1638e764eaf",
+    "/private/tmp/nxrt-phi3-window-native-r140/phi3-native-discover.log": "75b1ee62984e1c6ef3f2d5cf9c50380ee34299f40bb884892f328e84a37784c0",
+    "/private/tmp/nxrt-phi3-window-native-r140/phi3-native-execute.log": "949f6958f52bcc021ad9e0f102b22afa5b02461b61e28a507893845b392c9fa6",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-below-high.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-below-high/receipt.json": "75261ee3256f0ef00fdc550c703aef04cbbb32db5670a23478f476fedeabef59",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-equal-low.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-equal-low/receipt.json": "0c6bbc9f1ec208f1919dd6225f7571ece071567028e1f2d4243813296eb35b2f",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-above-low.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-partial-gqa-above-low/receipt.json": "abe0ab718d03afccd144f4a7dd2c25bc3f9fcd04e61c247b4bd3b62028f7a7c1",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-full-mha-above-high.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-full-mha-above-high/receipt.json": "6e08cbb64af733fa44c892e04556e30987154fc896728bb1bf500881a0f199f4",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-ordinary-partial-gqa-tied.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-phi3-window-native-r140/reference-phi3-ordinary-partial-gqa-tied/receipt.json": "1f8aa3773af4393028ecb018e4e6e8b02c8c670ac846e62ca8ae832ca64c3099",
+    "/private/tmp/nxrt-phi3-window-native-r140/phi3-engine-discover.log": "acf382bb5075e3770f85a63285e5680c4cb74458bc96eb33edf07fa1ff9be822",
+    "/private/tmp/nxrt-phi3-window-native-r140/phi3-engine-execute.log": "9696681058bbabf6987731e0525ccdf20941ac2335260bfea7d4963b63582909",
+    "/private/tmp/nxrt-phi3-window-native-r140/engine-phi3-five/receipt.json": "0a9fa91e923b189cdebfc425c3aba855ae1fb4ce064cc4cf99807746af210626"
+  },
+  "fresh_Phi3_Native_definitions": 3,
+  "fresh_Phi3_NP_arrays": 510,
+  "fresh_Phi3_Engine_cases": 5,
+  "reference_summaries": {
+    "partial-gqa-below-high": {
+      "receipt_sha256": "75261ee3256f0ef00fdc550c703aef04cbbb32db5670a23478f476fedeabef59",
+      "arrays": 102,
+      "max_abs": 1.7285346984863281e-06
+    },
+    "partial-gqa-equal-low": {
+      "receipt_sha256": "0c6bbc9f1ec208f1919dd6225f7571ece071567028e1f2d4243813296eb35b2f",
+      "arrays": 102,
+      "max_abs": 2.384185791015625e-06
+    },
+    "partial-gqa-above-low": {
+      "receipt_sha256": "abe0ab718d03afccd144f4a7dd2c25bc3f9fcd04e61c247b4bd3b62028f7a7c1",
+      "arrays": 102,
+      "max_abs": 2.086162567138672e-06
+    },
+    "full-mha-above-high": {
+      "receipt_sha256": "6e08cbb64af733fa44c892e04556e30987154fc896728bb1bf500881a0f199f4",
+      "arrays": 102,
+      "max_abs": 2.1457672119140625e-06
+    },
+    "ordinary-partial-gqa-tied": {
+      "receipt_sha256": "1f8aa3773af4393028ecb018e4e6e8b02c8c670ac846e62ca8ae832ca64c3099",
+      "arrays": 102,
+      "max_abs": 1.6689300537109375e-06
+    }
+  },
+  "unchanged_source_observation_pins": {
+    "S0.gguf": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+    "partial-gqa-below-high-native.json": "6a84ff67fef83d86c7a75bc081267f1983580084df14880909d52ccdc2036735",
+    "partial-gqa-equal-low-native.json": "30a53c86ca55efecd55eef98f6c422951178c9b6111143fcbd7ee4373d93d0e9",
+    "partial-gqa-above-low-native.json": "fc22e54f2abb3eadd5b5d02aaa5a310cc1e4834e8159b058cef9a508d6bd6147",
+    "S1.gguf": "3e3ff0ba80e25fbfbc379c3996282743d9844b61b31212b844a8a5032060d7c1",
+    "full-mha-above-high-native.json": "440f7b42a87c658a602fa970032b03d7b96a47547c13e6bb6f782abd991383bf",
+    "S2.gguf": "ce16649aa6ff4925c32b334c8252fb5e84bf9397dfe8d9875d0a9027ef8065d9",
+    "ordinary-partial-gqa-tied-native.json": "f767bb7d24d208cbbf37ecd35c23d4bf7ec9a7417547ce676c1ca1e216378e08"
+  },
+  "inherited_not_rerun": {
+    "receipt": "/private/tmp/nxrt-phi3-native-r138/receipt.json",
+    "sha256": "6a8d81892f671df2f498c1749f49c5e0c8d16bc000baf5eb8e2ae677d9c4dd88",
+    "steps_verified": 33,
+    "Native": 161,
+    "Loader": 9,
+    "Engine_cases": 34,
+    "scope": "passed R138 full 33-step execution is verified but not rerun; no claim of fresh other 159 pre-existing Mobius tests (161 baseline minus two original Phi3 wrappers), Loader9, old13 references, other29 Engine cases or LoRA3"
+  },
+  "scope": "authored F32 fixtures/NativeCPU; no pretrained checkpoint/actual Phi3 HF/GPU/performance claim"
+}
