@@ -4,6 +4,7 @@
 
 #include "ml_drift/cl/environment.h"
 #include "ml_drift/cl/inference_context.h"
+#include "ml_drift/cl/opencl_wrapper.h"
 
 namespace nxrt_drift {
 namespace {
@@ -11,6 +12,8 @@ namespace {
 class OpenCLBackend final : public Backend {
 public:
   OpenCLBackend() {
+    Check("Load OpenCL for ML Drift (install an OpenCL GPU driver)",
+          ml_drift::cl::LoadOpenCL());
     Check("Select an OpenCL GPU for ML Drift (install an OpenCL GPU driver)",
           ml_drift::cl::CreateEnvironment(&environment_));
   }

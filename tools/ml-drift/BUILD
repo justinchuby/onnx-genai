@@ -42,6 +42,7 @@ cc_library(
         ":drift_backend",
         "//ml_drift/cl:environment",
         "//ml_drift/cl:inference_context",
+        "//ml_drift/cl:opencl_wrapper",
     ],
 )
 
