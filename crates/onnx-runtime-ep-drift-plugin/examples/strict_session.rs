@@ -169,6 +169,97 @@ fn check_predicates(
     Ok(())
 }
 
+fn check_reductions(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let input_shape = [2, 2, 1, 3];
+    let data = Tensor::from_f32(
+        &input_shape,
+        &[1., -2., 3., 4., -5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
+    let axes = Tensor::from_i64(&[2], &[0, -1])?;
+    for (op, expected) in [
+        ("ReduceSum", [26., 38.]),
+        ("ReduceProd", [-3024., -158400.]),
+        ("ReduceMax", [9., 12.]),
+        ("ReduceMin", [-2., -5.]),
+        ("ReduceMean", [26. / 6., 38. / 6.]),
+        ("ReduceL1", [30., 48.]),
+        ("ReduceL2", [208_f32.sqrt(), 442_f32.sqrt()]),
+        ("ReduceSumSquare", [208., 442.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("data", DataType::Float32, static_shape(input_shape));
+        let dims = graph.create_named_value("axes", DataType::Int64, static_shape([2]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 1]));
+        graph.add_input(input);
+        graph.add_input(dims);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, vec![Some(input), Some(dims)], vec![output]);
+        node.attributes.insert("keepdims".into(), Attribute::Int(0));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("data", &data), ("axes", &axes)])?;
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            values.len() == expected.len()
+                && values
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-4),
+            "strict {op} expected {expected:?}, got {values:?}"
+        );
+        println!("PASS: strict FP32 {op} over runtime batch and channel axes");
+    }
+    Ok(())
+}
+
+fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let a = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let b = Tensor::from_f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.])?;
+    for (beta, expected) in [
+        (0.5, [3., 8., 13., 22., 5., 10., 15., 28.]),
+        (0., [2., 6., 10., 18., 4., 8., 12., 24.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let left = graph.create_named_value("a", DataType::Float32, static_shape([3, 2]));
+        let right = graph.create_named_value("b", DataType::Float32, static_shape([4, 3]));
+        let bias = graph.create_named_value("c", DataType::Float32, static_shape([4]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([2, 4]));
+        for value in [left, right, bias] {
+            graph.add_input(value);
+        }
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(left), Some(right), Some(bias)],
+            vec![output],
+        );
+        node.attributes.insert("transA".into(), Attribute::Int(1));
+        node.attributes.insert("transB".into(), Attribute::Int(1));
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(2.0));
+        node.attributes
+            .insert("beta".into(), Attribute::Float(beta));
+        graph.insert_node(node);
+        let bias = if beta == 0. {
+            [f32::NAN; 4]
+        } else {
+            [2., 4., 6., 8.]
+        };
+        let c = Tensor::from_f32(&[4], &bias)?;
+        let actual = build(graph)?.run(&[("a", &a), ("b", &b), ("c", &c)])?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "strict Gemm beta={beta} differs"
+        );
+    }
+    println!("PASS: strict FP32 Gemm with transposes, alpha, and broadcast bias");
+    Ok(())
+}
+
 fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 14);
@@ -906,6 +997,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     check_predicates(build)?;
+    check_reductions(build)?;
+    check_gemm(build)?;
     check_trilu(build)?;
 
     let mut slice = Graph::new();

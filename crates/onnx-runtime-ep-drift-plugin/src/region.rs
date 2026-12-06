@@ -784,3 +784,162 @@ impl Kernel for RegionKernel {
         Ok(())
     }
 }
+
+pub(super) struct Gemm {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    matrix: onnx_runtime_ir::gemm::GemmGeometry,
+    transpose_b: bool,
+    alpha: f32,
+    beta: f32,
+}
+
+impl Gemm {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        use onnx_runtime_ir::gemm::{GemmGeometry, ND_GEMM_OPSET, validate_bias};
+
+        if node.op_type != "Gemm"
+            || !node.is_default_domain()
+            || opset < 7
+            || node.outputs.len() != 1
+            || !matches!(
+                node.inputs.as_slice(),
+                [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
+            )
+        {
+            return None;
+        }
+        let [a, b, bias @ ..] = shapes else {
+            return None;
+        };
+        if bias.len() > 1 || shapes.len() != node.inputs.len() {
+            return None;
+        }
+        let mut trans_a = false;
+        let mut trans_b = false;
+        let mut alpha = 1.0;
+        let mut beta = 1.0;
+        let flag = |attribute: &Attribute| match attribute.as_int()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        for (name, value) in &node.attributes {
+            match name.as_str() {
+                "transA" => trans_a = flag(value)?,
+                "transB" => trans_b = flag(value)?,
+                "alpha" => alpha = value.as_float()?,
+                "beta" => beta = value.as_float()?,
+                _ => return None,
+            }
+        }
+        let matrix = GemmGeometry::new(a, b, trans_a, trans_b, opset >= ND_GEMM_OPSET).ok()?;
+        let output: Vec<_> = matrix.axes.output_dims(a, b).copied().collect();
+        bhwc(&output)?;
+        if let [bias] = bias {
+            validate_bias(bias, &output).ok()?;
+        }
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output,
+            matrix,
+            transpose_b: trans_b,
+            alpha,
+            beta,
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut dims = self.inputs;
+        let mut constants = vec![std::ptr::null(); dims.len()];
+        let mut scalar = |value: &f32| {
+            let id = dims.len() as u32;
+            dims.push([1; 4]);
+            constants.push(std::ptr::from_ref(value));
+            id
+        };
+        let alpha = (self.alpha != 1.0).then(|| scalar(&self.alpha));
+        let beta =
+            (shapes.len() == 3 && self.beta != 0.0 && self.beta != 1.0).then(|| scalar(&self.beta));
+        let mut steps = Vec::new();
+        let mut emit = |op, left, right, output, geometry| {
+            let id = (dims.len() + steps.len()) as u32;
+            steps.push(RegionNode {
+                node: DriftNode { op, left, right },
+                output,
+                geometry,
+            });
+            id
+        };
+        let mut transpose = |index: u32| {
+            let mut shape = dims[index as usize];
+            shape.swap(2, 3);
+            emit(TRANSPOSE, index, 0, shape, [0, 1, 3, 2, 0, 0, 0, 0])
+        };
+        let a = if self.matrix.axes.trans_a {
+            transpose(0)
+        } else {
+            0
+        };
+        let b = if self.transpose_b { transpose(1) } else { 1 };
+        let out = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Gemm output dimensions exceed backend capacity".into())
+        })?;
+        let mut result = emit(
+            MATMUL,
+            a,
+            b,
+            out,
+            [
+                self.matrix.batch as i32,
+                1,
+                self.matrix.m as i32,
+                self.matrix.k as i32,
+                self.matrix.n as i32,
+                0,
+                0,
+                0,
+            ],
+        );
+        if let Some(alpha) = alpha {
+            result = emit(1, result, alpha, out, [0; 8]);
+        }
+        if shapes.len() == 3 && self.beta != 0.0 {
+            let bias = if let Some(beta) = beta {
+                emit(1, 2, beta, dims[2], [0; 8])
+            } else {
+                2
+            };
+            result = emit(0, result, bias, out, [0; 8]);
+        }
+        let mut error = [0; 1024];
+        // SAFETY: descriptors match the region ABI, and the scalar storage remains live
+        // until compilation copies any referenced constants.
+        let handle = unsafe {
+            (backend.compile_region)(
+                dims.as_ptr().cast(),
+                dims.len(),
+                constants.as_ptr(),
+                steps.as_ptr(),
+                steps.len(),
+                &result,
+                1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(super::DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Gemm", &error))?,
+            output_shape: self.output,
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
+    }
+}

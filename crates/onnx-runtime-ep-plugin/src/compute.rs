@@ -8687,7 +8687,13 @@ fn after() {}
                 infer(&ShapeInference::Flatten { axis }, &[view(&shape, &strides)]).unwrap();
             assert_eq!(result, vec![expected.to_vec()]);
         }
-        assert!(infer(&ShapeInference::Flatten { axis: -4 }, &[view(&shape, &strides)]).is_err());
+        assert!(
+            infer(
+                &ShapeInference::Flatten { axis: -4 },
+                &[view(&shape, &strides)]
+            )
+            .is_err()
+        );
     }
 
     // ── Squeeze / Unsqueeze ───────────────────────────────────────────────────

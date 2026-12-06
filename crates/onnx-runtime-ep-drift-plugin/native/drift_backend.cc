@@ -1042,6 +1042,48 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_MEAN_LAST:
         result = builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels});
         break;
+      case NXRT_DRIFT_REDUCE_SUM:
+      case NXRT_DRIFT_REDUCE_PRODUCT:
+      case NXRT_DRIFT_REDUCE_MAX:
+      case NXRT_DRIFT_REDUCE_MIN:
+      case NXRT_DRIFT_REDUCE_MEAN:
+      case NXRT_DRIFT_REDUCE_L1:
+      case NXRT_DRIFT_REDUCE_L2:
+      case NXRT_DRIFT_REDUCE_SUM_SQUARE: {
+        if (!permutation || permutation[0] < 0 || permutation[0] > 15 ||
+            (permutation[1] != 0 && permutation[1] != 1) ||
+            (permutation[1] && permutation[0])) {
+          throw std::invalid_argument("ML Drift reduction axes descriptor is invalid");
+        }
+        const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth,
+                             Axis::kChannels};
+        std::set<Axis> reduced;
+        for (int i = 0; i < 4; ++i) {
+          if (permutation[0] & (1 << i))
+            reduced.insert(axes[i]);
+        }
+        if (!permutation[1]) {
+          if (op == NXRT_DRIFT_REDUCE_L1)
+            result = builder.Elementwise(result, OperationType::kAbs);
+          if (op == NXRT_DRIFT_REDUCE_L2 || op == NXRT_DRIFT_REDUCE_SUM_SQUARE)
+            result = builder.Elementwise(result, OperationType::kSquare);
+          if (!reduced.empty()) {
+            const Reduce::Type operations[] = {
+                Reduce::Type::kSum, Reduce::Type::kProduct,
+                Reduce::Type::kMaximum, Reduce::Type::kMinimum,
+                Reduce::Type::kMean, Reduce::Type::kSum,
+                Reduce::Type::kSum, Reduce::Type::kSum};
+            result = builder.Reduce(result, operations[op - NXRT_DRIFT_REDUCE_SUM], reduced);
+          }
+          if (op == NXRT_DRIFT_REDUCE_L2)
+            result = builder.Elementwise(result, OperationType::kSqrt);
+        }
+        if (result.id == value.id) {
+          result = builder.AddTensor(shape, DataType::kFloat32);
+          builder.Copy(value, result);
+        }
+        break;
+      }
       default:
         throw std::invalid_argument("ML Drift layout operation is unsupported");
     }
