@@ -348,6 +348,86 @@ nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
+                             size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4) {
+      throw std::invalid_argument("ML Drift Cast input count is out of range");
+    }
+    const BHWC input_shape(1, 1, elements, 2);
+    const BHWC output_shape(1, 1, elements, 1);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("source", source.tensor_desc);
+    op->AddDstTensor("output", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    // Convert the two's-complement words to a magnitude. Keep the last bit
+    // shifted out and whether any earlier bit was set for ties-to-even.
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.output.Width()) {
+    return;
+  }
+  int4 words = args.source.Read(x, 0, 0);
+  bool negative = words.y < 0;
+  uint low = ucl::Reinterpret<int, uint>(words.x);
+  uint high = ucl::Reinterpret<int, uint>(words.y);
+  if (negative) {
+    low = ~low + 1u;
+    high = ~high;
+    if (low == 0u) {
+      high = high + 1u;
+    }
+  }
+  uint guard_bit = 0u;
+  uint sticky = 0u;
+  float scale = 1.0f;
+  while (high != 0u || low >= 16777216u) {
+    sticky = sticky | guard_bit;
+    guard_bit = low & 1u;
+    low = (low >> 1u) | (high << 31u);
+    high = high >> 1u;
+    scale = scale * 2.0f;
+  }
+  low = low + (guard_bit & (sticky | (low & 1u)));
+  float4 result;
+  result.x = ucl::Convert<float>(low) * scale;
+  if (negative) {
+    result.x = -result.x;
+  }
+  result.y = 0.0f;
+  result.z = 0.0f;
+  result.w = 0.0f;
+  args.output.Write(result, x, 0, 0);
+}
+)";
+    builder.AddGpuOperation(std::vector<TensorHandle>{source}, output,
+                            std::move(op), "onnx_i64_to_f32");
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input_shape, DataType::kInt32}};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Cast",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
                           int32_t axis, char *error, size_t error_size) {
   try {

@@ -58,6 +58,7 @@ struct Backend {
     compile_concat: CompileConcat,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
+    cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     release: Release,
@@ -109,6 +110,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
+                    .map_err(symbol_error)?,
+                cast_i64: *library
+                    .get(b"nxrt_drift_compile_i64_to_f32")
                     .map_err(symbol_error)?,
                 copy_words: *library
                     .get(b"nxrt_drift_compile_copy_words")
@@ -494,6 +498,9 @@ impl ExecutionProvider for DriftProvider {
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs.len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            if is_f32_cast(node, opset) {
+                return dtypes == [DataType::Int64] && cast_elements(shapes).is_some();
+            }
             if let Some(layout) = WordLayout::for_node(node, opset) {
                 return matches!(dtypes, [data, DataType::Int64] if layout.accepts(*data))
                     && layout.words(shapes).is_some();
@@ -537,6 +544,22 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if is_f32_cast(node, opset) {
+            let count = cast_elements(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift cannot cast inputs {shapes:?}"))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: the tensor count is nonzero and fits the backend's index range.
+            let handle = unsafe { (self.backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
+            return Ok(Box::new(CastI64Kernel {
+                graph: DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Cast", &error))?,
+                    backend: Arc::clone(&self.backend),
+                },
+                shape: shapes[0].clone(),
+            }));
+        }
         if let Some(layout) = WordLayout::for_node(node, opset) {
             let words = layout.words(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
@@ -743,6 +766,80 @@ impl ExecutionProvider for DriftProvider {
         self.host.copy_async(src, dst, size)
     }
     fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn is_f32_cast(node: &Node, opset: u64) -> bool {
+    cfg!(target_endian = "little")
+        && node.is_default_domain()
+        && node.op_type == "Cast"
+        && opset >= 6
+        && matches!(node.inputs.as_slice(), [Some(_)])
+        && node.outputs.len() == 1
+        && node.attr("to").and_then(|a| a.as_int()) == Some(1)
+        && node.attributes.iter().all(|(name, attr)| {
+            name == "to"
+                || (opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1)))
+        })
+}
+
+fn cast_elements(shapes: &[Vec<usize>]) -> Option<i32> {
+    let [shape] = shapes else { return None };
+    let size = shape
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
+    (size > 0 && size <= ((i32::MAX - 3) / 4) as usize).then_some(size as i32)
+}
+
+struct CastI64Kernel {
+    graph: DeviceGraph,
+    shape: Vec<usize>,
+}
+
+impl Kernel for CastI64Kernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([input], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires one input and one output".into(),
+            ));
+        };
+        let source = input.data_ptr::<i64>();
+        let destination = output.data_ptr_mut::<f32>();
+        if input.dtype != DataType::Int64
+            || output.dtype != DataType::Float32
+            || input.shape != self.shape
+            || output.shape != self.shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+            || source.is_null()
+            || destination.is_null()
+            || !source.is_aligned()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires dense INT64 input and FP32 output".into(),
+            ));
+        }
+        let mut error = [0; 1024];
+        // SAFETY: each little-endian INT64 provides two 32-bit words in the input.
+        // Both views span all compiled elements and outlive the synchronous call.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [source.cast::<c_void>()].as_ptr(),
+                [destination.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Cast", &error));
+        }
         Ok(())
     }
 }

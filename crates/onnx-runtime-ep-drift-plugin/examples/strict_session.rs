@@ -326,6 +326,34 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 Reshape preserves bits with dynamic target shape");
 
+    let mut cast = Graph::new();
+    cast.opset_imports.insert(String::new(), 14);
+    let mut values = vec![0, 1, -1, i64::MIN, i64::MAX, 16_777_217, 16_777_219];
+    for shift in 1..=39 {
+        let halfway = (8_388_608_i64 << shift) + (1 << (shift - 1));
+        values.extend([halfway - 1, halfway, halfway + 1, -halfway]);
+    }
+    let shape = [values.len()];
+    let data = cast.create_named_value("data", DataType::Int64, static_shape(shape));
+    let output = cast.create_named_value("output", DataType::Float32, static_shape(shape));
+    cast.add_input(data);
+    cast.add_output(output);
+    let mut node = Node::new(NodeId(0), "Cast", vec![Some(data)], vec![output]);
+    node.attributes
+        .insert("to".into(), onnx_runtime_ir::Attribute::Int(1));
+    cast.insert_node(node);
+    let data = Tensor::from_i64(&shape, &values)?;
+    let actual = build(cast)?.run(&[("data", &data)])?;
+    anyhow::ensure!(
+        actual[0]
+            .to_vec_f32()
+            .iter()
+            .map(|value| value.to_bits())
+            .eq(values.into_iter().map(|value| (value as f32).to_bits())),
+        "strict INT64 Cast disagrees with round-to-nearest-even reference"
+    );
+    println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(
