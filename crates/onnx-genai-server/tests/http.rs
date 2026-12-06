@@ -1350,7 +1350,7 @@ async fn native_required_tool_choice_skips_an_impossible_alternative() {
 }
 
 #[test]
-fn forced_specific_tool_choice_builds_lark_tool_call_constraint() {
+fn forced_specific_tool_choice_builds_lark_catalog_tool_call_constraint() {
     let request = chat_request(json!({
         "model": "tiny-llm",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -1376,7 +1376,13 @@ fn forced_specific_tool_choice_builds_lark_tool_call_constraint() {
         }
     }));
 
-    let Some(GenerateConstraint::Lark { grammar, prefix }) = build_generate_request_with_protocol(
+    let Some(GenerateConstraint::LarkCatalog {
+        grammar,
+        parameters,
+        selected,
+        prefix,
+        spelling,
+    }) = build_generate_request_with_protocol(
         &request,
         &declared_protocol("tagged-json"),
         &fixture_tokenizer(),
@@ -1385,11 +1391,28 @@ fn forced_specific_tool_choice_builds_lark_tool_call_constraint() {
     .options
     .constraint
     else {
-        panic!("expected forced tool_choice to build a Lark constraint");
+        panic!("expected forced tool_choice to preserve its Lark parameter catalog");
     };
     assert!(prefix.is_empty());
+    assert_eq!(
+        parameters,
+        std::collections::BTreeMap::from([(
+            "get_weather".to_string(),
+            json!({"type":"object","properties":{"location":{"type":"string"}},"required":["location"]})
+        )])
+    );
+    assert_eq!(
+        selected,
+        Some(std::collections::BTreeSet::from(
+            ["get_weather".to_string()]
+        ))
+    );
+    assert_eq!(spelling, onnx_genai_engine::GrammarSpelling::Literal);
     use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
-    let cursor = GrammarByteCursor::lark(&grammar, 4096).unwrap();
+    let documents = parameters.values().cloned().collect::<Vec<_>>();
+    let (catalog, _) =
+        GrammarByteCursor::wire_schema_catalog(&grammar, &documents, 4096, 4096).unwrap();
+    let cursor = catalog.selected_root("wire:", 4096).unwrap();
     for (body, valid) in [
         (
             r#"{"name":"get_weather","arguments":{"location":"Paris"}}"#,
@@ -1449,7 +1472,13 @@ fn required_tool_choice_with_multiple_tools_allows_any_tool_schema() {
         "tool_choice": "required"
     }));
 
-    let Some(GenerateConstraint::Lark { grammar, prefix }) = build_generate_request_with_protocol(
+    let Some(GenerateConstraint::LarkCatalog {
+        grammar,
+        parameters,
+        selected,
+        prefix,
+        spelling,
+    }) = build_generate_request_with_protocol(
         &request,
         &declared_protocol("tagged-json"),
         &fixture_tokenizer(),
@@ -1458,11 +1487,35 @@ fn required_tool_choice_with_multiple_tools_allows_any_tool_schema() {
     .options
     .constraint
     else {
-        panic!("expected forced tool_choice to build a Lark constraint");
+        panic!("expected forced tool_choice to preserve its Lark parameter catalog");
     };
     assert!(prefix.is_empty());
+    assert_eq!(
+        parameters,
+        std::collections::BTreeMap::from([
+            (
+                "get_weather".to_string(),
+                json!({"type":"object","properties":{"location":{"type":"string"}},"required":["location"]})
+            ),
+            (
+                "get_time".to_string(),
+                json!({"type":"object","properties":{"zone":{"type":"string"}},"required":["zone"]})
+            )
+        ])
+    );
+    assert_eq!(
+        selected,
+        Some(std::collections::BTreeSet::from([
+            "get_time".to_string(),
+            "get_weather".to_string()
+        ]))
+    );
+    assert_eq!(spelling, onnx_genai_engine::GrammarSpelling::Literal);
     use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
-    let cursor = GrammarByteCursor::lark(&grammar, 4096).unwrap();
+    let documents = parameters.values().cloned().collect::<Vec<_>>();
+    let (catalog, _) =
+        GrammarByteCursor::wire_schema_catalog(&grammar, &documents, 4096, 4096).unwrap();
+    let cursor = catalog.selected_root("wire:", 4096).unwrap();
     for (body, valid) in [
         (
             r#"{"name":"get_weather","arguments":{"location":"Paris"}}"#,
@@ -1654,7 +1707,10 @@ async fn tool_result_chain_commits_typed_calls_and_accepts_reordered_results_ove
     );
     let buffered: Value = serde_json::from_slice(&buffered_bytes).unwrap();
     let choice = &buffered["choices"][0];
-    assert_eq!(choice["finish_reason"], "tool_calls");
+    // Both complete calls are real, but the two-token external ceiling remains
+    // authoritative; publishing parsed calls must not relabel a length stop.
+    assert_eq!(choice["finish_reason"], "length");
+    assert_eq!(buffered["usage"]["completion_tokens"], 2);
     assert!(choice["message"]["content"].is_null());
     let tool_calls = choice["message"]["tool_calls"]
         .as_array()
@@ -1715,9 +1771,16 @@ async fn tool_result_chain_commits_typed_calls_and_accepts_reordered_results_ove
     assert_eq!(
         streamed_chunks
             .iter()
-            .filter(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+            .filter(|chunk| chunk["choices"][0]["finish_reason"] == "length")
             .count(),
         1,
+        "{streamed}"
+    );
+    assert!(
+        streamed_chunks.iter().all(|chunk| {
+            chunk["choices"][0]["finish_reason"].is_null()
+                || chunk["choices"][0]["finish_reason"] == "length"
+        }),
         "{streamed}"
     );
     assert!(!streamed.contains("<tool_call>"), "{streamed}");

@@ -26,6 +26,19 @@ fn fixture_contract(
     bad: &str,
     context_limited: bool,
 ) -> (tempfile::TempDir, axum::Router) {
+    let (root, router, _) = fixture_contract_with_gate(good, bad, context_limited, None);
+    (root, router)
+}
+fn fixture_contract_with_gate(
+    good: &str,
+    bad: &str,
+    context_limited: bool,
+    gate: Option<onnx_genai_engine::NativeStreamTestGate>,
+) -> (
+    tempfile::TempDir,
+    axum::Router,
+    std::sync::Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
+) {
     let root = tempfile::tempdir().unwrap();
     decoder::build(
         root.path(),
@@ -93,21 +106,25 @@ fn fixture_contract(
         meta["model"]["max_sequence_length"] = serde_yaml::to_value(ids.len() + 1).unwrap();
     }
     std::fs::write(path, serde_yaml::to_string(&meta).unwrap()).unwrap();
+    let metrics =
+        std::sync::Arc::new(onnx_genai_engine::execution_metrics::ExecutionMetrics::default());
     let state = AppState::load_with_config(
         root.path(),
         Some("channel".into()),
         ServerConfig {
+            execution_metrics: metrics.clone(),
             parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
+                native_stream_test_gate: gate,
                 ..Default::default()
             },
             ..Default::default()
         },
     )
     .unwrap();
-    (root, app(state))
+    (root, app(state), metrics)
 }
 fn body(stream: bool) -> Value {
     json!({"model":"channel","messages":[{"role":"user","content":"hello"}],"max_tokens":1,"temperature":0,"ignore_eos":true,"stream":stream,"tool_choice":"required","parallel_tool_calls":false,"logit_bias":{"22":1000,"23":1100,"3":-1000},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"v":{"const":1}},"required":["v"],"additionalProperties":false}}}]})
@@ -489,6 +506,122 @@ async fn native_channel_generation_limit_after_inner_or_outer_close_preserves_fi
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_multiple_choices_keep_independent_reasoning_and_tool_parsers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let good = format!(
+        "thought{}{}answer{}{}<toolcalls><call id=\"from_model\"><name>lookup</name><arguments>{{\"v\":1}}</arguments></call></toolcalls>{}",
+        wire::CHANNEL_END,
+        wire::FINAL_OPEN,
+        wire::CHANNEL_END,
+        wire::TOOLS_OPEN,
+        wire::CHANNEL_END
+    );
+    let bad = good.replace("\"v\":1", "\"v\":2");
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let observed = forwards.clone();
+    let gate = onnx_genai_engine::NativeStreamTestGate::new(move |count, _| {
+        observed.fetch_add(count, Ordering::SeqCst);
+    });
+    let (_root, router, metrics) = fixture_contract_with_gate(&good, &bad, false, Some(gate));
+    for stream in [false, true] {
+        let before = forwards.load(Ordering::SeqCst);
+        let execution_before = metrics.snapshot();
+        let mut input = body(stream);
+        input["n"] = json!(2);
+        input["cache_prompt"] = json!(false);
+        input["stream_options"] = json!({"include_usage":true});
+        let (status, text) = request(router.clone(), input).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let execution_after = metrics.snapshot();
+        assert_eq!(
+            execution_after.ordinary_forwards - execution_before.ordinary_forwards,
+            2,
+            "both cold one-token branches execute an actual Native provider forward"
+        );
+        assert_eq!(
+            execution_after.predicted_tokens - execution_before.predicted_tokens,
+            2
+        );
+        assert_eq!(
+            forwards.load(Ordering::SeqCst) - before,
+            if stream { 2 } else { 0 },
+            "streaming-only batch hook is not a buffered execution witness"
+        );
+        if !stream {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["choices"].as_array().unwrap().len(), 2);
+            for (index, choice) in value["choices"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(choice["index"], index);
+                assert_eq!(choice["message"]["content"], "answer");
+                assert_eq!(choice["message"]["reasoning_content"], "thought");
+                let call = &choice["message"]["tool_calls"][0];
+                // Repeated IDs are genuinely emitted by the model; do not invent
+                // IDs or execute a tool to manufacture independence evidence.
+                assert_eq!(call["id"], "from_model");
+                assert_eq!(call["function"]["name"], "lookup");
+                assert_eq!(
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                        .unwrap(),
+                    json!({"v":1})
+                );
+            }
+        } else {
+            let mut content = [String::new(), String::new()];
+            let mut reasoning = [String::new(), String::new()];
+            let mut args = [String::new(), String::new()];
+            let mut ids = [String::new(), String::new()];
+            let mut names = [String::new(), String::new()];
+            let mut finished = [0, 0];
+            for chunk in events(&text) {
+                assert!(chunk["error"].is_null(), "{chunk}");
+                if chunk.get("publication").is_some() {
+                    assert!(
+                        chunk["prompt_index"]
+                            .as_u64()
+                            .is_some_and(|index| index < 2)
+                    );
+                    continue;
+                }
+                for choice in chunk["choices"].as_array().unwrap() {
+                    let index = usize::try_from(choice["index"].as_u64().unwrap()).unwrap();
+                    assert!(index < 2);
+                    let delta = &choice["delta"];
+                    content[index].push_str(delta["content"].as_str().unwrap_or(""));
+                    reasoning[index].push_str(delta["reasoning_content"].as_str().unwrap_or(""));
+                    for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                        assert_eq!(
+                            call["index"], 0,
+                            "each choice owns its first tool-call index"
+                        );
+                        ids[index].push_str(call["id"].as_str().unwrap_or(""));
+                        names[index].push_str(call["function"]["name"].as_str().unwrap_or(""));
+                        args[index].push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+                    }
+                    if !choice["finish_reason"].is_null() {
+                        finished[index] += 1;
+                    }
+                }
+            }
+            for index in 0..2 {
+                assert_eq!(content[index], "answer");
+                assert_eq!(reasoning[index], "thought");
+                assert_eq!(ids[index], "from_model");
+                assert_eq!(names[index], "lookup");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&args[index]).unwrap(),
+                    json!({"v":1})
+                );
+                assert_eq!(finished[index], 1);
+            }
+            assert_eq!(text.matches("data: [DONE]").count(), 1);
         }
     }
 }

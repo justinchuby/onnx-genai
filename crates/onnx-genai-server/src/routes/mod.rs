@@ -32,7 +32,7 @@ use crate::{
     registry::{ModelHandle, ModelRegistry},
     session::{SessionCloseError, SessionRegistry, SessionRegistryError},
     sse::{
-        StopBoundaryBuffer, completion_chunk, completion_done_chunk, content_chunk, done_chunk,
+        StopBoundaryBuffer, completion_chunk, completion_done_chunk, content_chunk,
         reasoning_chunk, role_chunk, send_completion_stream_chunk, send_stream_chunk,
         send_workflow_publications, text_before_stop, tool_call_delta_chunks,
     },
@@ -47,6 +47,7 @@ use crate::{
 };
 
 mod admin;
+mod completion_samples;
 mod completions;
 pub(crate) mod decision;
 mod images;

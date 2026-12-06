@@ -443,7 +443,7 @@ mod tests {
         .unwrap()
     }
     #[tokio::test]
-    async fn gguf_artifact_restart_keeps_roles_and_rejects_executable_spec() {
+    async fn gguf_invalid_header_restart_preserves_roles_and_typed_execution_refusal() {
         let root = tempfile::tempdir().unwrap();
         let (hub, _, server) = fixture().await;
         let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
@@ -454,18 +454,35 @@ mod tests {
         )
         .await;
         assert_eq!(package.artifacts().unwrap().primary.len(), 2);
-        assert!(
-            package
-                .executable_spec()
-                .unwrap_err()
-                .is::<CacheOnlyArtifacts>()
-        );
+        // This download fixture deliberately contains magic-prefixed text,
+        // not a framed GGUF header. Bare-GGUF qualification rejects its actual
+        // version; a selected primary is no longer merely cache-only.
+        let error = package.executable_spec().unwrap_err();
+        let error = error
+            .downcast_ref::<crate::routes::ApiError>()
+            .expect("malformed original GGUF is an actionable HTTP admission error");
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        let rejected_header = error.message.clone();
+        for detail in [
+            "cannot execute cached GGUF",
+            "model-Q4_K_M-00001-of-00002.gguf",
+            "unsupported GGUF version 1769107501",
+            "use little-endian v2 or v3",
+        ] {
+            assert!(rejected_header.contains(detail), "{rejected_header}");
+        }
         assert_eq!(package.plan().files().count(), 3);
         drop(package);
         drop(cache);
         let (cache, packages, pending) = ModelCache::open(root.path(), limits()).unwrap();
         assert!(pending.is_empty());
         assert_eq!(packages.len(), 1);
+        let restarted_error = packages[0].executable_spec().unwrap_err();
+        let restarted_error = restarted_error
+            .downcast_ref::<crate::routes::ApiError>()
+            .expect("restart preserves the actual malformed-header admission error");
+        assert_eq!(restarted_error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(restarted_error.message, rejected_header);
         assert_eq!(
             packages[0].artifacts().unwrap().sidecars[0].kind,
             crate::model_hub::SidecarKind::Mmproj

@@ -223,7 +223,7 @@ pub struct ServeArgs {
     /// Maximum rendered UTF-8 bytes per file transcription.
     #[arg(long, default_value_t = onnx_genai_engine::transcription::TranscriptionLimits::default().max_text_bytes)]
     pub max_transcription_text_bytes: std::num::NonZeroUsize,
-    /// Maximum completion prompts in one native or OpenAI request.
+    /// Maximum logical prompts and expanded prompt-count times n samples per request.
     #[arg(long, default_value = "128")]
     pub max_completion_prompts: std::num::NonZeroUsize,
     /// Maximum caller-owned files in one native infill request.

@@ -238,18 +238,69 @@ budget follows the configured cap and remaining context; `max_tokens=-1` leaves
 that limit to the server. Both this endpoint and native `/completion` accept
 text, explicit token IDs, mixed rows and bounded prompt batches. The same outer
 array classification and token insertion policy applies to both protocols.
-OpenAI batches return one response with indexed `choices` and summed prompt/output
+Single-sample OpenAI batches return one response with indexed `choices` and summed prompt/output
 usage. Streams use one completion ID, one finish frame per choice, optional
 aggregate usage and one final `[DONE]`. For multiple prompts, nxrt workflow
 publication extras are wrapped as `{prompt_index, publication}` in buffered
 `workflow_outputs` and `workflow_output` SSE records; the inner runtime record
 keeps its identity and payload. Single-prompt publication records are unchanged.
 Prompts execute sequentially through
-ordinary admission; errors or disconnects prevent later submissions. All inputs
-are prepared before generation. `X-Session-Id` requires a single prompt, and
+ordinary admission; errors or disconnects prevent later submissions. For a single
+sample, all prompt-batch inputs are prepared before generation. `X-Session-Id` requires a single prompt, and
 `suffix` requires text with declared FIM metadata. The 128-prompt default and
 `--max-completion-prompts` limit apply to both endpoints. Probability streams
 use the common incremental text decoder for their content as well.
+
+### Independent completion samples (`n_cmpl` / `n`)
+
+Native `/completion`, `/completions` and `/infill`, plus OpenAI completion/chat
+aliases, accept independent samples. The first non-null value in `n_cmpl`, then
+`n`, selects a positive JSON integer; absent/null values default to one. A
+non-null `n_cmpl` takes precedence even when `n` is invalid. Booleans and floating
+point values are rejected rather than coerced. Responses and Messages accept
+one completion and explicitly reject larger counts.
+
+For example, `{"prompt":"Hello","n":2,"seed":42}` submits two real generation
+transactions. Each branch has its own sampler and output parser; results are
+not copies of the first response. Samples execute sequentially through ordinary
+admission, so two samples work with one physical owner. The checked product of
+logical prompt count and sample count is bounded by `--max-completion-prompts`
+(default 128); this is an output-item limit, not parallel-owner allocation.
+All branches retain the same resolved model handle and captured LoRA defaults.
+Explicit nonnegative integer seeds advance by sample ordinal for each prompt,
+wrapping in their original supported integer width. Missing or `-1` seeds remain
+unspecified under the existing parser. This does not promise llama.cpp RNG
+sequence parity. An explicit `id_slot` is retained only for sample zero of each prompt.
+
+Choices and native indices use prompt-major order:
+`prompt_index * sample_count + sample_index`. Native buffered responses contain
+an array of actual branch results. OpenAI buffered usage counts each logical
+prompt once and sums all completion tokens. Identical prompt-list entries still
+count separately. This intentionally differs from the pinned llama.cpp behavior
+that counts only its first prompt across a multi-prompt request. Existing
+single-sample prompt-batch usage is unchanged.
+
+Streams retain each branch's indexed content and finish event, plus its actual
+final usage event when requested. OpenAI streams keep one response identity and emit one `[DONE]`
+only after all branches succeed; native streams retain `stop=true` and EOF,
+without OpenAI `[DONE]`. Workflow publication events preserve their event type
+and wrap the actual record as `{prompt_index, publication}` using the flat
+sample index. Native `response_fields` uses the existing projection semantics
+at the wire edge after private final/index facts have been consumed, so a
+projection may omit those fields without breaking orchestration.
+
+For multiple samples, remove `X-Session-Id`, `X-Conversation-Id`, non-null
+`conv_id` and active `reasoning_control`, or use a single sample. Independent
+branches have no single committed history or manual producer-control identity.
+Errors stop subsequent submissions and preserve their actual API/SSE error;
+a failed stream does not emit a successful `[DONE]`. Disconnecting the consumer
+cancels the active source body and prevents later branches from starting.
+Buffered branch responses have a coarse 64 MiB transport bound.
+
+This feature changes inference orchestration only. Tool-call wire formats remain
+available; tool execution, MCP, shell and network access belong to the external
+harness. Neither sample count nor sequential execution establishes all-model,
+backend, tool/reasoning interleaving or cancellation-cross-product parity.
 
 Runtime-owned token policies accept an ordered `samplers` array of at most 64
 stages: `penalties`, `dry`, `top_n_sigma`, `top_k`, `typ_p`, `top_p`, `min_p`,

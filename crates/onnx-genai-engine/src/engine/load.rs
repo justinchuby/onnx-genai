@@ -1029,6 +1029,10 @@ impl Engine {
         metadata: InferenceMetadata,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        // Required package semantics are known without loading an executor.
+        // Reject unsupported contracts before inspecting graph resources or
+        // initializing ORT, so a missing runtime cannot mask this refusal.
+        admit_inference_metadata(&metadata)?;
         let decode_backend = EngineDecodeBackend::Ort;
         let domain = session_device_domain(&session_options)?;
         validate_shared_authority_limit(

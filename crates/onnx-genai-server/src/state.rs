@@ -480,7 +480,7 @@ pub struct ServerConfig {
     pub model_cache_max_models: std::num::NonZeroUsize,
     pub model_downloads: std::num::NonZeroUsize,
 
-    /// Maximum completion prompts admitted by one native or OpenAI request.
+    /// Maximum logical prompts and expanded prompt-count times n samples per request.
     pub max_completion_prompts: std::num::NonZeroUsize,
     pub max_infill_files: std::num::NonZeroUsize,
     pub max_infill_filename_bytes: std::num::NonZeroUsize,

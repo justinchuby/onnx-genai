@@ -88,9 +88,9 @@ fn infill_context(
 
 /// Pinned paths traverse objects and retain the entire path as the output key.
 #[derive(Default)]
-struct ResponseFields(Vec<String>);
+pub(super) struct ResponseFields(pub(super) Vec<String>);
 impl ResponseFields {
-    fn project(&self, value: Value) -> Value {
+    pub(super) fn project(&self, value: Value) -> Value {
         if self.0.is_empty() {
             return value;
         }
@@ -397,7 +397,22 @@ enum NativeOperation {
 
 pub(crate) async fn completions(
     State(state): State<AppState>,
-    ApiJson(mut body): ApiJson<Map<String, Value>>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<Map<String, Value>>,
+) -> Result<Response, ApiError> {
+    super::completion_samples::serve(
+        state,
+        headers,
+        body,
+        super::completion_samples::Endpoint::Native,
+    )
+    .await
+}
+
+pub(super) async fn completions_single(
+    state: AppState,
+    mut body: Map<String, Value>,
+    handle: Arc<ModelHandle>,
 ) -> Result<Response, ApiError> {
     let prompt = body.remove("prompt").ok_or_else(|| {
         ApiError::invalid_request(
@@ -408,7 +423,6 @@ pub(crate) async fn completions(
         super::prompt::PromptBatch::parse(prompt, state.config.max_completion_prompts)?;
     let prompts = rest.into_iter();
     body.insert("prompt".into(), first);
-    let handle = super::completions::resolve_body_model(&state, &body).await?;
     let first = parse(
         body,
         false,
@@ -545,9 +559,23 @@ async fn forward_native_batch<T, I, Start, Started>(
 }
 pub(crate) async fn infill(
     State(state): State<AppState>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    super::completion_samples::serve(
+        state,
+        headers,
+        body,
+        super::completion_samples::Endpoint::Infill,
+    )
+    .await
+}
+
+pub(super) async fn infill_single(
+    state: AppState,
+    body: Map<String, Value>,
+    handle: Arc<ModelHandle>,
+) -> Result<Response, ApiError> {
     let request = parse(body, true, &state.config, handle.output_constraint.as_ref())?;
     validate_native_request(&request, &state.config)?;
     let ping = crate::SsePingInterval::resolve(&request.sampling, state.config.sse_ping_interval)?;
