@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "ml_drift/common/gpu_model_builder.h"
+#include "ml_drift/common/kernels/strided_slice.h"
 
 struct NxrtDriftGraph {
   std::mutex run_lock;
@@ -530,6 +531,115 @@ MAIN_FUNCTION($0) {
     graph->output_ports = {{shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Trilu",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
+                        const int32_t *strides, const int32_t *counts,
+                        char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!input || !starts || !strides || !counts) {
+      throw std::invalid_argument("ML Drift Slice requires input shape, starts, strides and counts");
+    }
+    Channels(input, 4);
+    Channels(counts, 4);
+    std::array<int, 4> bases, ends, steps;
+    for (int axis = 0; axis < 4; ++axis) {
+      const int64_t start = starts[axis];
+      const int64_t step = strides[axis];
+      const int64_t last = start + step * (counts[axis] - 1);
+      if (step == 0 || start < 0 || start >= input[axis] || last < 0 || last >= input[axis]) {
+        throw std::invalid_argument("ML Drift Slice axis " + std::to_string(axis) +
+                                    " selects coordinates outside the input");
+      }
+      if (step > 0 || counts[axis] == 1) {
+        bases[axis] = start;
+        ends[axis] = last + 1;
+        steps[axis] = counts[axis] == 1 ? 1 : step;
+      } else {
+        // Drift uses the end field as the first read coordinate for reversal.
+        // A zero end is relative to the dimension, so represent index zero
+        // as -input[axis].
+        bases[axis] = start;
+        ends[axis] = start == 0 ? -int64_t(input[axis]) : start;
+        steps[axis] = step;
+      }
+    }
+
+    const BHWC input_shape(input[0], input[1], input[2], input[3]);
+    const BHWC output_shape(counts[0], counts[1], counts[2], counts[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, DataType::kFloat32);
+    auto value = source;
+    const BHWC swap_width_channel(0, 1, 3, 2);
+    // StridedSlice reads full channel vectors. For a negative channel stride
+    // the final padding lanes could read before zero, so make that axis spatial
+    // before slicing whenever the output channel count is not vec4-aligned.
+    const bool swap_axes = steps[3] < 0 && counts[3] % 4 != 0;
+    if (swap_axes) {
+      value = builder.Transpose(value, swap_width_channel);
+      std::swap(bases[2], bases[3]);
+      std::swap(ends[2], ends[3]);
+      std::swap(steps[2], steps[3]);
+    }
+    const auto bhwc = [](const auto &values) {
+      return BHWC(values[0], values[1], values[2], values[3]);
+    };
+    SliceAttributes attr;
+    attr.starts = bhwc(bases);
+    attr.ends = bhwc(ends);
+    attr.strides = bhwc(steps);
+    const int output_channels = swap_axes ? counts[2] : counts[3];
+    const int64_t padded_channel = ((int64_t(output_channels) + 3) / 4) * 4 - 1;
+    if (steps[3] > 0 &&
+        padded_channel * steps[3] + bases[3] > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument("ML Drift Slice channel stride exceeds the padded GPU index range");
+    }
+    const bool reverse = std::any_of(steps.begin(), steps.end(),
+                                     [](int step) { return step < 0; });
+    TensorHandle result;
+    if (reverse) {
+      // Drift's builder infers slice sizes with a positive-stride rounding
+      // helper. Provide the already-resolved output descriptor for reversals.
+      const BHWC reversed_shape = swap_axes
+            ? BHWC(counts[0], counts[1], counts[3], counts[2])
+            : output_shape;
+      result = builder.AddTensor(reversed_shape, DataType::kFloat32);
+      OperationDef definition;
+      definition.src_tensors = {value.tensor_desc};
+      definition.dst_tensors = {result.tensor_desc};
+      auto operation = std::make_unique<StridedSlice>(
+          CreateStridedSlice(definition, attr));
+      builder.AddGpuOperation({value}, result, std::move(operation), "strided_slice");
+    } else {
+      result = builder.StridedSlice(value, attr);
+    }
+    if (swap_axes) result = builder.Transpose(result, swap_width_channel);
+    if (result.tensor_desc.GetBHWCShape() != output_shape) {
+      throw std::runtime_error("ML Drift Slice produced geometry " +
+                               ToString(result.tensor_desc.GetBHWCShape()) +
+                               " instead of " + ToString(output_shape));
+    }
+
+    graph->inputs = {source.id};
+    graph->outputs = {result.id};
+    graph->input_ports = {{input_shape}};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Slice",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

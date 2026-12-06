@@ -209,7 +209,7 @@ pub(super) fn dynamic_output_shapes(
             let data_shape = input_shapes.first()?;
             let starts = input_values.get(1)?.as_ref()?;
             let ends = input_values.get(2)?.as_ref()?;
-            let (axes, steps) = onnx_runtime_ep_cpu::slice_axes_steps(
+            let (axes, steps) = onnx_runtime_ep_api::slice::slice_axes_steps(
                 starts.len(),
                 input_values.get(3).and_then(|v| v.as_deref()),
                 input_values.get(4).and_then(|v| v.as_deref()),
@@ -218,7 +218,7 @@ pub(super) fn dynamic_output_shapes(
             // always matches what the Slice kernel writes. Any error (length
             // mismatch, out-of-range axis, zero step) means "cannot resolve".
             let plan =
-                onnx_runtime_ep_cpu::slice_plan(data_shape, starts, ends, &axes, &steps).ok()?;
+                onnx_runtime_ep_api::slice::slice_plan(data_shape, starts, ends, &axes, &steps).ok()?;
             let count: Vec<usize> = plan.iter().map(|p| p.count).collect();
             Some(vec![count])
         }

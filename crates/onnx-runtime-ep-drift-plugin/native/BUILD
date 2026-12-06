@@ -18,6 +18,7 @@ cc_library(
         "//ml_drift/common:gpu_model_builder",
         "//ml_drift/common:shape",
         "//ml_drift/common:tensor",
+        "//ml_drift/common/kernels:strided_slice",
         "@com_google_absl//absl/status",
     ],
 )

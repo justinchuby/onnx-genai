@@ -5909,25 +5909,26 @@ fn infer_shapes(
         }
 
         ShapeInference::SliceData => {
-            if inputs.is_empty() {
-                return Err("Slice: no inputs".into());
-            }
-            let data_shape = inputs[0].shape;
-            let starts = unsafe { read_i64_tensor(&inputs[1]) }?;
-            let ends = unsafe { read_i64_tensor(&inputs[2]) }?;
-            let axes: Vec<i64> = if inputs.len() > 3 && !inputs[3].data.is_null() {
-                unsafe { read_i64_tensor(&inputs[3]) }?
-            } else {
-                (0..data_shape.len() as i64).collect()
+            let [data, starts, ends, optional @ ..] = inputs else {
+                return Err("Slice: expected data, starts, and ends".into());
             };
-            let steps: Vec<i64> = if inputs.len() > 4 && !inputs[4].data.is_null() {
-                unsafe { read_i64_tensor(&inputs[4]) }?
-            } else {
-                vec![1; starts.len()]
+            let starts = unsafe { read_i64_tensor(starts) }?;
+            let ends = unsafe { read_i64_tensor(ends) }?;
+            let read_optional = |index: usize| {
+                optional
+                    .get(index)
+                    .filter(|value| !value.is_absent() && !value.data.is_null())
+                    .map(|value| unsafe { read_i64_tensor(value) })
+                    .transpose()
             };
-
-            let out_shape = slice_output_shape(data_shape, &starts, &ends, &axes, &steps)?;
-            Ok(vec![out_shape])
+            let axes = read_optional(0)?;
+            let steps = read_optional(1)?;
+            let (axes, steps) = onnx_runtime_ep_api::slice::slice_axes_steps(
+                starts.len(), axes.as_deref(), steps.as_deref());
+            let plan = onnx_runtime_ep_api::slice::slice_plan(
+                data.shape, &starts, &ends, &axes, &steps,
+            ).map_err(|error| error.to_string())?;
+            Ok(vec![plan.into_iter().map(|axis| axis.count).collect()])
         }
 
         ShapeInference::Reduction {
@@ -6592,68 +6593,6 @@ unsafe fn read_i64_tensor(view: &TensorView<'_>) -> Result<Vec<i64>, String> {
     let ptr = view.data.0.cast::<i64>();
     let vals = unsafe { std::slice::from_raw_parts(ptr, numel) }.to_vec();
     Ok(vals)
-}
-
-/// Compute the output shape for a Slice operation.
-///
-/// Mirrors the semantics of `slice_plan` in the CPU EP kernel (`slice.rs`),
-/// including clamping, negative index handling, and step direction.
-fn slice_output_shape(
-    data: &[usize],
-    starts: &[i64],
-    ends: &[i64],
-    axes: &[i64],
-    steps: &[i64],
-) -> Result<Vec<usize>, String> {
-    let rank = data.len();
-    let mut out = data.to_vec();
-
-    for (i, &ax) in axes.iter().enumerate() {
-        let axis = normalise_axis(ax, rank)?;
-        let dim = data[axis] as i64;
-        let step = steps.get(i).copied().unwrap_or(1);
-        if step == 0 {
-            return Err("Slice: step cannot be zero".into());
-        }
-
-        let (clamp_lo, clamp_hi) = if step > 0 {
-            (0i64, dim)
-        } else {
-            (-1i64, dim - 1)
-        };
-
-        let mut start = starts.get(i).copied().unwrap_or(0);
-        let mut end = ends.get(i).copied().unwrap_or(dim);
-
-        // Negative indices.
-        if start < 0 {
-            start += dim;
-        }
-        if end < 0 {
-            end += dim;
-        }
-
-        // Clamp.
-        start = start.clamp(clamp_lo, clamp_hi);
-        end = end.clamp(clamp_lo, clamp_hi);
-
-        let span = end - start;
-        let count = if step > 0 {
-            if span <= 0 {
-                0
-            } else {
-                (span + step - 1) / step
-            }
-        } else {
-            if span >= 0 {
-                0
-            } else {
-                (-span + (-step) - 1) / (-step)
-            }
-        };
-        out[axis] = count.max(0) as usize;
-    }
-    Ok(out)
 }
 
 /// ReleaseState: drop per-session compute state.
@@ -9007,6 +8946,25 @@ fn after() {}
         )
         .unwrap();
         assert_eq!(res, vec![vec![2, 4]]);
+    }
+
+    #[test]
+    fn slice_defaults_axes_to_bound_count_and_accepts_i64_extremes() {
+        let data = view(&[5, 4], &[4, 1]);
+        let bound_shape = [1];
+        let bound_stride = [1];
+        let starts = i64_view(&[0], &bound_shape, &bound_stride);
+        let ends = i64_view(&[i64::MAX], &bound_shape, &bound_stride);
+        let res = infer(&ShapeInference::SliceData, &[data, starts, ends]).unwrap();
+        assert_eq!(res, vec![vec![5, 4]]);
+
+        let data = view(&[5, 4], &[4, 1]);
+        let starts = i64_view(&[4], &bound_shape, &bound_stride);
+        let ends = i64_view(&[i64::MIN], &bound_shape, &bound_stride);
+        let axes = i64_view(&[0], &bound_shape, &bound_stride);
+        let steps = i64_view(&[i64::MIN], &bound_shape, &bound_stride);
+        let res = infer(&ShapeInference::SliceData, &[data, starts, ends, axes, steps]).unwrap();
+        assert_eq!(res, vec![vec![1, 4]]);
     }
 
     #[test]

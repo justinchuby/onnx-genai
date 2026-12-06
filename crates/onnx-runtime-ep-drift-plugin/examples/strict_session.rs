@@ -573,6 +573,55 @@ fn main() -> anyhow::Result<()> {
 
     check_trilu(build)?;
 
+    let mut slice = Graph::new();
+    slice.opset_imports.insert(String::new(), 14);
+    let data = slice.create_named_value("data", DataType::Float32, static_shape([2, 5]));
+    let bounds: Vec<_> = ["starts", "ends", "axes", "steps"]
+        .into_iter()
+        .map(|name| slice.create_named_value(name, DataType::Int64, static_shape([1])))
+        .collect();
+    let output = slice.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+    slice.add_input(data);
+    for &input in &bounds {
+        slice.add_input(input);
+    }
+    slice.add_output(output);
+    slice.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        std::iter::once(Some(data))
+            .chain(bounds.into_iter().map(Some))
+            .collect(),
+        vec![output],
+    ));
+    let mut slice = build(slice)?;
+    let data = Tensor::from_f32(&[2, 5], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.])?;
+    let axis = Tensor::from_i64(&[1], &[-1])?;
+    for (start, end, step, expected) in [
+        (0, i64::MAX, 2, [1., 3., 5., 6., 8., 10.]),
+        (-1, i64::MIN, -2, [5., 3., 1., 10., 8., 6.]),
+        (0, i64::MAX, 2, [1., 3., 5., 6., 8., 10.]),
+    ] {
+        let start = Tensor::from_i64(&[1], &[start])?;
+        let end = Tensor::from_i64(&[1], &[end])?;
+        let step = Tensor::from_i64(&[1], &[step])?;
+        let actual = slice.run(&[
+            ("data", &data),
+            ("starts", &start),
+            ("ends", &end),
+            ("axes", &axis),
+            ("steps", &step),
+        ])?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == expected,
+            "strict ML Drift Slice with runtime bounds produced {:?}, expected {expected:?}",
+            actual[0].to_vec_f32()
+        );
+    }
+    println!(
+        "PASS: strict FP32 Slice specializes different runtime bounds with the same output shape"
+    );
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(

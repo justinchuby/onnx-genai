@@ -12,6 +12,8 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
+mod slice;
+
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
 #[repr(C)]
@@ -63,6 +65,7 @@ struct Backend {
     compile_select: CompileSelect,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
+    compile_slice: slice::CompileSlice,
     compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
@@ -119,6 +122,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
+                    .map_err(symbol_error)?,
+                compile_slice: *library
+                    .get(b"nxrt_drift_compile_slice")
                     .map_err(symbol_error)?,
                 compile_expand: *library
                     .get(b"nxrt_drift_compile_expand")
@@ -519,6 +525,9 @@ impl ExecutionProvider for DriftProvider {
             if let Some(trilu) = Trilu::for_node(node, opset) {
                 return trilu.accepts_dtypes(dtypes) && trilu.geometry(shapes).is_some();
             }
+            if slice::is_slice(node, opset) {
+                return slice::supports(node, shapes, dtypes);
+            }
             if is_expand(node, opset) {
                 return dtypes == [DataType::Float32, DataType::Int64]
                     && expand_input_shape(shapes).is_some();
@@ -551,7 +560,7 @@ impl ExecutionProvider for DriftProvider {
         });
         if !supported {
             return KernelMatch::unsupported(
-                "ML Drift requires static nonempty inputs: FP32 elementwise with matching or broadcastable shapes, FP32 MatMul with matching or shared right batches, axis-0 FP32 matrix Gather with integer indices, or a supported FP32 layout/reduction including Trilu with optional scalar INT64 k",
+                "ML Drift needs a supported dtype and representable static input shapes",
             );
         }
         KernelMatch::Supported {
@@ -624,6 +633,13 @@ impl ExecutionProvider for DriftProvider {
                 rows,
                 columns,
             }));
+        }
+        if slice::is_slice(node, opset) {
+            return Ok(Box::new(slice::SliceKernel::new(
+                node,
+                shapes,
+                Arc::clone(&self.backend),
+            )?));
         }
         if is_expand(node, opset) {
             let input_dims = expand_input_shape(shapes).ok_or_else(|| {

@@ -90,7 +90,6 @@ pub use weight_offload::{
 };
 
 pub use kernels::selection::non_max_suppression;
-pub use kernels::slice::{SliceAxisPlan, slice_axes_steps, slice_plan};
 
 pub use kernels::group_query_attention::{present_inplace_count, present_inplace_half_count};
 pub use kernels::matmul_nbits::bound_process_to_decode_budget;

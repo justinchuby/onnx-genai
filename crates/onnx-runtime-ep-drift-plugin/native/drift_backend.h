@@ -84,6 +84,12 @@ NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
 
+// Positive BHWC input and output sizes with resolved first indices and strides.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
+                        const int32_t *strides, const int32_t *counts,
+                        char *error, size_t error_size);
+
 NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size);
