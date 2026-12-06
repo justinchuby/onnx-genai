@@ -26,7 +26,7 @@ their Python packages or preloading their libraries. The default wheel has no
 ORT dependency; `ort` and `ort-cuda` extras supply explicit test/reference runs.
 
 The server embeds official Llama Chat 0.4.0 from
-[llama.cpp nightly b12974](https://github.com/ggml-org/llama.cpp/tree/72a780e6a6b5e64aee96379f67765760003d7948/ui/apps/chat),
+[immutable llama.cpp c8abb2d](https://github.com/ggml-org/llama.cpp/tree/c8abb2d842ab729f9a5fb819f6348fd0d62518ef/ui/apps/chat),
 built with upstream's `VITE_PUBLIC_AGENTIC=false` chat-only configuration and a
 small patch connecting direct chat/control/replay fetches to upstream
 `config.json` server routing. The official static server can host the same

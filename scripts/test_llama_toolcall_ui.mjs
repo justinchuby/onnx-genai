@@ -40,7 +40,7 @@ const proof = {
   requests: [],
   responses: [],
 };
-assert.equal(proof.upstream.commit, "72a780e6a6b5e64aee96379f67765760003d7948");
+assert.equal(proof.upstream.commit, "c8abb2d842ab729f9a5fb819f6348fd0d62518ef");
 const dir = await mkdtemp(join(tmpdir(), "nxrt-native-toolcall-ui-"));
 let browser,
   backend,
