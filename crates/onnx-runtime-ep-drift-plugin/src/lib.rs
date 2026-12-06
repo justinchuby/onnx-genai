@@ -1,0 +1,371 @@
+//! ORT-style plugin callbacks backed by an explicitly selected ML Drift library.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use onnx_runtime_ep_api::{
+    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch, Result,
+    TensorMut, TensorView, WorkspacePlanning,
+};
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_ir::{
+    DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape,
+};
+
+const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
+
+#[repr(C)]
+struct DriftNode {
+    op: u32,
+    left: u32,
+    right: u32,
+}
+
+type Compile = unsafe extern "C" fn(
+    *const i32,
+    usize,
+    u32,
+    *const DriftNode,
+    usize,
+    *const u32,
+    usize,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+type Run = unsafe extern "C" fn(
+    *mut c_void,
+    *const *const f32,
+    *const *mut f32,
+    *mut c_char,
+    usize,
+) -> i32;
+type Release = unsafe extern "C" fn(*mut c_void);
+
+struct Backend {
+    compile: Compile,
+    run: Run,
+    release: Release,
+    _library: libloading::Library,
+}
+
+impl Backend {
+    fn load(path: &Path) -> Result<Self> {
+        // SAFETY: a plugin library explicitly supplied by the caller must honor
+        // the ABI in drift_backend.h. The owned library outlives every symbol.
+        unsafe {
+            let library =
+                libloading::Library::new(path).map_err(|error| EpError::EpLoadFailed {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "select a built ML Drift backend using {BACKEND_PATH}: {error}"
+                    ),
+                })?;
+            let symbol_error = |error| EpError::EpLoadFailed {
+                path: path.to_path_buf(),
+                reason: format!("rebuild the ML Drift backend with drift_backend.h: {error}"),
+            };
+            Ok(Self {
+                compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
+                run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
+                release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
+                _library: library,
+            })
+        }
+    }
+}
+
+fn diagnostic(action: &str, error: &[c_char]) -> EpError {
+    // SAFETY: the buffer is initially zeroed and the backend writes with snprintf.
+    let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+    EpError::KernelFailed(format!("ML Drift {action}: {detail}"))
+}
+
+fn opcode(node: &Node, opset: u64) -> Option<u32> {
+    if !matches!(node.domain.as_str(), "" | "ai.onnx")
+        || opset < 7
+        || node.inputs.len() != 2
+        || node.inputs.iter().any(Option::is_none)
+        || node.outputs.len() != 1
+        || !node.attributes.is_empty()
+    {
+        return None;
+    }
+    match node.op_type.as_str() {
+        "Add" => Some(0),
+        "Mul" => Some(1),
+        _ => None,
+    }
+}
+
+fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
+    let [left, right] = shapes else { return None };
+    if left != right {
+        return None;
+    }
+    let mut elements = 1usize;
+    left.iter()
+        .map(|&dim| {
+            elements = elements.checked_mul(dim)?;
+            (dim > 0 && elements <= (i32::MAX - 3) as usize).then_some(dim as i32)
+        })
+        .collect()
+}
+
+/// Adapter tensors at the plugin ABI are host allocations. GPU computation and
+/// internal tensors are owned by the selected ML Drift library.
+struct DriftProvider {
+    backend: Arc<Backend>,
+    host: CpuExecutionProvider,
+}
+
+impl ExecutionProvider for DriftProvider {
+    fn name(&self) -> &str {
+        "ml_drift"
+    }
+    fn device_type(&self) -> DeviceType {
+        DeviceType::Cpu
+    }
+    fn device_id(&self) -> DeviceId {
+        DeviceId::cpu()
+    }
+    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn supports_op(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+        _: &[TensorLayout],
+    ) -> KernelMatch {
+        let shapes = shapes
+            .iter()
+            .map(|shape| as_static_shape(shape))
+            .collect::<Option<Vec<_>>>();
+        if opcode(node, opset).is_none()
+            || dtypes != [DataType::Float32; 2]
+            || shapes.as_deref().and_then(drift_shape).is_none()
+        {
+            return KernelMatch::unsupported(
+                "ML Drift currently requires standard Add or Mul with equal, static, nonempty FP32 input shapes (opset >= 7)",
+            );
+        }
+        KernelMatch::Supported {
+            workspace_planning: WorkspacePlanning::Metadata,
+            cost: onnx_runtime_ep_api::Cost::ZERO,
+            required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+            output_layouts: vec![TensorLayout::contiguous()],
+        }
+    }
+
+    fn get_kernel(
+        &self,
+        node: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        let op = opcode(node, opset).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift cannot compile {} at opset {opset}",
+                node.op_type
+            ))
+        })?;
+        let shape = drift_shape(shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
+                node.op_type
+            ))
+        })?;
+        let program = DriftNode {
+            op,
+            left: 0,
+            right: 1,
+        };
+        let output = 2;
+        let mut error = [0; 1024];
+        // SAFETY: this call borrows the descriptors only during compilation.
+        let handle = unsafe {
+            (self.backend.compile)(
+                shape.as_ptr(),
+                shape.len(),
+                2,
+                &program,
+                1,
+                &output,
+                1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(DriftKernel {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
+            shape: shapes[0].clone(),
+            backend: Arc::clone(&self.backend),
+        }))
+    }
+
+    fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
+        self.host.allocate(size, alignment)
+    }
+    fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
+        self.host.deallocate(buffer)
+    }
+    fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
+        self.host.copy(src, dst, size)
+    }
+    fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
+        self.host.copy_async(src, dst, size)
+    }
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct DriftKernel {
+    handle: NonNull<c_void>,
+    shape: Vec<usize>,
+    backend: Arc<Backend>,
+}
+
+// SAFETY: the backend contract serializes concurrent runs on the handle and
+// all calls complete before returning. The owned backend outlives the handle.
+unsafe impl Send for DriftKernel {}
+// SAFETY: identical to Send, with no Rust mutable state behind shared references.
+unsafe impl Sync for DriftKernel {}
+
+impl Drop for DriftKernel {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and released exactly once here.
+        unsafe { (self.backend.release)(self.handle.as_ptr()) }
+    }
+}
+
+impl Kernel for DriftKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [left, right] = inputs else {
+            return Err(EpError::KernelFailed("ML Drift expected two inputs".into()));
+        };
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed("ML Drift expected one output".into()));
+        };
+        if [left, right].iter().any(|input| {
+            input.dtype != DataType::Float32
+                || input.shape != self.shape
+                || !input.device.device_type.is_host_accessible()
+                || !input.is_contiguous()
+                || input.is_absent()
+        }) || output.dtype != DataType::Float32
+            || output.shape != self.shape
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift expected dense host FP32 views of shape {:?} for both inputs and the output",
+                self.shape
+            )));
+        }
+        let source = [left.data_ptr::<f32>(), right.data_ptr::<f32>()];
+        let destination = [output.data_ptr_mut::<f32>()];
+        if source.iter().any(|p| p.is_null() || !p.is_aligned())
+            || destination.iter().any(|p| p.is_null() || !p.is_aligned())
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift FP32 view is null or unaligned".into(),
+            ));
+        }
+        let mut error = [0; 1024];
+        // SAFETY: the checked live contiguous views cover the compiled shape;
+        // the backend neither retains these pointers nor writes to the inputs.
+        let status = unsafe {
+            (self.backend.run)(
+                self.handle.as_ptr(),
+                source.as_ptr(),
+                destination.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute", &error));
+        }
+        Ok(())
+    }
+}
+
+use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
+
+/// # Safety
+/// All arguments must satisfy the ORT plugin C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CreateEpFactories(
+    _registration: *const c_char,
+    api_base: *const ort::OrtApiBase,
+    _logger: *const ort::OrtLogger,
+    factories: *mut *mut ort::OrtEpFactory,
+    capacity: usize,
+    count: *mut usize,
+) -> *mut ort::OrtStatus {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: count and api_base are supplied by the ABI caller.
+        if !count.is_null() {
+            unsafe { *count = 0 };
+        }
+        let backend = std::env::var_os(BACKEND_PATH)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))
+            .and_then(|path| Backend::load(&path).map_err(|error| error.to_string()));
+        let provider = backend.and_then(|backend| {
+            let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
+            Ok(DriftProvider {
+                backend: Arc::new(backend),
+                host,
+            })
+        });
+        match provider {
+            Ok(provider) => unsafe {
+                onnx_runtime_ep_plugin::factory::create_ep_factories_for_shared_ep(
+                    api_base,
+                    factories,
+                    capacity,
+                    count,
+                    "ml_drift",
+                    Arc::new(std::sync::Mutex::new(Box::new(provider))),
+                    Vec::new(),
+                    onnx_runtime_ep_plugin::device::DeviceSupport::cpu_only(),
+                    std::ptr::null_mut(),
+                )
+            },
+            Err(error) => {
+                // SAFETY: the host owns the API table and status creation callback.
+                unsafe {
+                    let api = (*api_base).GetApi.unwrap()(ort::ORT_API_VERSION);
+                    let message = std::ffi::CString::new(error.replace('\0', "")).unwrap();
+                    (*api).CreateStatus.unwrap()(ort::ORT_FAIL, message.as_ptr())
+                }
+            }
+        }
+    });
+    result.unwrap_or_else(|_| {
+        onnx_runtime_ep_plugin::panic_to_fail_status("ML Drift factory panicked")
+    })
+}
+
+/// # Safety
+/// The factory must be a live pointer returned by CreateEpFactories.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus {
+    std::panic::catch_unwind(|| unsafe {
+        onnx_runtime_ep_plugin::factory::release_ep_factory(factory)
+    })
+    .unwrap_or_else(|_| {
+        onnx_runtime_ep_plugin::panic_to_fail_status("ML Drift factory release panicked")
+    })
+}

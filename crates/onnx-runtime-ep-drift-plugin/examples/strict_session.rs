@@ -1,0 +1,88 @@
+use std::{path::PathBuf, sync::Arc};
+
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
+
+fn graph(channels: usize, second_op: &str) -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let mut value =
+        |name| graph.create_named_value(name, DataType::Float32, static_shape([1, channels]));
+    let (left, right, sum, result) = (value("left"), value("right"), value("sum"), value("result"));
+    graph.add_input(left);
+    graph.add_input(right);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(left), Some(right)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        second_op,
+        vec![Some(sum), Some(right)],
+        vec![result],
+    ));
+    graph.add_output(result);
+    graph
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let path = PathBuf::from(
+        args.next()
+            .ok_or_else(|| anyhow::anyhow!("Pass the ML Drift EP plugin library path"))?,
+    );
+    let device = args
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_else(|| "metal".into());
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(path, None, "ml_drift", device, cpu)?.without_cpu_fallback(),
+    );
+    let build = |graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+    };
+
+    for channels in [5, 16] {
+        let mut session = build(graph(channels, "Mul"))?;
+        let nodes = &session.graph().nodes;
+        anyhow::ensure!(
+            nodes.len() == 1
+                && nodes
+                    .values()
+                    .all(|node| node.op_type == "NativePluginFused"),
+            "expected one compiled plugin partition, got {nodes:?}"
+        );
+        for iteration in 0..3 {
+            let a: Vec<_> = (0..channels).map(|i| i as f32 - iteration as f32).collect();
+            let b: Vec<_> = (0..channels)
+                .map(|i| (2 * i + iteration + 1) as f32)
+                .collect();
+            let expected: Vec<_> = a.iter().zip(&b).map(|(a, b)| (a + b) * b).collect();
+            let left = Tensor::from_f32(&[1, channels], &a)?;
+            let right = Tensor::from_f32(&[1, channels], &b)?;
+            let actual = session.run(&[("left", &left), ("right", &right)])?;
+            anyhow::ensure!(
+                actual[0].to_vec_f32() == expected,
+                "incorrect ML Drift output"
+            );
+        }
+        println!("PASS: {channels} channels, 3 strict nxrt Session runs");
+    }
+
+    match build(graph(5, "Sub")) {
+        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
+        Err(error) => anyhow::ensure!(
+            error.to_string().contains("CPU fallback is disabled"),
+            "unsupported Sub produced an unexpected error: {error:#}"
+        ),
+    }
+    println!("PASS: unsupported Sub was rejected with CPU fallback disabled");
+    Ok(())
+}

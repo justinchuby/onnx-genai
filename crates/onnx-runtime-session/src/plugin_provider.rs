@@ -40,6 +40,7 @@ pub struct PluginExecutionProvider {
     provider_name: String,
     device_label: String,
     cpu: Arc<dyn ExecutionProvider>,
+    allow_cpu_fallback: bool,
     identity: Arc<PluginIdentity>,
 }
 
@@ -102,8 +103,16 @@ impl PluginExecutionProvider {
             provider_name: provider_name.into(),
             device_label: device_label.into(),
             cpu,
+            allow_cpu_fallback: true,
             identity: Arc::new(PluginIdentity),
         })
+    }
+
+    /// Require every executable node to be covered by the plugin. CPU memory
+    /// may still be used for ABI input and output staging.
+    pub fn without_cpu_fallback(mut self) -> Self {
+        self.allow_cpu_fallback = false;
+        self
     }
 }
 
@@ -301,6 +310,12 @@ impl ExecutionProvider for PluginExecutionProvider {
                 output_layouts: vec![TensorLayout::contiguous(); op.outputs.len()],
             };
         }
+        if !self.allow_cpu_fallback {
+            return KernelMatch::unsupported(format!(
+                "{} did not claim '{}' ({}); CPU fallback is disabled",
+                self.provider_name, op.name, op.op_type
+            ));
+        }
         self.cpu
             .supports_op(op, opset, shapes, input_dtypes, layouts)
     }
@@ -399,6 +414,12 @@ impl ExecutionProvider for PluginExecutionProvider {
         if is_plugin_fused(op) {
             return Ok(Box::new(artifact_kernel(op, &self.identity)?));
         }
+        if !self.allow_cpu_fallback {
+            return Err(EpError::KernelFailed(format!(
+                "{} did not claim '{}' ({}); CPU fallback is disabled",
+                self.provider_name, op.name, op.op_type
+            )));
+        }
         self.cpu.get_kernel(op, shapes, opset)
     }
 
@@ -475,6 +496,10 @@ impl ExecutionProvider for PluginExecutionProvider {
         self.cpu.sync()
     }
 
+    fn requires_exclusive_graph_claim(&self) -> bool {
+        !self.allow_cpu_fallback
+    }
+
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
         vec![Box::new(PluginFusionPass {
             library: self.library.clone(),
@@ -482,11 +507,13 @@ impl ExecutionProvider for PluginExecutionProvider {
             device_label: self.device_label.clone(),
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
+            allow_cpu_fallback: self.allow_cpu_fallback,
         })]
     }
 }
 
 struct PluginFusionPass {
+    allow_cpu_fallback: bool,
     cpu: Arc<dyn ExecutionProvider>,
     library: PathBuf,
     registration_name: Option<String>,
@@ -666,7 +693,7 @@ impl OptimizationPass for PluginFusionPass {
                 continue;
             }
             let estimate = cost_model.estimate(graph, claim);
-            if estimate.net_score < min_net_score {
+            if self.allow_cpu_fallback && estimate.net_score < min_net_score {
                 declined.push(ClaimDecisionAudit {
                     estimate: estimate.clone(),
                     reason: format!(
@@ -719,6 +746,25 @@ impl OptimizationPass for PluginFusionPass {
             });
         }
         annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
+        if !self.allow_cpu_fallback {
+            let covered: HashSet<_> = groups
+                .iter()
+                .flat_map(|(ids, _)| ids.iter().copied())
+                .collect();
+            if let Some((id, node)) = graph
+                .nodes
+                .iter()
+                .find(|(id, node)| !is_plugin_fused(node) && !covered.contains(id))
+            {
+                return Err(OptimizerError::Fusion(format!(
+                    "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
+                    self.library.display(),
+                    id.0,
+                    node.name,
+                    node.op_type
+                )));
+            }
+        }
         if groups.is_empty() {
             return Ok(());
         }
