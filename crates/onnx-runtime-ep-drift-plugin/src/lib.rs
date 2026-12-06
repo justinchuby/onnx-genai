@@ -12,6 +12,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
+mod arg_reduce;
 mod reduction;
 mod region;
 mod slice;
@@ -837,6 +838,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
+                return float_inputs
+                    && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
+            }
             if node.op_type == "Gemm" {
                 return float_inputs && region::Gemm::new(node, opset, shapes).is_some();
             }
@@ -1055,6 +1060,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
+            return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
         }
         if let Some(gemm) = region::Gemm::new(node, opset, shapes) {
             return gemm.compile(&self.backend, shapes);

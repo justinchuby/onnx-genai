@@ -784,6 +784,11 @@ impl ShapeInference {
             "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
+            "ArgMax" | "ArgMin" => Self::Reduction {
+                keepdims: int_attr("keepdims").unwrap_or(1) != 0,
+                axes: Some(vec![int_attr("axis").unwrap_or(0)]),
+                noop_with_empty_axes: false,
+            },
             op_name if reduction_axes_input_since(op_name).is_some() => {
                 let keepdims = int_attr("keepdims").unwrap_or(1) != 0;
                 let noop_with_empty_axes = int_attr("noop_with_empty_axes").unwrap_or(0) != 0;

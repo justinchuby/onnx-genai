@@ -750,7 +750,7 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
 
 static ml_drift::TensorHandle SelectAxisIndex(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
-    const int32_t axis) {
+    int32_t axis, bool minimum, bool last) {
   using namespace ml_drift;
   const auto shape = source.tensor_desc.GetBHWCShape();
   int32_t extents[] = {shape.b, shape.h, shape.w, shape.c};
@@ -763,6 +763,8 @@ static ml_drift::TensorHandle SelectAxisIndex(
   operation->AddDstTensor("dst", output.tensor_desc);
   operation->args_.AddInt("axis", axis);
   operation->args_.AddInt("length", length);
+  operation->args_.AddInt("minimum", minimum);
+  operation->args_.AddInt("last", last);
   operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   operation->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -787,7 +789,8 @@ MAIN_FUNCTION($0) {
         int src_c = args.axis == 3 ? i : c;
         float4 packed = args.src.Read(src_x, src_y, src_c / 4, src_b);
         float candidate = packed[src_c % 4];
-        if (candidate > best) {
+        bool better = args.minimum != 0 ? candidate < best : candidate > best;
+        if (better || (args.last != 0 && candidate == best)) {
           best = candidate;
           indices[lane] = i;
         }
@@ -810,7 +813,7 @@ static ml_drift::TensorHandle Hardmax(
     throw std::invalid_argument("ML Drift Hardmax axis must be in [0, 4)");
   }
   const int32_t axis = parameters[0];
-  const auto indices = SelectAxisIndex(builder, source, axis);
+  const auto indices = SelectAxisIndex(builder, source, axis, false, false);
   const auto output = builder.AddTensor(source.tensor_desc.GetBHWCShape(),
                                         DataType::kFloat32);
   auto operation = std::make_unique<GPUOperation>();
@@ -1615,6 +1618,15 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_SOFTMAX_LAST:
         result = builder.Softmax(value);
         break;
+      case NXRT_DRIFT_ARG_REDUCTION:
+        if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
+            (permutation[1] != 0 && permutation[1] != 1) ||
+            (permutation[2] != 0 && permutation[2] != 1)) {
+          throw std::invalid_argument("ML Drift ArgMax or ArgMin has invalid axis or comparison parameters");
+        }
+        result = SelectAxisIndex(builder, value, permutation[0],
+                                 permutation[1] != 0, permutation[2] != 0);
+        break;
       case NXRT_DRIFT_HARDMAX:
         result = Hardmax(builder, value, permutation);
         break;
@@ -1784,7 +1796,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     graph->inputs = {value.id};
     graph->outputs = {result.id};
     graph->input_ports = {{shape}};
-    graph->output_ports = {{result.tensor_desc.GetBHWCShape()}};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
+                            op == NXRT_DRIFT_ARG_REDUCTION ? DataType::kInt32
+                                                         : DataType::kFloat32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift layout graph",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));

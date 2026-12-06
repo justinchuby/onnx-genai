@@ -1472,6 +1472,34 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict Div with two-sided broadcasting");
 
+    for (op, axis, keepdims, last, shape, expected) in [
+        ("ArgMax", -1, 0, 0, vec![2], vec![0, 1]),
+        ("ArgMax", -1, 1, 1, vec![2, 1], vec![2, 3]),
+        ("ArgMin", -1, 1, 1, vec![2, 1], vec![4, 4]),
+        ("ArgMin", 0, 0, 0, vec![5], vec![1, 0, 1, 0, 0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 14);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
+        let result = graph.create_named_value("y", DataType::Int64, static_shape(shape.clone()));
+        graph.add_input(input);
+        graph.add_output(result);
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![result]);
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        node.attributes
+            .insert("keepdims".into(), Attribute::Int(keepdims));
+        node.attributes
+            .insert("select_last_index".into(), Attribute::Int(last));
+        graph.insert_node(node);
+        let input = Tensor::from_f32(&[2, 5], &[5., -2., 5., -3., -3., 0., 8., 0., 8., -1.])?;
+        let actual = build(graph)?.run(&[("x", &input)])?;
+        anyhow::ensure!(
+            actual[0].shape == shape && actual[0].to_vec_i64() == expected,
+            "incorrect ML Drift {op} axis {axis} keepdims={keepdims} last={last}"
+        );
+        println!("PASS: strict {op} axis {axis} keepdims={keepdims} last={last}");
+    }
+
     let mut prelu = Graph::new();
     prelu.opset_imports.insert(String::new(), 14);
     let x = prelu.create_named_value("x", DataType::Float32, static_shape([2, 3]));
