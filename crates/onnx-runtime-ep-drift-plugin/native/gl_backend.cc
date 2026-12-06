@@ -144,16 +144,19 @@ class GlBackend final : public Backend {
     });
   }
 
-  void Run(const std::vector<ml_drift::BHWC>& input_shapes,
+  void Run(const std::vector<InputPort>& input_ports,
            const std::vector<ml_drift::BHWC>& output_shapes,
            const std::vector<ml_drift::ValueId>& input_ids,
            const std::vector<ml_drift::ValueId>& output_ids,
-           const float* const* inputs, float* const* outputs) override {
+           const void* const* inputs, float* const* outputs) override {
     worker_->Invoke([&](auto&) {
       for (size_t i = 0; i < input_ids.size(); ++i) {
+        const auto& port = input_ports[i];
+        auto upload = [&](const auto& tensor) { return inference_->SetInputTensor(input_ids[i], tensor); };
         Check("Upload ML Drift OpenGL ES input",
-              inference_->SetInputTensor(input_ids[i],
-                                         InputTensor(input_shapes[i], inputs[i])));
+              port.dtype == ml_drift::DataType::kInt32
+                  ? upload(IndexTensor(port.shape, inputs[i]))
+                  : upload(InputTensor(port.shape, inputs[i])));
       }
       Check("Execute ML Drift OpenGL ES graph", inference_->AddToQueue());
       glFinish();

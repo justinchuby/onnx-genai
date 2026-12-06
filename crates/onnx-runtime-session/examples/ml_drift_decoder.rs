@@ -183,7 +183,9 @@ fn run_stage(
             host,
         )?;
         if std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() == Ok("1") {
-            builder.execution_provider(Arc::new(provider.without_cpu_fallback()))
+            builder
+                .option("optimization", "basic")
+                .execution_provider(Arc::new(provider.without_cpu_fallback()))
         } else {
             builder.execution_provider(Arc::new(provider))
         }

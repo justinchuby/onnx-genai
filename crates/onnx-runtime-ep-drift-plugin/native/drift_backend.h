@@ -52,11 +52,18 @@ nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
                          int32_t inner, int32_t columns, char *error,
                          size_t error_size);
 
-// Input and output pointers must each address a full dense FP32 tensor.
+// Gather from a row-major FP32 matrix along the row axis. Indices use
+// contiguous int32 storage and must already be normalized into [0, rows).
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
+                         char *error, size_t error_size);
+
+// Input pointers address full dense tensors in the compiled input types.
+// Outputs are dense FP32 tensors.
 // Input and output arrays have the counts supplied to compile.
 // A single compiled graph can be reused. Runs on that graph are serialized.
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
-                                     const float *const *inputs,
+                                     const void *const *inputs,
                                      float *const *outputs, char *error,
                                      size_t error_size);
 NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);

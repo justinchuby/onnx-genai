@@ -20,7 +20,7 @@ bool Run(int32_t channels) {
     return false;
   }
   std::vector<float> a(channels), b(channels), sum(channels), output(channels);
-  const float *inputs[] = {a.data(), b.data()};
+  const void *inputs[] = {a.data(), b.data()};
   float *outputs[] = {sum.data(), output.data()};
   for (int run = 0; run < 3; ++run) {
     for (int i = 0; i < channels; ++i) {

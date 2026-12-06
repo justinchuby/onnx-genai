@@ -34,9 +34,10 @@ type Compile = unsafe extern "C" fn(
 ) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+type CompileGather = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
-    *const *const f32,
+    *const *const c_void,
     *const *mut f32,
     *mut c_char,
     usize,
@@ -47,6 +48,7 @@ struct Backend {
     name: String,
     compile: Compile,
     compile_matmul: CompileMatMul,
+    compile_gather: CompileGather,
     run: Run,
     release: Release,
     _library: libloading::Library,
@@ -86,6 +88,9 @@ impl Backend {
                 compile_matmul: *library
                     .get(b"nxrt_drift_compile_matmul")
                     .map_err(symbol_error)?,
+                compile_gather: *library
+                    .get(b"nxrt_drift_compile_gather")
+                    .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
                 _library: library,
@@ -104,6 +109,7 @@ fn diagnostic(action: &str, error: &[c_char]) -> EpError {
 enum Lowering {
     Elementwise { code: u32, inputs: usize },
     MatMul,
+    Gather,
 }
 
 #[cfg(test)]
@@ -111,39 +117,46 @@ impl Lowering {
     fn code(self) -> Option<u32> {
         match self {
             Self::Elementwise { code, .. } => Some(code),
-            Self::MatMul => None,
+            Self::MatMul | Self::Gather => None,
         }
     }
 }
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
-    let (code, inputs, minimum) = match node.op_type.as_str() {
-        "Add" => (0, 2, 7),
-        "Mul" => (1, 2, 7),
-        "Div" => (2, 2, 7),
-        "Pow" => (3, 2, 7),
-        "Cos" => (4, 1, 7),
-        "Sin" => (5, 1, 7),
-        "Neg" => (6, 1, 6),
-        "Sigmoid" => (7, 1, 6),
-        "Sqrt" => (8, 1, 6),
-        "MatMul" => (9, 2, 1),
+    let (lowering, minimum) = match node.op_type.as_str() {
+        "Add" => (Lowering::Elementwise { code: 0, inputs: 2 }, 7),
+        "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
+        "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
+        "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),
+        "Cos" => (Lowering::Elementwise { code: 4, inputs: 1 }, 7),
+        "Sin" => (Lowering::Elementwise { code: 5, inputs: 1 }, 7),
+        "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
+        "Sigmoid" => (Lowering::Elementwise { code: 7, inputs: 1 }, 6),
+        "Sqrt" => (Lowering::Elementwise { code: 8, inputs: 1 }, 6),
+        "MatMul" => (Lowering::MatMul, 1),
+        "Gather"
+            if node.attributes.iter().all(|(name, value)| {
+                name == "axis" && matches!(value, onnx_runtime_ir::Attribute::Int(0 | -2))
+            }) =>
+        {
+            (Lowering::Gather, 1)
+        }
         _ => return None,
+    };
+    let inputs = match lowering {
+        Lowering::Elementwise { inputs, .. } => inputs,
+        Lowering::MatMul | Lowering::Gather => 2,
     };
     if !matches!(node.domain.as_str(), "" | "ai.onnx")
         || opset < minimum
         || node.inputs.len() != inputs
         || node.inputs.iter().any(Option::is_none)
         || node.outputs.len() != 1
-        || !node.attributes.is_empty()
+        || (!matches!(lowering, Lowering::Gather) && !node.attributes.is_empty())
     {
         return None;
     }
-    Some(if node.op_type == "MatMul" {
-        Lowering::MatMul
-    } else {
-        Lowering::Elementwise { code, inputs }
-    })
+    Some(lowering)
 }
 
 fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
@@ -203,6 +216,31 @@ fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
     })
 }
 
+struct GatherShape {
+    rows: i32,
+    columns: i32,
+    indices: i32,
+    output: Vec<usize>,
+}
+
+fn gather_shape(shapes: &[Vec<usize>]) -> Option<GatherShape> {
+    let [data, indices] = shapes else { return None };
+    let [rows, columns] = data.as_slice() else {
+        return None;
+    };
+    checked_dims(data)?;
+    checked_dims(indices)?;
+    let mut output = indices.clone();
+    output.push(*columns);
+    checked_dims(&output)?;
+    Some(GatherShape {
+        rows: *rows as i32,
+        columns: *columns as i32,
+        indices: indices.iter().product::<usize>() as i32,
+        output,
+    })
+}
+
 /// Adapter tensors at the plugin ABI are host allocations. GPU computation and
 /// internal tensors are owned by the selected ML Drift library.
 struct DriftProvider {
@@ -239,19 +277,24 @@ impl ExecutionProvider for DriftProvider {
             .iter()
             .map(|shape| as_static_shape(shape))
             .collect::<Option<Vec<_>>>();
-        let supported_shape = shapes
-            .as_deref()
-            .is_some_and(|shapes| match opcode(node, opset) {
-                Some(Lowering::MatMul) => matmul_shape(shapes).is_some(),
-                Some(Lowering::Elementwise { .. }) => drift_shape(shapes).is_some(),
+        let supported = shapes.as_deref().is_some_and(|shapes| {
+            let float_inputs = dtypes.len() == node.inputs.len()
+                && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            match opcode(node, opset) {
+                Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
+                Some(Lowering::Elementwise { .. }) => float_inputs && drift_shape(shapes).is_some(),
+                Some(Lowering::Gather) => {
+                    matches!(
+                        dtypes,
+                        [DataType::Float32, DataType::Int32 | DataType::Int64]
+                    ) && gather_shape(shapes).is_some()
+                }
                 None => false,
-            });
-        if dtypes.len() != node.inputs.len()
-            || dtypes.iter().any(|dtype| *dtype != DataType::Float32)
-            || !supported_shape
-        {
+            }
+        });
+        if !supported {
             return KernelMatch::unsupported(
-                "ML Drift currently requires static nonempty FP32 inputs: same-shape elementwise or MatMul with matching batches or a shared right matrix",
+                "ML Drift requires static nonempty inputs: same-shape FP32 elementwise, FP32 MatMul with matching or shared right batches, or axis-0 FP32 matrix Gather with integer indices",
             );
         }
         KernelMatch::Supported {
@@ -274,6 +317,31 @@ impl ExecutionProvider for DriftProvider {
                 node.op_type
             ))
         })?;
+        if matches!(lowering, Lowering::Gather) {
+            let shape = gather_shape(shapes).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift does not support Gather input shapes {shapes:?}"
+                ))
+            })?;
+            let mut error = [0; 1024];
+            // SAFETY: gather_shape checked positive dimensions and products.
+            let handle = unsafe {
+                (self.backend.compile_gather)(
+                    shape.rows,
+                    shape.columns,
+                    shape.indices,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            return Ok(Box::new(DriftKernel {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Gather", &error))?,
+                output_shape: shape.output,
+                input_shapes: shapes.to_vec(),
+                index_bound: Some(shape.rows),
+                backend: Arc::clone(&self.backend),
+            }));
+        }
         let Lowering::Elementwise { code, inputs } = lowering else {
             let shape = matmul_shape(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
@@ -297,6 +365,7 @@ impl ExecutionProvider for DriftProvider {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile MatMul", &error))?,
                 output_shape: shape.output,
                 input_shapes: shapes.to_vec(),
+                index_bound: None,
                 backend: Arc::clone(&self.backend),
             }));
         };
@@ -331,6 +400,7 @@ impl ExecutionProvider for DriftProvider {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
             output_shape: shapes[0].clone(),
             input_shapes: shapes.to_vec(),
+            index_bound: None,
             backend: Arc::clone(&self.backend),
         }))
     }
@@ -356,6 +426,7 @@ struct DriftKernel {
     handle: NonNull<c_void>,
     output_shape: Vec<usize>,
     input_shapes: Vec<Vec<usize>>,
+    index_bound: Option<i32>,
     backend: Arc<Backend>,
 }
 
@@ -372,6 +443,47 @@ impl Drop for DriftKernel {
     }
 }
 
+fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
+    let count = input.shape.iter().product();
+    let convert = |index: i64| -> Result<i32> {
+        let bound = i64::from(bound);
+        if index < -bound || index >= bound {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather index {index} is outside [{}, {bound}); provide an index within the table",
+                -bound
+            )));
+        }
+        Ok(if index < 0 {
+            (index + bound) as i32
+        } else {
+            index as i32
+        })
+    };
+    if input.dtype == DataType::Int64 {
+        let data = input.data_ptr::<i64>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .copied()
+                .map(convert)
+                .collect();
+        }
+    } else {
+        let data = input.data_ptr::<i32>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .map(|&index| convert(i64::from(index)))
+                .collect();
+        }
+    }
+    Err(EpError::KernelFailed(
+        "ML Drift Gather index tensor is null or unaligned".into(),
+    ))
+}
+
 impl Kernel for DriftKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != self.input_shapes.len() {
@@ -384,32 +496,60 @@ impl Kernel for DriftKernel {
         let [output] = outputs else {
             return Err(EpError::KernelFailed("ML Drift expected one output".into()));
         };
-        if inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
-            input.dtype != DataType::Float32
-                || input.shape != shape
-                || !input.device.device_type.is_host_accessible()
-                || !input.is_contiguous()
-                || input.is_absent()
-        }) || output.dtype != DataType::Float32
+        if inputs
+            .iter()
+            .zip(&self.input_shapes)
+            .enumerate()
+            .any(|(slot, (input, shape))| {
+                let dtype_ok = if slot == 1 && self.index_bound.is_some() {
+                    matches!(input.dtype, DataType::Int32 | DataType::Int64)
+                } else {
+                    input.dtype == DataType::Float32
+                };
+                !dtype_ok
+                    || input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || output.dtype != DataType::Float32
             || output.shape != self.output_shape
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift expected dense host FP32 views with input shapes {:?} and output shape {:?}",
+                "ML Drift expected dense host tensors with input shapes {:?} and FP32 output shape {:?}",
                 self.input_shapes, self.output_shape
             )));
         }
-        let source: Vec<_> = inputs.iter().map(|input| input.data_ptr::<f32>()).collect();
-        let destination = [output.data_ptr_mut::<f32>()];
-        if source.iter().any(|p| p.is_null() || !p.is_aligned())
-            || destination.iter().any(|p| p.is_null() || !p.is_aligned())
-        {
+        let indices = self
+            .index_bound
+            .map(|bound| normalize_indices(&inputs[1], bound))
+            .transpose()?;
+        let mut source = Vec::<*const c_void>::with_capacity(inputs.len());
+        for (slot, input) in inputs.iter().enumerate() {
+            if slot == 1
+                && let Some(indices) = &indices
+            {
+                source.push(indices.as_ptr().cast());
+            } else {
+                let data = input.data_ptr::<f32>();
+                if data.is_null() || !data.is_aligned() {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift FP32 input is null or unaligned".into(),
+                    ));
+                }
+                source.push(data.cast());
+            }
+        }
+        let destination = output.data_ptr_mut::<f32>();
+        if destination.is_null() || !destination.is_aligned() {
             return Err(EpError::KernelFailed(
-                "ML Drift FP32 view is null or unaligned".into(),
+                "ML Drift FP32 output is null or unaligned".into(),
             ));
         }
+        let destination = [destination];
         let mut error = [0; 1024];
         // SAFETY: the checked live contiguous views cover the compiled shape;
         // the backend neither retains these pointers nor writes to the inputs.

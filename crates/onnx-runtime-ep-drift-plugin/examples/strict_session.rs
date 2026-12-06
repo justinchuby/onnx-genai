@@ -112,6 +112,35 @@ fn main() -> anyhow::Result<()> {
     );
     println!("PASS: strict batched MatMul with shared right matrix");
 
+    let mut gather = Graph::new();
+    gather.opset_imports.insert(String::new(), 18);
+    let data = gather.create_named_value("data", DataType::Float32, static_shape([3, 2]));
+    let indices = gather.create_named_value("indices", DataType::Int64, static_shape([1, 3]));
+    let result = gather.create_named_value("result", DataType::Float32, static_shape([1, 3, 2]));
+    gather.add_input(data);
+    gather.add_input(indices);
+    gather.add_output(result);
+    gather.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(data), Some(indices)],
+        vec![result],
+    ));
+    let mut gather = build(gather)?;
+    let data = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let indices = Tensor::from_i64(&[1, 3], &[0, -1, 1])?;
+    let actual = gather.run(&[("data", &data), ("indices", &indices)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [1., 2., 5., 6., 3., 4.],
+        "incorrect ML Drift Gather output"
+    );
+    let invalid = Tensor::from_i64(&[1, 3], &[0, i64::MAX, 1])?;
+    match gather.run(&[("data", &data), ("indices", &invalid)]) {
+        Ok(_) => anyhow::bail!("ML Drift accepted an out-of-range Gather index"),
+        Err(error) => anyhow::ensure!(error.to_string().contains("Gather index"), "{error}"),
+    }
+    println!("PASS: strict Gather with signed indices and bounds checking");
+
     match build(graph(5, "Sub")) {
         Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Sub"),
         Err(error) => anyhow::ensure!(

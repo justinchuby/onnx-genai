@@ -86,7 +86,7 @@ binary had SHA-256
 
 | Plugin | Prefill median | Cached decode median | Executed partitions per stage | Host nodes per stage |
 | --- | ---: | ---: | ---: | ---: |
-| ML Drift Metal | 2,991.110 ms | 2,742.953 ms | 395 | 2,239 |
+| ML Drift Metal | 3,240.205 ms | 3,149.031 ms | 396 | 2,238 |
 | MLX | 76.932 ms | 14.886 ms | 4 | 7 |
 
 The maximum absolute logits/KV errors against nxrt CPU were 6.7e-5
@@ -96,12 +96,17 @@ mixed-plan latency measurements with different operator coverage and
 partitioning. They do not measure equivalent full-GPU plans.
 
 Pass device label `mlx` to the existing decoder harness to load an MLX
-plugin instead of Drift. Set `NXRT_DECODER_REQUIRE_FULL_EP=1` to reject all
-host execution. The Drift strict model check still rejects the embedding
-`Gather`. The export contains 2,844 nodes across 28 operator families.
-The current Drift lowerings cover supported FP32 variants of Add, Mul,
-Div, Pow, Cos, Sin, Neg, Sigmoid, Sqrt, and MatMul. It still needs typed
-index/control tensors, broadcast coverage, and the remaining operator
-families: Cast, Concat, ConstantOfShape, Equal, Expand, Gather, Greater,
+plugin instead of Drift. Set `NXRT_DECODER_REQUIRE_FULL_EP=1` to enable
+basic compile-time folding and reject runtime host fallback. The embedding
+`Gather` now runs through Drift, with signed indices checked before GPU upload.
+Strict SmolLM2 admission next rejects `/model/rotary_emb/Unsqueeze_1`,
+which operates on the runtime INT64 position IDs.
+
+The export contains 2,844 nodes across 28 operator families. Drift admits
+supported variants of Add, Mul, Div, Pow, Cos, Sin, Neg, Sigmoid, Sqrt,
+MatMul, and row-wise FP32 table Gather. Full coverage still needs shape
+and index transformations, additional broadcast and dtype combinations,
+and lowerings for Cast, Concat, ConstantOfShape, Equal, Expand, Greater,
 Range, ReduceMean, Reshape, ScatterND, Shape, Slice, Softmax, Transpose,
-Trilu, Unsqueeze, and Where.
+Trilu, Unsqueeze, and Where. The Gather implementation covers FP32 tables
+and does not cover Gather from an integer shape tensor.
