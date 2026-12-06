@@ -2,7 +2,9 @@
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
 use super::{
     decoder::{BuiltModel, TaskOptions},
-    dense::{self, FeedForwardModule, FeedForwardWeights, KvValues, Rotary, RotaryLayout},
+    dense::{
+        self, FeedForwardModule, FeedForwardWeights, KvValues, QkvWeights, Rotary, RotaryLayout,
+    },
     state_ports::{PortMode, group, port},
 };
 use crate::{
@@ -11,7 +13,7 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, ExpertGateUp, ExpertLinear, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerInputs, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear,
+        GatedDeltaMixerInputs, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Projection3,
         ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, Routing,
     },
 };
@@ -49,13 +51,24 @@ pub struct DeltaWeights {
     pub output: String,
 }
 #[derive(Clone, Debug)]
-pub struct GatedMhaDefinition {
-    pub query_gate: LinearWeights,
-    pub key: LinearWeights,
-    pub value: LinearWeights,
+pub enum AttentionProjection {
+    Qkv(QkvWeights),
+    HeadwiseGate {
+        query: LinearWeights,
+        key: LinearWeights,
+        value: LinearWeights,
+    },
+}
+#[derive(Clone, Debug)]
+pub enum HeadNormalization {
+    None,
+    Rms { query: String, key: String },
+}
+#[derive(Clone, Debug)]
+pub struct AttentionDefinition {
+    pub projection: AttentionProjection,
+    pub head_norm: HeadNormalization,
     pub output: LinearWeights,
-    pub query_norm: String,
-    pub key_norm: String,
     pub query_heads: usize,
     pub kv_heads: usize,
     pub head_width: usize,
@@ -66,7 +79,7 @@ pub struct GatedMhaDefinition {
 }
 #[derive(Clone, Debug)]
 pub enum MixerDefinition {
-    GatedMha(GatedMhaDefinition),
+    Attention(AttentionDefinition),
     GatedDelta {
         config: GatedDeltaMixerConfig,
         weights: DeltaWeights,
@@ -150,18 +163,29 @@ pub struct Outputs {
     pub carries: Vec<Carry>,
 }
 #[derive(Clone)]
-struct GatedMha {
-    query_gate: HeadwiseGateProjection,
-    key: Linear,
-    value: Linear,
-    output: Linear,
-    query_norm: RmsNorm,
-    key_norm: RmsNorm,
+enum Projection {
+    Qkv(Projection3),
+    HeadwiseGate {
+        query: HeadwiseGateProjection,
+        key: Linear,
+        value: Linear,
+    },
+}
+#[derive(Clone)]
+enum HeadNorm {
+    None,
+    Rms { query: RmsNorm, key: RmsNorm },
+}
+#[derive(Clone)]
+struct Attention {
+    projection: Projection,
+    head_norm: HeadNorm,
     rotary: Rotary,
+    output: Linear,
     heads: usize,
     kv_heads: usize,
 }
-impl GatedMha {
+impl Attention {
     fn forward(
         &self,
         op: &mut OpBuilder<'_>,
@@ -169,18 +193,34 @@ impl GatedMha {
         positions: &Value,
         cache: KvValues,
     ) -> Result<(Value, KvValues)> {
-        let projected = self.query_gate.forward(op, hidden.clone())?;
-        let query = self.query_norm.forward(op, projected.query)?;
-        let query = op.reshape_to(&query, &[0, 0, -1])?;
-        let key = self.key.forward(op, hidden.clone())?;
-        let key = op.reshape_to(&key, &[0, 0, self.kv_heads as i64, -1])?;
-        let key = self.key_norm.forward(op, key)?;
-        let key = op.reshape_to(&key, &[0, 0, -1])?;
-        let value = self.value.forward(op, hidden)?;
+        let (mut query, mut key, value, gate) = match &self.projection {
+            Projection::Qkv(projection) => {
+                let projected = projection.forward(op, hidden)?;
+                (projected.query, projected.key, projected.value, None)
+            }
+            Projection::HeadwiseGate { query, key, value } => {
+                let projected = query.forward(op, hidden.clone())?;
+                let q = op.reshape_to(&projected.query, &[0, 0, -1])?;
+                (
+                    q,
+                    key.forward(op, hidden.clone())?,
+                    value.forward(op, hidden)?,
+                    Some(projected.gate),
+                )
+            }
+        };
+        if let HeadNorm::Rms { query: qn, key: kn } = &self.head_norm {
+            query = op.reshape_to(&query, &[0, 0, self.heads as i64, -1])?;
+            query = qn.forward(op, query)?;
+            query = op.reshape_to(&query, &[0, 0, -1])?;
+            key = op.reshape_to(&key, &[0, 0, self.kv_heads as i64, -1])?;
+            key = kn.forward(op, key)?;
+            key = op.reshape_to(&key, &[0, 0, -1])?;
+        }
         let (cos, sin) = self.rotary.phases(op, positions)?;
-        let query = self.rotary.rotate(op, &query, &cos, &sin, self.heads)?;
-        let key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
-        let (context, cache) = dense::causal_attention(
+        query = self.rotary.rotate(op, &query, &cos, &sin, self.heads)?;
+        key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        let (mut context, cache) = dense::causal_attention(
             op,
             query,
             key,
@@ -195,15 +235,17 @@ impl GatedMha {
                 window: None,
             },
         )?;
-        let gate = op.unary("Sigmoid", &projected.gate)?;
-        let gate = op.reshape_to(&gate, &[0, 0, -1])?;
-        let context = op.mul(&context, &gate)?;
+        if let Some(gate) = gate {
+            let gate = op.unary("Sigmoid", &gate)?;
+            let gate = op.reshape_to(&gate, &[0, 0, -1])?;
+            context = op.mul(&context, &gate)?;
+        }
         Ok((self.output.forward(op, context)?, cache))
     }
 }
 #[derive(Clone)]
 enum Mixer {
-    Mha(GatedMha),
+    Mha(Attention),
     Delta(GatedDeltaMixer),
 }
 #[derive(Clone)]
@@ -325,7 +367,7 @@ impl SequentialHybrid {
         let output_vocab = output.output_width();
         let mut total_rotary = 0usize;
         for layer in &def.layers {
-            if let MixerDefinition::GatedMha(a) = &layer.mixer {
+            if let MixerDefinition::Attention(a) = &layer.mixer {
                 total_rotary = total_rotary
                     .checked_add(
                         (a.rotary_width / 2)
@@ -347,7 +389,7 @@ impl SequentialHybrid {
             let pre = norm(&l.mixer_norm, def.hidden, &mut used)?;
             let post = norm(&l.ffn_norm, def.hidden, &mut used)?;
             let (mixer, carry) = match &l.mixer {
-                MixerDefinition::GatedMha(a) => {
+                MixerDefinition::Attention(a) => {
                     let q = a
                         .query_heads
                         .checked_mul(a.head_width)
@@ -366,33 +408,61 @@ impl SequentialHybrid {
                             "attention query heads must group over positive KV heads and rotary prefix fit actual head width",
                         ));
                     }
-                    let query = dense::source_affine(&def.tensors, &a.query_gate, &mut used)?;
-                    let key = dense::source_affine(&def.tensors, &a.key, &mut used)?;
-                    let value = dense::source_affine(&def.tensors, &a.value, &mut used)?;
-                    let out = dense::source_affine(&def.tensors, &a.output, &mut used)?;
-                    if query.input_width() != def.hidden
-                        || key.input_width() != def.hidden
-                        || value.input_width() != def.hidden
-                        || key.output_width() != k
-                        || value.output_width() != k
-                        || out.input_width() != q
-                        || out.output_width() != def.hidden
-                    {
+                    let projection = match &a.projection {
+                        AttentionProjection::Qkv(weights) => {
+                            let projection =
+                                dense::source_projection(&def.tensors, weights, &mut used)?;
+                            if projection.input_width() != def.hidden
+                                || projection.output_widths() != [q, k, k]
+                            {
+                                return Err(bad(
+                                    "original QKV projections must match actual residual/query/KV geometry",
+                                ));
+                            }
+                            Projection::Qkv(projection)
+                        }
+                        AttentionProjection::HeadwiseGate { query, key, value } => {
+                            let query = dense::source_affine(&def.tensors, query, &mut used)?;
+                            let key = dense::source_affine(&def.tensors, key, &mut used)?;
+                            let value = dense::source_affine(&def.tensors, value, &mut used)?;
+                            if query.input_width() != def.hidden
+                                || key.input_width() != def.hidden
+                                || value.input_width() != def.hidden
+                                || key.output_width() != k
+                                || value.output_width() != k
+                            {
+                                return Err(bad(
+                                    "original headwise-gated projections must match actual residual/query/KV geometry",
+                                ));
+                            }
+                            Projection::HeadwiseGate {
+                                query: HeadwiseGateProjection::new(
+                                    query,
+                                    a.query_heads,
+                                    a.head_width,
+                                )?,
+                                key,
+                                value,
+                            }
+                        }
+                    };
+                    let output = dense::source_affine(&def.tensors, &a.output, &mut used)?;
+                    if output.input_width() != q || output.output_width() != def.hidden {
                         return Err(bad(
-                            "original gated MHA matrices must match actual residual/query/KV geometry",
+                            "original attention output matrix must match query/residual geometry",
                         ));
                     }
-                    let m = GatedMha {
-                        query_gate: HeadwiseGateProjection::new(
-                            query,
-                            a.query_heads,
-                            a.head_width,
-                        )?,
-                        key,
-                        value,
-                        output: out,
-                        query_norm: norm(&a.query_norm, a.head_width, &mut used)?,
-                        key_norm: norm(&a.key_norm, a.head_width, &mut used)?,
+                    let head_norm = match &a.head_norm {
+                        HeadNormalization::None => HeadNorm::None,
+                        HeadNormalization::Rms { query, key } => HeadNorm::Rms {
+                            query: norm(query, a.head_width, &mut used)?,
+                            key: norm(key, a.head_width, &mut used)?,
+                        },
+                    };
+                    let m = Attention {
+                        projection,
+                        head_norm,
+                        output,
                         rotary: Rotary::new(
                             a.rotary_width,
                             a.rotary_base,
