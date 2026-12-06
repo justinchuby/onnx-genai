@@ -1,0 +1,22 @@
+{
+  "hf_config": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen3_5/configuration_qwen3_5.py",
+    "sha256": "3c01b3cdcff8d77cbafac9841bc48c41e5a5b38637231f1bde3d843cd198dbaf"
+  },
+  "hf_model": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py",
+    "sha256": "788d4bad50a8d39be2fe79125f0f40134773cd23b1791606fb6b3ab0bc6d2263"
+  },
+  "hf_moe_config": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen3_5_moe/configuration_qwen3_5_moe.py",
+    "sha256": "5053663170053d27610b88ef6a0e06952bb083b572efbb795685f7553521d414"
+  },
+  "hf_moe_model": {
+    "path": "/opt/homebrew/Caskroom/miniconda/base/lib/python3.13/site-packages/transformers/models/qwen3_5_moe/modeling_qwen3_5_moe.py",
+    "sha256": "682f99cb07b1df9d57b8a68006cc8e74cb4b1aa5263fd53f5f1bf4b886d6f55e"
+  },
+  "gguf_reader": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+    "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83"
+  }
+}

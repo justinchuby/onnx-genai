@@ -6,3 +6,6 @@ pub mod hybrid;
 
 pub mod decoder;
 pub mod hybrid_causal;
+
+pub mod sequential_hybrid;
+mod state_ports;

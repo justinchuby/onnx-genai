@@ -107,7 +107,7 @@ pub enum FeedForwardWeights {
     Routed(RoutedWeights),
 }
 #[derive(Clone)]
-enum FeedForwardModule {
+pub(crate) enum FeedForwardModule {
     Plain(Mlp),
     Gated(GatedMlp),
     Routed(RoutedMlp),
@@ -275,7 +275,10 @@ fn linear_shape(
     }
     Ok((dims[0], dims[1]))
 }
-fn source_parameter(tensors: &BTreeMap<String, TensorBinding>, name: &str) -> Result<Parameter> {
+pub(crate) fn source_parameter(
+    tensors: &BTreeMap<String, TensorBinding>,
+    name: &str,
+) -> Result<Parameter> {
     tensors
         .get(name)
         .cloned()
@@ -287,7 +290,7 @@ fn source_parameter(tensors: &BTreeMap<String, TensorBinding>, name: &str) -> Re
             )
         })
 }
-fn source_affine(
+pub(crate) fn source_affine(
     tensors: &BTreeMap<String, TensorBinding>,
     role: &LinearWeights,
     used: &mut BTreeSet<String>,
@@ -361,7 +364,7 @@ fn source_projection(
         }
     }
 }
-fn feed_forward(
+pub(crate) fn feed_forward(
     tensors: &BTreeMap<String, TensorBinding>,
     role: &FeedForwardWeights,
     activation: Activation,
@@ -799,7 +802,7 @@ fn affine(c: &ResolvedDenseModel, binding: &LinearWeights) -> Result<Linear> {
     )
 }
 #[derive(Clone)]
-struct Rotary {
+pub(crate) struct Rotary {
     frequencies: TensorData,
     factors: Option<Parameter>,
     scale: f32,
@@ -807,7 +810,63 @@ struct Rotary {
     layout: RotaryLayout,
 }
 impl Rotary {
-    fn phases(&self, op: &mut OpBuilder<'_>, positions: &Value) -> Result<(Value, Value)> {
+    pub(crate) fn new(
+        width: usize,
+        base: f64,
+        scale: f32,
+        layout: RotaryLayout,
+        factors: Option<Parameter>,
+    ) -> Result<Self> {
+        require(
+            "rotary geometry",
+            width > 0
+                && width.is_multiple_of(2)
+                && i64::try_from(width).is_ok()
+                && base.is_finite()
+                && base > 0.
+                && scale.is_finite()
+                && scale > 0.,
+            "supply positive even representable rotary geometry and finite base/scale",
+        )?;
+        if let Some(p) = &factors {
+            p.validate_geometry()?;
+            require(
+                "rotary factors",
+                p.binding().logical_shape == [width / 2],
+                "original rotary factor count must match the consuming prefix",
+            )?;
+        }
+        let mut frequencies = Vec::new();
+        frequencies
+            .try_reserve_exact((width / 2).checked_mul(4).ok_or_else(|| {
+                invalid(
+                    "rotary constants",
+                    "frequency byte extent overflows the platform",
+                )
+            })?)
+            .map_err(|e| {
+                invalid(
+                    "rotary constants",
+                    format!("allocate bounded numeric scratch: {e}"),
+                )
+            })?;
+        frequencies.extend(
+            (0..width / 2)
+                .flat_map(|f| (base.powf(-2. * f as f64 / width as f64) as f32).to_le_bytes()),
+        );
+        Ok(Self {
+            frequencies: TensorData::from_raw(DataType::Float32, vec![width / 2], frequencies),
+            factors,
+            scale,
+            width: width as i64,
+            layout,
+        })
+    }
+    pub(crate) fn phases(
+        &self,
+        op: &mut OpBuilder<'_>,
+        positions: &Value,
+    ) -> Result<(Value, Value)> {
         let positions = op.cast(positions, DataType::Float32)?;
         let scaled = op.onnx(
             "Div",
@@ -827,7 +886,7 @@ impl Rotary {
         let angles = op.mul(&column, &frequencies)?;
         Ok((op.unary("Cos", &angles)?, op.unary("Sin", &angles)?))
     }
-    fn rotate(
+    pub(crate) fn rotate(
         &self,
         op: &mut OpBuilder<'_>,
         value: &Value,
@@ -845,6 +904,116 @@ impl Rotary {
             ],
         )
     }
+}
+/// Explicit geometry, storage and attention semantics for the shared operation.
+#[derive(Clone, Copy)]
+pub(crate) struct CausalAttentionOptions<'a> {
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub cache_dtype: DataType,
+    pub scale: Option<f32>,
+    pub softcap: Option<f32>,
+    pub window: Option<&'a SlidingWindowMask>,
+}
+/// Format-independent causal Attention and cache storage boundary.
+pub(crate) fn causal_attention(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    mut key: Value,
+    mut value: Value,
+    cache: KvValues,
+    options: CausalAttentionOptions<'_>,
+) -> Result<(Value, KvValues)> {
+    let CausalAttentionOptions {
+        query_heads,
+        kv_heads,
+        cache_dtype,
+        scale,
+        softcap,
+        window,
+    } = options;
+    let (mut past_key, mut past_value) = (cache.key, cache.value);
+    if cache_dtype != DataType::Float32 {
+        let stored = op.cast(&key, cache_dtype)?;
+        key = op.cast(&stored, DataType::Float32)?;
+        let stored = op.cast(&value, cache_dtype)?;
+        value = op.cast(&stored, DataType::Float32)?;
+        past_key = op.cast(&past_key, DataType::Float32)?;
+        past_value = op.cast(&past_value, DataType::Float32)?;
+    }
+    let mut attributes = vec![
+        ("is_causal", Attribute::Int(1)),
+        ("q_num_heads", Attribute::Int(query_heads as i64)),
+        ("kv_num_heads", Attribute::Int(kv_heads as i64)),
+    ];
+    if let Some(scale) = scale {
+        attributes.push(("scale", Attribute::Float(scale)));
+    }
+    if let Some(cap) = softcap {
+        attributes.push(("softcap", Attribute::Float(cap)));
+    }
+    let window = window
+        .map(|mask| {
+            mask.forward(
+                op,
+                WindowInputs {
+                    query: query.clone(),
+                    past_key: past_key.clone(),
+                },
+            )
+        })
+        .transpose()?;
+    let mut attended = op
+        .onnx_multi(
+            "Attention",
+            3,
+            &[
+                Input::Value(&query),
+                Input::Value(&key),
+                Input::Value(&value),
+                window.as_ref().map_or(Input::Missing, Input::Value),
+                Input::Value(&past_key),
+                Input::Value(&past_value),
+            ],
+            &attributes,
+        )?
+        .into_iter();
+    let context = attended
+        .next()
+        .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
+    let mut key = attended
+        .next()
+        .ok_or_else(|| invalid("attention", "canonical operator omitted present key"))?;
+    let mut value = attended
+        .next()
+        .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
+    if cache_dtype != DataType::Float32 {
+        key = op.cast(&key, cache_dtype)?;
+        value = op.cast(&value, cache_dtype)?;
+    }
+    Ok((context, KvValues { key, value }))
+}
+/// One sequential residual/FFN envelope shared by dense and mixed-state decoders.
+pub(crate) fn sequential_finish<N, F>(
+    op: &mut OpBuilder<'_>,
+    residual: Value,
+    branch: Value,
+    norm: &N,
+    mlp: &F,
+    post: Option<&N>,
+) -> Result<Value>
+where
+    N: Module<Inputs = Value, Outputs = Value>,
+    F: Module<Inputs = Value, Outputs = Value>,
+{
+    let residual = op.add(&residual, &branch)?;
+    let unit = norm.forward(op, residual.clone())?;
+    let branch = mlp.forward(op, unit)?;
+    let branch = match post {
+        Some(norm) => norm.forward(op, branch)?,
+        None => branch,
+    };
+    op.add(&residual, &branch)
 }
 #[derive(Clone)]
 struct HeadNorm {
@@ -928,7 +1097,7 @@ impl Module for DenseBlock {
     fn forward(&self, op: &mut OpBuilder<'_>, input: BlockInputs) -> Result<BlockOutputs> {
         let normalized = self.attention_norm.forward(op, input.hidden.clone())?;
         let projected = self.qkv.forward(op, normalized.clone())?;
-        let (mut query, mut key, mut value) = (projected.query, projected.key, projected.value);
+        let (mut query, mut key, value) = (projected.query, projected.key, projected.value);
         if let Some(norm) = &self.head_norm {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
@@ -938,67 +1107,22 @@ impl Module for DenseBlock {
             query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
             key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
         }
-        let (mut past_key, mut past_value) = (input.cache.key, input.cache.value);
-        if self.cache_dtype != DataType::Float32 {
-            let stored = op.cast(&key, self.cache_dtype)?;
-            key = op.cast(&stored, DataType::Float32)?;
-            let stored = op.cast(&value, self.cache_dtype)?;
-            value = op.cast(&stored, DataType::Float32)?;
-            past_key = op.cast(&past_key, DataType::Float32)?;
-            past_value = op.cast(&past_value, DataType::Float32)?;
-        }
-        let mut attributes = vec![
-            ("is_causal", Attribute::Int(1)),
-            ("q_num_heads", Attribute::Int(self.query_heads as i64)),
-            ("kv_num_heads", Attribute::Int(self.kv_heads as i64)),
-        ];
-        if let Some(scale) = self.attention_scale {
-            attributes.push(("scale", Attribute::Float(scale)));
-        }
-        if let Some(cap) = self.attention_softcap {
-            attributes.push(("softcap", Attribute::Float(cap)));
-        }
-        let window = self
-            .window
-            .as_ref()
-            .map(|mask| {
-                mask.forward(
-                    op,
-                    WindowInputs {
-                        query: query.clone(),
-                        past_key: past_key.clone(),
-                    },
-                )
-            })
-            .transpose()?;
-        let mut attended = op
-            .onnx_multi(
-                "Attention",
-                3,
-                &[
-                    Input::Value(&query),
-                    Input::Value(&key),
-                    Input::Value(&value),
-                    window.as_ref().map_or(Input::Missing, Input::Value),
-                    Input::Value(&past_key),
-                    Input::Value(&past_value),
-                ],
-                &attributes,
-            )?
-            .into_iter();
-        let context = attended
-            .next()
-            .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
-        let mut key = attended
-            .next()
-            .ok_or_else(|| invalid("attention", "canonical operator omitted present key"))?;
-        let mut value = attended
-            .next()
-            .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
-        if self.cache_dtype != DataType::Float32 {
-            key = op.cast(&key, self.cache_dtype)?;
-            value = op.cast(&value, self.cache_dtype)?;
-        }
+        let (context, cache) = causal_attention(
+            op,
+            query,
+            key,
+            value,
+            input.cache,
+            CausalAttentionOptions {
+                query_heads: self.query_heads,
+                kv_heads: self.kv_heads,
+                cache_dtype: self.cache_dtype,
+                scale: self.attention_scale,
+                softcap: self.attention_softcap,
+                window: self.window.as_ref(),
+            },
+        )?;
+        let (key, value) = (cache.key, cache.value);
         let projected = self.output.forward(op, context)?;
         let projected = match &self.attention_post_norm {
             Some(norm) => norm.forward(op, projected)?,
@@ -1006,14 +1130,7 @@ impl Module for DenseBlock {
         };
         let hidden = match &self.residual {
             ResidualModule::Sequential { pre, post } => {
-                let residual = op.add(&input.hidden, &projected)?;
-                let unit = pre.forward(op, residual.clone())?;
-                let ffn = self.mlp.forward(op, unit)?;
-                let ffn = match post {
-                    Some(norm) => norm.forward(op, ffn)?,
-                    None => ffn,
-                };
-                op.add(&residual, &ffn)?
+                sequential_finish(op, input.hidden, projected, pre, &self.mlp, post.as_ref())?
             }
             ResidualModule::ParallelSharedNorm { post } => {
                 let ffn = self.mlp.forward(op, normalized)?;
@@ -1084,32 +1201,16 @@ impl DenseDecoder {
                         factors,
                     },
                     Some(width),
-                ) => {
-                    let mut frequencies = Vec::new();
-                    frequencies.try_reserve_exact(width / 2 * 4).map_err(|e| {
-                        invalid(
-                            "rotary constants",
-                            format!("allocate bounded numeric scratch: {e}"),
-                        )
-                    })?;
-                    frequencies.extend((0..width / 2).flat_map(|f| {
-                        (base.powf(-2. * f as f64 / width as f64) as f32).to_le_bytes()
-                    }));
-                    Some(Rotary {
-                        frequencies: TensorData::from_raw(
-                            DataType::Float32,
-                            vec![width / 2],
-                            frequencies,
-                        ),
-                        factors: factors
-                            .as_ref()
-                            .map(|name| parameter(&c, name))
-                            .transpose()?,
-                        scale: *scale,
-                        width: width as i64,
-                        layout: *layout,
-                    })
-                }
+                ) => Some(Rotary::new(
+                    width,
+                    *base,
+                    *scale,
+                    *layout,
+                    factors
+                        .as_ref()
+                        .map(|name| parameter(&c, name))
+                        .transpose()?,
+                )?),
                 (PositionEncoding::LearnedAbsolute { .. }, None) => None,
                 _ => {
                     return Err(invalid(
