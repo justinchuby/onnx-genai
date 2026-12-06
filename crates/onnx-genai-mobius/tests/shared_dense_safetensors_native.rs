@@ -83,6 +83,7 @@ fn definition(
     for (i, &width) in fixture.head_dims.iter().enumerate() {
         let key = |role: &str| format!("blk.{i}.{role}.weight");
         layers.push(DenseLayerDefinition {
+            residual: onnx_genai_mobius::models::dense::ResidualKind::Sequential,
             attention_window: None,
             query_heads: fixture.hidden / width,
             kv_heads: 1,
@@ -94,11 +95,13 @@ fn definition(
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: roles[&key("attn_norm")].clone(),
                 attention_norm_bias: None,
-                feed_forward_norm: roles[&key("ffn_norm")].clone(),
+                feed_forward_norm: Some(roles[&key("ffn_norm")].clone()),
                 feed_forward_norm_bias: None,
-                query: projection(roles, &key("attn_q")),
-                key: projection(roles, &key("attn_k")),
-                value: projection(roles, &key("attn_v")),
+                qkv: onnx_genai_mobius::models::dense::QkvWeights::Separate {
+                    query: projection(roles, &key("attn_q")),
+                    key: projection(roles, &key("attn_k")),
+                    value: projection(roles, &key("attn_v")),
+                },
                 attention_output: projection(roles, &key("attn_output")),
                 feed_forward: dense::FeedForwardWeights::Gated {
                     gate: projection(roles, &key("ffn_gate")),

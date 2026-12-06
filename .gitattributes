@@ -111,3 +111,7 @@ crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py text eol=lf
 crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py text eol=lf
 scripts/compare_checkpoint_logits.py text eol=lf
 scripts/test_compare_checkpoint_logits.py text eol=lf
+
+# Keep Phi-2 validation receipts and the independent driver byte-stable.
+docs/validation/2026-12-05-phi2/** -text
+crates/onnx-genai-mobius/tests/fixtures/phi2_reference.py text eol=lf
