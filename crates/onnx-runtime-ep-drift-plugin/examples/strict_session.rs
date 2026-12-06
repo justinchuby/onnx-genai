@@ -534,10 +534,12 @@ fn main() -> anyhow::Result<()> {
     let x = selection.create_named_value("x", DataType::Float32, static_shape([]));
     let cond = selection.create_named_value("cond", DataType::Bool, static_shape([2, 2]));
     let output = selection.create_named_value("output", DataType::Float32, static_shape([2, 2]));
+    let mask = selection.create_named_value("mask", DataType::Float32, static_shape([2, 2]));
     selection.add_input(left);
     selection.add_input(right);
     selection.add_input(x);
     selection.add_output(output);
+    selection.add_output(mask);
     selection.insert_node(Node::new(
         NodeId(0),
         "Equal",
@@ -550,16 +552,24 @@ fn main() -> anyhow::Result<()> {
         vec![Some(cond), Some(x), Some(left)],
         vec![output],
     ));
+    let mut cast = Node::new(NodeId(2), "Cast", vec![Some(cond)], vec![mask]);
+    cast.attributes
+        .insert("to".into(), onnx_runtime_ir::Attribute::Int(1));
+    selection.insert_node(cast);
     let left = Tensor::from_f32(&[2, 2], &[-0.0, 3.0, 4.0, f32::NAN])?;
     let right = Tensor::from_f32(&[2], &[0.0, f32::NAN])?;
     let x = Tensor::from_f32(&[], &[-9.0])?;
     let actual = build(selection)?.run(&[("left", &left), ("right", &right), ("x", &x)])?;
+    anyhow::ensure!(
+        actual[1].to_vec_f32() == [1., 0., 0., 0.],
+        "strict BOOL to FP32 Cast mismatch"
+    );
     let actual = actual[0].to_vec_f32();
     anyhow::ensure!(
         actual[..3] == [-9., 3., 4.] && actual[3].is_nan(),
         "strict FP32 Equal/Where selection mismatch"
     );
-    println!("PASS: strict broadcast FP32 Equal/Where with BOOL intermediate");
+    println!("PASS: strict broadcast FP32 Equal/Where with BOOL intermediate and Cast");
 
     check_trilu(build)?;
 

@@ -171,6 +171,8 @@ fn run_stage(
     previous: Option<&Outputs>,
     repeats: usize,
 ) -> Result<Run> {
+    let require_full_ep =
+        plugin.is_some() && std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() == Ok("1");
     let host = Arc::new(CpuExecutionProvider::new()?);
     let mut builder = InferenceSession::builder().model_graph(graph, weights);
     builder = if let Some((path, device_label)) = plugin {
@@ -182,7 +184,7 @@ fn run_stage(
             device_label,
             host,
         )?;
-        if std::env::var("NXRT_DECODER_REQUIRE_FULL_EP").as_deref() == Ok("1") {
+        if require_full_ep {
             builder
                 .option("optimization", "basic")
                 .execution_provider(Arc::new(provider.without_cpu_fallback()))
@@ -212,6 +214,11 @@ fn run_stage(
         .collect::<Result<BTreeMap<_, _>>>()?;
     let partitions = expected_partitions.len();
     let host_nodes = session.graph().nodes.len() - partitions;
+    if require_full_ep && host_nodes != 0 {
+        return Err(invalid(format!(
+            "strict decoder expected every node on the EP, found {host_nodes} nodes outside EP partitions"
+        )).into());
+    }
 
     let values = inputs(&session, tokens, past, previous)?;
     let feeds = values
