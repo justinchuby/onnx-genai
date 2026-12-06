@@ -344,9 +344,13 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         const int32_t left_dims[] = {l.b, l.h, l.w, l.c};
         const int32_t right_dims[] = {r.b, r.h, r.w, r.c};
         for (int dim = 0; dim < 4; ++dim) {
-          if (dim != axis && left_dims[dim] != right_dims[dim]) {
+          const int64_t combined =
+              dim == axis ? int64_t(left_dims[dim]) + right_dims[dim]
+                          : left_dims[dim];
+          if ((dim != axis && left_dims[dim] != right_dims[dim]) ||
+              combined != instruction.output[dim]) {
             throw std::invalid_argument(
-                "ML Drift region Concat inputs differ on a non-axis dimension");
+                "ML Drift region Concat has inconsistent dimensions");
           }
         }
         const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth,
@@ -388,6 +392,13 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         }
         const int32_t left_dims[] = {1, batch, rows, inner};
         const int32_t right_dims[] = {1, right_batch, inner, columns};
+        const int32_t matmul_output_dims[] = {1, batch, rows, columns};
+        if (shape_of(matmul_output_dims).DimensionsProduct() !=
+            output_shape.DimensionsProduct()) {
+          throw std::invalid_argument(
+              "ML Drift region MatMul result dimensions disagree with the "
+              "region output");
+        }
         const auto result = builder.BatchedMatMul(
             reshape(left, shape_of(left_dims)),
             reshape(values[node.right], shape_of(right_dims)));
@@ -424,8 +435,10 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       }
       auto output = values[outputs[i]];
       const auto shape = output.tensor_desc.GetBHWCShape();
-      if (std::find(graph->inputs.begin(), graph->inputs.end(), output.id) !=
-              graph->inputs.end() ||
+      const bool aliases_input = std::any_of(
+          values.begin(), values.begin() + input_count,
+          [&](const TensorHandle &input) { return input.id == output.id; });
+      if (aliases_input ||
           std::find(graph->outputs.begin(), graph->outputs.end(), output.id) !=
               graph->outputs.end()) {
         const auto copy = builder.AddTensor(shape, DataType::kFloat32);

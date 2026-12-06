@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -51,6 +52,30 @@ bool Run(int32_t channels) {
               channels);
   return true;
 }
+bool RejectBadRegionGeometry() {
+  const int32_t input_shapes[] = {1, 1, 2, 3, 1, 1, 3, 4};
+  const float *constants[] = {nullptr, nullptr};
+  const uint32_t outputs[] = {2};
+  const NxrtDriftRegionNode rows[] = {
+      {{NXRT_DRIFT_REGION_MATMUL, 0, 1}, {1, 1, 1, 1}, {1, 1, 2, 3, 4}},
+      {{NXRT_DRIFT_REGION_CONCAT, 0, 1}, {1, 1, 5, 3}, {2}},
+  };
+  const char *expected[] = {"MatMul result dimensions",
+                            "Concat has inconsistent dimensions"};
+  for (size_t i = 0; i < 2; ++i) {
+    char error[1024]{};
+    auto *graph =
+        nxrt_drift_compile_region(input_shapes, 2, constants, &rows[i], 1,
+                                  outputs, 1, error, sizeof(error));
+    if (graph || !std::strstr(error, expected[i])) {
+      nxrt_drift_release(graph);
+      std::fprintf(stderr, "Malformed region instruction %zu: %s\n", i, error);
+      return false;
+    }
+  }
+  std::puts("PASS: malformed region MatMul and Concat geometry rejected");
+  return true;
+}
 } // namespace
 
-int main() { return Run(5) && Run(16) ? 0 : 1; }
+int main() { return Run(5) && Run(16) && RejectBadRegionGeometry() ? 0 : 1; }
