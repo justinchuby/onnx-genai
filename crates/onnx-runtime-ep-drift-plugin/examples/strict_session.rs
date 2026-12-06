@@ -299,6 +299,28 @@ fn main() -> anyhow::Result<()> {
         vec![Some(data), Some(indices)],
         vec![result],
     ));
+    let mut constant_gather = gather.clone();
+    constant_gather.set_inputs(vec![indices]);
+    let table = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    constant_gather.set_initializer(
+        data,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Float32, vec![3, 2], table).into(),
+        ),
+    );
+    let mut constant_gather = build(constant_gather)?;
+    for (indices, expected) in [
+        ([0, -1, 1], [1., 2., 5., 6., 3., 4.]),
+        ([2, 0, -2], [5., 6., 1., 2., 3., 4.]),
+    ] {
+        let indices = Tensor::from_i64(&[1, 3], &indices)?;
+        let actual = constant_gather.run(&[("indices", &indices)])?;
+        anyhow::ensure!(actual[0].to_vec_f32() == expected);
+    }
+    println!("PASS: strict Gather reuses an immutable table for changing indices");
     let mut gather = build(gather)?;
     let data = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
     let indices = Tensor::from_i64(&[1, 3], &[0, -1, 1])?;
@@ -307,6 +329,9 @@ fn main() -> anyhow::Result<()> {
         actual[0].to_vec_f32() == [1., 2., 5., 6., 3., 4.],
         "incorrect ML Drift Gather output"
     );
+    let changed_table = Tensor::from_f32(&[3, 2], &[6., 5., 4., 3., 2., 1.])?;
+    let changed = gather.run(&[("data", &changed_table), ("indices", &indices)])?;
+    anyhow::ensure!(changed[0].to_vec_f32() == [6., 5., 2., 1., 4., 3.]);
     let invalid = Tensor::from_i64(&[1, 3], &[0, i64::MAX, 1])?;
     match gather.run(&[("data", &data), ("indices", &invalid)]) {
         Ok(_) => anyhow::bail!("ML Drift accepted an out-of-range Gather index"),
@@ -558,6 +583,37 @@ fn main() -> anyhow::Result<()> {
             .eq(values.into_iter().map(|value| (value as f32).to_bits())),
         "strict INT64 Cast disagrees with round-to-nearest-even reference"
     );
+    let mut cast_view = Graph::new();
+    cast_view.opset_imports.insert(String::new(), 14);
+    let data = cast_view.create_named_value("data", DataType::Int64, static_shape([3]));
+    let axes = cast_view.create_named_value("axes", DataType::Int64, static_shape([1]));
+    let view = cast_view.create_named_value("view", DataType::Int64, static_shape([3, 1]));
+    let output = cast_view.create_named_value("output", DataType::Float32, static_shape([3, 1]));
+    cast_view.add_input(data);
+    cast_view.add_output(output);
+    cast_view.set_initializer(
+        axes,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Int64, vec![1], vec![255; 8]).into(),
+        ),
+    );
+    cast_view.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(data), Some(axes)],
+        vec![view],
+    ));
+    let mut cast = Node::new(NodeId(1), "Cast", vec![Some(view)], vec![output]);
+    cast.attributes
+        .insert("to".into(), onnx_runtime_ir::Attribute::Int(1));
+    cast_view.insert_node(cast);
+    let integers = [i64::MIN, 16_777_217, i64::MAX];
+    let data = Tensor::from_i64(&[3], &integers)?;
+    let outputs = build(cast_view)?.run(&[("data", &data)])?;
+    anyhow::ensure!(
+        outputs[0].shape == [3, 1] && outputs[0].to_vec_f32() == integers.map(|x| x as f32)
+    );
+    println!("PASS: strict INT64 view followed by Cast uses the declared output geometry");
     println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
 
     for (input_shape, target_shape, result_shape) in [
@@ -616,7 +672,6 @@ fn main() -> anyhow::Result<()> {
     selection.add_input(right);
     selection.add_input(x);
     selection.add_output(output);
-    selection.add_output(mask);
     selection.insert_node(Node::new(
         NodeId(0),
         "Equal",
@@ -629,6 +684,8 @@ fn main() -> anyhow::Result<()> {
         vec![Some(cond), Some(x), Some(left)],
         vec![output],
     ));
+    let fused_selection = selection.clone();
+    selection.add_output(mask);
     let mut cast = Node::new(NodeId(2), "Cast", vec![Some(cond)], vec![mask]);
     cast.attributes
         .insert("to".into(), onnx_runtime_ir::Attribute::Int(1));
@@ -646,7 +703,13 @@ fn main() -> anyhow::Result<()> {
         actual[..3] == [-9., 3., 4.] && actual[3].is_nan(),
         "strict FP32 Equal/Where selection mismatch"
     );
-    println!("PASS: strict broadcast FP32 Equal/Where with BOOL intermediate and Cast");
+    let fused = build(fused_selection)?.run(&[("left", &left), ("right", &right), ("x", &x)])?;
+    let fused = fused[0].to_vec_f32();
+    anyhow::ensure!(
+        fused[..3] == actual[..3] && fused[3].is_nan(),
+        "strict fused FP32 Equal/Where selection mismatch"
+    );
+    println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
 
     check_trilu(build)?;
 

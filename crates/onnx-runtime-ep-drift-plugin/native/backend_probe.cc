@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -156,10 +158,117 @@ bool SharedTensorHandoff() {
       "PASS: Metal reused a shared tensor between graphs with padded channels");
   return true;
 }
+bool CheckShortAttention() {
+  constexpr int width = 3, heads = 2, keys = 5, channels = 2;
+  const int32_t shapes[] = {1, heads, 1,    width,    1, 1, width, keys,
+                            1, heads, keys, channels, 1, 1, 1,     keys};
+  const NxrtDriftRegionNode nodes[] = {
+      {{NXRT_DRIFT_REGION_MATMUL, 0, 1},
+       {1, heads, 1, keys},
+       {heads, 1, 1, width, keys}},
+      {{NXRT_DRIFT_ADD, 4, 3}, {1, heads, 1, keys}, {}},
+      {{NXRT_DRIFT_REGION_SOFTMAX, 5, 0}, {1, heads, 1, keys}, {}},
+      {{NXRT_DRIFT_REGION_MATMUL, 6, 2},
+       {1, heads, 1, channels},
+       {heads, heads, 1, keys, channels}},
+  };
+  const uint32_t output_ids[] = {7, 6};
+  const float *constants[] = {nullptr, nullptr, nullptr, nullptr};
+  char error[1024]{};
+  using Graph = std::unique_ptr<NxrtDriftGraph, decltype(&nxrt_drift_release)>;
+  Graph graph(nxrt_drift_compile_region(shapes, 4, constants, nodes, 4,
+                                        output_ids, 2, error, sizeof(error)),
+              nxrt_drift_release);
+  const float q[] = {1, 2, 3, -1, 1, 0};
+  const float k[] = {1, 0, 1, 2, 3, 0, 1, 2, -1, 0, 2, 2, 0, 1, 2};
+  const float mask[] = {0, -1, 0, -9, -4};
+  std::vector<float> v(heads * keys * channels);
+  for (size_t i = 0; i < v.size(); ++i)
+    v[i] = float(i) * 0.25f;
+  float result[heads * channels]{}, probabilities[heads * keys]{};
+  const void *inputs[] = {q, k, v.data(), mask};
+  void *outputs[] = {result, probabilities};
+  if (!graph ||
+      nxrt_drift_run(graph.get(), inputs, outputs, error, sizeof(error))) {
+    std::fprintf(stderr, "Short attention: %s\n", error);
+    return false;
+  }
+  for (int head = 0; head < heads; ++head) {
+    float scores[keys];
+    for (int key = 0; key < keys; ++key) {
+      scores[key] = mask[key];
+      for (int input = 0; input < width; ++input) {
+        scores[key] += q[head * width + input] * k[input * keys + key];
+      }
+    }
+    const float max_score = *std::max_element(scores, scores + keys);
+    float sum = 0;
+    for (auto &score : scores) {
+      score = std::exp(score - max_score);
+      sum += score;
+    }
+    for (int key = 0; key < keys; ++key) {
+      if (std::abs(scores[key] / sum - probabilities[head * keys + key]) >
+          0.00001f) {
+        std::fprintf(
+            stderr,
+            "Short attention changed a separately requested Softmax output\n");
+        return false;
+      }
+    }
+    for (int channel = 0; channel < channels; ++channel) {
+      float expected = 0;
+      for (int key = 0; key < keys; ++key) {
+        expected +=
+            scores[key] / sum * v[(head * keys + key) * channels + channel];
+      }
+      if (std::abs(expected - result[head * channels + channel]) > 0.00001f) {
+        std::fprintf(stderr, "Short attention output differs from reference\n");
+        return false;
+      }
+    }
+  }
+  std::puts("PASS: short masked attention with shared keys, channel padding, "
+            "and exposed Softmax");
+  return true;
+}
+bool CheckCompareSelect() {
+  const int32_t shapes[] = {1, 1, 2, 3, 1, 1, 1, 3,
+                            1, 1, 1, 1, 1, 1, 2, 3};
+  const NxrtDriftRegionNode node{
+      {NXRT_DRIFT_REGION_COMPARE_SELECT, 0, 1}, {1, 1, 2, 3}, {2, 3}};
+  const uint32_t output_id = 4;
+  const float *constants[] = {nullptr, nullptr, nullptr, nullptr};
+  char error[1024]{};
+  using Graph = std::unique_ptr<NxrtDriftGraph, decltype(&nxrt_drift_release)>;
+  Graph graph(nxrt_drift_compile_region(shapes, 4, constants, &node, 1,
+                                       &output_id, 1, error, sizeof(error)),
+              nxrt_drift_release);
+  const float a[] = {0, 1, 2, 0, 2, 1};
+  const float b[] = {0, 1, 1};
+  const float yes = -9;
+  const float no[] = {1, 2, 3, 4, 5, 6};
+  float result[6]{};
+  const float expected[] = {-9, -9, 3, -9, 5, -9};
+  const void *inputs[] = {a, b, &yes, no};
+  void *outputs[] = {result};
+  if (!graph ||
+      nxrt_drift_run(graph.get(), inputs, outputs, error, sizeof(error))) {
+    std::fprintf(stderr, "Broadcast CompareSelect: %s\n", error);
+    return false;
+  }
+  if (!std::equal(result, result + 6, expected)) {
+    std::fputs("Broadcast CompareSelect output differs from reference\n", stderr);
+    return false;
+  }
+  std::puts("PASS: fused broadcast CompareSelect");
+  return true;
+}
 } // namespace
 
 int main() {
-  return Run(5) && Run(16) && RejectBadRegionGeometry() && SharedTensorHandoff()
+  return Run(5) && Run(16) && RejectBadRegionGeometry() &&
+                 SharedTensorHandoff() && CheckShortAttention() && CheckCompareSelect()
              ? 0
              : 1;
 }

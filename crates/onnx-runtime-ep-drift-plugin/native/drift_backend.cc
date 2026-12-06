@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "ml_drift/common/gpu_model_builder.h"
 #include "ml_drift/common/kernels/strided_slice.h"
@@ -191,6 +193,154 @@ ml_drift::TensorHandle LowerSlice(ml_drift::GpuModelBuilder &builder,
   return result;
 }
 
+// For skinny dynamic products, reading the existing right tensor is cheaper
+// than dispatching a separate conversion to a convolution weight layout.
+ml_drift::TensorHandle DirectSmallMatMul(ml_drift::GpuModelBuilder &builder,
+                                         const ml_drift::TensorHandle &left,
+                                         const ml_drift::TensorHandle &right,
+                                         ml_drift::BHWC output_shape) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("left", left.tensor_desc);
+  operation->AddSrcTensor("right", right.tensor_desc);
+  operation->AddDstTensor("output", output.tensor_desc);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || batch >= args.output.Height() ||
+      slice >= args.output.Slices()) {
+    return;
+  }
+  int right_batch = args.right.Height() == 1 ? 0 : batch;
+  int inner = args.left.Channels();
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int k = 0; k < inner; k += 4) {
+    float4 a = args.left.Read(row, batch, k / 4);
+    sum += a.x * args.right.Read(k, right_batch, slice);
+    if (k + 1 < inner) sum += a.y * args.right.Read(k + 1, right_batch, slice);
+    if (k + 2 < inner) sum += a.z * args.right.Read(k + 2, right_batch, slice);
+    if (k + 3 < inner) sum += a.w * args.right.Read(k + 3, right_batch, slice);
+  }
+  args.output.Write(sum, row, batch, slice);
+}
+)";
+  builder.AddGpuOperation({left, right}, output, std::move(operation),
+                          "onnx_small_matmul");
+  return output;
+}
+
+// All scores for a short attention window fit in private registers. One
+// invocation consumes them and writes its output channel slice.
+ml_drift::TensorHandle DirectSmallAttention(ml_drift::GpuModelBuilder &builder,
+                                            const ml_drift::TensorHandle &query,
+                                            const ml_drift::TensorHandle &key,
+                                            const ml_drift::TensorHandle &value,
+                                            const ml_drift::TensorHandle &mask,
+                                            ml_drift::BHWC output_shape) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  operation->AddSrcTensor("query", query.tensor_desc);
+  operation->AddSrcTensor("key", key.tensor_desc);
+  operation->AddSrcTensor("value", value.tensor_desc);
+  operation->AddSrcTensor("mask", mask.tensor_desc);
+  operation->AddDstTensor("output", output.tensor_desc);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || batch >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int keys = args.key.Channels();
+  int width = args.query.Channels();
+  int key_batch = args.key.Height() == 1 ? 0 : batch;
+  int value_batch = args.value.Height() == 1 ? 0 : batch;
+  int mask_row = args.mask.Width() == 1 ? 0 : row;
+  int mask_batch = args.mask.Height() == 1 ? 0 : batch;
+  float scores[16];
+  for (int block = 0; block < (keys + 3) / 4; ++block) {
+    float4 score = ucl::Init<float4>(0.0f);
+    for (int k = 0; k < width; k += 4) {
+      float4 q = args.query.Read(row, batch, k / 4);
+      score += q.x * args.key.Read(k, key_batch, block);
+      if (k + 1 < width) score += q.y * args.key.Read(k + 1, key_batch, block);
+      if (k + 2 < width) score += q.z * args.key.Read(k + 2, key_batch, block);
+      if (k + 3 < width) score += q.w * args.key.Read(k + 3, key_batch, block);
+    }
+    if (args.mask.Channels() == 1) {
+      score += ucl::Init<float4>(args.mask.Read(mask_row, mask_batch, 0).x);
+    } else {
+      score += args.mask.Read(mask_row, mask_batch, block);
+    }
+    scores[block * 4] = score.x;
+    scores[block * 4 + 1] = score.y;
+    scores[block * 4 + 2] = score.z;
+    scores[block * 4 + 3] = score.w;
+  }
+  float maximum = scores[0];
+  for (int k = 1; k < keys; ++k) {
+    maximum = max(maximum, scores[k]);
+  }
+  float4 accumulated = ucl::Init<float4>(0.0f);
+  float sum = 0.0f;
+  for (int k = 0; k < keys; ++k) {
+    float weight = exp(scores[k] - maximum);
+    accumulated += weight * args.value.Read(k, value_batch, slice);
+    sum += weight;
+  }
+  args.output.Write(accumulated / sum, row, batch, slice);
+}
+)";
+  builder.AddGpuOperation({query, key, value, mask}, output,
+                          std::move(operation), "onnx_small_attention");
+  return output;
+}
+
+ml_drift::TensorHandle
+CompareSelect(ml_drift::GpuModelBuilder &builder,
+              const std::array<ml_drift::TensorHandle, 4> &operands,
+              ml_drift::BHWC shape) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto operation = std::make_unique<GPUOperation>();
+  const char *names[] = {"a", "b", "yes", "no"};
+  for (size_t i = 0; i < operands.size(); ++i)
+    operation->AddSrcTensor(names[i], operands[i].tensor_desc);
+  operation->AddDstTensor("output", output.tensor_desc);
+  operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  float4 a = args.a.Read(x, y, s, b);
+  float4 c = args.b.Read(x, y, s, b);
+  float4 t = args.yes.Read(x, y, s, b);
+  float4 f = args.no.Read(x, y, s, b);
+  float4 result;
+  result.x = a.x == c.x ? t.x : f.x;
+  result.y = a.y == c.y ? t.y : f.y;
+  result.z = a.z == c.z ? t.z : f.z;
+  result.w = a.w == c.w ? t.w : f.w;
+  args.output.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation(
+      std::vector<TensorHandle>(operands.begin(), operands.end()), output,
+      std::move(operation), "onnx_compare_select");
+  return output;
+}
+
 } // namespace
 
 extern "C" NxrtDriftGraph *
@@ -278,11 +428,183 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       Channels(dims, 4);
       return BHWC(dims[0], dims[1], dims[2], dims[3]);
     };
+    // The program's value numbers are inputs followed by one result per
+    // instruction. Recognize the last-axis RMS calculation in that SSA form,
+    // then retain any original intermediates still exposed or used elsewhere.
+    std::vector<NxrtDriftRegionNode> program(nodes, nodes + node_count);
+    const auto has_right = [](uint32_t op) {
+      return op <= NXRT_DRIFT_POW || op == NXRT_DRIFT_REGION_MATMUL ||
+             op == NXRT_DRIFT_REGION_CONCAT ||
+             op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
+             op == NXRT_DRIFT_REGION_COMPARE_SELECT;
+    };
+    for (size_t i = 0; i < node_count; ++i) {
+      const auto &node = program[i].node;
+      const size_t earlier = input_count + i;
+      if (node.left >= earlier ||
+          (has_right(node.op) && node.right >= earlier)) {
+        throw std::invalid_argument(
+            "ML Drift region input must name an earlier value");
+      }
+      // RMS is emitted only after verifying the source expression below.
+      if (node.op == NXRT_DRIFT_REGION_COMPARE_SELECT &&
+          (static_cast<size_t>(program[i].geometry[0]) >= earlier ||
+           static_cast<size_t>(program[i].geometry[1]) >= earlier)) {
+        throw std::invalid_argument(
+            "ML Drift region CompareSelect values must name earlier operands");
+      }
+      if (node.op >= NXRT_DRIFT_REGION_RMS &&
+          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT) {
+        throw std::invalid_argument(
+            "ML Drift region instruction is unsupported");
+      }
+      shape_of(program[i].output);
+    }
+    const auto producer =
+        [&](uint32_t id, uint32_t operation) -> const NxrtDriftRegionNode * {
+      if (id < input_count)
+        return nullptr;
+      const auto &instruction = program[id - input_count];
+      return instruction.node.op == operation ? &instruction : nullptr;
+    };
+    const auto dims_of = [&](uint32_t id) {
+      return id < input_count ? inputs + id * 4
+                              : program[id - input_count].output;
+    };
+    const auto scalar = [&](uint32_t id, float *value) {
+      if (id >= input_count || !constant_data[id] ||
+          shape_of(dims_of(id)).DimensionsProduct() != 1)
+        return false;
+      *value = constant_data[id][0];
+      return true;
+    };
+    for (auto &instruction : program) {
+      auto &node = instruction.node;
+      if (node.op != NXRT_DRIFT_MUL)
+        continue;
+      uint32_t source = node.left;
+      const auto *divide = producer(node.right, NXRT_DRIFT_DIV);
+      if (!divide) {
+        source = node.right;
+        divide = producer(node.left, NXRT_DRIFT_DIV);
+      }
+      if (!divide)
+        continue;
+      float numerator;
+      if (!scalar(divide->node.left, &numerator) || numerator != 1.0f)
+        continue;
+      const auto *sqrt = producer(divide->node.right, NXRT_DRIFT_SQRT);
+      const auto *add =
+          sqrt ? producer(sqrt->node.left, NXRT_DRIFT_ADD) : nullptr;
+      if (!add)
+        continue;
+      const auto *mean = producer(add->node.left, NXRT_DRIFT_REGION_MEAN);
+      uint32_t epsilon_id = add->node.right;
+      if (!mean) {
+        mean = producer(add->node.right, NXRT_DRIFT_REGION_MEAN);
+        epsilon_id = add->node.left;
+      }
+      if (!mean)
+        continue;
+      float epsilon, exponent;
+      if (!scalar(epsilon_id, &epsilon) || !(epsilon > 0.0f) ||
+          !std::isfinite(epsilon))
+        continue;
+      const auto *square = producer(mean->node.left, NXRT_DRIFT_POW);
+      if (!square || square->node.left != source ||
+          !scalar(square->node.right, &exponent) || exponent != 2.0f)
+        continue;
+      const auto source_shape = shape_of(dims_of(source));
+      const BHWC reduced(source_shape.b, source_shape.h, source_shape.w, 1);
+      if (shape_of(square->output) != source_shape ||
+          shape_of(mean->output) != reduced ||
+          shape_of(add->output) != reduced ||
+          shape_of(sqrt->output) != reduced ||
+          shape_of(divide->output) != reduced ||
+          shape_of(instruction.output) != source_shape)
+        continue;
+      node = {NXRT_DRIFT_REGION_RMS, source, 0};
+      static_assert(sizeof(epsilon) == sizeof(instruction.geometry[0]));
+      std::memcpy(&instruction.geometry[0], &epsilon, sizeof(epsilon));
+    }
+
+    for (auto &instruction : program) {
+      auto &node = instruction.node;
+      if (node.op != NXRT_DRIFT_REGION_MATMUL)
+        continue;
+      const auto *softmax = producer(node.left, NXRT_DRIFT_REGION_SOFTMAX);
+      const auto *add =
+          softmax ? producer(softmax->node.left, NXRT_DRIFT_ADD) : nullptr;
+      if (!add)
+        continue;
+      const auto *scores = producer(add->node.left, NXRT_DRIFT_REGION_MATMUL);
+      uint32_t mask_id = add->node.right;
+      if (!scores) {
+        scores = producer(add->node.right, NXRT_DRIFT_REGION_MATMUL);
+        mask_id = add->node.left;
+      }
+      if (!scores || scores->node.right > INT32_MAX || mask_id > INT32_MAX)
+        continue;
+      const auto *geometry = scores->geometry;
+      const int batch = geometry[0], rows = geometry[2], width = geometry[3],
+                keys = geometry[4];
+      if (keys <= 0 || keys > 16 || rows <= 0 || rows > 4 || width <= 0 ||
+          width > 128 || instruction.geometry[4] > 128)
+        continue;
+      const auto q = shape_of(dims_of(scores->node.left));
+      const auto k = shape_of(dims_of(scores->node.right));
+      const auto v = shape_of(dims_of(node.right));
+      const auto mask = shape_of(dims_of(mask_id));
+      const BHWC attention(1, batch, rows, keys);
+      if (shape_of(scores->output) != attention ||
+          shape_of(add->output) != attention ||
+          shape_of(softmax->output) != attention ||
+          q != BHWC(1, batch, rows, width) ||
+          k != BHWC(1, geometry[1], width, keys) ||
+          v !=
+              BHWC(1, instruction.geometry[1], keys, instruction.geometry[4]) ||
+          shape_of(instruction.output) != BHWC(1, batch, rows, v.c) ||
+          (k.h != 1 && k.h != batch) || (v.h != 1 && v.h != batch) ||
+          mask.b != 1 || (mask.h != 1 && mask.h != batch) ||
+          (mask.w != 1 && mask.w != rows) || (mask.c != 1 && mask.c != keys) ||
+          instruction.geometry[0] != batch || instruction.geometry[2] != rows ||
+          instruction.geometry[3] != keys)
+        continue;
+      instruction.geometry[0] = static_cast<int32_t>(scores->node.right);
+      instruction.geometry[1] = static_cast<int32_t>(mask_id);
+      node = {NXRT_DRIFT_REGION_SMALL_ATTENTION, scores->node.left, node.right};
+    }
+
+    std::vector<bool> live(input_count + node_count);
+    for (size_t i = 0; i < output_count; ++i) {
+      if (outputs[i] < input_count || outputs[i] >= live.size()) {
+        throw std::invalid_argument(
+            "ML Drift region output must name a computed value");
+      }
+      live[outputs[i]] = true;
+    }
+    for (size_t i = node_count; i-- > 0;) {
+      if (!live[input_count + i])
+        continue;
+      const auto &node = program[i].node;
+      live[node.left] = true;
+      if (has_right(node.op))
+        live[node.right] = true;
+      if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
+          node.op == NXRT_DRIFT_REGION_COMPARE_SELECT) {
+        live[program[i].geometry[0]] = true;
+        live[program[i].geometry[1]] = true;
+      }
+    }
     std::vector<TensorHandle> values;
     values.reserve(input_count + node_count);
     for (size_t i = 0; i < input_count; ++i) {
       const auto shape = shape_of(inputs + 4 * i);
       if (constant_data[i]) {
+        if (!live[i]) {
+          values.emplace_back();
+          continue;
+        }
         values.push_back(builder.AddConstantTensor(
             nxrt_drift::InputTensor(shape, constant_data[i]),
             DataType::kFloat32));
@@ -301,7 +623,11 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       return previous == shape ? value : builder.Reshape(value, shape);
     };
     for (size_t i = 0; i < node_count; ++i) {
-      const auto &instruction = nodes[i];
+      if (!live[input_count + i]) {
+        values.emplace_back();
+        continue;
+      }
+      const auto &instruction = program[i];
       const auto &node = instruction.node;
       const auto output_shape = shape_of(instruction.output);
       const bool binary = node.op <= NXRT_DRIFT_POW ||
@@ -320,7 +646,28 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
                (shape.w == 1 || shape.w == output_shape.w) &&
                (shape.c == 1 || shape.c == output_shape.c);
       };
-      if (node.op == NXRT_DRIFT_REGION_SLICE) {
+      if (node.op == NXRT_DRIFT_REGION_COMPARE_SELECT) {
+        std::array<TensorHandle, 4> operands{left, values[node.right],
+                                             values[instruction.geometry[0]],
+                                             values[instruction.geometry[1]]};
+        for (auto &operand : operands) {
+          if (!broadcasts(operand)) {
+            throw std::invalid_argument("ML Drift CompareSelect operand does "
+                                        "not broadcast to the result");
+          }
+          if (operand.tensor_desc.GetBHWCShape() != output_shape)
+            operand = builder.Tile(operand, output_shape);
+        }
+        values.push_back(CompareSelect(builder, operands, output_shape));
+      } else if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION) {
+        values.push_back(DirectSmallAttention(
+            builder, left, values[instruction.geometry[0]], values[node.right],
+            values[instruction.geometry[1]], output_shape));
+      } else if (node.op == NXRT_DRIFT_REGION_RMS) {
+        float epsilon;
+        std::memcpy(&epsilon, &instruction.geometry[0], sizeof(epsilon));
+        values.push_back(builder.RMSNormalization(left, epsilon));
+      } else if (node.op == NXRT_DRIFT_REGION_SLICE) {
         values.push_back(LowerSlice(builder, left, instruction.geometry,
                                     instruction.geometry + 4,
                                     instruction.output));
@@ -399,11 +746,60 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
               "ML Drift region MatMul result dimensions disagree with the "
               "region output");
         }
-        const auto result = builder.BatchedMatMul(
-            reshape(left, shape_of(left_dims)),
-            reshape(values[node.right], shape_of(right_dims)));
-        nxrt_drift::Check("Lower ML Drift region MatMul", result.status());
-        values.push_back(reshape(*result, output_shape));
+        const auto expected_left = shape_of(left_dims);
+        const auto expected_right = shape_of(right_dims);
+        const auto &right = values[node.right];
+        if (right.tensor_desc.GetBHWCShape().DimensionsProduct() !=
+            expected_right.DimensionsProduct()) {
+          throw std::invalid_argument("ML Drift region MatMul weight geometry "
+                                      "disagrees with the input");
+        }
+        // ONNX stores this immutable matrix as [input, output]. Pass an OHWI
+        // projection to Drift so its kernel-specific packing happens at compile
+        // time. Dynamic and per-batch matrices still use the batched operation.
+        if (right_batch == 1 && node.right < input_count &&
+            constant_data[node.right]) {
+          const auto *weights = constant_data[node.right];
+          FullyConnectedAttributes projection;
+          projection.weights.shape = OHWI(columns, 1, 1, inner);
+          projection.weights.data.resize(size_t(inner) * columns);
+          // Tile the transpose so both the source and destination cache lines
+          // get reused while preparing a wide vocabulary projection.
+          constexpr size_t tile = 32;
+          const size_t input_channels = inner, output_channels = columns;
+          for (size_t input_start = 0; input_start < input_channels;
+               input_start += tile) {
+            for (size_t output_start = 0; output_start < output_channels;
+                 output_start += tile) {
+              const size_t input_end =
+                  std::min(input_start + tile, input_channels);
+              const size_t output_end =
+                  std::min(output_start + tile, output_channels);
+              for (size_t output = output_start; output < output_end;
+                   ++output) {
+                for (size_t input = input_start; input < input_end; ++input) {
+                  projection.weights.data[size_t(output) * inner + input] =
+                      weights[size_t(input) * columns + output];
+                }
+              }
+            }
+          }
+          const auto flat = reshape(left, BHWC(1, 1, batch * rows, inner));
+          values.push_back(
+              reshape(builder.FullyConnected(flat, projection), output_shape));
+        } else {
+          if (rows <= 4 && inner <= 128 && columns <= 128) {
+            const auto result = DirectSmallMatMul(
+                builder, reshape(left, expected_left),
+                reshape(right, expected_right), shape_of(matmul_output_dims));
+            values.push_back(reshape(result, output_shape));
+          } else {
+            const auto result = builder.BatchedMatMul(
+                reshape(left, expected_left), reshape(right, expected_right));
+            nxrt_drift::Check("Lower ML Drift region MatMul", result.status());
+            values.push_back(reshape(*result, output_shape));
+          }
+        }
       } else if (binary) {
         const auto right = values[node.right];
         if (!broadcasts(left) || !broadcasts(right)) {
@@ -452,6 +848,17 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
     nxrt_drift::Check(
         "Finalize ML Drift region",
         builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    // A weight used only by a prepared projection has no remaining reads
+    // from its original row-major tensor.
+    std::unordered_set<ValueId> device_reads(graph->outputs.begin(),
+                                             graph->outputs.end());
+    for (const auto &operation : model.nodes) {
+      device_reads.insert(operation.inputs.begin(), operation.inputs.end());
+    }
+    for (size_t i = 0; i < input_count; ++i) {
+      if (constant_data[i] && live[i] && !device_reads.count(values[i].id))
+        model.const_tensors.erase(values[i].id);
+    }
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
@@ -604,8 +1011,9 @@ nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
-                         char *error, size_t error_size) {
+nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
+                              const float *immutable_data, char *error,
+                              size_t error_size) {
   try {
     using namespace ml_drift;
     const int32_t data_dims[] = {rows, columns};
@@ -617,12 +1025,21 @@ nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     const BHWC data_shape(1, 1, rows, columns);
     const BHWC index_shape(1, 1, 1, count);
-    const auto data = builder.AddTensor(data_shape, DataType::kFloat32);
+    const auto data =
+        immutable_data
+            ? builder.AddConstantTensor(
+                  nxrt_drift::InputTensor(data_shape, immutable_data),
+                  DataType::kFloat32)
+            : builder.AddTensor(data_shape, DataType::kFloat32);
     const auto indices = builder.AddTensor(index_shape, DataType::kInt32);
     const auto output = builder.Gather(data, indices, Axis::kWidth);
-    graph->inputs = {data.id, indices.id};
+    if (!immutable_data) {
+      graph->inputs.push_back(data.id);
+      graph->input_ports.push_back({data_shape});
+    }
+    graph->inputs.push_back(indices.id);
+    graph->input_ports.push_back({index_shape, DataType::kInt32});
     graph->outputs = {output.id};
-    graph->input_ports = {{data_shape}, {index_shape, DataType::kInt32}};
     graph->output_ports = {{BHWC(1, 1, count, columns)}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Gather",

@@ -189,7 +189,6 @@ impl Kernel for SliceKernel {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Slice", &error))?,
                 output_shape,
                 input_shapes: vec![self.input_shape.clone()],
-                index_bound: None,
                 backend: Arc::clone(&self.backend),
             },
         ));

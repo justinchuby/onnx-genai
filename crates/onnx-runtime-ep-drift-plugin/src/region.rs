@@ -11,7 +11,7 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
 
 use super::{
-    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, WordLayout, bhwc, concat_shape,
+    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SelectOp, WordLayout, bhwc, concat_shape,
     diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
 };
 
@@ -69,7 +69,9 @@ struct Instruction {
 
 impl Instruction {
     fn arity(&self) -> usize {
-        if self.op <= 3 || matches!(self.op, MATMUL | CONCAT) {
+        if self.op == COMPARE_SELECT_CODE {
+            4
+        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT) {
             2
         } else {
             1
@@ -105,6 +107,26 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     };
     let output = fp32_shape(node.output_values().next()?)?;
     let geometry = expand_bhwc(&output)?;
+    if node.domain == DOMAIN && node.op_type == COMPARE_SELECT && node.version == Some(1) {
+        let inputs = node
+            .input_values()
+            .map(fp32_shape)
+            .collect::<Option<Vec<_>>>()?;
+        let [a, b, t, f] = inputs.as_slice() else {
+            return None;
+        };
+        let condition = onnx_runtime_ir::broadcast_shapes(a, b).ok()?;
+        let result = onnx_runtime_ir::broadcast_shapes(t, f).ok()?;
+        if onnx_runtime_ir::broadcast_shapes(&condition, &result).ok()? == output {
+            return Some(Instruction {
+                op: COMPARE_SELECT_CODE,
+                first_operand: 0,
+                output: geometry,
+                geometry: [0; 8],
+            });
+        }
+        return None;
+    }
     if let Some(layout) = WordLayout::for_node(node, opset) {
         let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
             return None;
@@ -262,6 +284,148 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     }
 }
 
+const CAST_VIEW: &str = "CastInt64View";
+const COMPARE_SELECT: &str = "CompareSelect";
+const COMPARE_SELECT_CODE: u32 = 19;
+
+pub(super) fn is_cast_view(node: &Node) -> bool {
+    node.domain == DOMAIN && node.op_type == CAST_VIEW && node.version == Some(1)
+}
+
+struct FuseCastViews;
+
+impl OptimizationPass for FuseCastViews {
+    fn name(&self) -> &str {
+        "MLDriftFuseCastViews"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let groups = graph
+            .nodes
+            .values()
+            .filter_map(|cast| {
+                if !super::is_f32_cast(cast, graph.effective_opset(cast)?)
+                    || cast.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let intermediate = cast.input_values().next()?;
+                let metadata = graph.try_value(intermediate)?;
+                let id = metadata.producer?;
+                if metadata.dtype != DataType::Int64
+                    || metadata.is_graph_output
+                    || captured.contains(&intermediate)
+                    || graph.consumers(intermediate) != [cast.id]
+                {
+                    return None;
+                }
+                let view = graph.node(id);
+                let Some(layout @ WordLayout::Unsqueeze) =
+                    WordLayout::for_node(view, graph.effective_opset(view)?)
+                else {
+                    return None;
+                };
+                let [Some(data), Some(axes)] = view.inputs.as_slice() else {
+                    return None;
+                };
+                let data_info = graph.try_value(*data)?;
+                let output_id = cast.output_values().next()?;
+                let output_info = graph.try_value(output_id)?;
+                if data_info.dtype != DataType::Int64 || output_info.dtype != DataType::Float32 {
+                    return None;
+                }
+                let shape = as_static_shape(data_info.tensor_shape()?)?;
+                let expected = layout.output_shape(&shape, &constant_i64(graph, *axes)?)?;
+                if as_static_shape(metadata.tensor_shape()?)? != expected
+                    || as_static_shape(output_info.tensor_shape()?)? != expected
+                {
+                    return None;
+                }
+                let mut fused = Node::new(cast.id, CAST_VIEW, vec![Some(*data)], vec![output_id]);
+                fused.domain = DOMAIN.into();
+                fused.version = Some(1);
+                fused.name.clone_from(&cast.name);
+                Some((vec![id, cast.id], fused))
+            })
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+struct FuseCompareSelect;
+
+impl OptimizationPass for FuseCompareSelect {
+    fn name(&self) -> &str {
+        "MLDriftFuseCompareSelect"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let groups = graph
+            .nodes
+            .values()
+            .filter_map(|select| {
+                if SelectOp::for_node(select, graph.effective_opset(select)?)? != SelectOp::Where
+                    || select.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let [Some(condition), Some(t), Some(f)] = select.inputs.as_slice() else {
+                    return None;
+                };
+                let metadata = graph.try_value(*condition)?;
+                let compare = graph.node(metadata.producer?);
+                if metadata.dtype != DataType::Bool
+                    || metadata.is_graph_output
+                    || captured.contains(condition)
+                    || graph.consumers(*condition) != [select.id]
+                    || SelectOp::for_node(compare, graph.effective_opset(compare)?)?
+                        != SelectOp::Equal
+                    || compare.has_runtime_artifact()
+                {
+                    return None;
+                }
+                let [Some(a), Some(b)] = compare.inputs.as_slice() else {
+                    return None;
+                };
+                let mut fused = Node::new(
+                    select.id,
+                    COMPARE_SELECT,
+                    vec![Some(*a), Some(*b), Some(*t), Some(*f)],
+                    select.output_values().collect(),
+                );
+                fused.domain = DOMAIN.into();
+                fused.version = Some(1);
+                fused.name.clone_from(&select.name);
+                instruction(graph, &fused)?;
+                Some((vec![compare.id, select.id], fused))
+            })
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
 pub(super) struct FuseRegions;
 
 impl OptimizationPass for FuseRegions {
@@ -272,8 +436,12 @@ impl OptimizationPass for FuseRegions {
     fn run(
         &self,
         graph: &mut Graph,
-        _: &PassContext,
+        context: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        // Admit and validate the composed rewrite once. CompareSelect is
+        // just an intermediate representation until this pass builds its region.
+        FuseCastViews.run(graph, context)?;
+        FuseCompareSelect.run(graph, context)?;
         let Ok(order) = graph.topological_order() else {
             return Ok(());
         };
@@ -301,7 +469,7 @@ impl OptimizationPass for FuseRegions {
             let Some(&last) = members.last() else {
                 continue;
             };
-            if members.len() == 1 && supported[&last].op != MATMUL {
+            if members.len() == 1 && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE) {
                 continue;
             }
             if let Some(replacement) = make_node(graph, &supported, members) {
@@ -360,7 +528,12 @@ fn make_node(
             operands.next().unwrap_or(0),
         ]);
         program.extend(op.output.into_iter().map(i64::from));
-        program.extend(op.geometry.into_iter().map(i64::from));
+        let mut geometry = op.geometry.map(i64::from);
+        if op.op == COMPARE_SELECT_CODE {
+            geometry[0] = operands.next()?;
+            geometry[1] = operands.next()?;
+        }
+        program.extend(geometry);
         slots.insert(node.output_values().next()?, boundary.len() + index);
     }
     let mut outputs = Vec::new();

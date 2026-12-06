@@ -72,6 +72,9 @@ enum {
   NXRT_DRIFT_REGION_EXPAND = 14,
   NXRT_DRIFT_REGION_CONCAT = 15,
   NXRT_DRIFT_REGION_SLICE = 16,
+  NXRT_DRIFT_REGION_RMS = 17,
+  NXRT_DRIFT_REGION_SMALL_ATTENTION = 18,
+  NXRT_DRIFT_REGION_COMPARE_SELECT = 19,
 };
 typedef struct NxrtDriftRegionNode {
   NxrtDriftNode node;
@@ -111,9 +114,12 @@ nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
 
 // Gather from a row-major FP32 matrix along the row axis. Indices use
 // contiguous int32 storage and must already be normalized into [0, rows).
+// When immutable_data is supplied, the compiled graph owns the table and
+// takes only the indices as a runtime input.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_gather(int32_t rows, int32_t columns, int32_t count,
-                         char *error, size_t error_size);
+nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
+                              const float *immutable_data, char *error,
+                              size_t error_size);
 
 // Equal has two FP32 inputs and writes INT32 predicate lanes. Where takes
 // an INT32 predicate and two FP32 values. Shapes are positive BHWC.

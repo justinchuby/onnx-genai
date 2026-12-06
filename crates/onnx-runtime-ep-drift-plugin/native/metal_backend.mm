@@ -5,6 +5,9 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -280,15 +283,44 @@ public:
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
+      static const bool trace =
+          std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
+      using Clock = std::chrono::steady_clock;
+      const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
+      std::vector<bool> has_staged_output(output_ids.size(), false);
+      output_staging_.resize(output_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (auto shared = LookupSharedTensor(outputs[i])) {
           shared_outputs.push_back(PrepareSharedCopy(
               std::move(shared), *device_, inference_.GetTensor(output_ids[i]),
               output_ports[i], false));
           has_shared_output[i] = true;
+          continue;
+        }
+        // Large slice-major outputs otherwise require a scalar CPU unpack.
+        // Read back a contiguous logical tensor through reusable staging.
+        constexpr size_t min_staged_bytes = 64 * 1024;
+        const size_t bytes =
+            size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
+        auto *tensor = inference_.GetTensor(output_ids[i]);
+        if (bytes >= min_staged_bytes && tensor &&
+            tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer) {
+          auto &staging = output_staging_[i];
+          if (!staging) {
+            id<MTLBuffer> buffer =
+                [device_->device newBufferWithLength:bytes
+                                             options:MTLResourceStorageModeShared];
+            if (buffer && buffer.contents)
+              staging = std::make_shared<MetalSharedTensor>(device_, buffer);
+          }
+          if (staging) {
+            shared_outputs.push_back(PrepareSharedCopy(
+                staging, *device_, tensor, output_ports[i], false));
+            has_staged_output[i] = true;
+          }
         }
       }
       for (size_t i = 0; i < input_ids.size(); ++i) {
@@ -370,10 +402,21 @@ public:
         [encoder endEncoding];
       }
       EncodeSharedCopies(commands, *device_, shared_inputs);
-      inference_.EncodeWithCommandBuffer(commands);
+      // Dispatches use a serial compute encoder on hazard-tracked resources.
+      // Opening an encoder per operator adds submission work even inside one
+      // command buffer.
+      id<MTLComputeCommandEncoder> inference_encoder =
+          [commands computeCommandEncoder];
+      if (!inference_encoder) {
+        throw std::runtime_error("Metal could not encode the ML Drift graph");
+      }
+      inference_.EncodeWithEncoder(inference_encoder);
+      [inference_encoder endEncoding];
       EncodeSharedCopies(commands, *device_, shared_outputs);
+      const auto encoded = trace ? Clock::now() : Clock::time_point{};
       [commands commit];
       [commands waitUntilCompleted];
+      const auto complete = trace ? Clock::now() : Clock::time_point{};
       if (commands.status != MTLCommandBufferStatusCompleted) {
         const char *detail = commands.error.localizedDescription.UTF8String;
         throw std::runtime_error(
@@ -387,9 +430,27 @@ public:
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (has_shared_output[i])
           continue;
+        if (has_staged_output[i]) {
+          const auto &staging = output_staging_[i];
+          std::memcpy(outputs[i], staging->Data(), staging->buffer.length);
+          continue;
+        }
         Download(output_ports[i], outputs[i],
                  [&](auto* tensor) { return inference_.GetOutputTensor(output_ids[i], tensor); },
                  "Read ML Drift Metal output");
+      }
+      if (trace) {
+        const auto milliseconds = [](auto duration) {
+          return std::chrono::duration<double, std::milli>(duration).count();
+        };
+        std::fprintf(stderr,
+                     "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
+                     "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f\n",
+                     input_ids.size(), output_ids.size(),
+                     milliseconds(encoded - begin),
+                     milliseconds(complete - encoded),
+                     (commands.GPUEndTime - commands.GPUStartTime) * 1000.0,
+                     milliseconds(Clock::now() - complete));
       }
     }
   }
@@ -398,6 +459,7 @@ private:
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> output_staging_;
 };
 
 } // namespace

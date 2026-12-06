@@ -46,7 +46,8 @@ type CompileSelect =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileConcat =
     unsafe extern "C" fn(*const i32, usize, i32, *mut c_char, usize) -> *mut c_void;
-type CompileGather = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+type CompileGather =
+    unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
     *const *const c_void,
@@ -135,7 +136,7 @@ impl Backend {
                     .get(b"nxrt_drift_compile_trilu")
                     .map_err(symbol_error)?,
                 compile_gather: *library
-                    .get(b"nxrt_drift_compile_gather")
+                    .get(b"nxrt_drift_compile_gather_rows")
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
@@ -529,7 +530,7 @@ impl ExecutionProvider for DriftProvider {
         Ok(graph
             .nodes
             .values()
-            .filter(|node| region::is_region(node))
+            .filter(|node| region::is_region(node) || region::is_cast_view(node))
             .map(|node| node.id)
             .collect())
     }
@@ -540,6 +541,29 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         _: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if region::is_cast_view(request.node) {
+            let [Some(input)] = request.node.inputs.as_slice() else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires one INT64 input".into(),
+                ));
+            };
+            let [Some(output)] = request.node.outputs.as_slice() else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires one FP32 output".into(),
+                ));
+            };
+            let source = request.graph.value(*input);
+            let result = request.graph.value(*output);
+            let output_shape = as_static_shape(&result.shape).ok_or_else(|| {
+                EpError::KernelFailed("ML Drift cast view requires a static output shape".into())
+            })?;
+            if source.dtype != DataType::Int64 || result.dtype != DataType::Float32 {
+                return Err(EpError::KernelFailed(
+                    "ML Drift cast view requires INT64 to FP32".into(),
+                ));
+            }
+            return CastF32Kernel::compile(&self.backend, shapes, output_shape);
+        }
         region::compile(&self.backend, request.graph, request.node, shapes)
     }
 
@@ -707,20 +731,12 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if is_f32_cast(node, opset) {
-            let count = cast_elements(shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!("ML Drift cannot cast inputs {shapes:?}"))
-            })?;
-            let mut error = [0; 1024];
-            // SAFETY: the tensor count is nonzero and fits the backend's index range.
-            let handle = unsafe { (self.backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
-            return Ok(Box::new(CastF32Kernel {
-                graph: DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile Cast", &error))?,
-                    backend: Arc::clone(&self.backend),
-                },
-                shape: shapes[0].clone(),
-            }));
+            let [input_shape] = shapes else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Cast requires one input shape".into(),
+                ));
+            };
+            return CastF32Kernel::compile(&self.backend, shapes, input_shape.clone());
         }
         if let Some(layout) = WordLayout::for_node(node, opset) {
             let elements = layout.elements(shapes).ok_or_else(|| {
@@ -763,7 +779,6 @@ impl ExecutionProvider for DriftProvider {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Concat", &error))?,
                 output_shape: shape.output,
                 input_shapes: shapes.to_vec(),
-                index_bound: None,
                 backend: Arc::clone(&self.backend),
             }));
         }
@@ -790,7 +805,6 @@ impl ExecutionProvider for DriftProvider {
                     .ok_or_else(|| diagnostic("compile layout operation", &error))?,
                 output_shape: shape.output,
                 input_shapes: shapes.to_vec(),
-                index_bound: None,
                 backend: Arc::clone(&self.backend),
             }));
         }
@@ -800,23 +814,12 @@ impl ExecutionProvider for DriftProvider {
                     "ML Drift does not support Gather input shapes {shapes:?}"
                 ))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: gather_shape checked positive dimensions and products.
-            let handle = unsafe {
-                (self.backend.compile_gather)(
-                    shape.rows,
-                    shape.columns,
-                    shape.indices,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            return Ok(Box::new(DriftKernel {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Gather", &error))?,
-                output_shape: shape.output,
-                input_shapes: shapes.to_vec(),
-                index_bound: Some(shape.rows),
+            return Ok(Box::new(GatherKernel {
                 backend: Arc::clone(&self.backend),
+                compiled: Mutex::new(None),
+                shape,
+                input_shapes: shapes.to_vec(),
+                immutable_table: false,
             }));
         }
         let Lowering::Elementwise { code, inputs } = lowering else {
@@ -842,7 +845,6 @@ impl ExecutionProvider for DriftProvider {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile MatMul", &error))?,
                 output_shape: shape.output,
                 input_shapes: shapes.to_vec(),
-                index_bound: None,
                 backend: Arc::clone(&self.backend),
             }));
         };
@@ -869,7 +871,6 @@ impl ExecutionProvider for DriftProvider {
                     .ok_or_else(|| diagnostic("compile broadcast", &error))?,
                 output_shape: shape.output,
                 input_shapes: shapes.to_vec(),
-                index_bound: None,
                 backend: Arc::clone(&self.backend),
             }));
         }
@@ -904,7 +905,6 @@ impl ExecutionProvider for DriftProvider {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
             output_shape: shapes[0].clone(),
             input_shapes: shapes.to_vec(),
-            index_bound: None,
             backend: Arc::clone(&self.backend),
         }))
     }
@@ -1318,7 +1318,6 @@ impl Kernel for ExpandKernel {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Expand", &error))?,
             output_shape,
             input_shapes: vec![self.input_shape.clone()],
-            index_bound: None,
             backend: Arc::clone(&self.backend),
         });
         kernel.execute(&inputs[..1], outputs)
@@ -1503,6 +1502,39 @@ fn cast_elements(shapes: &[Vec<usize>]) -> Option<i32> {
 struct CastF32Kernel {
     graph: DeviceGraph,
     shape: Vec<usize>,
+    output_shape: Vec<usize>,
+}
+
+impl CastF32Kernel {
+    fn compile(
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+        output_shape: Vec<usize>,
+    ) -> Result<Box<dyn Kernel>> {
+        let count = cast_elements(shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!("ML Drift cannot cast input shapes {shapes:?}"))
+        })?;
+        if output_shape
+            .iter()
+            .try_fold(1usize, |count, &dim| count.checked_mul(dim))
+            != Some(count as usize)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift cast output {output_shape:?} does not match the input element count"
+            )));
+        }
+        let mut error = [0; 1024];
+        // SAFETY: count is positive and was checked against the backend's bound.
+        let handle = unsafe { (backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
+        Ok(Box::new(Self {
+            graph: DeviceGraph {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                backend: Arc::clone(backend),
+            },
+            shape: shapes[0].clone(),
+            output_shape,
+        }))
+    }
 }
 
 impl Kernel for CastF32Kernel {
@@ -1517,7 +1549,7 @@ impl Kernel for CastF32Kernel {
         if !matches!(input.dtype, DataType::Int64 | DataType::Bool)
             || output.dtype != DataType::Float32
             || input.shape != self.shape
-            || output.shape != self.shape
+            || output.shape != self.output_shape
             || !input.device.device_type.is_host_accessible()
             || !output.device.device_type.is_host_accessible()
             || !input.is_contiguous()
@@ -1798,7 +1830,6 @@ struct DriftKernel {
     handle: NonNull<c_void>,
     output_shape: Vec<usize>,
     input_shapes: Vec<Vec<usize>>,
-    index_bound: Option<i32>,
     backend: Arc<Backend>,
 }
 
@@ -1856,6 +1887,106 @@ fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
     ))
 }
 
+struct GatherKernel {
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<DeviceGraph>>,
+    shape: GatherShape,
+    input_shapes: Vec<Vec<usize>>,
+    immutable_table: bool,
+}
+
+impl Kernel for GatherKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_table = constants.first() == Some(&true);
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([table, indices], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather requires two inputs and one output".into(),
+            ));
+        };
+        if table.dtype != DataType::Float32
+            || !matches!(indices.dtype, DataType::Int32 | DataType::Int64)
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || output.dtype != DataType::Float32
+            || output.shape != self.shape.output
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather requires dense host inputs {:?} and FP32 output {:?}",
+                self.input_shapes, self.shape.output
+            )));
+        }
+        let table = table.data_ptr::<f32>();
+        let output = output.data_ptr_mut::<f32>();
+        if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather table or output is null or unaligned".into(),
+            ));
+        }
+        let normalized = normalize_indices(indices, self.shape.rows)?;
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Gather graph lock was poisoned".into()))?;
+        let mut error = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some(graph) => graph,
+            None => {
+                // SAFETY: the table is borrowed from a valid view. When marked
+                // immutable, the backend copies it before returning.
+                let handle = unsafe {
+                    (self.backend.compile_gather)(
+                        self.shape.rows,
+                        self.shape.columns,
+                        self.shape.indices,
+                        if self.immutable_table {
+                            table
+                        } else {
+                            std::ptr::null()
+                        },
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                compiled.insert(DeviceGraph {
+                    handle: NonNull::new(handle)
+                        .ok_or_else(|| diagnostic("compile Gather", &error))?,
+                    backend: Arc::clone(&self.backend),
+                })
+            }
+        };
+        let sources = [table.cast::<c_void>(), normalized.as_ptr().cast::<c_void>()];
+        let inputs = if self.immutable_table {
+            &sources[1..]
+        } else {
+            &sources[..]
+        };
+        // SAFETY: the live inputs and output match the graph's compiled signature.
+        let status = unsafe {
+            (self.backend.run)(
+                graph.handle.as_ptr(),
+                inputs.as_ptr(),
+                [output.cast::<c_void>()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Gather", &error));
+        }
+        Ok(())
+    }
+}
+
 impl Kernel for DriftKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != self.input_shapes.len() {
@@ -1868,23 +1999,13 @@ impl Kernel for DriftKernel {
         let [output] = outputs else {
             return Err(EpError::KernelFailed("ML Drift expected one output".into()));
         };
-        if inputs
-            .iter()
-            .zip(&self.input_shapes)
-            .enumerate()
-            .any(|(slot, (input, shape))| {
-                let dtype_ok = if slot == 1 && self.index_bound.is_some() {
-                    matches!(input.dtype, DataType::Int32 | DataType::Int64)
-                } else {
-                    input.dtype == DataType::Float32
-                };
-                !dtype_ok
-                    || input.shape != shape
-                    || !input.device.device_type.is_host_accessible()
-                    || !input.is_contiguous()
-                    || input.is_absent()
-            })
-            || output.dtype != DataType::Float32
+        if inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+            input.dtype != DataType::Float32
+                || input.shape != shape
+                || !input.device.device_type.is_host_accessible()
+                || !input.is_contiguous()
+                || input.is_absent()
+        }) || output.dtype != DataType::Float32
             || output.shape != self.output_shape
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
@@ -1895,28 +2016,18 @@ impl Kernel for DriftKernel {
                 self.input_shapes, self.output_shape
             )));
         }
-        let indices = self
-            .index_bound
-            .map(|bound| normalize_indices(&inputs[1], bound))
-            .transpose()?;
         let mut source = Vec::<*const c_void>::with_capacity(inputs.len());
-        for (slot, input) in inputs.iter().enumerate() {
-            if self.input_shapes[slot].contains(&0) {
+        for (input, shape) in inputs.iter().zip(&self.input_shapes) {
+            if shape.contains(&0) {
                 continue;
             }
-            if slot == 1
-                && let Some(indices) = &indices
-            {
-                source.push(indices.as_ptr().cast());
-            } else {
-                let data = input.data_ptr::<f32>();
-                if data.is_null() || !data.is_aligned() {
-                    return Err(EpError::KernelFailed(
-                        "ML Drift FP32 input is null or unaligned".into(),
-                    ));
-                }
-                source.push(data.cast());
+            let data = input.data_ptr::<f32>();
+            if data.is_null() || !data.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift FP32 input is null or unaligned".into(),
+                ));
             }
+            source.push(data.cast());
         }
         let destination = output.data_ptr_mut::<f32>();
         if destination.is_null() || !destination.is_aligned() {

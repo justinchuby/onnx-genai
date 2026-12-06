@@ -220,3 +220,56 @@ NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_SHARED_KV=1 \
   target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
   target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
 ```
+
+### Release comparison after removing repeated packing
+
+Metal timing with `NXRT_DRIFT_METAL_TIMING=1` isolated the main cost in
+the previous run. Each embedding lookup spent about 364 ms packing and
+uploading its immutable table, with about 0.02 ms of GPU execution. A
+32-token run also spent about 15 ms unpacking logits on the CPU. These
+instrumented runs are separate from the benchmark below.
+
+The backend compiles immutable embedding tables and projection weights
+once per specialized graph. It keeps dynamic `Gather` and `MatMul`
+operands as runtime inputs. Graph lowering fuses last-axis RMS
+normalization, short masked attention, broadcast compare/select, and
+INT64 views followed by FP32 casts. Metal uses a serial compute encoder
+for the graph and unpacks large outputs on the GPU into reusable
+contiguous staging buffers before copying into ordinary Session outputs.
+
+The benchmark used the same FP32 SmolLM2-135M-Instruct ONNX export on
+an Apple M1 Max for both EPs. Each stage reports the median of nine
+Release runs after one warmup. The timed interval covers
+`Session::run`, including logits readback, and excludes Session
+construction, warmup, and output comparison. Drift used Metal shared
+KV bindings. MLX used its ordinary Session cache bindings. Both EPs
+ran with CPU fallback disabled.
+
+Use `NXRT_DRIFT_DECODE_STEPS=2` and nine repeats with the full-EP
+commands above. Use `NXRT_DRIFT_SHARED_KV=1` for Metal and leave it
+unset for MLX. The prompt IDs were `1,42,314` and
+`1,42,314,209,15,7,91,12,813,23,45,99,107,32,77,93,41,122,583,41,21,7,11,44,18,23,91,437,16,71,202,51`.
+Rebuild the native backend library together with the Rust plugin since
+the internal Gather symbol changed.
+
+The standalone probes passed on Metal, OpenCL, WebGPU (Dawn on Metal),
+and OpenGL ES (ANGLE SwiftShader). They include masked attention with a
+separately exposed Softmax result and a broadcast CompareSelect. The
+full-model timing comparison uses Metal and MLX on the M1 Max.
+
+| Prompt tokens | Stage | Drift Metal | MLX | Drift / MLX latency |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Prefill | 9.189 ms | 14.070 ms | 0.65× |
+| 3 | Cached decode 1 | 9.700 ms | 7.891 ms | 1.23× |
+| 3 | Cached decode 2 | 10.074 ms | 7.937 ms | 1.27× |
+| 32 | Prefill | 16.793 ms | 15.329 ms | 1.10× |
+| 32 | Cached decode 1 | 10.288 ms | 8.078 ms | 1.27× |
+| 32 | Cached decode 2 | 10.292 ms | 10.066 ms | 1.02× |
+
+Every stage ran one GPU partition with zero host nodes. Both EPs
+matched the nxrt CPU greedy token at every stage. Maximum absolute
+Drift error across logits and KV was 7.0e-5 at three-token prefill
+and 1.63e-4 at 32-token prefill. Cached decode errors were at most
+5.1e-5. Session construction across the measured stages took
+411–540 ms for Drift and
+463–561 ms for MLX.
