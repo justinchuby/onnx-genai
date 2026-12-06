@@ -376,10 +376,6 @@ pub(super) fn concat_value_axis(
     .map_err(|error| anyhow::anyhow!("Failed to concatenate cached KV tensor: {error}"))
 }
 
-pub(crate) fn is_kv_input(name: &str) -> bool {
-    name_contains_past_key_value(name)
-}
-
 pub(crate) fn is_gather_out_of_bounds(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("gather")

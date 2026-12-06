@@ -20,7 +20,6 @@ use anyhow::Context;
 use onnx_genai_kv::{KvCacheOps, PagedKvCache};
 use onnx_genai_metadata::{InferenceMetadata, LoopStatePair, PositionProgram};
 use onnx_genai_model_io::Value;
-use onnx_genai_model_io::decode_contract::name_contains_past_key_value;
 use onnx_genai_model_io::{DataType, GraphIo, TensorInfo};
 use onnx_genai_ort::{
     DecodeKvMode, DecodeSession, DecodeSessionOptions, DeviceSampleParams, Session,
@@ -57,7 +56,7 @@ pub(crate) use token_sampling::{
     next_session_token_logits, next_session_token_logits_and_hidden,
     next_session_token_logits_and_hiddens, next_session_token_sampled, propose_draft_tokens,
 };
-pub(crate) use values::{clone_value, is_kv_input};
+pub(crate) use values::clone_value;
 
 use logits::{extract_logits_value_next, extract_logits_value_sequence};
 
