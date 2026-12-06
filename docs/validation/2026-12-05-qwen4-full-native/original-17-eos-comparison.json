@@ -1,0 +1,65 @@
+{
+  "status": "passed complete same-history F32 row comparison",
+  "scope": "Numerical/history checks only; model/source/build identity must be established separately",
+  "atol": 0.0002,
+  "rtol": 0.0002,
+  "reference_receipt_sha256": "58a7d62d1dc7316378fa45aa24930cc450c6ae17bbcf8f3b9a33502baee45701",
+  "reference_raw_sha256": "136adb2612d52837ab6071d30bd7e879cbf0323f15c3522a7a5bf416d77dac67",
+  "native_stdout_sha256": "a5781af19031f125cb9ba8f332523816c86f5fe86883f21ef3e504feb578df53",
+  "consumed_ids": [
+    [
+      100,
+      200,
+      300,
+      400,
+      248044,
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000,
+      1100,
+      1200,
+      1300,
+      1400,
+      1500,
+      248044
+    ],
+    [
+      248044
+    ]
+  ],
+  "context_lengths": [
+    17,
+    18
+  ],
+  "rows": [
+    {
+      "values": 248320,
+      "maximum_absolute_error": 3.9577484130859375e-05,
+      "maximum_error_over_allowed": 0.1347760189405927,
+      "rms_error": 6.637985891810043e-06,
+      "failed_values": 0,
+      "first_failed": null,
+      "reference_argmax": 2,
+      "candidate_argmax": 2,
+      "row": 0,
+      "native_file": "/private/tmp/nxrt-qwen4-native-17-eos-r1.step0.f32",
+      "native_sha256": "0fae210be51642f9ad2f43841eafd2b128e79d7e89fd598ff753ffc10cbc2246"
+    },
+    {
+      "values": 248320,
+      "maximum_absolute_error": 3.170967102050781e-05,
+      "maximum_error_over_allowed": 0.12004856259558375,
+      "rms_error": 5.525863278683e-06,
+      "failed_values": 0,
+      "first_failed": null,
+      "reference_argmax": 258,
+      "candidate_argmax": 258,
+      "row": 1,
+      "native_file": "/private/tmp/nxrt-qwen4-native-17-eos-r1.step1.f32",
+      "native_sha256": "4e6f4ed872a7b45944203365956fdd2d69b13dd7d9531bc05250666e6f4aee25"
+    }
+  ]
+}

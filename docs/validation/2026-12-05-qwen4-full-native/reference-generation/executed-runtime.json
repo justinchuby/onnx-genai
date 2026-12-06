@@ -1,0 +1,43 @@
+{
+  "scope": "historical actually executed independent reference processes, not portable helper/full runner rerun",
+  "cases": {
+    "short": {
+      "original_actual_receipt_sha256": "171077ecf0bfafd4fda61e1e706854c154c9bb99eb2a5e97fb431986f4b6dd5c",
+      "executed_runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+      "runtime": {
+        "python": "3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 11:23:37) [Clang 14.0.6 ]",
+        "numpy": "2.3.4",
+        "gguf": "0.19.0",
+        "blas_threads_policy": 1,
+        "equation_reuse": [
+          "frozen hc/combine/gdn/rope/moe",
+          "frozen mixed qsa_unequal"
+        ],
+        "new_equations": [
+          "source-declared multihead PLE",
+          "all-block orchestration/per-layer states"
+        ],
+        "quant_decoder_policy": "decode original weights only; all activations and saved floating states real F32"
+      }
+    },
+    "17-eos": {
+      "original_actual_receipt_sha256": "58a7d62d1dc7316378fa45aa24930cc450c6ae17bbcf8f3b9a33502baee45701",
+      "executed_runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+      "runtime": {
+        "python": "3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 11:23:37) [Clang 14.0.6 ]",
+        "numpy": "2.3.4",
+        "gguf": "0.19.0",
+        "blas_threads_policy": 1,
+        "equation_reuse": [
+          "frozen hc/combine/gdn/rope/moe",
+          "frozen mixed qsa_unequal"
+        ],
+        "new_equations": [
+          "source-declared multihead PLE",
+          "all-block orchestration/per-layer states"
+        ],
+        "quant_decoder_policy": "decode original weights only; all activations and saved floating states real F32"
+      }
+    }
+  }
+}

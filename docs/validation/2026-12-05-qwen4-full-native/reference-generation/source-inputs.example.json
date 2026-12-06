@@ -1,0 +1,10 @@
+{
+  "frozen": "crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py",
+  "mixed": "crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py",
+  "gguf_reader": "/path/to/pinned/gguf/gguf_reader.py",
+  "gguf_quants": "/path/to/pinned/gguf/quants.py",
+  "primary_hf_model": "/path/to/pinned/modeling_qwen4_moe.py",
+  "primary_hf_config": "/path/to/pinned/config.json",
+  "primary_cpp_model": "/path/to/pinned/llama.cpp/src/models/qwen4exp.cpp",
+  "primary_converter": "/path/to/pinned/llama.cpp/conversion/qwen4exp.py"
+}

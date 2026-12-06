@@ -1,0 +1,58 @@
+{
+  "status": "passed actual original GGUF Native CLI/HTTP/frontend lifecycle smoke",
+  "scope": "Real original GGUF CLI and localhost HTTP smoke; static frontend assets only, no browser interaction/model-quality/GPU/performance claim",
+  "steps": [
+    {
+      "name": "reused-passed-native-cli-original-gguf",
+      "source_sha256": "1c71d4e058065f162021b4814dbba53c1803b2480ed31908e3e0b958c73e657f",
+      "original_case": {
+        "name": "actual-native-cli-original-gguf",
+        "exit": 0,
+        "stdout_bytes": 2,
+        "stdout_sha256": "beadba836315747fc95ae304452514b72fe122a6e345974638d70c4e8ebace6a",
+        "stderr_sha256": "f5b9ef1dab0e8faf271bcaf3b6dc52b123efe036c0a070c63f4a073f4520ef3a"
+      }
+    },
+    {
+      "name": "actual-native-http-chat-original-gguf",
+      "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 1,
+        "total_tokens": 24
+      },
+      "finish_reason": "length",
+      "response_sha256": "eba9e7db7c85148dbbe5b56d7244c5917f211f6dd1adf35b8d4d5506d7ccc155"
+    },
+    {
+      "name": "official-frontend-and-props",
+      "n_ctx": 256,
+      "root_sha256": "555614444f4a2fd115b62e00bf221a85c53de26a453dd4b7900906531503ceb7",
+      "script_assets": [
+        {
+          "path": "/_app/immutable/entry/start.CJOmiUY4.js",
+          "bytes": 522,
+          "sha256": "6a5649da193c81236ed2fdeb1e35457b855e7dda6539d9856db2a6d6ceb23e35"
+        },
+        {
+          "path": "/_app/immutable/entry/app.Bs9SSLLD.js",
+          "bytes": 2043,
+          "sha256": "bbe3d4828b9e0c7fa52759544047192acef7597facbd5260ea852ed6c30f1e13"
+        }
+      ]
+    },
+    {
+      "name": "actual-native-http-sse-original-gguf",
+      "events": 5,
+      "sha256": "9f11f7b664f3cd28a3b4c620a0c4995f0ba713697464b95ff7cc34901476440d"
+    },
+    {
+      "name": "actual-native-legacy-completion-original-gguf",
+      "sha256": "320de4d030997f3b1e942c7b008d3a13139504156340454822db3af38d787fb9"
+    }
+  ],
+  "binary_sha256": "c43273a4540f1e1adefe5be6bdcf4e369c5813a5ea79c61c032d047cedc9074f",
+  "server_context": 256,
+  "owned_server_exit": 0,
+  "server_log_sha256": "af3977034aaad5363b86d543b512c736b94b7c7b4bd395adcaea00ff8f04b669"
+}

@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "source_root": "__READONLY_MODEL_DIR__",
+  "files": [
+    {
+      "file": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+      "download_receipt": "__GENERATED_LOCAL_VERIFICATION__",
+      "download_receipt_sha256": "__GENERATED_LOCAL_VERIFICATION_SHA256__",
+      "header_manifest": "headers/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.json",
+      "header_manifest_sha256": "0737073809ef62a741aa13436a0149ee19886c1120627742dfe3db76396a46df",
+      "header_bytes": 10948032,
+      "tensor_count": 0,
+      "header_prefix_sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "file": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+      "download_receipt": "__GENERATED_LOCAL_VERIFICATION__",
+      "download_receipt_sha256": "__GENERATED_LOCAL_VERIFICATION_SHA256__",
+      "header_manifest": "headers/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.json",
+      "header_manifest_sha256": "7573a38ff018aacae93618e7253fdfd505475e6399e2c569c71f7b213b0c0d76",
+      "header_bytes": 8768,
+      "tensor_count": 118,
+      "header_prefix_sha256": "8997b125ab7eebbbb664f99274176314c90dca06279f2e851c4c6a39edb38eb4"
+    },
+    {
+      "file": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+      "download_receipt": "__GENERATED_LOCAL_VERIFICATION__",
+      "download_receipt_sha256": "__GENERATED_LOCAL_VERIFICATION_SHA256__",
+      "header_manifest": "headers/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.json",
+      "header_manifest_sha256": "86fe576ac5907a5046f924b13d7af62445ac6d4effe594f8d4137b17cdae2901",
+      "header_bytes": 48032,
+      "tensor_count": 764,
+      "header_prefix_sha256": "728d32bd36b902bee3faf72e39c0a6eedaa6566372dd6336dde6015ed840395b"
+    }
+  ],
+  "source_inputs": {
+    "frozen": {
+      "path": "__LOCAL_FROZEN__",
+      "sha256": "103aaf428fad3962dc59ef0cdbb019f90af2267d64e0a5a3e8a9a563fc47473c"
+    },
+    "mixed": {
+      "path": "__LOCAL_MIXED__",
+      "sha256": "ec2e35bded386eae149015ffb88c95d4d3f5c475762657e87fad5c6dc682febc"
+    },
+    "gguf_reader": {
+      "path": "__LOCAL_GGUF_READER__",
+      "sha256": "91cb9e81f1a67f5856f012cf3f526ad9ffdb6b887d2aa66e2593ee6f63764aad"
+    },
+    "gguf_quants": {
+      "path": "__LOCAL_GGUF_QUANTS__",
+      "sha256": "db403c3b2292d3f2c5cfef4109d4b5745f437b5599c7afc94d4b97feca7e9247"
+    },
+    "primary_hf_model": {
+      "path": "__LOCAL_PRIMARY_HF_MODEL__",
+      "sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
+    },
+    "primary_hf_config": {
+      "path": "__LOCAL_PRIMARY_HF_CONFIG__",
+      "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+    },
+    "primary_cpp_model": {
+      "path": "__LOCAL_PRIMARY_CPP_MODEL__",
+      "sha256": "8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c"
+    },
+    "primary_converter": {
+      "path": "__LOCAL_PRIMARY_CONVERTER__",
+      "sha256": "7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9"
+    }
+  },
+  "scope": "exact original complete Q4_K_M, B1 dense-valid text, ideal source-dequantized F32 activations; not quantized activation arithmetic",
+  "expected_probe": {
+    "prefill_ids": [
+      100,
+      200,
+      300
+    ],
+    "teacher_forced_token": 300
+  },
+  "format": "source0 quantization_version2; members default32 alignment; original ReaderTensor layout checked against exact audited header manifests",
+  "owner_manifest": "__GENERATED_LOCAL_OWNER__",
+  "owner_manifest_sha256": "__GENERATED_LOCAL_OWNER_SHA256__"
+}

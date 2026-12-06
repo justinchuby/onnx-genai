@@ -1,0 +1,142 @@
+{
+  "status": "passed independent reference computation; comparison to Native/Cpp remains separate",
+  "purpose": "independent original-weight F32-dequant correctness reference",
+  "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "scope": "exact original complete Q4_K_M, B1 dense-valid text, ideal source-dequantized F32 activations; not quantized activation arithmetic",
+  "steps": [
+    {
+      "label": "prefill_last",
+      "consumed_ids": [
+        100,
+        200,
+        300
+      ],
+      "logits_file": "prefill_last-logits.npy",
+      "trace_file": "prefill_last-trace.json",
+      "shape": [
+        248320
+      ],
+      "dtype": "float32",
+      "argmax": 74,
+      "queried_logit_position": 2
+    },
+    {
+      "label": "teacher_forced",
+      "consumed_ids": [
+        300
+      ],
+      "logits_file": "teacher_forced-logits.npy",
+      "trace_file": "teacher_forced-trace.json",
+      "shape": [
+        248320
+      ],
+      "dtype": "float32",
+      "argmax": 220,
+      "queried_logit_position": 3
+    }
+  ],
+  "model_facts": {
+    "layers": 40,
+    "GDN_layers": 30,
+    "QSA_layers": 10,
+    "hidden": 2048,
+    "streams": 4,
+    "vocabulary": 248320,
+    "PLE_zero_based_layers": [
+      1
+    ],
+    "PLE_hash_heads": 16,
+    "tensor_count": 882,
+    "expert_cache_matrices_per_layer": 24,
+    "decoded_tile_bytes": 8388608,
+    "max_single_expert_bytes": 16777216,
+    "semantic_defaults": {
+      "expert_weights_scale": {
+        "present_in_original": false,
+        "effective": 1.0
+      }
+    },
+    "text_positions": "equal M-RoPE axes, dense B1 without padding/packing/media; partial R preserved"
+  },
+  "consumed_ids": {
+    "prefill": [
+      100,
+      200,
+      300
+    ],
+    "teacher_forced": [
+      300
+    ],
+    "complete_history": [
+      100,
+      200,
+      300,
+      300
+    ]
+  },
+  "outputs": {
+    "shape": [
+      2,
+      248320
+    ],
+    "dtype": "float32",
+    "row_order": [
+      "last prefill[100, 200, 300]",
+      "teacher-forced300"
+    ],
+    "raw_endian": "little",
+    "raw_bytes": 1986560,
+    "logits_npy_sha256": "598ba91b61d8cb5c4813cd7335ad1259c7f76b2ac4e42558fdc9a20dd85f8c66",
+    "logits_raw_sha256": "8af0712c798ec153a624392089d4ac8e03c5009bedd88a0378dbdb308476a4f2",
+    "source_index_sha256": "556a4dff6efb3597db280f45b9437d08d776f6cbf93a9d088d03ff00e4c86d4b"
+  },
+  "all_original_tensor_roles_consumed": true,
+  "source_files": [
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "reference_generation": {
+    "runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+    "source_spec_sha256": "3f639b479ab6156a40516bd5e073ecbfd68277d809f342caca126eb938f19068",
+    "math_inputs": {
+      "frozen": {
+        "sha256": "103aaf428fad3962dc59ef0cdbb019f90af2267d64e0a5a3e8a9a563fc47473c"
+      },
+      "mixed": {
+        "sha256": "ec2e35bded386eae149015ffb88c95d4d3f5c475762657e87fad5c6dc682febc"
+      },
+      "gguf_reader": {
+        "sha256": "91cb9e81f1a67f5856f012cf3f526ad9ffdb6b887d2aa66e2593ee6f63764aad"
+      },
+      "gguf_quants": {
+        "sha256": "db403c3b2292d3f2c5cfef4109d4b5745f437b5599c7afc94d4b97feca7e9247"
+      },
+      "primary_hf_model": {
+        "sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164"
+      },
+      "primary_hf_config": {
+        "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+      },
+      "primary_cpp_model": {
+        "sha256": "8b6400ba9ceea98338c6d567d5ae2c18aa6882e1c3ee540cde639bfb1edf174c"
+      },
+      "primary_converter": {
+        "sha256": "7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9"
+      }
+    }
+  }
+}

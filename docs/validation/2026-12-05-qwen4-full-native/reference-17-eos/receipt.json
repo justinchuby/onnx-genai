@@ -1,0 +1,159 @@
+{
+  "status": "passed independent reference computation; comparison to Native/Cpp remains separate",
+  "purpose": "independent original-weight F32-dequant correctness reference",
+  "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "scope": "exact original complete Q4_K_M, B1 dense-valid text, ideal source-dequantized F32 activations; not quantized activation arithmetic",
+  "steps": [
+    {
+      "label": "prefill_last",
+      "consumed_ids": [
+        100,
+        200,
+        300,
+        400,
+        248044,
+        500,
+        600,
+        700,
+        800,
+        900,
+        1000,
+        1100,
+        1200,
+        1300,
+        1400,
+        1500,
+        248044
+      ],
+      "logits_file": "prefill_last-logits.npy",
+      "trace_file": "prefill_last-trace.json",
+      "shape": [
+        248320
+      ],
+      "dtype": "float32",
+      "argmax": 2,
+      "queried_logit_position": 16
+    },
+    {
+      "label": "teacher_forced",
+      "consumed_ids": [
+        248044
+      ],
+      "logits_file": "teacher_forced-logits.npy",
+      "trace_file": "teacher_forced-trace.json",
+      "shape": [
+        248320
+      ],
+      "dtype": "float32",
+      "argmax": 258,
+      "queried_logit_position": 17
+    }
+  ],
+  "model_facts": {
+    "layers": 40,
+    "GDN_layers": 30,
+    "QSA_layers": 10,
+    "hidden": 2048,
+    "streams": 4,
+    "vocabulary": 248320,
+    "PLE_zero_based_layers": [
+      1
+    ],
+    "PLE_hash_heads": 16,
+    "tensor_count": 882,
+    "expert_cache_matrices_per_layer": 24,
+    "decoded_tile_bytes": 8388608,
+    "max_single_expert_bytes": 16777216,
+    "semantic_defaults": {
+      "expert_weights_scale": {
+        "present_in_original": false,
+        "effective": 1.0
+      }
+    },
+    "text_positions": "equal M-RoPE axes, dense B1 without padding/packing/media; partial R preserved"
+  },
+  "consumed_ids": {
+    "prefill": [
+      100,
+      200,
+      300,
+      400,
+      248044,
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000,
+      1100,
+      1200,
+      1300,
+      1400,
+      1500,
+      248044
+    ],
+    "teacher_forced": [
+      248044
+    ],
+    "complete_history": [
+      100,
+      200,
+      300,
+      400,
+      248044,
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000,
+      1100,
+      1200,
+      1300,
+      1400,
+      1500,
+      248044,
+      248044
+    ]
+  },
+  "outputs": {
+    "shape": [
+      2,
+      248320
+    ],
+    "dtype": "float32",
+    "row_order": [
+      "last prefill[100, 200, 300, 400, 248044, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 248044]",
+      "teacher-forced248044"
+    ],
+    "raw_endian": "little",
+    "raw_bytes": 1986560,
+    "logits_npy_sha256": "895597a3c7724dd0d3f50413260c5a923d3481018107032130b8b3f5cca35133",
+    "logits_raw_sha256": "136adb2612d52837ab6071d30bd7e879cbf0323f15c3522a7a5bf416d77dac67",
+    "source_index_sha256": "556a4dff6efb3597db280f45b9437d08d776f6cbf93a9d088d03ff00e4c86d4b"
+  },
+  "all_original_tensor_roles_consumed": true,
+  "source_files": [
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "reference_generation": {
+    "executed_runner_sha256": "af3cf1785fe85eed889790c39ee0e1ca14dd83365659258d44f117cf30c345cb",
+    "original_receipt_sha256": "58a7d62d1dc7316378fa45aa24930cc450c6ae17bbcf8f3b9a33502baee45701",
+    "publication": "ephemeral filesystem locators removed; numerical rows unchanged; comparator replay required for this published receipt hash"
+  }
+}

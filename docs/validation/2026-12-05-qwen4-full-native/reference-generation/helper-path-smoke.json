@@ -1,0 +1,10 @@
+{
+  "status": "passed tiny source-path/metadata-pointer test only; no GGUFReader/NumPy/Torch/model/Cargo loaded",
+  "helper_exit": 0,
+  "members_same_opened_descriptor_hashed": 3,
+  "readonly_model_owner_not_created": true,
+  "header_and_localreceipt_pointers_resolve": true,
+  "exact_tiny_header_prefixes": true,
+  "tampered_owner_digest_refused": true,
+  "synthetic_test_template_distinct_from_published_real_source_pins": true
+}

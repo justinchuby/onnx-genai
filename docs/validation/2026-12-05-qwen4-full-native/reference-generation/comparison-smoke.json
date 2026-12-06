@@ -1,0 +1,14 @@
+{
+  "status": "passed actual six small acceptance tests; no model execution",
+  "test_count": 6,
+  "script_sha256": "84bf059946ba19b8802fa68b7ef2c613399380a078c9abe378419d68c9bcb55d",
+  "comparator_sha256": "fecf4bac6066efa69724cc9d38e47a490bca612e981f9b559623883accc41a92",
+  "cases": [
+    "equal complete rows",
+    "actual numerical discrepancy",
+    "NaN and truncation refusal",
+    "wrong queried position refusal",
+    "false argmax refusal",
+    "reference raw SHA binding"
+  ]
+}

@@ -1,0 +1,1 @@
+{"scope":"native_cpu_actual_checkpoint_forward","prompt_ids":[100,200,300],"consumed_ids":[[100,200,300],[300]],"context_lengths":[3,4],"queried_logit_positions":[2,3],"teacher_forced_id":300,"greedy_ids":[74,220],"logits_widths":[248320,248320],"dtype":"little_endian_f32","context_ceiling":16,"provider":"native"}
