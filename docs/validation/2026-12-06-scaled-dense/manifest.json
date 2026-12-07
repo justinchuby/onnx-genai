@@ -1,0 +1,131 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/granite-default-sentinels.gguf",
+      "bytes": 40544,
+      "sha256": "351ba675705448de91c53fa4cee16bcca1854bbbfe021be91143ac5a257c556e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/granite-default-sentinels-native.json",
+      "bytes": 171118,
+      "sha256": "8557c7a1c8a4a2588a3f2029ca817a5c1325c70614787a18ad24d58e58a642a7",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/granite-default-sentinels.json",
+      "bytes": 24819,
+      "sha256": "369ae00e52191e120b162409e7e734774764f081962713df99970016c1ba1614",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/granite-explicit-zero-sentinels.gguf",
+      "bytes": 40640,
+      "sha256": "2ea1cd6bf12d9eaf6c7cecbd97515ad9f8d065517f4e7428365ae6c601171887",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/granite-explicit-zero-sentinels-native.json",
+      "bytes": 171118,
+      "sha256": "769ea26716e4457a208f450bb091980d09957d992cd09d9d7c0cf3cd23701ed0",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/granite-explicit-zero-sentinels.json",
+      "bytes": 24825,
+      "sha256": "ddf69b03ffe740b8a348e69615d6b6eb5638a22069e122250b8801b6d0eebd11",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/granite-signed-affine-branches.gguf",
+      "bytes": 72704,
+      "sha256": "87dd64b0653aecf7fc0bea181616375d95e372baaab2ef8081419c3a7ac630c2",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/granite-signed-affine-branches-native.json",
+      "bytes": 373192,
+      "sha256": "b267293f235f147cb1045ce1b6543f13db178f7fc851f8966ed7ee0d1e16b08c",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/granite-signed-affine-branches.json",
+      "bytes": 25248,
+      "sha256": "509f0bc9e9d48da1ee84130da44d3143676aa62d046c1832df20ce997e817815",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/minicpm-absent-legacy-defaults.gguf",
+      "bytes": 39776,
+      "sha256": "a3ed55012efd77795518da29201eb2aa54501a0656babe7e086b38108e0961ce",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/minicpm-absent-legacy-defaults-native.json",
+      "bytes": 170793,
+      "sha256": "1824e1142df58d0fd9cc04963d4d46a7af414d6b91e1223b208c8fb8493225c6",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/minicpm-absent-legacy-defaults.json",
+      "bytes": 25397,
+      "sha256": "119ebe52df1d369229dbd9801691c2032c40fc569592c5de72c31fff81300d22",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/minicpm-explicit-modern-divisor.gguf",
+      "bytes": 40384,
+      "sha256": "1e4df790eb1cedb5601700d8d35208ce344aa0830e67acb88bc1189578267db6",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/minicpm-explicit-modern-divisor-native.json",
+      "bytes": 170775,
+      "sha256": "c0f540e372b89ec2bc150655f6cd1e3ae5d72cb0b1f6e4eb07f3d8218f78a009",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/minicpm-explicit-modern-divisor.json",
+      "bytes": 25233,
+      "sha256": "b83fbf463b33f4097e76f2ef86b24c94ed6ab98e2c46bc43663b0b3a7607f1bc",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine-scaled-five.json",
+      "bytes": 4362,
+      "sha256": "8b25e05163042ddae69c82e17ab442f0843d8dbcb496bebb2eaa7868e03ce439",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/scaled_dense_reference.py",
+      "bytes": 18566,
+      "sha256": "0b30d79bd97248e17793aed67d62ff9dd98dba772636b151557858418d8d48c8",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 3025,
+      "sha256": "b7a4b1c2e87ebdcd56d893fba276d293f7744b80b88ede96600bcbdaa1419668",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 2369,
+      "sha256": "16e326d2dbd76f31c22bf75ac8e077b1382c8cd9199ff4e26d765fbdd48389ef",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 64761,
+      "sha256": "1d20a7ffd9f16c580e2b012ede433516f0ba3427ff9d32355568a840137d605c",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 2647,
+      "sha256": "11880b7572cb911a6c9614a309536b7b1b951918a84d08d6f16ad26abe199992",
+      "kind": "derived scope description"
+    }
+  ]
+}

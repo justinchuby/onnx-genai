@@ -358,6 +358,8 @@ pub(super) fn resolve(
             final_softcap,
             normalization: NormalizationKind::Rms,
             embedding_gain: (hidden as f64).sqrt() as f32,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation: Activation::GeluTanh,
             hidden,
             max_sequence_length: context,

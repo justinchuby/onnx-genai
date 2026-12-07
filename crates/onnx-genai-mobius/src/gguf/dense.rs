@@ -468,6 +468,8 @@ pub(super) fn resolve_dense(
         attention_softcap: None,
         final_softcap: None,
         normalization: crate::models::dense::NormalizationKind::Rms,
+        residual_gain: 1.,
+        logits_gain: 1.,
         embedding_gain: if matches!(profile, DenseProfile::Gemma) {
             (hidden as f32).sqrt()
         } else {

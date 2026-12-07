@@ -1,0 +1,13 @@
+# Granite and original MiniCPM authored GGUF Native validation
+
+The actual run passed format and strict Loader/Mobius/Engine all-target checks. All fifteen selected Native binaries had nonempty discovery and exact successful outcomes, totaling 113 actual definitions. The nine cases inside the existing shared Dense wrapper comprise four retained cases, three gain cases and two signed/zero attention cases; these are not nine libtest definitions.
+
+Five original authored F32 GGUF sources compare 510 complete Native/independent NumPy arrays: final hidden, logits and each layer K/V over whole, cached, singleton and InputsEmbeds suites. The fixed per-value tolerance is 0.00015*(1+abs(reference)); maximum absolute difference is 1.83582306e-05. Required wrong controls remain finite and distinguish at that unchanged tolerance. Actual HF is N/A, with zero claimed arrays: no strict same-source HF scalar/default mapping has been verified.
+
+Shared graph construction applies embedding gains once, complete branch gains before residual addition and output gains after the complete head affine operation. Granite finite signed values and zero sentinels are distinguished from generic literal zero. MiniCPM absent historical defaults remain distinct from explicit modern divisors. Five actual Engine cases check the same source identity and original mapped owners through preparation, whole/cache/reset, context refusal before forward and healthy retry.
+
+The latest116 historical source/output blobs are rehashed, but only56 selected identity artifacts were freshly re-exported byte-for-byte; the other60 are historical-only. The accepted PCM merge and R148 references are inherited evidence, not newly executed here. Failed R149/R150 attempts remain failed and provide no inherited acceptance for this run.
+
+This archive preserves five original GGUF files, five Native JSON files, five raw independent reference receipts, one Engine receipt and the exact three reference helper files, plus README and compact acceptance JSON (21 files). Source fences are summarized by count/canonical hash; huge runtime censuses, historical raw evidence and raw logs are not duplicated. Commands and log hashes remain recorded in acceptance.json.
+
+Reference-code files preserve exact executed bytes. Their pinned original reader/primary-source paths describe the actual environment and are not a portable environment bundle. The publisher rechecks hashes and stages existing evidence only; it does not run Cargo, NumPy, HF, models or browsers. Tiny authored F32 sources do not establish pretrained checkpoint quality, quantized-family, GPU or performance coverage.
