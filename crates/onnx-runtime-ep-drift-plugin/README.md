@@ -21,17 +21,26 @@ for an export whose ports cannot be distinguished by shape alone. Drift
 declares its compiled plans stateless through the nxrt semantic-state ABI.
 Portable GenAI snapshots retain KV explicitly through model tensors.
 
-To exercise the physical GPU through the Session on macOS, first build the
-Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
-and run the hardware integration test.
+On macOS, build the native Metal backend from the pinned ML Drift checkout
+and the nxrt Session plugin from this repository. Deploy the two libraries
+built from the same nxrt revision. Register
+`libonnx_runtime_ep_drift_plugin.dylib` with nxrt under `ml_drift:metal` and
+set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the absolute path of
+`libnxrt_drift_metal.dylib` in the serving process.
 
 ```sh
-crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
-cargo build -p onnx-runtime-ep-drift-plugin --lib
+crates/onnx-runtime-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
+cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
+```
+
+Verify that deployment pair on a Metal GPU through the Session integration
+test.
+
+```sh
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/debug/libonnx_runtime_ep_drift_plugin.dylib" \
+  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/release/libonnx_runtime_ep_drift_plugin.dylib" \
   NXRT_ML_DRIFT_TEST_DEVICE=metal \
-  cargo test -p onnx-runtime-ep-drift-plugin --test strict_session -- --ignored --nocapture
+  cargo test --locked --release -p onnx-runtime-ep-drift-plugin --test strict_session -- --ignored --nocapture
 ```
 
 The plugin library provides `shared_tensor::SharedBackend` for callers that

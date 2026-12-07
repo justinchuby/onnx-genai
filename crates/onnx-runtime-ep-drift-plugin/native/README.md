@@ -5,26 +5,23 @@ The backend adapters build against ML Drift commit
 launcher that honors the upstream version pin.
 
 ```sh
-BAZEL=/path/to/bazel-8.0.0 crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal
+BAZEL=/path/to/bazel-8.0.0 crates/onnx-runtime-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal.dylib
 ```
 
-The probe compiles an FP32 Add → Mul graph with ML Drift and executes the
-requested backend. It exposes both node outputs and compares their logical
-values with a host calculation. Each shape
-uses three input sets with one compiled context. The five-channel case checks
-the logical boundary of a tensor with channel padding. The runner stages the
-probe in a temporary Bazel package in the upstream checkout and removes that
-package on exit.
+The builder stages a temporary Bazel package in the pinned upstream checkout
+and writes a shared library for the nxrt plugin to load. The
+[`strict_session` integration test](../tests/strict_session.rs) exercises the
+library through nxrt Session with CPU fallback disabled.
 
 ## Backend interface
 
-`drift_backend.h` defines the C boundary used by the probe. A compiled graph
+`drift_backend.h` defines the C boundary loaded by the nxrt plugin. A compiled graph
 owns its backend context and can be reused across requests. The shared graph layer
 serializes calls on each compiled graph. Its lowering covers dense FP32 elementwise operations, FP32 Transpose, last-axis
 Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right matrix, and row-wise FP32
 matrix Gather with integer indices. Host staging is explicit.
 
-| Probe argument | Shared library Bazel target | Backend dependency |
+| Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |
 | `metal` | `libnxrt_drift_metal.dylib` | Xcode and a Metal GPU |
 | `opencl` | `nxrt_drift_opencl_backend` | A GPU OpenCL driver discoverable by ML Drift |
@@ -134,7 +131,7 @@ staging. An nxrt partition may currently contain multiple Drift submissions.
 With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
 
 ```sh
-crates/onnx-runtime-ep-drift-plugin/native/run-backend-probe.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
+crates/onnx-runtime-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal /absolute/path/libnxrt_drift_metal_ios.dylib -- \
   --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
   --apple_platform_type=ios --ios_minimum_os=17.0
 BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \

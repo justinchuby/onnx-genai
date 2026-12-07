@@ -83,30 +83,6 @@ cc_library(
 )
 
 cc_binary(
-    name = "metal_probe",
-    srcs = ["backend_probe.cc"],
-    deps = [":drift_backend", ":metal_backend"],
-)
-
-cc_binary(
-    name = "opencl_probe",
-    srcs = ["backend_probe.cc"],
-    deps = [":drift_backend", ":opencl_backend"],
-)
-
-cc_binary(
-    name = "opengl_es_probe",
-    srcs = ["backend_probe.cc"],
-    deps = [":drift_backend", ":opengl_es_backend"],
-)
-
-cc_binary(
-    name = "webgpu_probe",
-    srcs = ["backend_probe.cc"],
-    deps = [":drift_backend", ":webgpu_backend"],
-)
-
-cc_binary(
     name = "libnxrt_drift_metal.dylib",
     linkshared = True,
     deps = [":drift_backend", ":metal_backend"],
