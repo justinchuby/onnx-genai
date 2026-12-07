@@ -308,6 +308,61 @@ fn check_scatter_elements(
     Ok(())
 }
 
+fn check_scatter_words(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (op, dtype, update_shape) in [
+        ("ScatterElements", DataType::Int64, [3, 1]),
+        ("ScatterND", DataType::Complex128, [3, 2]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let shape = [2, 2];
+        let index_shape = [3, 1];
+        let x = graph.create_named_value("data", dtype, static_shape(shape));
+        let i = graph.create_named_value("indices", DataType::Int64, static_shape(index_shape));
+        let u = graph.create_named_value("updates", dtype, static_shape(update_shape));
+        let y = graph.create_named_value("output", dtype, static_shape(shape));
+        for id in [x, i, u] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(x), Some(i), Some(u)],
+            vec![y],
+        ));
+
+        let width = dtype.byte_size();
+        let initial: Vec<_> = (0..4 * width).map(|n| (29 * n + 9) as u8).collect();
+        let columns = update_shape[1];
+        let changes: Vec<_> = (0..3 * columns * width)
+            .map(|n| (43 * n + 17) as u8)
+            .collect();
+        let data = Tensor::from_raw(dtype, shape.to_vec(), &initial)?;
+        let index = Tensor::from_i64(&index_shape, &[-1, 0, 1])?;
+        let updates = Tensor::from_raw(dtype, update_shape.to_vec(), &changes)?;
+        let mut expected = initial;
+        for (source, row) in [1, 0, 1].into_iter().enumerate() {
+            let bytes = columns * width;
+            let target = row * 2 * width;
+            expected[target..target + bytes]
+                .copy_from_slice(&changes[source * bytes..(source + 1) * bytes]);
+        }
+        let output =
+            build(graph)?.run(&[("data", &data), ("indices", &index), ("updates", &updates)])?;
+        anyhow::ensure!(
+            output[0].shape == shape
+                && output[0].dtype == dtype
+                && output[0].as_bytes() == expected,
+            "{op} changed {dtype:?} payloads or update order"
+        );
+        println!("PASS: strict {op} replaces complete {dtype:?} elements");
+    }
+    Ok(())
+}
+
 fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let shape = [2, 3, 2];
     for (axis, dtype, cond_len) in [(Some(-2), DataType::Float32, 4), (None, DataType::Int64, 5)] {
@@ -4801,6 +4856,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_compress(build)?;
     check_scatter_elements(build)?;
     check_scatter_nd(build)?;
+    check_scatter_words(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

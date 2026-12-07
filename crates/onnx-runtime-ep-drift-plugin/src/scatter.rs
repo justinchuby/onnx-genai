@@ -10,7 +10,7 @@ use onnx_runtime_ir::{
     scatter::{ScatterReduction, validate_nd_index_type},
 };
 
-use super::{Backend, DeviceGraph, diagnostic, normalize_indices};
+use super::{Backend, DeviceGraph, diagnostic, normalize_indices, words_per_element};
 
 pub(super) type Compile = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
@@ -118,6 +118,22 @@ impl Scatter {
         }
     }
 
+    fn word_counts(&self, dtype: DataType) -> Option<[i32; 2]> {
+        let width = if self.reduction == ScatterReduction::None {
+            words_per_element(dtype)?
+        } else if dtype == DataType::Float32 {
+            1
+        } else {
+            return None;
+        };
+        let [data, updates] = self.counts;
+        let counts = [data.checked_mul(width)?, updates.checked_mul(width)?];
+        counts
+            .iter()
+            .all(|&count| count <= i32::MAX - 3)
+            .then_some(counts)
+    }
+
     pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
         if let Indexing::Tuples { opset, .. } = self.indexing
             && dtypes
@@ -126,19 +142,8 @@ impl Scatter {
         {
             return false;
         }
-        match dtypes {
-            [
-                DataType::Float32,
-                DataType::Int32 | DataType::Int64,
-                DataType::Float32,
-            ] => true,
-            [
-                data @ (DataType::Int32 | DataType::Uint32),
-                DataType::Int32 | DataType::Int64,
-                updates,
-            ] => data == updates && self.reduction == ScatterReduction::None,
-            _ => false,
-        }
+        matches!(dtypes, [data, DataType::Int32 | DataType::Int64, updates]
+            if data == updates && self.word_counts(*data).is_some())
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
@@ -153,7 +158,7 @@ impl Scatter {
 struct ScatterKernel {
     spec: Scatter,
     backend: Arc<Backend>,
-    graph: Mutex<Option<DeviceGraph>>,
+    graph: Mutex<Option<(i32, DeviceGraph)>>,
 }
 
 impl Kernel for ScatterKernel {
@@ -169,6 +174,7 @@ impl Kernel for ScatterKernel {
             .supports(&[data.dtype, indices.dtype, updates.dtype])
             || inputs.iter().zip(&self.spec.shapes).any(|(input, shape)| {
                 input.shape != shape
+                    || input.is_absent()
                     || !input.is_contiguous()
                     || !input.device.device_type.is_host_accessible()
             })
@@ -186,9 +192,21 @@ impl Kernel for ScatterKernel {
             input.validate()?;
         }
         output.validate()?;
-        let [count, update_count] = self.spec.counts;
+        let [count, update_count] = self
+            .spec
+            .word_counts(data.dtype)
+            .ok_or_else(|| failure("tensor exceeds the backend word capacity"))?;
+        let width = words_per_element(data.dtype)
+            .ok_or_else(|| failure("unsupported data width"))? as usize;
         let mut heads = vec![-1i32; count as usize];
         let mut next = vec![-1i32; update_count.max(1) as usize];
+        let mut link_update = |target, update| {
+            for word in 0..width {
+                let destination = target * width + word;
+                let source = update * width + word;
+                next[source] = std::mem::replace(&mut heads[destination], source as i32);
+            }
+        };
         // Push updates in reverse so each reduction walks them in source order.
         match &self.spec.indexing {
             Indexing::Elements { axis, update_steps } if update_count != 0 => {
@@ -208,7 +226,7 @@ impl Kernel for ScatterKernel {
                             coord
                         }) * dst_step;
                     }
-                    next[linear] = std::mem::replace(&mut heads[target as usize], linear as i32);
+                    link_update(target as usize, linear);
                 }
             }
             Indexing::Elements { .. } => {}
@@ -244,8 +262,7 @@ impl Kernel for ScatterKernel {
                     }
                     for offset in 0..*slice_len {
                         let linear = tuple * slice_len + offset;
-                        next[linear] =
-                            std::mem::replace(&mut heads[target as usize + offset], linear as i32);
+                        link_update(target as usize + offset, linear);
                     }
                 }
             }
@@ -259,8 +276,8 @@ impl Kernel for ScatterKernel {
             .map_err(|_| failure("graph cache lock is poisoned"))?;
         let mut error = [0; 1024];
         let graph = match graph.as_ref() {
-            Some(graph) => graph,
-            None => {
+            Some((cached_count, graph)) if *cached_count == count => graph,
+            _ => {
                 // SAFETY: element counts and reduction were validated at compilation time.
                 let handle = unsafe {
                     (self.backend.compile_scatter_elements)(
@@ -271,12 +288,17 @@ impl Kernel for ScatterKernel {
                         error.len(),
                     )
                 };
-                graph.insert(DeviceGraph {
-                    handle: NonNull::new(handle).ok_or_else(|| {
-                        diagnostic(&format!("compile {}", self.spec.name()), &error)
-                    })?,
-                    backend: Arc::clone(&self.backend),
-                })
+                &graph
+                    .insert((
+                        count,
+                        DeviceGraph {
+                            handle: NonNull::new(handle).ok_or_else(|| {
+                                diagnostic(&format!("compile {}", self.spec.name()), &error)
+                            })?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
             }
         };
         let dummy = 0u32;

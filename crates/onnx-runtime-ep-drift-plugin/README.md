@@ -63,7 +63,7 @@ Compress supports whole-word data tensors (32-, 64-, and 128-bit values),
 a runtime Bool vector, an explicit or omitted axis, and empty selections.
 The host resolves output length and selected indices; the GPU copies the data.
 ScatterElements supports FP32 replacement, add, multiply, min, and max,
-plus word-preserving INT32 and UINT32 replacement. The host validates and
+plus bit-preserving replacement for 32-, 64-, and 128-bit elements. The host validates and
 groups indices, and the GPU applies updates in their input order.
 ScatterND uses the same update kernel for indexed slices. It accepts INT64
 index tuples and INT32 tuples from opset 29.
