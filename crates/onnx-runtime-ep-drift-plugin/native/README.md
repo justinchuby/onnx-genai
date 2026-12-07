@@ -130,28 +130,29 @@ The shared libraries used below were built with `build-backend.sh`. The
 Session checks disable CPU fallback. The SmolLM2 test requires one Drift
 partition in each phase and compares greedy tokens and logits against the
 native CPU reference for prefill and two cached decode steps. The
-[`ec530cd7f` CI run](https://github.com/justinchuby/onnx-genai/actions/runs/47807113849)
+[`b6f87ca7c` CI run](https://github.com/justinchuby/onnx-genai/actions/runs/47820415578)
 published deployment artifacts for all six platform jobs. The downloaded
 iOS artifact targets iOS 17 on arm64, Android targets AArch64, and Windows
 and Linux target x86-64.
 
 The desktop counts below include verified exported attention gradients,
-including dynamic masks and implicit scale.
+including dynamic masks and implicit scale. They also include the narrow
+normalization, exact integer TopK and direct broadcast regressions.
 One additional mixed Session case checks explicit CPU fallback for FP64
 `CDist` and `Inverse` while an independent FP32 region runs on Drift. The
 same case verifies that strict placement rejects the FP64 nodes.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | The M1 Max passed 396 Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. The macOS workflow also publishes both arm64 libraries, and the downloaded pair passed strict SmolLM2 prefill and cached decoding. |
-| macOS arm64, OpenCL | The M1 Max passed 394 Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 394 Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the M1 Max passed 394 Session checks and the SmolLM2 fixed-shape decoder test. |
-| iOS 17 target, arm64 | The iPhone 17 simulator passed 396 Session checks at `daa598292`, including genuine opset 23 and 28 attention gradients, the mixed FP64 fallback check, GroupedMatMul and JPEG 2000 color profiles. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | The M1 Max passed 402 Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. The macOS workflow also publishes both arm64 libraries, and the downloaded pair passed strict SmolLM2 prefill and cached decoding. |
+| macOS arm64, OpenCL | The M1 Max passed 400 Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 400 Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the M1 Max passed 400 Session checks and the SmolLM2 fixed-shape decoder test. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 401 Session checks at `8aa83733c`, including narrow GroupNormalization and TopK, direct broadcasting, and genuine opset 23 and 28 attention gradients. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
-| Linux | The [Drift EP workflow](https://github.com/justinchuby/onnx-genai/actions/runs/47814851751/job/146614281779) built the native libraries and passed 392 Session checks on Mesa software OpenGL ES at `b78bcfa84`. The job also passed the FP64 CPU fallback tests and compiled the native GenAI Engine. Physical GPU validation remains pending. |
+| Linux | The [Drift EP workflow](https://github.com/justinchuby/onnx-genai/actions/runs/47820415578/job/146633181953) built the native libraries and passed 396 Session checks on Mesa software OpenGL ES at `b6f87ca7c`. The job also passed the FP64 CPU fallback tests and compiled the native GenAI Engine. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
-| Browser | The Emscripten 7.0.3 JSPI host and both side modules passed strict Session in Chrome on the Apple GPU. The local package passed Add, QMoE, routed GroupedMatMul, canonical SumToShape, exported attention value gradients with dynamic BOOL masks, and exact HWC decoding for PPM and CMYK JPEG 2000. The browser decoder passed [SmolLM2 prefill and two cached decode steps against nxrt CPU](decoder-validation.md#browser-webgpu-decoder). |
+| Browser | The Emscripten 7.0.3 JSPI host and both side modules passed strict Session in Chrome on the Apple GPU. The local package passed Add, QMoE, routed GroupedMatMul, canonical SumToShape, exported attention value gradients with dynamic BOOL masks, BF16 and exact UINT64 TopK, and exact HWC decoding for PPM and CMYK JPEG 2000. The browser decoder passed [SmolLM2 prefill and two cached decode steps against nxrt CPU](decoder-validation.md#browser-webgpu-decoder). |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host

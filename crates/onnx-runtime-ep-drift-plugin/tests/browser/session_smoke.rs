@@ -267,41 +267,63 @@ fn run_onnax_attention_dv(
 fn run_packed_top_k(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    let x = graph.create_named_value("x", DataType::BFloat16, static_shape([5]));
-    let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
-    let values = graph.create_named_value("values", DataType::BFloat16, static_shape([3]));
-    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([3]));
-    graph.add_input(x);
-    graph.add_input(k);
-    graph.add_output(values);
-    graph.add_output(indices);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "TopK",
-        vec![Some(x), Some(k)],
-        vec![values, indices],
-    ));
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(WeightStore::new()))
-        .execution_provider(provider)
-        .build()?;
-    let data = [0xbf80u16, 0x3f80, 0x4000, 0x4000, 0x7fc1]
-        .into_iter()
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    let x = Tensor::from_raw(DataType::BFloat16, vec![5], &data)?;
+    let near_limit = (1u64 << 53) + 1;
+    let cases = [
+        (
+            DataType::BFloat16,
+            [0xbf80u16, 0x3f80, 0x4000, 0x4000, 0x7fc1]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+            [0x4000u16, 0x4000, 0x3f80]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            DataType::Uint64,
+            [0, near_limit, u64::MAX, u64::MAX, near_limit - 1]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+            [u64::MAX, u64::MAX, near_limit]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+    ];
     let k = Tensor::from_i64(&[1], &[3])?;
-    let actual = session.run(&[("x", &x), ("k", &k)])?;
-    let expected = [0x4000u16, 0x4000, 0x3f80]
-        .into_iter()
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    if actual[0].as_bytes() != expected || actual[1].to_vec_i64() != [2, 3, 1] {
-        return Err("strict browser BF16 TopK did not preserve values and tie order".into());
+    for (dtype, data, expected) in cases {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        let x = graph.create_named_value("x", dtype, static_shape([5]));
+        let count = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+        let values = graph.create_named_value("values", dtype, static_shape([3]));
+        let indices = graph.create_named_value("indices", DataType::Int64, static_shape([3]));
+        graph.add_input(x);
+        graph.add_input(count);
+        graph.add_output(values);
+        graph.add_output(indices);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(x), Some(count)],
+            vec![values, indices],
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let x = Tensor::from_raw(dtype, vec![5], &data)?;
+        let actual = session.run(&[("x", &x), ("k", &k)])?;
+        if actual[0].as_bytes() != expected || actual[1].to_vec_i64() != [2, 3, 1] {
+            return Err(format!(
+                "strict browser {dtype:?} TopK did not preserve values and tie order"
+            )
+            .into());
+        }
     }
-    println!("PASS strict browser Session for packed BF16 TopK");
+    println!("PASS strict browser Session for packed BF16 and exact UINT64 TopK");
     Ok(())
 }
 
