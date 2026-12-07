@@ -2797,7 +2797,8 @@ nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
-  if (row >= args.dst.Width() || slice >= args.dst.Slices()) return;
+  if (ucl::GetGlobalId<1>() != 0 || row >= args.dst.Width() ||
+      slice >= args.dst.Slices()) return;
   float4 sums = args.dst::zero_value;
   for (int depth = 0; depth < args.x.Channels(); ++depth) {
     int group = depth / args.block;
@@ -2845,6 +2846,117 @@ MAIN_FUNCTION($0) {
     graph->output_ports = {{output_shape}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift MatMulNBits",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
+                          size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) {
+      throw std::invalid_argument("ML Drift RotaryEmbedding requires a geometry descriptor");
+    }
+    const int32_t batch = geometry[0], sequence = geometry[1], heads = geometry[2];
+    const int32_t width = geometry[3], rotary = geometry[4], cache_rows = geometry[5];
+    const int32_t flags = geometry[6];
+    const bool heads_first = (flags & 1) != 0, interleaved = (flags & 2) != 0;
+    const bool indexed = (flags & 4) != 0;
+    if (batch <= 0 || sequence <= 0 || heads <= 0 || width <= 0 ||
+        rotary <= 0 || rotary > width || rotary % 2 != 0 || cache_rows <= 0 ||
+        flags < 0 || flags > 7) {
+      throw std::invalid_argument("ML Drift RotaryEmbedding has invalid head or cache geometry");
+    }
+    const int32_t dims[] = {batch, sequence, heads, width};
+    Channels(dims, 4);
+    const int32_t cache_dims[] = {1, 1, cache_rows, rotary / 2};
+    Channels(cache_dims, 4);
+    const int32_t tokens = batch * sequence;
+    if (!indexed && cache_rows != tokens) {
+      throw std::invalid_argument("ML Drift RotaryEmbedding requires one cache row per input token");
+    }
+    const BHWC input_shape(1, 1, tokens * heads, width);
+    const BHWC cache_shape(1, 1, cache_rows, rotary / 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    auto op = std::make_unique<GPUOperation>();
+    std::vector<TensorHandle> inputs;
+    const auto bind = [&](const char *name, BHWC shape, DataType dtype) {
+      const auto tensor = builder.AddTensor(shape, dtype);
+      op->AddSrcTensor(name, tensor.tensor_desc);
+      inputs.push_back(tensor);
+      graph->inputs.push_back(tensor.id);
+      graph->input_ports.push_back({shape, dtype});
+    };
+    bind("src", input_shape, DataType::kFloat32);
+    bind("cosine", cache_shape, DataType::kFloat32);
+    bind("sine", cache_shape, DataType::kFloat32);
+    if (indexed) bind("position", BHWC(1, 1, 1, tokens), DataType::kInt32);
+    const auto result = builder.AddTensor(input_shape, DataType::kFloat32);
+    op->AddDstTensor("dst", result.tensor_desc);
+    op->args_.AddInt("sequence", sequence);
+    op->args_.AddInt("heads", heads);
+    op->args_.AddInt("rotary", rotary);
+    op->args_.AddInt("interleaved", interleaved);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<1>() != 0 || row >= args.dst.Width() ||
+      slice >= args.dst.Slices()) return;
+)";
+    if (heads_first) {
+      op->code_ += "  int token = (row / (args.sequence * args.heads)) * args.sequence + row % args.sequence;\n";
+    } else {
+      op->code_ += "  int token = row / args.heads;\n";
+    }
+    if (indexed) op->code_ += R"(
+  args.position::type positions = args.position.Read(0, 0, token / 4, 0);
+  token = positions[token % 4];
+)";
+    op->code_ += R"(
+  float4 current = args.src.Read(row, 0, slice, 0);
+  float4 rotated = current;
+  int half_width = args.rotary / 2;
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = slice * 4 + lane;
+    if (channel < args.rotary) {
+      int pair = channel % half_width;
+      bool high = channel >= half_width;
+      int other = pair;
+      if (!high) { other += half_width; }
+      if (args.interleaved != 0) {
+        pair = channel / 2;
+        high = (channel % 2) != 0;
+        other = channel ^ 1;
+      }
+      float4 partner = args.src.Read(row, 0, other / 4, 0);
+      float4 cosine = args.cosine.Read(token, 0, pair / 4, 0);
+      float4 sine = args.sine.Read(token, 0, pair / 4, 0);
+      float orthogonal = partner[other % 4];
+      if (!high) { orthogonal = -orthogonal; }
+      rotated[lane] = current[lane] * cosine[pair % 4] + orthogonal * sine[pair % 4];
+    }
+  }
+  args.dst.Write(rotated, row, 0, slice, 0);
+}
+)";
+    builder.AddGpuOperation(inputs, result, std::move(op), "onnx_rotary_embedding");
+    graph->outputs = {result.id};
+    graph->output_ports = {{input_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift RotaryEmbedding",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

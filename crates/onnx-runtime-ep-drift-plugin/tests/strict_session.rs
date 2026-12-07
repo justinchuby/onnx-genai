@@ -1117,6 +1117,159 @@ fn check_matmul_nbits(
     Ok(())
 }
 
+fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let (batch, sequence, heads, width, rotary) = (2, 3, 2, 7, 6);
+    let positions = [4_i64, 0, 2, 3, 1, 4];
+    for (heads_first, interleaved, indexed, contrib) in [
+        (true, false, true, false),
+        (false, true, false, false),
+        (false, true, true, true),
+    ] {
+        let input_shape = if heads_first {
+            vec![batch, heads, sequence, width]
+        } else {
+            vec![batch, sequence, heads * width]
+        };
+        let half = rotary / 2;
+        let rows = if indexed { 5 } else { batch * sequence };
+        let cache_shape = if indexed {
+            vec![rows, half]
+        } else {
+            vec![batch, sequence, half]
+        };
+        let input = (0..batch * sequence * heads * width)
+            .map(|i| i as f32 + 1.)
+            .collect::<Vec<_>>();
+        let cosine = (0..rows * half)
+            .map(|i| (i % 4) as f32 * 0.25)
+            .collect::<Vec<_>>();
+        let sine = (0..rows * half)
+            .map(|i| ((i + 1) % 5) as f32 * 0.25)
+            .collect::<Vec<_>>();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape.clone()));
+        let cos =
+            graph.create_named_value("cos", DataType::Float32, static_shape(cache_shape.clone()));
+        let sin =
+            graph.create_named_value("sin", DataType::Float32, static_shape(cache_shape.clone()));
+        let output =
+            graph.create_named_value("y", DataType::Float32, static_shape(input_shape.clone()));
+        for value in [x, cos, sin] {
+            graph.add_input(value);
+        }
+        graph.add_output(output);
+        let mut slots = vec![Some(x), Some(cos), Some(sin)];
+        let position_dtype = if contrib {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        if indexed {
+            let ids = graph.create_named_value(
+                "position",
+                position_dtype,
+                static_shape([batch, sequence]),
+            );
+            graph.add_input(ids);
+            slots.insert(if contrib { 1 } else { 3 }, Some(ids));
+        }
+        let mut node = Node::new(NodeId(0), "RotaryEmbedding", slots, vec![output]);
+        if contrib {
+            node.domain = "com.microsoft".into();
+        }
+        node.attributes
+            .insert("interleaved".into(), Attribute::Int(i64::from(interleaved)));
+        node.attributes
+            .insert("rotary_embedding_dim".into(), Attribute::Int(rotary as i64));
+        if !heads_first {
+            node.attributes
+                .insert("num_heads".into(), Attribute::Int(heads as i64));
+        }
+        graph.insert_node(node);
+        let x = Tensor::from_f32(&input_shape, &input)?;
+        let cos = Tensor::from_f32(&cache_shape, &cosine)?;
+        let sin = Tensor::from_f32(&cache_shape, &sine)?;
+        let position_bytes = if contrib {
+            positions
+                .into_iter()
+                .flat_map(|p| (p as i32).to_le_bytes())
+                .collect::<Vec<_>>()
+        } else {
+            positions.into_iter().flat_map(i64::to_le_bytes).collect()
+        };
+        let position = Tensor::from_raw(position_dtype, vec![batch, sequence], &position_bytes)?;
+        let mut feeds = vec![("x", &x), ("cos", &cos), ("sin", &sin)];
+        if indexed {
+            feeds.push(("position", &position));
+        }
+        let mut session = build(graph)?;
+        let actual = session.run(&feeds)?[0].to_vec_f32();
+
+        let mut expected = input.clone();
+        for b in 0..batch {
+            for s in 0..sequence {
+                for h in 0..heads {
+                    let token = b * sequence + s;
+                    let cache = if indexed {
+                        positions[token] as usize
+                    } else {
+                        token
+                    } * half;
+                    let row = if heads_first {
+                        (b * heads + h) * sequence + s
+                    } else {
+                        token * heads + h
+                    };
+                    for pair in 0..half {
+                        let low = row * width + if interleaved { 2 * pair } else { pair };
+                        let high = low + if interleaved { 1 } else { half };
+                        let c = cosine[cache + pair];
+                        let s = sine[cache + pair];
+                        expected[low] = input[low] * c - input[high] * s;
+                        expected[high] = input[high] * c + input[low] * s;
+                    }
+                }
+            }
+        }
+        anyhow::ensure!(
+            actual == expected,
+            "strict RotaryEmbedding heads_first={heads_first} interleaved={interleaved} indexed={indexed}: got {actual:?}, expected {expected:?}"
+        );
+        if indexed && !contrib {
+            let mut bad_positions = positions;
+            bad_positions[0] = rows as i64;
+            let bytes = bad_positions
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<_>>();
+            let position = Tensor::from_raw(DataType::Int64, vec![batch, sequence], &bytes)?;
+            let error = session
+                .run(&[
+                    ("x", &x),
+                    ("cos", &cos),
+                    ("sin", &sin),
+                    ("position", &position),
+                ])
+                .err()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "RotaryEmbedding unexpectedly accepted an out-of-range position"
+                    )
+                })?;
+            anyhow::ensure!(
+                error.to_string().contains("outside cache rows"),
+                "unexpected bounds error: {error}"
+            );
+        }
+        println!(
+            "PASS: strict RotaryEmbedding heads_first={heads_first} interleaved={interleaved} indexed={indexed}"
+        );
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2764,6 +2917,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_matmul_integer(build)?;
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
+    check_rotary(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

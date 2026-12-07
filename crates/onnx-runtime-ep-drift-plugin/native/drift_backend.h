@@ -222,6 +222,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
                                size_t error_size);
 
+// RotaryEmbedding receives FP32 activation and caches, followed by optional
+// INT32 position indices already validated against the cache length.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
+                          size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);

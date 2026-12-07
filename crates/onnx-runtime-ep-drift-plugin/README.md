@@ -84,6 +84,9 @@ MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
 accuracy levels use FP32 arithmetic.
+FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
+heads-first and flattened-head inputs, split-half or interleaved rotation,
+partial rotation and runtime position IDs.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.
