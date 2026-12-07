@@ -1,0 +1,107 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/olmo1-mha-separate-defaults.gguf",
+      "bytes": 42368,
+      "sha256": "873c06c4330e753919d81590e14b9bceb1ed248fcdf64db02e1e2c2a819f969f",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/olmo1-mha-separate-defaults-native.json",
+      "bytes": 290969,
+      "sha256": "d9791c3b9848a70e6d254db74489ebdd0324d1bb7807356f19a093bf51495f3c",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/olmo1-mha-separate-defaults.json",
+      "bytes": 25449,
+      "sha256": "85baddbd6eaefe62631c2693d99974b95876fdbe07dcd403daaac1fd3b4420ef",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/olmo1-gqa-fused-biased-clipped-linear2.gguf",
+      "bytes": 61408,
+      "sha256": "ab3f47fb826d739da00c023e850dde36090b03be415e279657601ff0d7e251bf",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/olmo1-gqa-fused-biased-clipped-linear2-native.json",
+      "bytes": 195878,
+      "sha256": "2811ba6fce1475eebb18fbe34d6e299cbd86d7677722003f4d218e2b16888892",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/olmo1-gqa-fused-biased-clipped-linear2.json",
+      "bytes": 25661,
+      "sha256": "a014676a3010f0f586dd1bc8e4f0b69630897f88bd7b7d443165800f9f722116",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/olmo1-gqa-separate-tied-zero-clamp.gguf",
+      "bytes": 40336,
+      "sha256": "6c634c797b8e7ef9455210939e5d35e972d56ff3799510726c364198f274e729",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/olmo1-gqa-separate-tied-zero-clamp-native.json",
+      "bytes": 172013,
+      "sha256": "0638372d035cc8e50007665d22a27c66f37dcb7a5b2412fd891a334594bef270",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/olmo1-gqa-separate-tied-zero-clamp.json",
+      "bytes": 25555,
+      "sha256": "e17fb3adad32444ad8583537d8641f1b8ea033d2a834ce936e001589f2ef1d62",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/olmo1-three.json",
+      "bytes": 2842,
+      "sha256": "3fc8577e7ed6287128906ef97206160613897d62adc6b8dbab0e382817e91024",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/dense-eight.json",
+      "bytes": 7212,
+      "sha256": "05bbeb2b2feb8e8c1922a27d7dbd35febba0e64766885ac71e241a5bccd8bbb7",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/olmo1_reference.py",
+      "bytes": 10010,
+      "sha256": "ae491a509e74926a995821e8e3f20ed6cff34d033be3dd6ec3a263df29acfb8a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/olmo1_reference_core.py",
+      "bytes": 10513,
+      "sha256": "6c7421e877ac1763cede11810c010bc4f88fb2ef22fd842b40e77e9632040050",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 3825,
+      "sha256": "06c0f11ef59f6216bed2769ce504f81728e47d56a2bf8926ff48eeb1bebfae91",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 2230,
+      "sha256": "da80340c4c58f55e1de087d387c3472f4045988ad081080d209467b2f99df8b6",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 54437,
+      "sha256": "b4889521efd0e6c992f2471062f4131d54a287aab6eb9911c0dc76fd137d6b5b",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3760,
+      "sha256": "ecc68d38909ed0a2a39b6a7a029699d1997ba2f58b0aa31c61e35a2ff2aa4c11",
+      "kind": "derived scope description"
+    }
+  ]
+}

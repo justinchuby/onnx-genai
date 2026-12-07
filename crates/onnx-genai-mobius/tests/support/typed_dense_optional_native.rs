@@ -100,6 +100,7 @@ fn authored() -> oracle::Fixture {
 fn causal(layer: usize, roles: &BTreeMap<String, String>) -> dense::AttentionDefinition {
     let role = |name: &str| format!("blk.{layer}.{name}.weight");
     dense::AttentionDefinition::Causal(Box::new(dense::CausalAttentionDefinition {
+        qkv_clip: None,
         norm: None,
         post_norm: None,
         query_key_norm: QueryKeyNorm::None,
@@ -184,8 +185,10 @@ fn config(
         cache_dtype: dtype,
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
-            output_norm: roles["output_norm.weight"].clone(),
-            output_norm_bias: None,
+            output_norm: onnx_genai_mobius::models::dense::NormalizationWeights::Affine {
+                scale: roles["output_norm.weight"].clone(),
+                bias: None,
+            },
             output: projection(roles, "output.weight"),
         },
         tensors: source_tensors(bytes, sources),

@@ -1,0 +1,61 @@
+{
+  "src/models/olmo.cpp": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/olmo.cpp",
+    "bytes": 4203,
+    "sha256": "979dbe26539412dd396b9c4bae64796b1b337b741fb93e53fb163042a7b2538f",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/olmo.cpp"
+  },
+  "src/llama-model.cpp": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-model.cpp",
+    "bytes": 204949,
+    "sha256": "ce1c0d2e26052582f0a2ef0a2cdbe7f9e5a5397b46ff3ace5ae2da681ab56547",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-model.cpp"
+  },
+  "src/llama-graph.cpp": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp",
+    "bytes": 183604,
+    "sha256": "6ba334466877545bb99fa90a60205afbc4f32ad91e860f258f121258111e7ebd",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp"
+  },
+  "src/llama-hparams.h": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-hparams.h",
+    "bytes": 23150,
+    "sha256": "d18e3a47a09e9ec3080a7f66508ba927b2451e7a8e07389d719c6403cd367419",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-hparams.h"
+  },
+  "conversion/olmo.py": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/olmo.py",
+    "bytes": 4521,
+    "sha256": "d97ad239165f720f7c393374cd04d4d1bf7bba55d27ef2111bfa632ccc7cf6b9",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/olmo.py"
+  },
+  "conversion/llama.py": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/llama.py",
+    "bytes": 20337,
+    "sha256": "9bfa155bc5439619813202130757dc07623dd6f21928a59f129ff295e2355a3d",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/llama.py"
+  },
+  "conversion/base.py": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/base.py",
+    "bytes": 190489,
+    "sha256": "083e73fe823660b48780513e33569be77683c7ba33c300ad3f9b45261bf8a162",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/base.py"
+  },
+  "gguf-py/gguf/constants.py": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py",
+    "bytes": 318421,
+    "sha256": "88d87ef179f3a8e154a685b9d09e0f37d82f0bc9bd6e3ae8d71cc879c197cdb7",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py"
+  },
+  "gguf-py/gguf/tensor_mapping.py": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/tensor_mapping.py",
+    "bytes": 168052,
+    "sha256": "ba01f36ec29f8b07471794cd9965da9102a08e14f5674fedfcc87d99027ed500",
+    "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/tensor_mapping.py"
+  },
+  "gguf_reader": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+    "bytes": 23295,
+    "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83"
+  }
+}

@@ -199,7 +199,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             residual: ResidualKind::Sequential,
             attention: dense::AttentionDefinition::Causal(Box::new(
                 dense::CausalAttentionDefinition {
-                    norm: Some(NormalizationWeights {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
                         scale: format!("{stem}.attn_norm.weight"),
                         bias: None,
                     }),
@@ -232,7 +233,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                         output_scale: 1.,
                     },
                 })),
-                norm: Some(NormalizationWeights {
+                norm: Some(NormalizationWeights::Affine {
                     scale: format!("{stem}.ffn_norm.weight"),
                     bias: None,
                 }),
@@ -269,8 +270,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
-                output_norm: "output_norm.weight".into(),
-                output_norm_bias: None,
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: "output_norm.weight".into(),
+                    bias: None,
+                },
                 output: projection(&tensors, "output"),
             },
             layers,

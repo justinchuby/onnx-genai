@@ -29,6 +29,13 @@ pub struct Fixture {
     pub parallel_dual_norm: bool,
     pub shared_norm_sequential_control: bool,
     pub layer_norm: bool,
+    /// Actual normalization without original affine source roles.
+    pub non_affine_norm: bool,
+    pub qkv_clip: Option<f32>,
+    /// Mathematical wrong-order control only; original callers keep false.
+    pub qkv_clip_after_rotary_control: bool,
+    pub skip_normalization_control: bool,
+    pub missing_ffn_residual_control: bool,
     pub plain_mlp: bool,
     /// None preserves the existing independent tanh-GELU plain-MLP oracle.
     pub plain_activation: Option<PlainActivation>,
@@ -77,6 +84,11 @@ impl Fixture {
             parallel_dual_norm: false,
             shared_norm_sequential_control: false,
             layer_norm: false,
+            non_affine_norm: false,
+            qkv_clip: None,
+            qkv_clip_after_rotary_control: false,
+            skip_normalization_control: false,
+            missing_ffn_residual_control: false,
             plain_mlp: false,
             plain_activation: None,
             attention_window: None,
@@ -207,6 +219,9 @@ impl Fixture {
         x.iter().map(|v| v / scale).collect()
     }
     fn weighted_norm(&self, values: &[f32], scale: &str) -> Vec<f32> {
+        if self.skip_normalization_control {
+            return values.to_vec();
+        }
         let units = if self.layer_norm {
             let mean = values.iter().sum::<f32>() / values.len() as f32;
             let variance =
@@ -218,6 +233,9 @@ impl Fixture {
         } else {
             Self::norm(values)
         };
+        if self.non_affine_norm {
+            return units;
+        }
         let bias = scale
             .strip_suffix(".weight")
             .and_then(|stem| self.weights.get(&format!("{stem}.bias")));
@@ -279,8 +297,18 @@ impl Fixture {
                 normalized_inputs.push(normalized.clone());
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), query_width);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), kh * d);
-                let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
-                if self.full_qk_norm {
+                let mut v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
+                if let Some(limit) = self
+                    .qkv_clip
+                    .filter(|_| !self.qkv_clip_after_rotary_control)
+                {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
+                        }
+                    }
+                }
+                if self.full_qk_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
@@ -297,7 +325,7 @@ impl Fixture {
                         }
                     }
                 }
-                if self.per_head_qk_norm {
+                if self.per_head_qk_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), d);
@@ -311,7 +339,7 @@ impl Fixture {
                         }
                     }
                 }
-                if self.per_head_qk_layer_norm {
+                if self.per_head_qk_layer_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
@@ -355,6 +383,13 @@ impl Fixture {
                             let b = head[right];
                             head[left] = a * cos - b * sin;
                             head[right] = a * sin + b * cos;
+                        }
+                    }
+                }
+                if let Some(limit) = self.qkv_clip.filter(|_| self.qkv_clip_after_rotary_control) {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
                         }
                     }
                 }
@@ -501,7 +536,9 @@ impl Fixture {
                 } else {
                     down
                 };
-                xs[t] = if self.parallel_dual_norm
+                xs[t] = if self.missing_ffn_residual_control {
+                    down.iter().map(|v| v * self.residual_gain).collect()
+                } else if self.parallel_dual_norm
                     || (self.parallel_shared_norm && !self.shared_norm_sequential_control)
                 {
                     xs[t]

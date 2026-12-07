@@ -25,6 +25,7 @@ mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
+mod olmo;
 mod olmo2;
 mod olmoe;
 mod projection;
@@ -320,6 +321,9 @@ fn resolve_dense(
         Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("olmo")) => {
+            model::DenseDecoder::new(olmo::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
         Some(GgufMetadataValue::String("gpt2")) => {
@@ -417,6 +421,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/starcoder.rs", include_bytes!("starcoder.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
         ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
+        ("gguf/olmo.rs", include_bytes!("olmo.rs")),
         ("gguf/olmo2.rs", include_bytes!("olmo2.rs")),
         ("gguf/olmoe.rs", include_bytes!("olmoe.rs")),
         ("gguf/projection.rs", include_bytes!("projection.rs")),

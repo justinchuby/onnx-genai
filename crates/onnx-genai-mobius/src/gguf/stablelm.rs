@@ -170,7 +170,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             },
             attention: dense::AttentionDefinition::Causal(Box::new(
                 dense::CausalAttentionDefinition {
-                    norm: Some(NormalizationWeights {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
                         scale: format!("{stem}.attn_norm.weight"),
                         bias: Some(format!("{stem}.attn_norm.bias")),
                     }),
@@ -194,7 +195,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     },
                     down: projection(&tensors, &format!("{stem}.ffn_down")),
                 }),
-                norm: has_norm.then(|| NormalizationWeights {
+                norm: has_norm.then(|| NormalizationWeights::Affine {
                     scale: fnorm,
                     bias: has_bias.then_some(fbias),
                 }),
@@ -231,8 +232,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
-                output_norm: "output_norm.weight".into(),
-                output_norm_bias: Some("output_norm.bias".into()),
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: "output_norm.weight".into(),
+                    bias: Some("output_norm.bias".into()),
+                },
                 output: projection(&tensors, "output"),
             },
             layers,

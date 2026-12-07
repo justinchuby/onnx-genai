@@ -6,7 +6,6 @@ use super::*;
 pub struct HeadLayerNorm {
     scale: Parameter,
     epsilon: f32,
-    width: usize,
 }
 impl HeadLayerNorm {
     pub fn new(scale: Parameter, epsilon: f32) -> Result<Self> {
@@ -23,11 +22,7 @@ impl HeadLayerNorm {
                 scale.binding().name
             )));
         }
-        Ok(Self {
-            width: shape[1],
-            scale,
-            epsilon,
-        })
+        Ok(Self { scale, epsilon })
     }
 }
 impl Module for HeadLayerNorm {
@@ -55,21 +50,7 @@ impl Module for HeadLayerNorm {
                 self.scale.binding().name
             )));
         }
-        // A scalar and one shape extent stay bounded during graph construction;
-        // the runtime, not a host-side width-sized Vec, owns expanded backing.
-        let unit = op.onnx(
-            "Expand",
-            &[Input::F32(1.), Input::Ints(&[self.width as i64])],
-            &[],
-        )?;
-        let normalized = op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::Value(&unit)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )?;
+        let normalized = super::unit_layer_normalize(op, input, self.epsilon, DataType::Float32)?;
         let scale = read_parameter(op, &self.scale, DataType::Float32)?;
         op.mul(&normalized, &scale)
     }
@@ -163,8 +144,54 @@ mod tests {
             })
             .sum::<usize>();
         assert!(
-            inline <= 12,
-            "unit scale must remain scalar+one extent, never allocate declared-width host bytes"
+            inline == 4,
+            "unit scale must remain one shared scalar, never allocate declared-width host bytes"
+        );
+        Ok(())
+    }
+    #[test]
+    fn non_affine_layer_norm_refuses_before_scalar_commit_then_retries_with_shared_unit()
+    -> Result<()> {
+        for epsilon in [0., -1., f32::NAN, f32::INFINITY] {
+            let error = LayerNorm::without_affine(epsilon, DataType::Float32)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("epsilon"), "{error}");
+        }
+        let norm = LayerNorm::without_affine(0.00001, DataType::Float32)?;
+        let mut graph = builder();
+        for (name, shape) in [
+            ("zero_feature", vec![2.into(), 0.into()]),
+            ("scalar", vec![]),
+        ] {
+            let input = graph.input(name, DataType::Float32, shape)?;
+            let error = norm.forward(&mut graph.ops(), input).unwrap_err();
+            assert!(error.to_string().contains("LayerNorm"), "{error}");
+        }
+        let wrong = graph.input("wrong", DataType::Float16, vec![1.into(), 4.into()])?;
+        let error = norm.forward(&mut graph.ops(), wrong).unwrap_err();
+        assert!(
+            error.to_string().contains("Float16") && error.to_string().contains("Float32"),
+            "{error}"
+        );
+        let input = graph.input("healthy", DataType::Float32, vec![1.into(), 4.into()])?;
+        let a = norm.forward(&mut graph.ops(), input.clone())?;
+        let b = norm.forward(&mut graph.ops(), input)?;
+        graph.output("a", &a)?;
+        graph.output("b", &b)?;
+        let graph = graph.finish()?;
+        assert_eq!(
+            graph.num_nodes(),
+            2,
+            "only the two healthy standard normalization operations"
+        );
+        assert_eq!(
+            graph.initializers.len(),
+            1,
+            "one scalar shared across actual norm calls; no failed-call constant"
+        );
+        assert!(
+            matches!(graph.initializers.values().next().unwrap(),onnx_runtime_ir::WeightRef::Inline(t) if t.data.len()==4)
         );
         Ok(())
     }

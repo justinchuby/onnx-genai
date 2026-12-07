@@ -51,8 +51,7 @@ impl Module for NormalizationModule {
 #[derive(Clone, Debug)]
 pub struct DenseWeights {
     pub embedding: String,
-    pub output_norm: String,
-    pub output_norm_bias: Option<String>,
+    pub output_norm: NormalizationWeights,
     pub output: LinearWeights,
 }
 /// Original three-way affine source layout, independent of model/container names.
@@ -158,9 +157,11 @@ impl Module for FeedForwardModule {
 }
 /// Original normalization source roles for an explicit pre- or post-branch slot.
 #[derive(Clone, Debug)]
-pub struct NormalizationWeights {
-    pub scale: String,
-    pub bias: Option<String>,
+pub enum NormalizationWeights {
+    /// Original affine source roles, never synthetic coefficients.
+    Affine { scale: String, bias: Option<String> },
+    /// Execute centered LayerNorm without original affine parameters.
+    NonAffine,
 }
 /// Actual attention stage; absent stages own no affine, norm or cache fields.
 #[derive(Clone, Debug)]
@@ -175,6 +176,9 @@ pub enum AttentionDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct CausalAttentionDefinition {
+    /// Complete Q/K/V affine results are clipped to [-limit, limit] before
+    /// query/key normalization and RoPE. None emits no clipping; Some(0) clips.
+    pub qkv_clip: Option<f32>,
     pub norm: Option<NormalizationWeights>,
     pub post_norm: Option<NormalizationWeights>,
     pub query_key_norm: QueryKeyNorm,
@@ -537,16 +541,27 @@ fn validate_normalization_slot(
     hidden: usize,
     used: &mut BTreeSet<String>,
 ) -> Result<()> {
-    require(
-        &slot.scale,
-        shape(tensors, &slot.scale)? == [hidden],
-        &format!(
-            "actual normalization shape {:?} must have one scale per hidden width {hidden}",
-            shape(tensors, &slot.scale)?
+    match slot {
+        NormalizationWeights::Affine { scale, bias } => {
+            require(
+                scale,
+                shape(tensors, scale)? == [hidden],
+                &format!(
+                    "actual normalization shape {:?} must have one scale per hidden width {hidden}",
+                    shape(tensors, scale)?
+                ),
+            )?;
+            used.insert(scale.clone());
+            validate_norm_bias(tensors, kind, bias.as_deref(), hidden, used)
+        }
+        NormalizationWeights::NonAffine => require(
+            "non-affine normalization",
+            kind == NormalizationKind::Layer,
+            &format!(
+                "actual normalization kind {kind:?} has no admitted non-affine contract; use centered LayerNorm or provide the original RMS scale"
+            ),
         ),
-    )?;
-    used.insert(slot.scale.clone());
-    validate_norm_bias(tensors, kind, slot.bias.as_deref(), hidden, used)
+    }
 }
 pub fn resolve(
     def: DenseDefinition,
@@ -691,16 +706,10 @@ pub fn resolve(
         def.declared_input_vocab.is_none_or(|v| v == input_vocab),
         "declared vocabulary differs from actual embedding rows",
     )?;
-    require(
-        &def.weights.output_norm,
-        shape(&def.tensors, &def.weights.output_norm)? == [def.hidden],
-        "output normalization must have one scale per hidden feature",
-    )?;
-    used.insert(def.weights.output_norm.clone());
-    validate_norm_bias(
+    validate_normalization_slot(
         &def.tensors,
         def.normalization,
-        def.weights.output_norm_bias.as_deref(),
+        &def.weights.output_norm,
         def.hidden,
         &mut used,
     )?;
@@ -763,6 +772,15 @@ pub fn resolve(
         let attention = match layer.attention {
             AttentionDefinition::Causal(attention) => {
                 let w = &attention;
+                if let Some(limit) = w.qkv_clip {
+                    require(
+                        "QKV clip",
+                        limit.is_finite() && limit >= 0.,
+                        &format!(
+                            "layer {ordinal}: actual symmetric QKV clip limit {limit:?} must be finite and nonnegative; use None to disable clipping"
+                        ),
+                    )?;
+                }
                 let qh = attention.query_heads;
                 let kh = attention.kv_heads;
                 require(
@@ -1036,10 +1054,22 @@ fn parameter(c: &ResolvedDenseModel, name: &str) -> Result<Parameter> {
 }
 fn normalization(
     c: &ResolvedDenseModel,
-    scale: &str,
-    bias: Option<&str>,
+    slot: &NormalizationWeights,
 ) -> Result<NormalizationModule> {
-    let scale = parameter(c, scale)?;
+    let (scale, bias) = match slot {
+        NormalizationWeights::NonAffine => {
+            require(
+                "non-affine normalization",
+                c.normalization == NormalizationKind::Layer,
+                "resolved non-affine slot requires centered LayerNorm; rebuild a valid typed definition",
+            )?;
+            return Ok(NormalizationModule::Layer(LayerNorm::without_affine(
+                c.epsilon,
+                DataType::Float32,
+            )?));
+        }
+        NormalizationWeights::Affine { scale, bias } => (parameter(c, scale)?, bias.as_deref()),
+    };
     match c.normalization {
         NormalizationKind::Rms => Ok(NormalizationModule::Rms(RmsNorm::new(
             scale,
@@ -1445,6 +1475,7 @@ impl RotarySpec {
 }
 #[derive(Clone)]
 struct CausalBlock {
+    qkv_clip: Option<f32>,
     window: Option<SlidingWindowMask>,
     attention_norm: Option<NormalizationModule>,
     attention_post_norm: Option<NormalizationModule>,
@@ -1472,7 +1503,16 @@ impl CausalBlock {
             None => input.hidden.clone(),
         };
         let projected = self.qkv.forward(op, normalized.clone())?;
-        let (mut query, mut key, value) = (projected.query, projected.key, projected.value);
+        let (mut query, mut key, mut value) = (projected.query, projected.key, projected.value);
+        if let Some(limit) = self.qkv_clip {
+            for tensor in [&mut query, &mut key, &mut value] {
+                *tensor = op.onnx(
+                    "Clip",
+                    &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
+                    &[],
+                )?;
+            }
+        }
         if let Some(norm) = &self.query_key_normalizer {
             (query, key) =
                 norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
@@ -1724,7 +1764,7 @@ impl DenseDecoder {
         )?;
         let slot = |slot: &Option<NormalizationWeights>| {
             slot.as_ref()
-                .map(|norm| normalization(&c, &norm.scale, norm.bias.as_deref()))
+                .map(|norm| normalization(&c, norm))
                 .transpose()
         };
         let mut blocks = Vec::new();
@@ -1832,6 +1872,7 @@ impl DenseDecoder {
 
                     cache_layers.push(ordinal);
                     AttentionModule::Causal(Box::new(CausalBlock {
+                        qkv_clip: weights.qkv_clip,
                         window: weights
                             .attention_window
                             .map(SlidingWindowMask::new)
@@ -1889,11 +1930,7 @@ impl DenseDecoder {
                 }
                 PositionEncoding::Rotary { .. } => None,
             },
-            output_norm: normalization(
-                &c,
-                &c.weights.output_norm,
-                c.weights.output_norm_bias.as_deref(),
-            )?,
+            output_norm: normalization(&c, &c.weights.output_norm)?,
             output: affine(&c, &c.weights.output)?,
             final_softcap: c.final_softcap.map(Softcap::new).transpose()?,
             gain: c.embedding_gain,
@@ -2202,14 +2239,17 @@ mod tests {
             cache_dtype: DataType::Float32,
             weights: DenseWeights {
                 embedding,
-                output_norm,
-                output_norm_bias: None,
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: output_norm,
+                    bias: None,
+                },
                 output,
             },
             layers: vec![DenseLayerDefinition {
                 residual: crate::models::dense::ResidualKind::Sequential,
                 attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
-                    norm: Some(NormalizationWeights {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
                         scale: tensor(&mut tensors, "attention scale", &[16]),
                         bias: None,
                     }),
@@ -2236,7 +2276,7 @@ mod tests {
                         },
                         down: projection(&mut tensors, "contract matrix", 16, 24),
                     }),
-                    norm: Some(NormalizationWeights {
+                    norm: Some(NormalizationWeights::Affine {
                         scale: tensor(&mut tensors, "ff scale", &[16]),
                         bias: None,
                     }),
