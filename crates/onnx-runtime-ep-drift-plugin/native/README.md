@@ -65,7 +65,11 @@ NXRT_ML_DRIFT_TEST_DECODER=/absolute/path/model-inferred.onnx \
 
 Each phase must compile into one Drift partition. The test transfers
 host KV snapshots between fixed-shape executors and compares prefill
-and both cached decode steps against the native CPU decoder.
+and both cached decode steps against the native CPU decoder. Set
+`NXRT_ML_DRIFT_TEST_SHARED_KV=1` with Metal to exercise the production
+`NativeDecodeSession::decode_with_external_kv` path. Each present output
+has its own shared allocation, which is passed to the next executor as
+the corresponding past input.
 
 ## Platform evidence
 

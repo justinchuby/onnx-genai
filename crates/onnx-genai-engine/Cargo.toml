@@ -178,6 +178,7 @@ toktrie_hf_tokenizers = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+onnx-runtime-ep-drift-plugin = { path = "../onnx-runtime-ep-drift-plugin" }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
 async-trait = { workspace = true }
