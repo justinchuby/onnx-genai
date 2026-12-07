@@ -65,12 +65,13 @@ pub(super) fn admit(config: &AttentionVjp, shapes: &[Shape], dtypes: &[DataType]
 }
 
 pub(super) fn prepare(config: AttentionVjp, node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
-    let causal_bias = node
+    use onnx_runtime_ir::onnax::{VERIFIED_DV_CAUSAL_BIAS, VERIFIED_DV_UNMASKED};
+    let exporter_dv = node
         .verified_function_specialization()
-        .is_some_and(|tag| tag.get() == onnx_runtime_ir::onnax::VERIFIED_DV_CAUSAL_BIAS);
+        .is_some_and(|tag| matches!(tag.get(), VERIFIED_DV_CAUSAL_BIAS | VERIFIED_DV_UNMASKED));
     Box::new(Pullback {
         config,
-        causal_bias,
+        exporter_dv,
         backend,
         cached: Mutex::new(None),
     })
@@ -78,7 +79,7 @@ pub(super) fn prepare(config: AttentionVjp, node: &Node, backend: Arc<Backend>) 
 
 struct Pullback {
     config: AttentionVjp,
-    causal_bias: bool,
+    exporter_dv: bool,
     backend: Arc<Backend>,
     cached: Mutex<Option<([i32; 16], DeviceGraph)>>,
 }
@@ -201,7 +202,7 @@ impl Kernel for Pullback {
             c.head_width as i32,
             c.rank as i32,
             i32::from(c.recompute),
-            i32::from(c.causal) + i32::from(self.causal_bias),
+            i32::from(c.causal) | (i32::from(self.exporter_dv) << 1),
             c.mask as i32,
             c.outputs.iter().fold(0, |mask, &slot| mask | (1 << slot)),
             c.scale_bits as i32,

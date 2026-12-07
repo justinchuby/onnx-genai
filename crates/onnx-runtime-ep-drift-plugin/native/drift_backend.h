@@ -502,6 +502,8 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
                                    size_t error_size);
 
+// AttentionVJP geometry[8] uses bit 0 for causality and bit 1 for verified
+// exporter dV arithmetic.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_attention_vjp(const int32_t geometry[16], char *error, size_t error_size);
 

@@ -9352,14 +9352,16 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     if (!dims) throw std::invalid_argument("ML Drift AttentionVJP requires geometry");
     const int batch = dims[0], sq = dims[1], sk = dims[2];
     const int qheads = dims[3], kheads = dims[4], depth = dims[5], rank = dims[6];
-    const int recompute = dims[7], causal = dims[8], mask_type = dims[9], outputs = dims[10];
+    const int recompute = dims[7], flags = dims[8], mask_type = dims[9], outputs = dims[10];
+    const bool causal = (flags & 1) != 0;
+    const bool exporter_dv = (flags & 2) != 0;
     const float scale = std::bit_cast<float>(dims[11]);
     const int *mask_dims = dims + 12;
     if (batch <= 0 || sq <= 0 || sk <= 0 || kheads <= 0 || qheads <= 0 ||
         qheads % kheads != 0 || depth < 8 || depth % 8 != 0 || depth > 256 ||
         !(scale > 0.0f) || !std::isfinite(scale) || (rank != 3 && rank != 4) ||
-        (recompute != 0 && recompute != 1) || causal < 0 || causal > 2 ||
-        (causal == 2 && (outputs != 4 || mask_type != 0)) ||
+        (recompute != 0 && recompute != 1) || flags < 0 || flags > 3 ||
+        (exporter_dv && (outputs != 4 || mask_type != 0)) ||
         mask_type < 0 || mask_type > 2 || outputs < 1 || outputs > 7 ||
         (recompute && depth < 32)) {
       throw std::invalid_argument("ML Drift AttentionVJP has invalid rank, head, scale, or output configuration");
@@ -9428,9 +9430,9 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     }
     const auto raw = AttentionScores(builder, q, k, mask ? &*mask : nullptr, nullptr,
                                       qheads, mask_dims, mask_dims[3] == 1,
-                                      causal != 0, 0, scale, 0.0f, true, -1,
-                                      nullptr, false, false, causal == 2);
-    const auto p = AttentionSoftmax(builder, raw, nullptr, causal == 2);
+                                      causal, 0, scale, 0.0f, true, -1,
+                                      nullptr, false, false, causal && exporter_dv);
+    const auto p = AttentionSoftmax(builder, raw, nullptr, exporter_dv);
     if (recompute && (outputs & 3)) y = AttentionValues(builder, p, v);
     std::optional<TensorHandle> ds;
     if (outputs & 3) {
@@ -9489,7 +9491,7 @@ MAIN_FUNCTION($0) {
   for (int group = 0; group < args.groups; ++group) {
     int qh = head * args.groups + group;
 )";
-      if (causal == 2) {
+      if (exporter_dv) {
         // MatMul sums token products before ReduceSum combines head groups.
         // A zero probability still participates in IEEE multiplication.
         op->code_ += R"(

@@ -172,6 +172,8 @@ fn matches_attribute(actual: &[AttributeProto], expected: Attr) -> bool {
 
 /// Plugin classifier tag for the verified exporter dV causal-bias lowering.
 pub const VERIFIED_DV_CAUSAL_BIAS: u8 = 2;
+/// Plugin classifier tag for verified exporter dV without a causal bias.
+pub const VERIFIED_DV_UNMASKED: u8 = 3;
 
 /// Inspect serialized declarations from an optional plugin loader callback.
 /// Large or unrecognized declarations stay on their ordinary ONNX path.
@@ -191,7 +193,7 @@ pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
         {
             VERIFIED_DV_CAUSAL_BIAS
         } else {
-            1
+            VERIFIED_DV_UNMASKED
         };
     }
     0

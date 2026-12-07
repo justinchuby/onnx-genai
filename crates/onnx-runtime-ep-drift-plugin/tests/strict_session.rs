@@ -6609,6 +6609,36 @@ fn check_verified_onnax_attention_model_bytes(
         expected,
         "dV must split scale before QK"
     );
+    let mut nonfinite_seed = seed;
+    nonfinite_seed[0] = f32::INFINITY;
+    let infinite_g = Tensor::from_f32(&[1, 2, 2, 32], &nonfinite_seed)?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &infinite_g)])?;
+    let dv = result[1].to_vec_f32();
+    assert_eq!(dv[0], f32::INFINITY);
+    assert!(
+        dv[32].is_nan() && dv[64].is_nan(),
+        "exported dV must include zero times infinity in its MatMul, got {dv:?}"
+    );
+
+    // Scaling both operands still overflows the first score. Exported
+    // Softmax subtracts its maximum, so +Inf - +Inf propagates NaNs.
+    extreme_k[0..2].fill(f32::MAX);
+    let overflowing_k = Tensor::from_f32(&[1, 1, 3, 32], &extreme_k)?;
+    let result = session.run(&[("q", &q), ("k", &overflowing_k), ("v", &v), ("g", &g)])?;
+    assert!(
+        result[1].to_vec_f32().into_iter().all(f32::is_nan),
+        "exported dV must propagate invalid Softmax subtraction"
+    );
+    for row in extreme_k.chunks_exact_mut(32) {
+        row[..2].fill(-f32::MAX);
+    }
+    let negative_k = Tensor::from_f32(&[1, 1, 3, 32], &extreme_k)?;
+    let result = session.run(&[("q", &q), ("k", &negative_k), ("v", &v), ("g", &g)])?;
+    assert_eq!(
+        result[1].to_vec_f32(),
+        [0.0; 96],
+        "the exported function zeroes all-negative-infinity Softmax rows"
+    );
     println!("PASS: genuine onnax model bytes retain verified dV and preserve exporter dQ/dK body");
     Ok(())
 }
