@@ -224,7 +224,11 @@ impl Attributes {
                 padded as i32,
                 flags,
                 scale.to_bits() as i32,
-                i32::from(dtype == DataType::Float16),
+                match dtype {
+                    DataType::Float16 => 1,
+                    DataType::BFloat16 => 2,
+                    _ => 0,
+                },
             ],
             mask: mask.map(|shape| shape.map(|extent| extent as i32)),
             output: [tokens, v_hidden],
@@ -236,7 +240,8 @@ impl Attributes {
             .first()
             .ok_or_else(|| failure("QKV input type is missing"))?;
         let supported = dtype == DataType::Float32
-            || (dtype == DataType::Float16 && cfg!(target_endian = "little"));
+            || (matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                && cfg!(target_endian = "little"));
         if !supported
             || self
                 .data_slots()
@@ -244,7 +249,7 @@ impl Attributes {
             || dtypes.get(4..6) != Some(&[DataType::Int32, DataType::Int32])
         {
             return Err(failure(
-                "Q/K/V and optional biases must share FP32 or FP16; token_offset and cumulative_sequence_length must be INT32",
+                "Q/K/V and optional biases must share FP32, FP16 or BF16; token_offset and cumulative_sequence_length must be INT32",
             ));
         }
         Ok(dtype)

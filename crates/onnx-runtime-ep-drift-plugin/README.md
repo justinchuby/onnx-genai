@@ -289,6 +289,13 @@ MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
 accuracy levels use FP32 arithmetic.
+CausalConvWithState runs a channels-first, depthwise convolution on FP32,
+FP16, and BF16 activations. Bias and past state are optional. The GPU
+returns the trailing history for use by the next chunk and copies packed
+16-bit state bits without widening. Standard ONNX uses unit dilation at
+opset 27/28 and supports explicit positive dilation from opset 29 when the
+graph has concrete output shapes. The com.microsoft form supports optional
+present state and unit dilation.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
@@ -305,7 +312,7 @@ ragged KV cache updates, and local sliding windows.
 FP32 `com.microsoft::MultiHeadAttention` admits rank-three and pretransposed
 rank-four K/V, dynamic sequence lengths, optional past/present K/V and QK
 outputs, projection and attention bias, and padding masks.
-`com.microsoft::PackedMultiHeadAttention` supports FP32 and FP16 inputs,
+`com.microsoft::PackedMultiHeadAttention` supports FP32, FP16, and BF16 inputs,
 separate or packed QKV, projection and attention biases, and ragged batch
 segments driven by cumulative sequence lengths.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.

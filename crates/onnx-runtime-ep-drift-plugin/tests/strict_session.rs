@@ -3129,6 +3129,209 @@ fn check_resident_gather_block_quantized(
     Ok(())
 }
 
+fn check_causal_conv_with_state(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_cpu::dtype::{
+        narrow_bf16_slice_into, narrow_f16_slice_into, widen_bf16_slice_into, widen_f16_slice_into,
+    };
+    let encode = |dtype, shape: Vec<usize>, values: &[f32]| -> anyhow::Result<Tensor> {
+        if dtype == DataType::Float32 {
+            return Ok(Tensor::from_f32(&shape, values)?);
+        }
+        let mut bits = vec![0; values.len()];
+        if dtype == DataType::Float16 {
+            narrow_f16_slice_into(values, &mut bits);
+        } else {
+            narrow_bf16_slice_into(values, &mut bits);
+        }
+        let bytes = bits
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        Ok(Tensor::from_raw(dtype, shape, &bytes)?)
+    };
+
+    // Three channels and odd chunks exercise half-word tails across rows.
+    let batch = 1;
+    let channels = 3;
+    let length = 5;
+    let kernel = 3;
+    let input = (0..channels * length)
+        .map(|i| (i % 7) as f32 - 3.0)
+        .collect::<Vec<_>>();
+    let weights = [1.0, 2.0, -1.0, -1.0, 0.5, 1.0, 1.0, -0.5, 2.0];
+    let bias = [1.0, -1.0, 0.5];
+    for (dtype, opset, contrib, dilation, pad_bias, use_silu) in [
+        (DataType::Float32, 27, false, 1, true, false),
+        (DataType::Float32, 29, false, 2, false, false),
+        (DataType::Float16, 27, false, 1, true, true),
+        (DataType::BFloat16, 27, false, 1, false, false),
+        (DataType::Float32, 18, true, 1, true, true),
+    ] {
+        let history = (kernel - 1) * dilation;
+        let mut expected = Vec::new();
+        for channel in 0..channels {
+            for time in 0..length {
+                let mut sum = if pad_bias { bias[channel] } else { 0.0 };
+                for tap in 0..kernel {
+                    let position = time + tap * dilation;
+                    if position >= history {
+                        sum += weights[channel * kernel + tap]
+                            * input[channel * length + position - history];
+                    }
+                }
+                if use_silu {
+                    sum /= 1.0 + (-sum).exp();
+                }
+                expected.push(sum);
+            }
+        }
+        let weight_tensor = encode(dtype, vec![channels, 1, kernel], &weights)?;
+        let bias_tensor = encode(dtype, vec![channels], &bias)?;
+        let graph_for = |chunk: usize, past: bool, present: bool| {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), opset);
+            if contrib {
+                graph.opset_imports.insert("com.microsoft".into(), 1);
+            }
+            let mut input = |name, shape| {
+                let value = graph.create_named_value(name, dtype, static_shape(shape));
+                graph.add_input(value);
+                value
+            };
+            let x = input("x", vec![batch, channels, chunk]);
+            let w = input("w", vec![channels, 1, kernel]);
+            let b = pad_bias.then(|| input("bias", vec![channels]));
+            let state = past.then(|| input("past", vec![batch, channels, history]));
+            let mut slots = vec![Some(x), Some(w)];
+            if pad_bias || past {
+                slots.push(b);
+            }
+            if past {
+                slots.push(state);
+            }
+            let y = graph.create_named_value("y", dtype, static_shape([batch, channels, chunk]));
+            graph.add_output(y);
+            let mut outputs = vec![y];
+            if present {
+                let state = graph.create_named_value(
+                    "present",
+                    dtype,
+                    static_shape([batch, channels, history]),
+                );
+                graph.add_output(state);
+                outputs.push(state);
+            }
+            let mut node = Node::new(NodeId(0), "CausalConvWithState", slots, outputs);
+            if contrib {
+                node.domain = "com.microsoft".into();
+            }
+            if dilation > 1 {
+                node.attributes
+                    .insert("dilation".into(), Attribute::Int(dilation as i64));
+            }
+            if use_silu {
+                node.attributes
+                    .insert("activation".into(), Attribute::String("silu".into()));
+            }
+            graph.insert_node(node);
+            graph
+        };
+        let expected_tensor = encode(dtype, vec![batch, channels, length], &expected)?;
+        let full = encode(dtype, vec![batch, channels, length], &input)?;
+        let mut feeds = vec![("x", &full), ("w", &weight_tensor)];
+        if pad_bias {
+            feeds.push(("bias", &bias_tensor));
+        }
+        let compare = |actual: &Tensor, expected: &Tensor| {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.dtype, expected.dtype);
+            if use_silu {
+                let decode = |tensor: &Tensor| {
+                    if dtype == DataType::Float32 {
+                        return tensor.to_vec_f32();
+                    }
+                    let words = tensor
+                        .as_bytes()
+                        .chunks_exact(2)
+                        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                        .collect::<Vec<_>>();
+                    let mut values = vec![0.0; words.len()];
+                    if dtype == DataType::Float16 {
+                        widen_f16_slice_into(&words, &mut values);
+                    } else {
+                        widen_bf16_slice_into(&words, &mut values);
+                    }
+                    values
+                };
+                let a = decode(actual);
+                let b = decode(expected);
+                assert!(
+                    a.iter().zip(&b).all(|(a, b)| (a - b).abs()
+                        <= if dtype == DataType::Float32 {
+                            1e-5
+                        } else {
+                            0.002
+                        }),
+                    "{a:?} != {b:?}"
+                );
+            } else {
+                assert_eq!(actual.as_bytes(), expected.as_bytes());
+            }
+        };
+        let full_output = build(graph_for(length, false, true))?.run(&feeds)?;
+        compare(&full_output[0], &expected_tensor);
+        if contrib {
+            let no_state = build(graph_for(length, false, false))?.run(&feeds)?;
+            assert_eq!(no_state.len(), 1);
+            compare(&no_state[0], &expected_tensor);
+        }
+        let mut past = None;
+        let mut offset = 0;
+        for chunk in [1, 3, 1] {
+            let slice_rows = |values: &[f32]| {
+                values
+                    .chunks_exact(length)
+                    .flat_map(|row| row[offset..offset + chunk].iter().copied())
+                    .collect::<Vec<_>>()
+            };
+            let x = encode(dtype, vec![batch, channels, chunk], &slice_rows(&input))?;
+            let mut feeds = vec![("x", &x), ("w", &weight_tensor)];
+            if pad_bias {
+                feeds.push(("bias", &bias_tensor));
+            }
+            if let Some(past) = past.as_ref() {
+                feeds.push(("past", past));
+            }
+            let result = build(graph_for(chunk, past.is_some(), true))?.run(&feeds)?;
+            compare(
+                &result[0],
+                &encode(dtype, vec![batch, channels, chunk], &slice_rows(&expected))?,
+            );
+            offset += chunk;
+            let state = input
+                .chunks_exact(length)
+                .flat_map(|row| {
+                    (0..history).map(move |i| {
+                        (offset + i)
+                            .checked_sub(history)
+                            .map_or(0.0, |pos| row[pos])
+                    })
+                })
+                .collect::<Vec<_>>();
+            let expected_state = encode(dtype, vec![batch, channels, history], &state)?;
+            assert_eq!(result[1].as_bytes(), expected_state.as_bytes());
+            past = Some(result[1].clone());
+        }
+        assert_eq!(past.as_ref().unwrap().as_bytes(), full_output[1].as_bytes());
+        println!(
+            "PASS: strict CausalConvWithState {dtype:?} opset {opset}, contrib={contrib}, dilation={dilation}, state replay"
+        );
+    }
+    Ok(())
+}
+
 fn check_matmul_nbits(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3796,14 +3999,19 @@ fn check_packed_attention(
         "missing invalid packed offset context: {error}"
     );
 
-    if cfg!(target_endian = "little") {
+    for (narrow, normal) in [
+        (DataType::Float16, [0x4000u16, 0x4600, 0x4880, 0x4400]),
+        (DataType::BFloat16, [0x4000u16, 0x40c0, 0x4110, 0x4080]),
+    ]
+    .into_iter()
+    .filter(|_| cfg!(target_endian = "little"))
+    {
         let mut graph = Graph::new();
         graph.opset_imports.insert("com.microsoft".into(), 1);
-        let half = DataType::Float16;
-        let qkv = input(&mut graph, "qkv", half, static_shape([3, 1, 3, 1]));
+        let qkv = input(&mut graph, "qkv", narrow, static_shape([3, 1, 3, 1]));
         let offsets = input(&mut graph, "offsets", int, static_shape([2, 2]));
         let cumulative = input(&mut graph, "cumulative", int, static_shape([3]));
-        let y = graph.create_named_value("y", half, static_shape([3, 1]));
+        let y = graph.create_named_value("y", narrow, static_shape([3, 1]));
         graph.add_output(y);
         let mut node = Node::new(
             NodeId(0),
@@ -3822,26 +4030,35 @@ fn check_packed_attention(
                 .flat_map(u16::to_ne_bytes)
                 .collect::<Vec<_>>()
         };
-        let qkv = Tensor::from_raw(
-            half,
-            vec![3, 1, 3, 1],
-            &encode(&[0, 0, 0x4000, 0, 0, 0x4600, 0, 0, 0x4880]),
-        )?;
         let offsets = i32_tensor(vec![2, 2], &[0, 1, 2, 3])?;
         let cumulative = i32_tensor(vec![3], &[0, 2, 3])?;
-        let actual = build(graph)?.run(&[
-            ("qkv", &qkv),
-            ("offsets", &offsets),
-            ("cumulative", &cumulative),
-        ])?;
-        anyhow::ensure!(
-            actual[0].as_bytes() == encode(&[0x4400, 0x4400, 0x4880]),
-            "strict packed FP16 QKV output bytes {:?}",
-            actual[0].as_bytes()
-        );
+        let mut session = build(graph)?;
+        for (values, expected) in [
+            (
+                [normal[0], normal[1], normal[2]],
+                [normal[3], normal[3], normal[2]],
+            ),
+            ([1, 2, 0x8003], [2, 2, 0x8003]),
+        ] {
+            let qkv = Tensor::from_raw(
+                narrow,
+                vec![3, 1, 3, 1],
+                &encode(&[0, 0, values[0], 0, 0, values[1], 0, 0, values[2]]),
+            )?;
+            let actual = session.run(&[
+                ("qkv", &qkv),
+                ("offsets", &offsets),
+                ("cumulative", &cumulative),
+            ])?;
+            anyhow::ensure!(
+                actual[0].as_bytes() == encode(&expected),
+                "strict packed {narrow:?} QKV expected {expected:x?}, got bytes {:x?}",
+                actual[0].as_bytes()
+            );
+        }
     }
     println!(
-        "PASS: strict PackedMultiHeadAttention isolated variable-length segments, bias, fully masked rows and packed FP16 QKV"
+        "PASS: strict PackedMultiHeadAttention isolated variable-length segments, bias, fully masked rows and packed FP16/BF16 QKV including subnormal ties"
     );
     Ok(())
 }
@@ -10778,6 +10995,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_causal_conv_with_state(build)?;
     check_gather_block_quantized(build)?;
     check_resident_gather_block_quantized(build, || unsafe { weights() })?;
     check_quantized_conv(build)?;

@@ -19,6 +19,7 @@ mod array_feature_extractor;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod causal_conv;
 mod col2im;
 mod compress;
 mod deform_conv;
@@ -163,6 +164,7 @@ struct Backend {
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
     compile_det: det::Compile,
+    compile_causal_conv: causal_conv::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
@@ -290,6 +292,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_causal_conv: *library
+                    .get(b"nxrt_drift_compile_causal_conv")
                     .map_err(symbol_error)?,
                 compile_deform_conv: *library
                     .get(b"nxrt_drift_compile_deform_convolution")
@@ -1149,6 +1154,7 @@ impl ExecutionProvider for DriftProvider {
             .filter(|node| {
                 region::is_region(node)
                     || region::is_cast_view(node)
+                    || causal_conv::claims_dilated(node, graph)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
             })
             .map(|node| node.id)
@@ -1173,6 +1179,11 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
+        if causal_conv::claims_dilated(request.node, request.graph) {
+            return Ok(
+                causal_conv::Spec::parse(request.node, opset)?.prepare(Arc::clone(&self.backend))
+            );
         }
         if nonzero::claims(request.node, request.graph, opset) {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
@@ -1249,6 +1260,19 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); 4]),
                 output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if causal_conv::matches(node, opset) {
+            if let Err(error) =
+                causal_conv::Spec::parse(node, opset).and_then(|spec| spec.validate(shapes, dtypes))
+            {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
         if deform_conv::matches(node) {
@@ -1822,6 +1846,9 @@ impl ExecutionProvider for DriftProvider {
     ) -> Result<Box<dyn Kernel>> {
         if metadata_op(node, opset) {
             return self.host.get_kernel(node, shapes, opset);
+        }
+        if causal_conv::matches(node, opset) {
+            return Ok(causal_conv::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend)));
         }
         if deform_conv::matches(node) {
             return deform_conv::prepare(node, opset, Arc::clone(&self.backend));

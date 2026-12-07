@@ -239,14 +239,10 @@ pub enum ShapeInference {
         /// e.g. the `input_skip_bias_sum` output of SkipLayerNormalization.
         full_shape_outputs: Vec<usize>,
     },
-    /// `CausalConvWithState`: two outputs with *different* shapes, which is why
-    /// neither `SameAsInput` nor `SameAsInputMultiOutput` covers it.
-    ///
-    /// Output 0 is the convolution result and keeps the input's `[B, C, L]`.
-    /// Output 1 is the carry state `[B, C, K-1]`, whose width comes from the
-    /// depthwise weight `[C, 1, K]` — not from any input's outer shape — so it
-    /// has to be read off input 1.
-    CausalConvWithState,
+    /// Legacy unit-dilation `CausalConvWithState`. Output 0 keeps the input
+    /// shape `[B, C, L]`. When requested, output 1 is the carry state
+    /// `[B, C, K-1]`, whose width comes from the depthwise weight `[C, 1, K]`.
+    CausalConvWithState { present: bool },
     /// `ai.onnx::ConstantOfShape`: output dims come from input 0's *values*, a
     /// 1-D int64 tensor. Rank equals that tensor's length; an empty one yields a
     /// scalar.
@@ -602,7 +598,7 @@ impl ShapeInference {
             // contrib spelling and the standard ai.onnx opset-27 one, which
             // share a contract. Declining handed it to ORT, which has no
             // kernel for it at all — a load failure, not a slower run.
-            "CausalConvWithState" => Self::CausalConvWithState,
+            "CausalConvWithState" => Self::CausalConvWithState { present: num_outputs == 2 },
 
             // ── LayerNorm / SkipLayerNorm family ──────────────────────────
             "LayerNormalization" | "RMSNormalization" | "SimplifiedLayerNormalization" => {
@@ -5602,7 +5598,7 @@ fn infer_shapes(
             Ok(vec![vec![query[0], 1, query[1], *top_k]])
         }
 
-        ShapeInference::CausalConvWithState => {
+        ShapeInference::CausalConvWithState { present } => {
             if inputs.len() < 2 {
                 return Err(format!(
                     "CausalConvWithState: needs input and weight, got {} inputs",
@@ -5626,7 +5622,11 @@ fn infer_shapes(
             let carry = weight[2]
                 .checked_sub(1)
                 .ok_or_else(|| "CausalConvWithState: kernel width must be non-zero".to_string())?;
-            Ok(vec![input.to_vec(), vec![input[0], input[1], carry]])
+            let mut outputs = vec![input.to_vec()];
+            if *present {
+                outputs.push(vec![input[0], input[1], carry]);
+            }
+            Ok(outputs)
         }
 
         ShapeInference::SameAsInputMultiOutput { idx, count } => {
@@ -7456,7 +7456,12 @@ fn after() {}
         let input = view(&[1, 2, 5], &[10, 5, 1]);
         let weight = view(&[2, 1, 3], &[3, 3, 1]);
         let fill_two = |buf: &mut Vec<crate::dim_vec::DimVec<usize>>| {
-            infer_shapes_into(&ShapeInference::CausalConvWithState, &[input, weight], buf).unwrap();
+            infer_shapes_into(
+                &ShapeInference::CausalConvWithState { present: true },
+                &[input, weight],
+                buf,
+            )
+            .unwrap();
             assert_eq!(buf.len(), 2, "two outputs");
         };
 

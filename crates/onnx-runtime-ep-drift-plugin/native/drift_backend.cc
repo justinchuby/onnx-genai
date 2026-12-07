@@ -4533,7 +4533,7 @@ MAIN_FUNCTION($0) {
 
 static ml_drift::TensorHandle AttentionValues(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &probabilities,
-    const ml_drift::TensorHandle &value) {
+    const ml_drift::TensorHandle &value, bool bfloat = false) {
   using namespace ml_drift;
   const auto p = probabilities.tensor_desc.GetBHWCShape();
   const auto v = value.tensor_desc.GetBHWCShape();
@@ -4553,6 +4553,9 @@ MAIN_FUNCTION($0) {
       slice >= args.dst.Slices()) return;
   int value_head = head / args.head_group;
   float4 sum = args.dst::zero_value;
+)";
+  if (!bfloat) {
+    op->code_ += R"(
   for (int block = 0; block < args.probabilities.Slices(); ++block) {
     float4 prob = args.probabilities.Read(qpos, head, block, 0);
     for (int lane = 0; lane < 4; ++lane) {
@@ -4562,6 +4565,74 @@ MAIN_FUNCTION($0) {
       }
     }
   }
+)";
+  } else {
+    op->code_ += R"(
+  // Keep tiny BF16 weighted sums in a normal FP32 range. The storage
+  // codecs preserve these bits, but denormal arithmetic may flush on the GPU.
+  float4 small = args.dst::zero_value;
+)";
+  op->code_ += R"(
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 prob = args.probabilities.Read(qpos, head, block, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int token = block * 4 + lane;
+      if (token < args.values.Width() && prob[lane] != 0.0f) {
+        float4 value = args.values.Read(token, value_head, slice, 0);
+        uint weight_bits = ucl::Reinterpret<float, uint>(prob[lane]);
+        uint weight_exp = (weight_bits >> 23u) & 255u;
+        for (int feature = 0; feature < 4; ++feature) {
+          uint bits = ucl::Reinterpret<float, uint>(value[feature]);
+          uint exponent = (bits >> 23u) & 255u;
+          if (weight_exp != 0u && weight_exp != 255u && exponent != 255u &&
+              exponent + weight_exp < 160u) {
+            uint magnitude = bits & 0x7fffffffu;
+            if (magnitude != 0u) {
+              uint sign = bits & 0x80000000u;
+              uint fraction = bits & 0x007fffffu;
+              uint widened_exponent = exponent + 64u;
+              if (exponent == 0u) {
+                widened_exponent = 65u;
+                while ((fraction & 0x00800000u) == 0u) {
+                  fraction <<= 1u;
+                  widened_exponent -= 1u;
+                }
+              }
+              float widened = ucl::Reinterpret<uint, float>(
+                  sign | (widened_exponent << 23u) | (fraction & 0x007fffffu));
+              small[feature] += prob[lane] * widened;
+            }
+          } else {
+            sum[feature] += prob[lane] * value[feature];
+          }
+        }
+      }
+    }
+  }
+  for (int feature = 0; feature < 4; ++feature) {
+    uint bits = ucl::Reinterpret<float, uint>(small[feature]);
+    uint sign = bits & 0x80000000u;
+    uint exponent = (bits >> 23u) & 255u;
+    uint fraction = bits & 0x007fffffu;
+    if (exponent > 64u) {
+      uint restored = sign | ((exponent - 64u) << 23u) | fraction;
+      sum[feature] += ucl::Reinterpret<uint, float>(restored);
+    } else if (exponent >= 57u && sum[feature] == 0.0f) {
+      // Encode the BF16 subnormal directly, including ties-to-even.
+      uint shift = 81u - exponent;
+      uint significand = fraction | 0x00800000u;
+      uint midpoint = 1u << (shift - 1u);
+      uint truncated = significand >> shift;
+      uint remainder = significand & ((1u << shift) - 1u);
+      if (remainder > midpoint || (remainder == midpoint && (truncated & 1u) != 0u)) {
+        truncated += 1u;
+      }
+      sum[feature] = ucl::Reinterpret<uint, float>(sign | (truncated << 16u));
+    }
+  }
+)";
+  }
+  op->code_ += R"(
   args.dst.Write(sum, qpos, head, slice, 0);
 }
 )";
@@ -4870,9 +4941,10 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
     const int value_depth = geometry[3], batch = geometry[4], padded = geometry[5];
     const int flags = geometry[6], storage = geometry[8];
     const float scale = std::bit_cast<float>(geometry[7]);
+    const bool bfloat = storage == 2;
     const bool packed = (flags & 1) != 0, has_bias = (flags & 2) != 0;
     if (tokens <= 0 || heads <= 0 || depth <= 0 || value_depth <= 0 ||
-        batch <= 0 || padded <= 0 || flags < 0 || flags > 3 || storage < 0 || storage > 1 ||
+        batch <= 0 || padded <= 0 || flags < 0 || flags > 3 || storage < 0 || storage > 2 ||
         (packed && value_depth != depth) || !std::isfinite(scale) || scale <= 0) {
       throw std::invalid_argument("ML Drift PackedMultiHeadAttention geometry or scale is invalid");
     }
@@ -4914,7 +4986,7 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
       const auto port = builder.AddTensor(port_shape, dtype);
       graph->inputs.push_back(port.id);
       graph->input_ports.push_back({port_shape, dtype});
-      return storage ? builder.Reshape(UnpackFloat16Words(builder, port, count, false), shape) : port;
+      return storage ? builder.Reshape(UnpackFloat16Words(builder, port, count, bfloat), shape) : port;
     };
     const int32_t q_hidden = heads * depth, v_hidden = heads * value_depth;
     const int32_t strides[] = {1, 1, 1, 1};
@@ -4979,7 +5051,7 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
       const auto scores = AttentionScores(builder, qr, kr, segment_bias ? &*segment_bias : nullptr,
                                           nullptr, heads, local_shape, false, false, 0,
                                           scale, 0.0f, false, -1);
-      const auto values = AttentionValues(builder, AttentionSoftmax(builder, scores), vr);
+      const auto values = AttentionValues(builder, AttentionSoftmax(builder, scores), vr, bfloat);
       const auto rows = builder.Transpose(values, BHWC(0, 2, 1, 3));
       parts.push_back(builder.Reshape(rows, BHWC(1, 1, length, v_hidden)));
       start += length;
@@ -4987,7 +5059,7 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
     auto output = parts.size() == 1 ? parts.front() : builder.Concat(parts, Axis::kWidth);
     if (storage) {
       const int count = Channels(v_dims, 3);
-      output = PackFloat16Words(builder, builder.Reshape(output, BHWC(1, 1, 1, count)), count, false);
+      output = PackFloat16Words(builder, builder.Reshape(output, BHWC(1, 1, 1, count)), count, bfloat);
     }
     graph->outputs = {output.id};
     graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
@@ -8100,6 +8172,218 @@ nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
     graph->output_ports = {{result_shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift TfIdfVectorizer",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
+                              size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) {
+      throw std::invalid_argument("ML Drift CausalConvWithState requires geometry");
+    }
+    const int batch = geometry[0], channels = geometry[1], length = geometry[2];
+    const int taps = geometry[3], history = geometry[4], dilation = geometry[5];
+    const bool has_bias = geometry[6] != 0, has_past = geometry[7] != 0;
+    const bool has_present = geometry[8] != 0;
+    const int storage = geometry[9], activation = geometry[10];
+    const bool half = storage != 0, bfloat = storage == 2;
+    if (taps < 1 || dilation < 1 || history < 0 || int64_t(taps - 1) * dilation != history ||
+        int64_t(length) + history > INT32_MAX || ((has_past || has_present) && history == 0) ||
+        storage < 0 || storage > 2 || activation < 0 || activation > 2 ||
+        (activation == 2 && !half)) {
+      throw std::invalid_argument("ML Drift CausalConvWithState has invalid dilation, state or storage geometry");
+    }
+    const int32_t x_dims[] = {batch, channels, length};
+    const int32_t w_dims[] = {channels, taps};
+    const int32_t s_dims[] = {batch, channels, history};
+    const int y_count = Channels(x_dims, 3);
+    const int w_count = Channels(w_dims, 2);
+    const int state_count = has_past || has_present ? Channels(s_dims, 3) : 0;
+    const DataType port_type = half ? DataType::kInt32 : DataType::kFloat32;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto add_input = [&](int count) {
+      const BHWC shape(1, 1, 1, half ? (count + 1) / 2 : count);
+      const auto source = builder.AddTensor(shape, port_type);
+      graph->inputs.push_back(source.id);
+      graph->input_ports.push_back({shape, port_type});
+      const auto floats = half ? UnpackFloat16Words(builder, source, count, bfloat) : source;
+      return std::make_pair(source, floats);
+    };
+    const auto x = add_input(y_count);
+    const auto weights = add_input(w_count).second;
+    std::optional<TensorHandle> bias;
+    std::optional<std::pair<TensorHandle, TensorHandle>> past;
+    if (has_bias) bias = add_input(channels).second;
+    if (has_past) past = add_input(state_count);
+    const BHWC y_shape(1, 1, 1, y_count);
+    const auto depthwise = builder.AddTensor(y_shape, DataType::kFloat32);
+    auto op = FlatOutputProgram(depthwise);
+    std::vector<TensorHandle> convolution_inputs{x.second, weights};
+    op->AddSrcTensor("x", x.second.tensor_desc);
+    op->AddSrcTensor("w", weights.tensor_desc);
+    if (bias) {
+      op->AddSrcTensor("bias", bias->tensor_desc);
+      convolution_inputs.push_back(*bias);
+    }
+    if (past) {
+      op->AddSrcTensor("past", past->second.tensor_desc);
+      convolution_inputs.push_back(past->second);
+    }
+    op->args_.AddInt("length", length);
+    op->args_.AddInt("channels", channels);
+    op->args_.AddInt("history", history);
+    op->args_.AddInt("taps", taps);
+    op->args_.AddInt("dilation", dilation);
+    op->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int row = index / args.length;
+    int channel = row % args.channels;
+    int time = index % args.length;
+    float total = 0.0f;
+)";
+    if (bias) {
+      op->code_ += "    total = args.bias.Read(0, 0, channel / 4)[channel % 4];\n";
+    }
+    op->code_ += R"(
+    for (int tap = 0; tap < args.taps; ++tap) {
+      int position = time + tap * args.dilation;
+      float value = 0.0f;
+      if (position >= args.history) {
+        int x_index = row * args.length + (position - args.history);
+        value = args.x.Read(0, 0, x_index / 4)[x_index % 4];
+      } else {
+)";
+    if (past) op->code_ += R"(
+        int past_index = row * args.history + position;
+        value = args.past.Read(0, 0, past_index / 4)[past_index % 4];
+)";
+    op->code_ += R"(
+      }
+      int weight_index = channel * args.taps + tap;
+      float coefficient = args.w.Read(0, 0, weight_index / 4)[weight_index % 4];
+      total += coefficient * value;
+    }
+)";
+    if (activation == 1) op->code_ += "    total = total / (1.0f + exp(-total));\n";
+    op->code_ += R"(
+    result[lane] = total;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation(convolution_inputs, depthwise, std::move(op),
+                            "onnx_causal_conv_with_state");
+    auto y = depthwise;
+    if (activation == 2) {
+      // Standard ONNX exposes the rounded convolution as the SiLU function input.
+      const auto rounded = PackFloat16Words(builder, y, y_count, bfloat);
+      const auto widened = UnpackFloat16Words(builder, rounded, y_count, bfloat);
+      y = builder.AddTensor(y_shape, DataType::kFloat32);
+      auto silu = FlatOutputProgram(y);
+      silu->AddSrcTensor("src", widened.tensor_desc);
+      silu->code_ += R"(
+  float4 value = args.src.Read(0, 0, slice);
+  args.dst.Write(value / (1.0f + exp(-value)), 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({widened}, y, std::move(silu), "onnx_causal_conv_silu");
+    }
+    if (half) y = PackFloat16Words(builder, y, y_count, bfloat);
+    graph->outputs = {y.id};
+    graph->output_ports = {{y.tensor_desc.GetBHWCShape(), port_type}};
+
+    if (has_present) {
+      const BHWC present_shape(1, 1, 1, half ? (state_count + 1) / 2 : state_count);
+      const auto present = builder.AddTensor(present_shape, port_type);
+      auto state = FlatOutputProgram(present);
+      state->AddSrcTensor("x", x.first.tensor_desc);
+      std::vector<TensorHandle> state_inputs{x.first};
+      if (past) {
+        state->AddSrcTensor("past", past->first.tensor_desc);
+        state_inputs.push_back(past->first);
+      }
+      state->args_.AddInt("length", length);
+      state->args_.AddInt("history", history);
+      state->args_.AddInt("elements", state_count);
+      if (half) state->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    uint bits = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int index = word * 2 + part;
+      if (index >= args.elements) continue;
+)";
+      else state->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.elements) continue;
+)";
+      state->code_ += R"(
+      int row = index / args.history;
+      int position = args.length + index % args.history;
+      int source_index = row * args.length + max(position - args.history, 0);
+)";
+      if (half) {
+        state->code_ += R"(
+      uint value = 0u;
+      if (position >= args.history) {
+        int source_word = source_index / 2;
+        value = ucl::Reinterpret<int, uint>(args.x.Read(0, 0, source_word / 4)[source_word % 4]);
+      }
+)";
+        if (past) state->code_ += R"(
+      else {
+        source_index = row * args.history + position;
+        int source_word = source_index / 2;
+        value = ucl::Reinterpret<int, uint>(args.past.Read(0, 0, source_word / 4)[source_word % 4]);
+      }
+)";
+        state->code_ += R"(
+      uint half_bits = (value >> ucl::Convert<uint>(16 * (source_index % 2))) & 0xffffu;
+      bits |= half_bits << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(bits);
+)";
+      } else {
+        state->code_ += R"(
+    if (position >= args.history) result[lane] = args.x.Read(0, 0, source_index / 4)[source_index % 4];
+)";
+        if (past) state->code_ += R"(
+    else {
+      source_index = row * args.history + position;
+      result[lane] = args.past.Read(0, 0, source_index / 4)[source_index % 4];
+    }
+)";
+      }
+      state->code_ += R"(
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation(state_inputs, present, std::move(state), "onnx_causal_conv_present");
+      graph->outputs.push_back(present.id);
+      graph->output_ports.push_back({present_shape, port_type});
+    }
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift CausalConvWithState",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
