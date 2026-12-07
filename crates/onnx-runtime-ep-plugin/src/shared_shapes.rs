@@ -97,6 +97,12 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if node.domain == "com.microsoft" && op == "MultiHeadAttention" && opset == 1 {
         return Some(&[]);
     }
+    if node.domain == "ai.onnx.ml"
+        && opset >= 1
+        && matches!(op, "Binarizer" | "Normalizer" | "Scaler")
+    {
+        return Some(&[]);
+    }
     if node.is_default_domain() {
         // Constant axes remain metadata-only in the legacy rule. Dynamic axes
         // use the canonical native validator through the host-value adapter.

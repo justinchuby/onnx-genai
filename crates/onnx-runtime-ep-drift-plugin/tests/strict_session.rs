@@ -5619,6 +5619,166 @@ fn check_classification_losses(
     Ok(())
 }
 
+fn check_ml_preprocess(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let session =
+        |op: &str, dtype, out_type, shape: &[usize], attributes: Vec<(&str, Attribute)>| {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+            let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+            let y = graph.create_named_value("y", out_type, static_shape(shape.iter().copied()));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            node.domain = "ai.onnx.ml".into();
+            node.attributes.extend(
+                attributes
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value)),
+            );
+            graph.insert_node(node);
+            build(graph)
+        };
+    let f32 = DataType::Float32;
+    let i32 = DataType::Int32;
+    let i64 = DataType::Int64;
+    let floats = Tensor::from_f32(&[5], &[f32::NEG_INFINITY, -0.5, 0.0, 0.5, f32::NAN])?;
+    let output = session(
+        "Binarizer",
+        f32,
+        f32,
+        &[5],
+        vec![("threshold", Attribute::Float(-0.5))],
+    )?
+    .run(&[("x", &floats)])?[0]
+        .to_vec_f32();
+    anyhow::ensure!(
+        output == [0., 0., 1., 1., 0.],
+        "strict FP32 Binarizer output {output:?}"
+    );
+
+    let ints = Tensor::from_raw(
+        i32,
+        vec![5],
+        &[i32::MIN, -1, 0, 1, i32::MAX]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let output = session("Binarizer", i32, i32, &[5], vec![])?.run(&[("x", &ints)])?;
+    let expected = [0i32, 0, 0, 1, 1]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        output[0].as_bytes() == expected,
+        "strict INT32 Binarizer bytes {:?}",
+        output[0].as_bytes()
+    );
+
+    let threshold = 1i64 << 40;
+    let words = Tensor::from_i64(
+        &[5],
+        &[i64::MIN, threshold - 1, threshold, threshold + 1, i64::MAX],
+    )?;
+    let output = session(
+        "Binarizer",
+        i64,
+        i64,
+        &[5],
+        vec![("threshold", Attribute::Float(threshold as f32))],
+    )?
+    .run(&[("x", &words)])?;
+    anyhow::ensure!(
+        output[0].to_vec_i64() == [0, 0, 0, 1, 1],
+        "strict INT64 Binarizer {:?}",
+        output[0].to_vec_i64()
+    );
+
+    let normal = Tensor::from_f32(&[2, 3], &[-6., -3., -2., -10., 0., -5.])?;
+    let output = session("Normalizer", f32, f32, &[2, 3], vec![])?.run(&[("x", &normal)])?;
+    anyhow::ensure!(
+        output[0].to_vec_f32() == [3., 1.5, 1., -10., 0., -5.],
+        "strict signed MAX Normalizer output {:?}",
+        output[0].to_vec_f32()
+    );
+
+    let normalized_i32 = Tensor::from_raw(
+        i32,
+        vec![1, 2],
+        &[-3i32, 1]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let output = session(
+        "Normalizer",
+        i32,
+        f32,
+        &[1, 2],
+        vec![("norm", Attribute::String("L1".into()))],
+    )?
+    .run(&[("x", &normalized_i32)])?;
+    anyhow::ensure!(
+        output[0].to_vec_f32() == [-0.75, 0.25],
+        "strict INT32 L1 Normalizer output {:?}",
+        output[0].to_vec_f32()
+    );
+
+    let normalized_i64 = Tensor::from_i64(&[2, 2], &[3i64 << 32, -4i64 << 32, 0, 0])?;
+    let output = session(
+        "Normalizer",
+        i64,
+        f32,
+        &[2, 2],
+        vec![("norm", Attribute::String("L2".into()))],
+    )?
+    .run(&[("x", &normalized_i64)])?;
+    let actual = output[0].to_vec_f32();
+    anyhow::ensure!(
+        actual
+            .iter()
+            .zip([0.6, -0.8, 0.0, 0.0])
+            .all(|(a, b)| (a - b).abs() < 2e-6),
+        "strict INT64 L2 Normalizer output {actual:?}"
+    );
+
+    let scaler = Tensor::from_i64(&[2, 3], &[1, 2, 3, 4, 5, 6])?;
+    let output = session(
+        "Scaler",
+        i64,
+        f32,
+        &[2, 3],
+        vec![
+            ("offset", Attribute::Floats(vec![2., -1., 0.])),
+            ("scale", Attribute::Floats(vec![0.5])),
+        ],
+    )?
+    .run(&[("x", &scaler)])?;
+    anyhow::ensure!(
+        output[0].to_vec_f32() == [-0.5, 1.5, 1.5, 1., 3., 3.],
+        "strict INT64 Scaler output {:?}",
+        output[0].to_vec_f32()
+    );
+
+    anyhow::ensure!(
+        session(
+            "Scaler",
+            f32,
+            f32,
+            &[3],
+            vec![("scale", Attribute::Floats(vec![1., 2.]))]
+        )
+        .is_err(),
+        "strict Scaler must fail placement when a vector length differs from the feature width"
+    );
+    println!(
+        "PASS: strict Binarizer, Normalizer and Scaler across FP32, INT32 and INT64 preprocessing"
+    );
+    Ok(())
+}
+
 fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let wide = (1_i64 << 32) + 7;
     for (
@@ -9399,6 +9559,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_det_fp16(build)?;
     check_einsum(build)?;
     check_tfidf(build)?;
+    check_ml_preprocess(build)?;
     check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;

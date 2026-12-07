@@ -457,7 +457,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
   return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
 }
 
-enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp,
+enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
   kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
 };
 
@@ -557,6 +557,9 @@ MAIN_FUNCTION($0) {
       op->code_ += "  float " + denominator + " = " + b + ";\n"
                    "  if (" + denominator + " < tiny) { " + denominator + " = tiny; }\n"
                    "  " + result_lane + " = " + a + " / " + denominator + ";\n";
+    } else if (action == FloatBinaryAction::kNormalizeUnlessZero) {
+      op->code_ += "  " + result_lane + " = " + b + " == 0.0f ? " + a +
+                   " : " + a + " / " + b + ";\n";
     } else if (action == FloatBinaryAction::kThresholdRelu) {
       op->code_ += "  " + result_lane + " = " + a + " > " + b +
                    " ? " + a + " : 0.0f;\n";
@@ -4578,28 +4581,19 @@ nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
-                             size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4) {
-      throw std::invalid_argument("ML Drift Cast input count is out of range");
-    }
-    const BHWC input_shape(1, 1, elements, 2);
-    const BHWC output_shape(1, 1, elements, 1);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("source", source.tensor_desc);
-    op->AddDstTensor("output", output.tensor_desc);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    // Convert the two's-complement words to a magnitude. Keep the last bit
-    // shifted out and whether any earlier bit was set for ties-to-even.
-    op->code_ = R"(
+// Source layout is one little-endian INT64 value per width coordinate.
+static ml_drift::TensorHandle LowerI64ToF32(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source) {
+  using namespace ml_drift;
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const auto output = builder.AddTensor(BHWC(1, 1, shape.w, 1), DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("source", source.tensor_desc);
+  op->AddDstTensor("output", output.tensor_desc);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  // Convert the two's-complement words to a magnitude. Keep the last bit
+  // shifted out and whether any earlier bit was set for ties-to-even.
+  op->code_ = R"(
 MAIN_FUNCTION($0) {
   int x = ucl::GetGlobalId<0>();
   if (x >= args.output.Width()) {
@@ -4638,14 +4632,151 @@ MAIN_FUNCTION($0) {
   args.output.Write(result, x, 0, 0);
 }
 )";
-    builder.AddGpuOperation(std::vector<TensorHandle>{source}, output,
-                            std::move(op), "onnx_i64_to_f32");
+  builder.AddGpuOperation(std::vector<TensorHandle>{source}, output,
+                          std::move(op), "onnx_i64_to_f32");
+  return output;
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
+                             size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4) {
+      throw std::invalid_argument("ML Drift Cast input count is out of range");
+    }
+    const BHWC input_shape(1, 1, elements, 2);
+    const BHWC output_shape(1, 1, elements, 1);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
+    const auto output = LowerI64ToF32(builder, source);
     graph->inputs = {source.id};
     graph->outputs = {output.id};
     graph->input_ports = {{input_shape, DataType::kInt32}};
     graph->output_ports = {{output_shape}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Cast",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+namespace {
+
+ml_drift::TensorHandle Binarize(ml_drift::GpuModelBuilder &builder,
+                             const ml_drift::TensorHandle &source,
+                             int storage, int mode, int low, int high) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(source.tensor_desc.GetBHWCShape(),
+                                        source.tensor_desc.GetDataType());
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("source", source.tensor_desc);
+  op->AddDstTensor("output", output.tensor_desc);
+  op->args_.AddInt("low", low);
+  op->args_.AddInt("high", high);
+  op->args_.AddInt("mode", mode);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || slice >= args.output.Slices()) return;
+  args.source::type values = args.source.Read(x, 0, slice);
+  args.output::type result = args.output::zero_value;
+)";
+  if (storage == 2) {
+    op->code_ += R"(
+  uint value = ucl::Reinterpret<int, uint>(values.x);
+  uint threshold = ucl::Reinterpret<int, uint>(args.low);
+  bool greater = values.y > args.high || (values.y == args.high && value > threshold);
+  result.x = args.mode > 0 || (args.mode == 0 && greater) ? 1 : 0;
+)";
+  } else if (storage == 1) {
+    op->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = args.mode > 0 || (args.mode == 0 && values[lane] > args.low) ? 1 : 0;
+  }
+)";
+  } else {
+    op->code_ += R"(
+  float threshold = ucl::Reinterpret<int, float>(args.low);
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = values[lane] > threshold ? 1.0f : 0.0f;
+  }
+)";
+  }
+  op->code_ += R"(
+  args.output.Write(result, x, 0, slice);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(op), "onnx_ml_binarizer");
+  return output;
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
+                               const float *scale, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift preprocessing geometry is missing");
+    const int op = geometry[0], storage = geometry[1], rows = geometry[2], features = geometry[3];
+    const int count = Channels(geometry + 2, 2);
+    if (op < 0 || op > 4 || storage < 0 || storage > 2 ||
+        (storage == 2 && count > (INT32_MAX - 3) / 4) ||
+        (op == 0 && (geometry[4] < -1 || geometry[4] > 1)) ||
+        (op == 4 && (!offset || !scale ||
+                     (geometry[7] != 1 && geometry[7] != features) ||
+                     (geometry[8] != 1 && geometry[8] != features)))) {
+      throw std::invalid_argument("ML Drift preprocessing has invalid storage, operation, or parameters");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    const auto &info = graph->backend->Info();
+    GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const BHWC matrix(1, 1, rows, features);
+    const BHWC shape = storage == 2 ? BHWC(1, 1, count, 2) : matrix;
+    const auto dtype = storage == 0 ? DataType::kFloat32 : DataType::kInt32;
+    const auto input = builder.AddTensor(shape, dtype);
+    TensorHandle output;
+    if (op == 0) {
+      output = Binarize(builder, input, storage, geometry[4], geometry[5], geometry[6]);
+    } else {
+      auto values = input;
+      if (storage == 2) values = builder.Reshape(LowerI64ToF32(builder, input), matrix);
+      if (storage == 1) values = builder.Cast(input, DataType::kFloat32);
+      if (op == 4) {
+        const auto offset_tensor = nxrt_drift::AddBufferConstant(
+            builder, info, BHWC(1, 1, 1, geometry[7]), offset);
+        const auto scale_tensor = nxrt_drift::AddBufferConstant(
+            builder, info, BHWC(1, 1, 1, geometry[8]), scale);
+        const auto centered = builder.Elementwise(values, offset_tensor, OperationType::kSub);
+        output = builder.Elementwise(centered, scale_tensor, OperationType::kMul);
+      } else {
+        const auto magnitudes = op == 1 ? values : builder.Elementwise(
+            values, op == 2 ? OperationType::kAbs : OperationType::kSquare);
+        auto norm = builder.Reduce(magnitudes, op == 1 ? Reduce::Type::kMaximum : Reduce::Type::kSum,
+                                   {Axis::kChannels});
+        if (op == 3) norm = builder.Elementwise(norm, OperationType::kSqrt);
+        output = FloatBinary(builder, values, norm, FloatBinaryAction::kNormalizeUnlessZero);
+      }
+    }
+    graph->inputs = {input.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{shape, dtype}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift preprocessing",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

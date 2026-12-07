@@ -32,6 +32,7 @@ mod group_query_attention;
 mod loss;
 mod matmul_integer;
 mod matmul_nbits;
+mod ml_preprocess;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
@@ -147,6 +148,7 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
+    compile_ml_preprocess: ml_preprocess::Compile,
     compile_det: det::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
@@ -245,6 +247,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
+                    .map_err(symbol_error)?,
+                compile_ml_preprocess: *library
+                    .get(b"nxrt_drift_compile_ml_preprocess")
                     .map_err(symbol_error)?,
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
@@ -1277,6 +1282,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if ml_preprocess::matches(node, opset) {
+            if let Err(error) = ml_preprocess::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == tfidf::OP {
             if let Err(error) = tfidf::admit(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1750,6 +1766,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if ml_preprocess::matches(node, opset) {
+            return ml_preprocess::prepare(node, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));
