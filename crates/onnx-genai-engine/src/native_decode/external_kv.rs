@@ -1,11 +1,14 @@
 //! Own caller-allocated KV buffers across fixed-shape native plugin forwards.
 
-use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull};
+use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull, sync::Arc};
 
 use anyhow::{Context, bail, ensure};
 use onnx_genai_metadata::DecoderAbi;
+use onnx_runtime_ep_api::ExecutionProvider;
 use onnx_runtime_ir::{DataType, as_static_shape};
-use onnx_runtime_session::{DeviceBindingTransferStats, ExternalMemorySpec};
+use onnx_runtime_session::{
+    DeviceBindingTransferStats, ExternalMemorySpec, InferenceSession, PreparedSessionModel,
+};
 
 use super::{NativeDecodeDevice, NativeDecodeSession, TokenId};
 use crate::LogitsBatch;
@@ -40,12 +43,15 @@ struct KvTensor<B> {
 ///
 /// The caller supplies model ABI metadata and a device allocator. Each forward
 /// selects the exact shape profile for its query and current prefix. A shape
-/// change loads a new executor, so the model and external weights must remain
-/// unchanged for the cursor's lifetime. State is committed only after the
-/// full forward and logits validation succeed.
+/// change compiles a new executor from the same admitted model and original
+/// weights. State is committed only after the full forward and logits
+/// validation succeed.
 pub struct NativeExternalKvDecoder<B> {
-    model: PathBuf,
-    device: NativeDecodeDevice,
+    model: PreparedSessionModel,
+    provider: Arc<dyn ExecutionProvider>,
+    cpu: Arc<dyn ExecutionProvider>,
+    host_arenas: Option<(PathBuf, crate::NativePluginHostArenaCapacities)>,
+    base_dimensions: Vec<(String, usize, usize)>,
     abi: DecoderAbi,
     shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
     executor: Option<((usize, usize), NativeDecodeSession)>,
@@ -61,23 +67,55 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         abi: DecoderAbi,
         shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
     ) -> anyhow::Result<Self> {
-        ensure!(
-            matches!(
-                device,
-                NativeDecodeDevice::Plugin {
-                    require_full_graph: true,
-                    ..
-                }
-            ),
-            "external KV decode requires a native plugin configured with require_full_graph=true"
-        );
+        let NativeDecodeDevice::Plugin {
+            library,
+            registration_name,
+            provider_name,
+            require_full_graph: true,
+            dimension_overrides: base_dimensions,
+            host_arenas,
+        } = device
+        else {
+            bail!(
+                "external KV decode requires a native plugin configured with require_full_graph=true"
+            );
+        };
         ensure!(
             !shape_axes.is_empty(),
             "declare the native decoder port axes for query and KV lengths"
         );
+        let cpu: Arc<dyn ExecutionProvider> = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                Default::default(),
+            )
+            .context("initialize host services for the external KV decoder")?,
+        );
+        let host_arenas = host_arenas.map(|capacities| (library.clone(), capacities));
+        let provider: Arc<dyn ExecutionProvider> = Arc::new(
+            crate::native_decode_device::plugin_execution_provider(
+                library,
+                registration_name,
+                provider_name,
+                true,
+                Arc::clone(&cpu),
+            )
+            .context("initialize strict external KV plugin")?,
+        );
+        let mut builder = InferenceSession::builder()
+            .model(&model)
+            .execution_provider(Arc::clone(&provider));
+        for file in super::load::native_decoder_weight_files(&model)? {
+            builder = builder.keyed_weight_file(file);
+        }
+        let model = builder
+            .prepare_model()
+            .with_context(|| format!("admit external KV model '{}'", model.display()))?;
         Ok(Self {
             model,
-            device,
+            provider,
+            cpu,
+            host_arenas,
+            base_dimensions,
             abi,
             shape_axes,
             executor: None,
@@ -134,27 +172,35 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .as_ref()
             .is_none_or(|(active, _)| *active != profile)
         {
-            let mut device = self.device.clone();
-            let NativeDecodeDevice::Plugin {
-                dimension_overrides,
-                ..
-            } = &mut device
-            else {
-                bail!("external KV decoder lost its configured native plugin");
-            };
-            dimension_overrides.extend(self.shape_axes.iter().map(|(port, axis, extent)| {
+            let mut builder = InferenceSession::builder()
+                .prepared_model(self.model.clone())
+                .option("optimization", "basic")
+                .execution_provider(Arc::clone(&self.provider))
+                .fallback_execution_provider(Arc::clone(&self.cpu));
+            if let Some((library, capacities)) = &self.host_arenas
+                && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                    self.cpu.as_ref(),
+                    library,
+                    Some(*capacities),
+                )?
+            {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
+            for (port, axis, extent) in &self.base_dimensions {
+                builder = builder.dimension_override(port, *axis, *extent);
+            }
+            for (port, axis, extent) in &self.shape_axes {
                 let value = match extent {
                     NativeDecodeExtent::Query => query,
                     NativeDecodeExtent::Past => past,
                     NativeDecodeExtent::QueryAndPast => total,
                 };
-                (port.clone(), *axis, value)
-            }));
-            let decoder =
-                NativeDecodeSession::load_with_io(&self.model, device, Some(&self.abi), None)
-                    .with_context(|| {
-                        format!("compile external KV decoder for query {query} and past {past}")
-                    })?;
+                builder = builder.dimension_override(port, *axis, value);
+            }
+            let session = builder.build().with_context(|| {
+                format!("compile external KV decoder for query {query} and past {past}")
+            })?;
+            let decoder = NativeDecodeSession::from_session_with_io(session, &self.abi)?;
             self.executor = Some((profile, decoder));
         }
         let (_, decoder) = self

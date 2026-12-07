@@ -664,11 +664,19 @@ struct SessionExecutionConfig {
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
 }
 
+/// An admitted ONNX source with its graph, model metadata and weight owners.
+/// Clone this source to build multiple Session shape profiles without rereading
+/// the original model or remapping its external weights.
+#[derive(Clone)]
+pub struct PreparedSessionModel {
+    graph: onnx_runtime_ir::Graph,
+    weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+    model_dir: PathBuf,
+    metadata: ModelMetadata,
+}
+
 enum ModelGraphSource {
-    Bound {
-        graph: onnx_runtime_ir::Graph,
-        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
-    },
+    Bound(PreparedSessionModel),
     Keyed {
         graph: onnx_runtime_ir::Graph,
         files: Vec<KeyedWeightFile>,
@@ -759,14 +767,32 @@ impl SessionBuilder {
 
     /// Supply an already loaded graph and its original weight owners.
     pub fn model_graph(
-        mut self,
+        self,
         graph: onnx_runtime_ir::Graph,
         weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
     ) -> Self {
+        self.prepared_model(PreparedSessionModel {
+            graph,
+            weights,
+            model_dir: PathBuf::from("."),
+            metadata: ModelMetadata::default(),
+        })
+    }
+
+    /// Supply a previously loaded model with its original directory and metadata.
+    pub fn prepared_model(mut self, model: PreparedSessionModel) -> Self {
         self.model_path = None;
         self.model_bytes = None;
-        self.model_graph = Some(ModelGraphSource::Bound { graph, weights });
+        self.model_graph = Some(ModelGraphSource::Bound(model));
         self
+    }
+
+    /// Admit and load the model without shape specialization or EP compilation.
+    /// Keep the same primary provider when building profiles so model-local
+    /// function lowering stays consistent with its capability declaration.
+    pub fn prepare_model(mut self) -> Result<PreparedSessionModel> {
+        let providers = self.resolve_providers()?;
+        self.load_model_source(&providers.primary)
     }
 
     /// Bind caller-built IR to named original GGUF/SafeTensors sources before
@@ -978,8 +1004,128 @@ impl SessionBuilder {
         self.build_prepared(Some(sources))
     }
 
+    fn resolve_providers(&mut self) -> Result<ExecutionProviderOrder> {
+        // EP selection is graph-independent (it only inspects the requested
+        // device / explicit override), so resolve it *before* loading. The
+        // loader then keeps a function-call node as an op — instead of inlining
+        // it into its body — whenever this EP's claim gate reports a fused kernel
+        // for it (the general "keep-as-op iff a kernel claims it, else inline"
+        // policy). With no fused kernel the predicate declines and inlining is
+        // byte-identical to the default path.
+
+        let mut span = trace_span("session.select_execution_provider", "session");
+        let providers = match self.execution_providers.take() {
+            Some(providers) => providers,
+            None => ExecutionProviderOrder::new(select_execution_provider(&self.device)?),
+        };
+        let ep = &providers.primary;
+        if let Some(span) = span.as_mut() {
+            span.set_args(
+                Args::new()
+                    .with("provider", ep.name().to_string())
+                    .with("device", ep.device_type().trace_name().into_owned())
+                    .with("device_index", ep.device_id().index as u64),
+            );
+        }
+        Ok(providers)
+    }
+
+    fn load_model_source(&mut self, provider: &Provider) -> Result<PreparedSessionModel> {
+        let keep_as_op =
+            |node: &onnx_runtime_ir::Node, opset: u64, dtypes: &[onnx_runtime_ir::DataType]| {
+                provider
+                    .supports_op(node, opset, &[], dtypes, &[])
+                    .is_supported()
+            };
+        let (graph, weights, model_dir, metadata) = match (
+            self.model_path.take(),
+            self.model_bytes.take(),
+            self.model_graph.take(),
+        ) {
+            (_, _, Some(ModelGraphSource::Bound(model))) => {
+                if !self.keyed_weight_files.is_empty() {
+                    return Err(onnx_runtime_loader::LoaderError::GraphBuild(
+                            "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
+                        ).into());
+                }
+                return Ok(model);
+            }
+            (_, _, Some(ModelGraphSource::Keyed { graph, mut files })) => {
+                files.append(&mut self.keyed_weight_files);
+                let (graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
+                    graph,
+                    &files,
+                    self.external_mapping_admission.clone(),
+                    &self.load_limits,
+                )?;
+                (graph, weights, PathBuf::from("."), ModelMetadata::default())
+            }
+            (Some(path), _, None) => {
+                // The EPContext load path resolves `embed_mode=0` external blob
+                // paths relative to the model file's directory (§55.3), so
+                // retain it (same base dir the loader used for external data).
+                let model_dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let bytes = onnx_runtime_loader::read_model_binary(&path, &self.load_limits)?;
+                let metadata = {
+                    let mut span = trace_span("load.model_metadata", "load");
+                    let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
+                    if let Some(span) = span.as_mut() {
+                        span.set_args(
+                            Args::new()
+                                .bytes(bytes.len() as u64)
+                                .with("metadata_props", metadata.metadata_props.len() as u64),
+                        );
+                    }
+                    metadata
+                };
+                let (g, w) = onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+                    &bytes,
+                    &model_dir,
+                    &self.keyed_weight_files,
+                    &keep_as_op,
+                    self.external_mapping_admission.clone(),
+                    &self.load_limits,
+                )?;
+                (g, w, model_dir, metadata)
+            }
+            (None, Some(bytes), None) => {
+                let metadata = {
+                    let mut span = trace_span("load.model_metadata", "load");
+                    let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
+                    if let Some(span) = span.as_mut() {
+                        span.set_args(
+                            Args::new()
+                                .bytes(bytes.len() as u64)
+                                .with("metadata_props", metadata.metadata_props.len() as u64),
+                        );
+                    }
+                    metadata
+                };
+                let (g, w) = onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+                    &bytes,
+                    ".",
+                    &self.keyed_weight_files,
+                    &keep_as_op,
+                    self.external_mapping_admission.clone(),
+                    &self.load_limits,
+                )?;
+                (g, w, PathBuf::from("."), metadata)
+            }
+            (None, None, None) => return Err(SessionError::NoModelSource),
+        };
+        Ok(PreparedSessionModel {
+            graph,
+            weights,
+            model_dir,
+            metadata,
+        })
+    }
+
     fn build_prepared(
-        self,
+        mut self,
         sources: Option<&[onnx_runtime_ir::parameter_overlay::ParameterSource]>,
     ) -> Result<(
         InferenceSession,
@@ -990,115 +1136,13 @@ impl SessionBuilder {
         // Memory limits and profiling remain reserved builder intents.
         let _ = (self.memory_limit, self.enable_profiling);
 
-        // EP selection is graph-independent (it only inspects the requested
-        // device / explicit override), so resolve it *before* loading. The
-        // loader then keeps a function-call node as an op — instead of inlining
-        // it into its body — whenever this EP's claim gate reports a fused kernel
-        // for it (the general "keep-as-op iff a kernel claims it, else inline"
-        // policy). With no fused kernel the predicate declines and inlining is
-        // byte-identical to the default path.
-        let providers = {
-            let mut span = trace_span("session.select_execution_provider", "session");
-            let providers = match self.execution_providers {
-                Some(providers) => providers,
-                None => ExecutionProviderOrder::new(select_execution_provider(&self.device)?),
-            };
-            let ep = &providers.primary;
-            if let Some(span) = span.as_mut() {
-                span.set_args(
-                    Args::new()
-                        .with("provider", ep.name().to_string())
-                        .with("device", ep.device_type().trace_name().into_owned())
-                        .with("device_index", ep.device_id().index as u64),
-                );
-            }
-            providers
-        };
-
-        let (mut graph, weights, model_dir, model_metadata) = {
-            let keep_as_op =
-                |node: &onnx_runtime_ir::Node, opset: u64, dtypes: &[onnx_runtime_ir::DataType]| {
-                    providers
-                        .primary
-                        .supports_op(node, opset, &[], dtypes, &[])
-                        .is_supported()
-                };
-            match (self.model_path, self.model_bytes, self.model_graph) {
-                (_, _, Some(ModelGraphSource::Bound { graph, weights })) => {
-                    if !self.keyed_weight_files.is_empty() {
-                        return Err(onnx_runtime_loader::LoaderError::GraphBuild(
-                            "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
-                        ).into());
-                    }
-                    (graph, weights, PathBuf::from("."), ModelMetadata::default())
-                }
-                (_, _, Some(ModelGraphSource::Keyed { graph, mut files })) => {
-                    files.extend(self.keyed_weight_files);
-                    let (graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
-                        graph,
-                        &files,
-                        self.external_mapping_admission.clone(),
-                        &self.load_limits,
-                    )?;
-                    (graph, weights, PathBuf::from("."), ModelMetadata::default())
-                }
-                (Some(path), _, None) => {
-                    // The EPContext load path resolves `embed_mode=0` external blob
-                    // paths relative to the model file's directory (§55.3), so
-                    // retain it (same base dir the loader used for external data).
-                    let model_dir = path
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    let bytes = onnx_runtime_loader::read_model_binary(&path, &self.load_limits)?;
-                    let metadata = {
-                        let mut span = trace_span("load.model_metadata", "load");
-                        let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
-                        if let Some(span) = span.as_mut() {
-                            span.set_args(
-                                Args::new()
-                                    .bytes(bytes.len() as u64)
-                                    .with("metadata_props", metadata.metadata_props.len() as u64),
-                            );
-                        }
-                        metadata
-                    };
-                    let (g, w) = onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
-                        &bytes,
-                        &model_dir,
-                        &self.keyed_weight_files,
-                        &keep_as_op,
-                        self.external_mapping_admission.clone(),
-                        &self.load_limits,
-                    )?;
-                    (g, w, model_dir, metadata)
-                }
-                (None, Some(bytes), None) => {
-                    let metadata = {
-                        let mut span = trace_span("load.model_metadata", "load");
-                        let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
-                        if let Some(span) = span.as_mut() {
-                            span.set_args(
-                                Args::new()
-                                    .bytes(bytes.len() as u64)
-                                    .with("metadata_props", metadata.metadata_props.len() as u64),
-                            );
-                        }
-                        metadata
-                    };
-                    let (g, w) = onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
-                        &bytes,
-                        ".",
-                        &self.keyed_weight_files,
-                        &keep_as_op,
-                        self.external_mapping_admission.clone(),
-                        &self.load_limits,
-                    )?;
-                    (g, w, PathBuf::from("."), metadata)
-                }
-                (None, None, None) => return Err(SessionError::NoModelSource),
-            }
-        };
+        let providers = self.resolve_providers()?;
+        let PreparedSessionModel {
+            mut graph,
+            weights,
+            model_dir,
+            metadata: model_metadata,
+        } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
         shape_specialization::apply(&mut graph, &self.dimension_overrides)?;
 

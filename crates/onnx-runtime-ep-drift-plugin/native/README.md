@@ -71,8 +71,9 @@ and both cached decode steps against the native CPU decoder. Set
 that vary with query and prefix length, and a shared allocator. The cursor
 binds each present output to a fresh shared allocation and passes it to
 the next executor as the corresponding past input. A failed forward
-keeps the last committed prefix. Changing shapes currently recompiles the
-executor, so per-step load time is separate from GPU execution timing.
+keeps the last committed prefix. Changing shapes recompiles the executor
+from the same admitted model and original weight store. Report profile
+compilation separately from GPU execution timing.
 
 ## Platform evidence
 

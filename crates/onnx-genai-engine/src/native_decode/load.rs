@@ -129,6 +129,26 @@ fn resolve_io_metadata_from_model_path(
     Ok(None)
 }
 
+pub(super) fn native_decoder_weight_files(
+    path: &Path,
+) -> anyhow::Result<Vec<onnx_runtime_session::KeyedWeightFile>> {
+    let metadata = resolve_io_metadata_from_model_path(path)?;
+    let graph_weights = metadata
+        .as_ref()
+        .map(|metadata| {
+            crate::keyed_weights::GraphWeightFiles::resolve(
+                path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                metadata,
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(graph_weights
+        .for_graph(path)?
+        .map(|files| files.containers.clone())
+        .unwrap_or_default())
+}
+
 fn validate_resolved_metadata(
     metadata: &onnx_genai_metadata::InferenceMetadata,
     path: PathBuf,
@@ -583,21 +603,8 @@ impl NativeDecodeSession {
             // See the identical `.option("optimization", "basic")` rationale
             // in `load_with_resources` above.
             .option("optimization", "basic");
-        let metadata = resolve_io_metadata_from_model_path(path)?;
-        let graph_weights = metadata
-            .as_ref()
-            .map(|metadata| {
-                crate::keyed_weights::GraphWeightFiles::resolve(
-                    path.parent().unwrap_or_else(|| std::path::Path::new(".")),
-                    metadata,
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        if let Some(files) = graph_weights.for_graph(path)? {
-            for file in &files.containers {
-                builder = builder.keyed_weight_file(file.clone());
-            }
+        for file in native_decoder_weight_files(path)? {
+            builder = builder.keyed_weight_file(file);
         }
         let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
