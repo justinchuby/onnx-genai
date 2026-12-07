@@ -197,6 +197,9 @@ enum LayoutOp {
     LogSoftmax = 16,
     Hardmax = 17,
     LpNormalization = 21,
+    LrnHeight = 22,
+    LrnWidth = 23,
+    LrnChannels = 24,
 }
 
 #[cfg(test)]
@@ -398,6 +401,7 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             let minimum = if node.op_type == "LogSoftmax" { 1 } else { 13 };
             (Lowering::Layout(op), minimum)
         }
+        "LRN" => (Lowering::Layout(LayoutOp::LrnHeight), 1),
         "LpNormalization"
             if node
                 .attributes
@@ -527,6 +531,7 @@ struct LayoutShape {
     input: [i32; 4],
     permutation: [i32; 4],
     output: Vec<usize>,
+    native_op: LayoutOp,
 }
 
 fn layout_shape(
@@ -541,6 +546,7 @@ fn layout_shape(
     let rank = shape.len();
     let mut permutation = [0, 1, 2, 3];
     let mut output = shape.clone();
+    let mut native_op = op;
     let is_last = |axis: i64| rank != 0 && (axis == -1 || axis == rank as i64 - 1);
     match op {
         LayoutOp::Transpose => {
@@ -589,6 +595,33 @@ fn layout_shape(
                 [(4 - rank + axis) as i32, 0, 0, 0]
             };
         }
+        LayoutOp::LrnHeight | LayoutOp::LrnWidth | LayoutOp::LrnChannels => {
+            native_op = match rank {
+                4 => LayoutOp::LrnHeight,
+                3 => LayoutOp::LrnWidth,
+                2 => LayoutOp::LrnChannels,
+                _ => return None,
+            };
+            let mut size = None;
+            let mut alpha = 0.0001_f32;
+            let mut beta = 0.75_f32;
+            let mut bias = 1.0_f32;
+            for (name, attr) in &node.attributes {
+                match name.as_str() {
+                    "size" => size = i32::try_from(attr.as_int()?).ok().filter(|&n| n > 0),
+                    "alpha" => alpha = attr.as_float()?,
+                    "beta" => beta = attr.as_float()?,
+                    "bias" => bias = attr.as_float()?,
+                    _ => return None,
+                }
+            }
+            permutation = [
+                size?,
+                alpha.to_bits() as i32,
+                beta.to_bits() as i32,
+                bias.to_bits() as i32,
+            ];
+        }
         LayoutOp::LpNormalization => {
             let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1);
             let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
@@ -617,6 +650,7 @@ fn layout_shape(
         input,
         permutation,
         output,
+        native_op,
     })
 }
 
@@ -1190,7 +1224,7 @@ impl ExecutionProvider for DriftProvider {
             // SAFETY: the backend borrows two four-element layout descriptors.
             let handle = unsafe {
                 (self.backend.compile_layout)(
-                    op as u32,
+                    shape.native_op as u32,
                     shape.input.as_ptr(),
                     shape.permutation.as_ptr(),
                     error.as_mut_ptr(),

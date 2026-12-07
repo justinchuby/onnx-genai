@@ -46,6 +46,9 @@ const SOFTMAX: u32 = 12;
 const LOG_SOFTMAX: u32 = 57;
 const HARDMAX: u32 = 58;
 const LP_NORMALIZATION: u32 = 59;
+const LRN_HEIGHT: u32 = 60;
+const LRN_WIDTH: u32 = 61;
+const LRN_CHANNELS: u32 = 62;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
@@ -272,12 +275,15 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             let layout = layout_shape(op, node, opset, &inputs)?;
             let mut parameters = [0; 8];
             parameters[..4].copy_from_slice(&layout.permutation);
-            let code = match op {
+            let code = match layout.native_op {
                 LayoutOp::Transpose => TRANSPOSE,
                 LayoutOp::Softmax => SOFTMAX,
                 LayoutOp::LogSoftmax => LOG_SOFTMAX,
                 LayoutOp::Hardmax => HARDMAX,
                 LayoutOp::LpNormalization => LP_NORMALIZATION,
+                LayoutOp::LrnHeight => LRN_HEIGHT,
+                LayoutOp::LrnWidth => LRN_WIDTH,
+                LayoutOp::LrnChannels => LRN_CHANNELS,
                 LayoutOp::Mean => MEAN,
             };
             (output == layout.output).then_some(Instruction {

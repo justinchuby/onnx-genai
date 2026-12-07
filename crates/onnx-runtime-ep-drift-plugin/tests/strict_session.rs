@@ -587,6 +587,64 @@ fn check_lp_normalization(
     Ok(())
 }
 
+fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (shape, size, explicit) in [
+        (vec![2, 5], 4_usize, true),
+        (vec![2, 5, 3], 3, false),
+        (vec![2, 5, 2, 3], 8, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape(shape.clone()));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape(shape.clone()));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "LRN", vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("size".into(), Attribute::Int(size as i64));
+        let (alpha, beta, bias) = if explicit {
+            for (name, value) in [("alpha", 0.1), ("beta", 0.5), ("bias", 2.0)] {
+                node.attributes.insert(name.into(), Attribute::Float(value));
+            }
+            (0.1_f32, 0.5_f32, 2.0_f32)
+        } else {
+            (0.0001, 0.75, 1.0)
+        };
+        graph.insert_node(node);
+        let count = shape.iter().product();
+        let data = (0..count).map(|i| (i % 17) as f32 - 8.).collect::<Vec<_>>();
+        let spatial = shape[2..].iter().product::<usize>();
+        let channels = shape[1];
+        let expected = data
+            .iter()
+            .enumerate()
+            .map(|(index, &value)| {
+                let channel = index / spatial % channels;
+                let batch_base = index / (channels * spatial) * channels * spatial;
+                let offset = index % spatial;
+                let first = channel.saturating_sub((size - 1) / 2);
+                let last = (channel + size / 2).min(channels - 1);
+                let sum = (first..=last)
+                    .map(|c| data[batch_base + c * spatial + offset].powi(2))
+                    .sum::<f32>();
+                value / (bias + alpha / size as f32 * sum).powf(beta)
+            })
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&shape, &data)?;
+        let actual = build(graph)?.run(&[("x", &x)])?[0].to_vec_f32();
+        anyhow::ensure!(
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+            "strict LRN shape={shape:?} size={size}: got {actual:?}, expected {expected:?}"
+        );
+    }
+    println!("PASS: strict FP32 LRN with odd and even channel windows at ranks two through four");
+    Ok(())
+}
+
 fn check_channel_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -2169,6 +2227,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_variadic(build)?;
     check_normalization(build)?;
     check_lp_normalization(build)?;
+    check_lrn(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

@@ -590,6 +590,7 @@ impl ShapeInference {
             | "MeanVarianceNormalization"
             | "GroupNormalization"
             | "LpNormalization"
+            | "LRN"
             // Shape-preserving attention / MoE / KV-cache ops. Absent from this
             // table they resolve to `Declined` and `GetCapability` hands them
             // to ORT's CPU EP.

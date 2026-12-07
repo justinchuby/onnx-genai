@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -1017,6 +1018,70 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+static ml_drift::TensorHandle LocalResponseNormalization(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    int axis, const int32_t *parameters) {
+  using namespace ml_drift;
+  const int size = parameters[0];
+  if (size <= 0 || axis < 1 || axis > 3) {
+    throw std::invalid_argument("ML Drift LRN requires a positive window size and a channel axis");
+  }
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const int channel_extents[] = {shape.b, shape.h, shape.w, shape.c};
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddInt("before", (size - 1) / 2);
+  op->args_.AddInt("after", size / 2);
+  op->args_.AddInt("channels", channel_extents[axis]);
+  op->args_.AddFloat("scale", std::bit_cast<float>(parameters[1]) / float(size));
+  op->args_.AddFloat("exponent", std::bit_cast<float>(parameters[2]));
+  op->args_.AddFloat("bias", std::bit_cast<float>(parameters[3]));
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  const std::string coords[] = {"b", "y", "x", "c"};
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int x = linear / args.dst.Batch();
+  int b = linear % args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  float4 original = args.src.Read(x, y, s, b);
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int c = s * 4 + lane;
+    if (c < args.dst.Channels()) {
+)";
+  op->code_ += "      int center = " + coords[axis] + ";\n";
+  op->code_ += R"(
+      int begin = center - min(center, args.before);
+      int end = center + min(args.channels - 1 - center, args.after);
+      float sum = 0.0f;
+      for (int i = begin; i <= end; ++i) {
+)";
+  const std::string read_x = axis == 2 ? "i" : "x";
+  const std::string read_y = axis == 1 ? "i" : "y";
+  const std::string read_s = axis == 3 ? "i / 4" : "s";
+  const std::string read_lane = axis == 3 ? "i % 4" : "lane";
+  op->code_ += "        float4 packed = args.src.Read(" + read_x + ", " +
+               read_y + ", " + read_s + ", b);\n";
+  op->code_ += "        float value = packed[" + read_lane + "];\n";
+  op->code_ += R"(
+        sum += value * value;
+      }
+      result[lane] = original[lane] / pow(args.bias + args.scale * sum, args.exponent);
+    }
+  }
+  args.dst.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(op), "onnx_lrn");
+  return output;
+}
+
 static ml_drift::TensorHandle LpNormalization(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
     const int32_t *parameters) {
@@ -1124,7 +1189,9 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D &&
           node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX &&
           node.op != NXRT_DRIFT_REGION_HARDMAX &&
-          node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION) {
+          node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION &&
+          (node.op < NXRT_DRIFT_REGION_LRN_HEIGHT ||
+           node.op > NXRT_DRIFT_REGION_LRN_CHANNELS)) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -1552,6 +1619,11 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             builder.Transpose(left, BHWC(perm[0], perm[1], perm[2], perm[3])));
       } else if (node.op == NXRT_DRIFT_REGION_SOFTMAX) {
         values.push_back(builder.Softmax(left));
+      } else if (node.op >= NXRT_DRIFT_REGION_LRN_HEIGHT &&
+                 node.op <= NXRT_DRIFT_REGION_LRN_CHANNELS) {
+        values.push_back(LocalResponseNormalization(
+            builder, left, 1 + node.op - NXRT_DRIFT_REGION_LRN_HEIGHT,
+            instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LP_NORMALIZATION) {
         values.push_back(LpNormalization(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {
@@ -1816,6 +1888,15 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         }
         result = SelectAxisIndex(builder, value, permutation[0],
                                  permutation[1] != 0, permutation[2] != 0);
+        break;
+      case NXRT_DRIFT_LRN_HEIGHT:
+      case NXRT_DRIFT_LRN_WIDTH:
+      case NXRT_DRIFT_LRN_CHANNELS:
+        if (!permutation) {
+          throw std::invalid_argument("ML Drift LRN requires window and scalar attributes");
+        }
+        result = LocalResponseNormalization(builder, value,
+            1 + op - NXRT_DRIFT_LRN_HEIGHT, permutation);
         break;
       case NXRT_DRIFT_LP_NORMALIZATION:
         result = LpNormalization(builder, value, permutation);
