@@ -211,6 +211,11 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_reverse_sequence(int32_t batch, int32_t time, int32_t words,
+                                    uint32_t batch_first, char *error,
+                                    size_t error_size);
+
 // Integer codes and optional zero points use signed INT32 wire lanes.
 // lower < upper selects quantization and specifies its saturation bounds.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

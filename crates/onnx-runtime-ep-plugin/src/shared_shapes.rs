@@ -104,7 +104,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             ("Det", 11)
             | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)
             | ("RNN", 1 | 14)
-            | ("ReverseSequence", 10) => return Some(&[]),
+            | ("ReverseSequence", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
             _ => {}
         }

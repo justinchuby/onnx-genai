@@ -108,6 +108,14 @@ impl Axes {
         Ok(Self { time, batch })
     }
 
+    pub fn batch_axis(self) -> usize {
+        self.batch
+    }
+
+    pub fn time_axis(self) -> usize {
+        self.time
+    }
+
     fn validate_shape(
         self,
         data_rank: usize,

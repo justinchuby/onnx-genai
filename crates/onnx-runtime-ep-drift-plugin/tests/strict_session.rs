@@ -151,6 +151,83 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_reverse_sequence(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (batch_first, dtype) in [(true, DataType::Uint8), (false, DataType::Float32)] {
+        let shape = if batch_first { [2, 4, 3] } else { [4, 2, 3] };
+        let width = dtype.byte_size();
+        let data: Vec<_> = (0..24 * width).map(|i| (i * 123 + 57) as u8).collect();
+        let input = Tensor::from_raw(dtype, shape.to_vec(), &data)?;
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(String::new(), if batch_first { 10 } else { 28 });
+        let x = graph.create_named_value("x", dtype, static_shape(shape));
+        let lengths = graph.create_named_value("lengths", DataType::Int64, static_shape([2]));
+        let y = graph.create_named_value("y", dtype, static_shape(shape));
+        graph.add_input(x);
+        graph.add_input(lengths);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "ReverseSequence",
+            vec![Some(x), Some(lengths)],
+            vec![y],
+        );
+        if batch_first {
+            node.attributes
+                .insert("batch_axis".into(), Attribute::Int(0));
+            node.attributes
+                .insert("time_axis".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let offsets = |batch, time| {
+            if batch_first {
+                batch * 4 + time
+            } else {
+                time * 2 + batch
+            }
+        };
+        for lengths in [[0, 3], [4, 1]] {
+            let mut expected = vec![0; data.len()];
+            for (batch, length) in lengths.into_iter().enumerate() {
+                for time in 0..4 {
+                    let src_time = if time < length {
+                        length - 1 - time
+                    } else {
+                        time
+                    };
+                    let src = offsets(batch, src_time) * 3 * width;
+                    let dst = offsets(batch, time) * 3 * width;
+                    expected[dst..dst + 3 * width].copy_from_slice(&data[src..src + 3 * width]);
+                }
+            }
+            let lengths = Tensor::from_i64(&[2], &lengths.map(|x| x as i64))?;
+            let result = session.run(&[("x", &input), ("lengths", &lengths)])?;
+            anyhow::ensure!(
+                result[0].dtype == dtype
+                    && result[0].shape == shape
+                    && result[0].as_bytes() == expected,
+                "strict ReverseSequence {dtype:?} returned incorrect bytes"
+            );
+        }
+        let bad = Tensor::from_i64(&[2], &[3, 5])?;
+        let error = session
+            .run(&[("x", &input), ("lengths", &bad)])
+            .unwrap_err();
+        anyhow::ensure!(
+            error.to_string().contains("outside"),
+            "unexpected ReverseSequence error: {error:#}"
+        );
+        println!(
+            "PASS: strict ReverseSequence {dtype:?} batch_first={batch_first} with changing lengths"
+        );
+    }
+    Ok(())
+}
+
 fn check_bit_cast(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (from, to) in [
         (DataType::Uint2, DataType::Int2),
@@ -3817,6 +3894,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_mod(build)?;
     check_cast_like(build)?;
     check_bit_cast(build)?;
+    check_reverse_sequence(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

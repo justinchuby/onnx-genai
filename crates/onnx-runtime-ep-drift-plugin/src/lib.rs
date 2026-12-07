@@ -22,6 +22,7 @@ mod matmul_integer;
 mod matmul_nbits;
 mod reduction;
 mod region;
+mod reverse_sequence;
 mod rotary;
 mod slice;
 mod top_k;
@@ -96,6 +97,7 @@ struct Backend {
     compile_gather_elements: CompileGatherElements,
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
+    compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
@@ -159,6 +161,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_affine_quantization: *library
                     .get(b"nxrt_drift_compile_affine_quantization")
+                    .map_err(symbol_error)?,
+                compile_reverse_sequence: *library
+                    .get(b"nxrt_drift_compile_reverse_sequence")
                     .map_err(symbol_error)?,
                 compile_select: *library
                     .get(b"nxrt_drift_compile_select")
@@ -962,6 +967,9 @@ impl ExecutionProvider for DriftProvider {
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
+            if let Some(reverse) = reverse_sequence::ReverseSequence::parse(node, opset, shapes) {
+                return reverse.supports(dtypes);
+            }
             if let Some(bit_cast) = bit_cast::BitCast::parse(node, opset, shapes) {
                 return bit_cast.supports(dtypes);
             }
@@ -1165,6 +1173,9 @@ impl ExecutionProvider for DriftProvider {
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if let Some(reverse) = reverse_sequence::ReverseSequence::parse(node, opset, shapes) {
+            return Ok(reverse.prepare(Arc::clone(&self.backend)));
         }
         if let Some(bit_cast) = bit_cast::BitCast::parse(node, opset, shapes) {
             return bit_cast.compile(&self.backend);

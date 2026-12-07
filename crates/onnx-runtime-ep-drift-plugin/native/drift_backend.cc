@@ -3923,6 +3923,80 @@ nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_reverse_sequence(int32_t batch, int32_t time, int32_t words,
+                                    uint32_t batch_first, char *error,
+                                    size_t error_size) {
+  try {
+    using namespace ml_drift;
+    const int32_t dims[] = {batch, time, words};
+    Channels(dims, 3);
+    if (batch_first > 1) {
+      throw std::invalid_argument("ML Drift ReverseSequence requires batch order 0 or 1");
+    }
+    const BHWC shape(1, 1, batch * time, words);
+    const BHWC lengths_shape(1, 1, batch, 1);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(shape, DataType::kInt32);
+    const auto lengths = builder.AddTensor(lengths_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("input", input.tensor_desc);
+    op->AddSrcTensor("lengths", lengths.tensor_desc);
+    op->AddDstTensor("output", output.tensor_desc);
+    op->args_.AddInt("batch_count", batch);
+    op->args_.AddInt("time_count", time);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int block = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (block >= args.output.Width() || slice >= args.output.Slices()) {
+    return;
+  }
+)";
+    op->code_ += batch_first ? R"(
+  int b = block / args.time_count;
+  int t = block % args.time_count;
+)" : R"(
+  int b = block % args.batch_count;
+  int t = block / args.batch_count;
+)";
+    op->code_ += R"(
+  int length = args.lengths.Read(b, 0, 0).x;
+  int src_time = t;
+  if (t < length) {
+    src_time = length - 1 - t;
+  }
+)";
+    op->code_ += batch_first ? "  int src = b * args.time_count + src_time;\n"
+                             : "  int src = src_time * args.batch_count + b;\n";
+    op->code_ += R"(
+  args.output.Write(args.input.Read(src, 0, slice), block, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input, lengths}, output, std::move(op),
+                            "onnx_reverse_sequence");
+    graph->inputs = {input.id, lengths.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{shape, DataType::kInt32}, {lengths_shape, DataType::kInt32}};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift ReverseSequence",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
                          uint32_t upper, char *error, size_t error_size) {
   try {
