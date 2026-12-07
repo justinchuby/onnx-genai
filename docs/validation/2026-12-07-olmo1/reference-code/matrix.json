@@ -1,0 +1,82 @@
+{
+  "producer_contract_sha256": "08511cd3c1bb4be68c061f1a8389fbf8690507e39afb13e148e601b6a2d9e72f",
+  "cohorts": {
+    "olmo1-mha-separate-defaults": {
+      "label": "olmo1-mha-separate-defaults",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 4,
+      "head_width": 6,
+      "ffn_width": 37,
+      "fused_qkv": false,
+      "qkv_bias": false,
+      "tied": false,
+      "clip_fact": null,
+      "selected_clip": null,
+      "factor": 1,
+      "metadata_defaults_omitted": true,
+      "layers": 2,
+      "vocab": 7
+    },
+    "olmo1-gqa-fused-biased-clipped-linear2": {
+      "label": "olmo1-gqa-fused-biased-clipped-linear2",
+      "hidden": 32,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 8,
+      "ffn_width": 43,
+      "fused_qkv": true,
+      "qkv_bias": true,
+      "tied": false,
+      "clip_fact": 0.25,
+      "selected_clip": 0.25,
+      "factor": 2,
+      "metadata_defaults_omitted": false,
+      "layers": 2,
+      "vocab": 7
+    },
+    "olmo1-gqa-separate-tied-zero-clamp": {
+      "label": "olmo1-gqa-separate-tied-zero-clamp",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "ffn_width": 41,
+      "fused_qkv": false,
+      "qkv_bias": true,
+      "tied": true,
+      "clip_fact": 0,
+      "selected_clip": null,
+      "factor": 1,
+      "metadata_defaults_omitted": false,
+      "layers": 2,
+      "vocab": 7
+    }
+  },
+  "required_controls": {
+    "olmo1-mha-separate-defaults": [
+      "skip_norm",
+      "rms_not_layer",
+      "wrong_split_half",
+      "missing_ffn_residual"
+    ],
+    "olmo1-gqa-fused-biased-clipped-linear2": [
+      "skip_norm",
+      "rms_not_layer",
+      "wrong_split_half",
+      "missing_ffn_residual",
+      "ignore_clip",
+      "clip_after_rope"
+    ],
+    "olmo1-gqa-separate-tied-zero-clamp": [
+      "skip_norm",
+      "rms_not_layer",
+      "wrong_split_half",
+      "missing_ffn_residual",
+      "zero_clip_not_disabled"
+    ]
+  },
+  "native_HF_scope": "N/A: actual OLMo1 HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "HF_scope": "N/A: actual OLMo1 HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "planned_arrays": 306
+}

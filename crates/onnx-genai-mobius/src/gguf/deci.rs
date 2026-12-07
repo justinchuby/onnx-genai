@@ -216,7 +216,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         "token_embd"
     };
     let norm = |name: String| {
-        Some(NormalizationWeights {
+        Some(NormalizationWeights::Affine {
             scale: name,
             bias: None,
         })
@@ -301,6 +301,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     require_shape(format!("{stem}.attn_output.bias"), vec![hidden])?;
                 }
                 AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
+                    qkv_clip: None,
                     norm,
                     post_norm: None,
                     qkv: super::projection::qkv(&tensors, &stem, [qw, kw, kw])?,
@@ -387,8 +388,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
-                output_norm: "output_norm.weight".into(),
-                output_norm_bias: None,
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: "output_norm.weight".into(),
+                    bias: None,
+                },
                 output: projection(&tensors, output),
             },
             layers,

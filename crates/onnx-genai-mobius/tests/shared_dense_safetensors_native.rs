@@ -95,14 +95,17 @@ fn definition(
             residual: onnx_genai_mobius::models::dense::ResidualKind::Sequential,
             attention: dense::AttentionDefinition::Causal(Box::new(
                 dense::CausalAttentionDefinition {
-                    norm: Some(NormalizationWeights {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
                         scale: roles[&key("attn_norm")].clone(),
                         bias: None,
                     }),
-                    post_norm: fixture.post_attention_norm.then(|| NormalizationWeights {
-                        scale: roles[&key("post_attention_norm")].clone(),
-                        bias: None,
-                    }),
+                    post_norm: fixture
+                        .post_attention_norm
+                        .then(|| NormalizationWeights::Affine {
+                            scale: roles[&key("post_attention_norm")].clone(),
+                            bias: None,
+                        }),
                     qkv: onnx_genai_mobius::models::dense::QkvWeights::Separate {
                         query: projection(roles, &key("attn_q")),
                         key: projection(roles, &key("attn_k")),
@@ -126,11 +129,11 @@ fn definition(
                     },
                     down: projection(roles, &key("ffn_down")),
                 }),
-                norm: Some(NormalizationWeights {
+                norm: Some(NormalizationWeights::Affine {
                     scale: roles[&key("ffn_norm")].clone(),
                     bias: None,
                 }),
-                post_norm: fixture.post_ffn_norm.then(|| NormalizationWeights {
+                post_norm: fixture.post_ffn_norm.then(|| NormalizationWeights::Affine {
                     scale: roles[&key("post_ffw_norm")].clone(),
                     bias: None,
                 }),
@@ -161,8 +164,10 @@ fn definition(
         cache_dtype: DataType::Float32,
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
-            output_norm: roles["output_norm.weight"].clone(),
-            output_norm_bias: None,
+            output_norm: onnx_genai_mobius::models::dense::NormalizationWeights::Affine {
+                scale: roles["output_norm.weight"].clone(),
+                bias: None,
+            },
             output: projection(
                 roles,
                 if roles.contains_key("output.weight") {
@@ -566,4 +571,9 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
 mod typed_optional_stages {
     use super::*;
     include!("support/typed_dense_optional_native.rs");
+}
+
+mod normalization_clip {
+    use super::*;
+    include!("support/normalization_clip_native.rs");
 }

@@ -1,4 +1,4 @@
-# Typed Dense stages and original DECI schedules
+# Typed Dense stages, normalization and QKV clipping
 
 The shared Dense builder represents each layer with a residual policy, an attention stage and a finish stage. Attention is causal, a plain projection, or absent. Causal and projection payloads own their normalization and actual geometry; absent attention has no dangling attention fields. Finishing is a complete FFN or preserved input. Large payloads use owning boxes. Parallel residual policies still require their existing complete causal/FFN topology; incompatible combinations fail during resolution. There is no runtime architecture branch or legacy layer-weight alias.
 
@@ -22,3 +22,37 @@ The initial DECI frontend reads scalar-or-array head/FFN schedules, original can
 [Actual validation](../validation/2026-12-06-deci/) records 126 Native definitions across 20 binaries, 306 complete independent original-GGUF NumPy comparisons (maximum absolute difference `5.245208740234375e-6`), and 11 prepared Native Engine wrappers producing 51 cases. Three DECI sources retain cache ordinals `[0,1,2]`, `[0,3]` and `[0]`, giving 136, 102 and 68 arrays. Finite controls test wrong rotary layout, FFN-only residual, zero-FFN hidden updates and live cache-only K/V where applicable; compacted IDs are a structural negative, not a logit sensitivity claim.
 
 The shared optional-stage wrapper covers F32/F16/BF16 cache, dynamic batch, TokenIds/InputsEmbeds and whole/cached execution. Additional DECI dynamic-batch half-cache checks propagate the unchanged independent pre-cast F32 error interval through RNE storage conversion, including exact representability and signed-zero checks. No new half-precision atol is introduced; rounded scalar attention and F32 comparisons remain unchanged. These internal combinations are not separate test definitions. Actual HF/custom sparse-cache compatibility is N/A, with zero HF arrays. Tiny authored-source evidence does not establish full checkpoints, arbitrary DECI extensions, quantized-family, GPU or performance acceptance.
+
+## Typed normalization and complete-affine QKV clipping
+
+A normalization stage and its affine parameters are separate facts. Optional pre/post slots use `Option<NormalizationWeights>`: `None` skips that normalization stage; `Some(NonAffine)` executes centered LayerNorm without original gamma or beta; `Some(Affine { scale, bias })` consumes the actual original scale and optional bias. The final `DenseWeights.output_norm` uses the same enum and validator, without a separate final-bias field. In this API, NonAffine is admitted for `NormalizationKind::Layer`; RMS still requires its original scale and rejects an additive normalization bias.
+
+```rust
+use onnx_genai_mobius::models::dense::NormalizationWeights;
+
+let skipped_stage: Option<NormalizationWeights> = None;
+let centered_stage = Some(NormalizationWeights::NonAffine);
+let final_norm = NormalizationWeights::Affine {
+    scale: "output_norm.weight".into(), // Must name an actual admitted tensor.
+    bias: None,
+};
+```
+
+NN non-affine LayerNorm uses the standard `LayerNormalization` operator with one shared Inline unit scalar, cast to the actual computation dtype when required. The unit is an IR literal, not an original parameter, a source binding, or an H-sized host coefficient vector. Existing head-specific LayerNorm reuses this standardization and applies its original two-dimensional scale. Declared rank/type and known zero feature extent fail before unit emission. Symbolic feature extent remains valid; an actual runtime zero normalization width is rejected by the standard operator, while empty outer groups remain valid.
+
+`CausalAttentionDefinition.qkv_clip: Option<f32>` expresses a symmetric elementwise clip on all three complete Q/K/V affine results. The order is original projection plus bias, optional Clip, optional Q/K normalization, RoPE, then cache storage and attention. This consumes fused and separate coefficient layouts without repacking. `None` emits no Clip. Generic `Some(0)` means actual zero clipping; finite nonnegative limits are valid, while negative or nonfinite limits fail during resolution with layer/value context. Projection and absent stages have no QKV clip field.
+
+The original OLMo GGUF frontend uses non-affine LayerNorm for attention pre-norm, FFN pre-norm and final hidden, original gated SiLU FFN roles, canonical adjacent-pair full rotary and a full-vocabulary or genuinely tied original output table. A tied table remains active as the output head for InputsEmbeds. Source `olmo.attention.clamp_kqv` is a different cold contract from the generic Clip option: parse numeric metadata, convert to the actual F32 hparam, reject nonfinite/overflow, then enable clipping only when that converted value is positive. Source zero, finite negative and positive-F64-underflow-to-zero therefore map to None; they must not be mapped to generic Some(0). No original normalization tensors are fabricated.
+
+[Actual OLMo validation](../validation/2026-12-07-olmo1/) records a fresh R165
+run: 83 Native passes across seven binaries, 306 complete independent
+original-GGUF NumPy comparisons (maximum absolute difference
+`1.6689300537109375e-6`), and two prepared Native Engine wrappers covering 11
+cases. All ten steps and the owned guard completed successfully; source and
+modes were preserved. Shared NN tests cover F32/F16/BF16 and symbolic feature
+extent; the three original OLMo sources are F32. Actual HF/custom compatibility
+is N/A (zero arrays). R164's cleanup failure and R162's pre-Cargo failure remain
+failed attempts, with no partial-pass inheritance. Existing DECI validation
+above is historical evidence for its recorded revision. Tiny authored-source
+checks do not establish a pretrained checkpoint/tokenizer, arbitrary scaling or
+quantization extension, GPU, or performance claim.

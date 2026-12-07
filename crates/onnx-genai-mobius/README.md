@@ -130,6 +130,24 @@ Only authored original F32 MQA sources are covered. Actual HF/custom compatibili
 is N/A (zero arrays); pretrained checkpoint/tokenizer, additional GQA cohort,
 quantized-family, GPU and performance acceptance are not claimed.
 
+Original OLMo (`olmo`) uses typed non-affine LayerNorm for attention/FFN pre-norm
+and final hidden, original SiLU gated FFN roles, canonical adjacent-pair full
+rotary and complete or genuinely tied original output tables. Declared positive
+QKV clipping applies after the complete original affine and before Q/K
+normalization or RoPE. Generic Some(0) means actual clipping to zero; the cold
+OLMo source contract instead enables clipping only for a positive F32-converted
+hparam, so source zero and underflow-to-zero disable it. No original normalization
+parameters are fabricated. [Typed stage details](../../docs/architecture/MOBIUS_DENSE_STAGES.md)
+explain final norm slots, scalar units, source ownership and clipping order.
+[Actual validation](../../docs/validation/2026-12-07-olmo1/) records 83 Native
+passes across seven binaries, 306 complete independent original-GGUF NumPy
+comparisons (maximum absolute difference `1.6689300537109375e-6`), and two
+prepared Native Engine wrappers covering 11 cases. Three authored F32 sources
+cover MHA/defaults, biased fused GQA with positive clipping and linear scaling,
+and genuinely tied GQA with source-zero clipping disabled. Actual HF/custom
+compatibility is N/A (zero arrays); pretrained checkpoint/tokenizer,
+quantized-family, GPU and performance acceptance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
