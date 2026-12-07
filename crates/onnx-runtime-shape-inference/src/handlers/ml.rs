@@ -105,6 +105,27 @@ fn feature_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError>
     Ok(())
 }
 
+/// OneHotEncoder appends the cardinality of the category list to the input.
+fn one_hot_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let categories = match (ctx.node.attr("cats_int64s"), ctx.node.attr("cats_strings")) {
+        (Some(Attribute::Ints(values)), None) => values.len(),
+        (None, Some(Attribute::Strings(values))) => values.len(),
+        _ => {
+            return Err(ShapeInferError::Invalid {
+                op: "OneHotEncoder".into(),
+                detail: "expected exactly one typed category list, cats_int64s or cats_strings"
+                    .into(),
+            });
+        }
+    };
+    if let Some(input) = ctx.input_shape(0) {
+        let mut output = input.to_vec();
+        output.push(DimExpr::constant(categories as i64));
+        ctx.set_output(0, DataType::Float32, output);
+    }
+    Ok(())
+}
+
 /// Infer a `LabelEncoder` (v2+) output dtype from its value/default
 /// attributes. The v2/v4 schemas use `values_*` (or tensors at v4).
 fn label_dtype(ctx: &InferenceContext) -> Option<DataType> {
@@ -251,6 +272,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "LabelEncoder", 2, label_encoder);
     reg.register(ML, "LabelEncoder", 4, label_encoder);
     reg.register(ML, "Normalizer", 1, float_output);
+    reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
     reg.register(ML, "Scaler", 1, float_output);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.

@@ -4056,6 +4056,25 @@ fn check_packed_attention(
                 actual[0].as_bytes()
             );
         }
+
+        if narrow == DataType::BFloat16 {
+            // The smallest BF16 Q times the large K contributes 1/64 to its logit.
+            let qkv = Tensor::from_raw(
+                narrow,
+                vec![3, 1, 3, 1],
+                &encode(&[1, 0x7f00, 0x3f80, 0, 0, 0x4040, 0, 0, 0x4110]),
+            )?;
+            let output = session.run(&[
+                ("qkv", &qkv),
+                ("offsets", &offsets),
+                ("cumulative", &cumulative),
+            ])?;
+            anyhow::ensure!(
+                output[0].as_bytes() == encode(&[0x3fff, 0x4000, 0x4110]),
+                "strict BF16 score retains subnormal Q times large K: {:?}",
+                output[0].as_bytes()
+            );
+        }
     }
     println!(
         "PASS: strict PackedMultiHeadAttention isolated variable-length segments, bias, fully masked rows and packed FP16/BF16 QKV including subnormal ties"
@@ -7063,6 +7082,135 @@ fn check_ml_preprocess(
     );
     println!(
         "PASS: strict Binarizer, Normalizer and Scaler across FP32, INT32 and INT64 preprocessing"
+    );
+    Ok(())
+}
+
+fn check_one_hot_encoder(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let categories = [
+        4_294_968_321i64,
+        -3,
+        0,
+        i64::MAX,
+        i64::MIN,
+        -4_294_967_424,
+        4_294_968_320,
+        7,
+        -3,
+        i32::MIN as i64,
+        (f32::from_bits(0x5effffff) as i64),
+        -16_777_216,
+        -4_294_968_320,
+    ];
+    let make_graph = |shape: &[usize], dtype, zeros| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        let input = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let output = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            static_shape(shape.iter().copied().chain([categories.len()])),
+        );
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(input)], vec![output]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes
+            .insert("cats_int64s".into(), Attribute::Ints(categories.to_vec()));
+        if let Some(zeros) = zeros {
+            node.attributes
+                .insert("zeros".into(), Attribute::Int(zeros));
+        }
+        graph.insert_node(node);
+        graph
+    };
+    let check = |input: Tensor, values: &[Option<i64>], zeros| -> anyhow::Result<()> {
+        let mut session = build(make_graph(&input.shape, input.dtype, zeros))?;
+        let output = session.run(&[("x", &input)])?;
+        let [output] = output.as_slice() else {
+            anyhow::bail!("OneHotEncoder expected one output")
+        };
+        let shape: Vec<_> = input
+            .shape
+            .iter()
+            .copied()
+            .chain([categories.len()])
+            .collect();
+        anyhow::ensure!(
+            output.shape == shape,
+            "OneHotEncoder shape {:?}, expected {shape:?}",
+            output.shape
+        );
+        let bits: Vec<_> = output.to_vec_f32().into_iter().map(f32::to_bits).collect();
+        let expected: Vec<_> = values
+            .iter()
+            .flat_map(|value| {
+                let index = value
+                    .and_then(|value| categories.iter().rposition(|&category| category == value));
+                (0..categories.len()).map(move |i| {
+                    if index == Some(i) {
+                        1.0f32.to_bits()
+                    } else {
+                        0
+                    }
+                })
+            })
+            .collect();
+        anyhow::ensure!(
+            bits == expected,
+            "OneHotEncoder {:?} output {bits:?}, expected {expected:?}",
+            input.dtype
+        );
+        Ok(())
+    };
+    let fvalues = [
+        -3.9,
+        -0.9,
+        7.9,
+        8.0,
+        4_294_968_320.0f32,
+        -4_294_968_320.0,
+        -9_223_372_036_854_775_808.0,
+        f32::from_bits(0x5effffff),
+        9_223_372_036_854_775_808.0,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -16_777_216.0,
+    ];
+    let expected = fvalues.map(|value| {
+        (value >= i64::MIN as f32 && value < -(i64::MIN as f32)).then_some(value as i64)
+    });
+    check(Tensor::from_f32(&[2, 2, 3], &fvalues)?, &expected, None)?;
+    let ivals = [i32::MIN, -3, 0, 7, 999];
+    let ibytes: Vec<_> = ivals.iter().flat_map(|n| n.to_ne_bytes()).collect();
+    check(
+        Tensor::from_raw(DataType::Int32, vec![5], &ibytes)?,
+        &ivals.map(|n| Some(i64::from(n))),
+        Some(1),
+    )?;
+    let wide = [
+        i64::MIN,
+        i64::MAX,
+        -4_294_967_424,
+        4_294_968_321,
+        4_294_968_320,
+        9,
+    ];
+    check(Tensor::from_i64(&[2, 3], &wide)?, &wide.map(Some), Some(1))?;
+    check(Tensor::from_f32(&[], &[7.5])?, &[Some(7)], None)?;
+    check(
+        Tensor::from_raw(DataType::Int32, vec![0, 3], &[])?,
+        &[],
+        None,
+    )?;
+    anyhow::ensure!(
+        build(make_graph(&[1], DataType::Int64, Some(0))).is_err(),
+        "strict OneHotEncoder accepted unsupported zeros=0"
+    );
+    println!(
+        "PASS: strict numeric OneHotEncoder maps truncated FP32 and exact INT32/INT64 categories"
     );
     Ok(())
 }
@@ -11057,6 +11205,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_ml_preprocess(build)?;
     check_ml_features(build)?;
     check_label_encoder(build)?;
+    check_one_hot_encoder(build)?;
     check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;

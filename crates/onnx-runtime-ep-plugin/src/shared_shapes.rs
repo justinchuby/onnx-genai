@@ -120,6 +120,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "FeatureVectorizer"
                 | "Imputer"
                 | "Normalizer"
+                | "OneHotEncoder"
                 | "Scaler"
         )
     {

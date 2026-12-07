@@ -705,7 +705,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        257,
+        258,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -714,7 +714,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        322,
+        323,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1051,6 +1051,24 @@ fn ml_tensor_rules_preserve_symbolic_shapes_and_gate_versions() {
     assert_symbolic(&out_shape(&one_dim)[0]);
     let invalid = node("StringNormalizer", 1, 1);
     assert!(try_run(&invalid, vec![tin(DataType::String, vec![])], 25).is_err());
+}
+
+#[test]
+fn one_hot_encoder_appends_category_extent() {
+    let node = with_domain(node("OneHotEncoder", 1, 1), "ai.onnx.ml");
+    assert!(try_run(&node, vec![tin(DataType::Int64, vec![c(2)])], 1).is_err());
+    let numeric = with_attr(node.clone(), "cats_int64s", Attribute::Ints(vec![4, 2, 4]));
+    let output = run(&numeric, vec![tin(DataType::Int64, vec![sym(74), c(0)])], 1);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(74), c(0), c(3)]);
+    let scalar = run(&numeric, vec![tin(DataType::Float32, vec![])], 1);
+    assert_eq!(out_shape(&scalar), vec![c(3)]);
+    let strings = Attribute::Strings(vec![b"x".to_vec()]);
+    let ambiguous = with_attr(numeric, "cats_strings", strings.clone());
+    assert!(try_run(&ambiguous, vec![tin(DataType::String, vec![c(2)])], 1).is_err());
+    let strings = with_attr(node, "cats_strings", strings);
+    let output = run(&strings, vec![tin(DataType::String, vec![c(2)])], 1);
+    assert_eq!(out_shape(&output), vec![c(2), c(1)]);
 }
 
 #[test]
@@ -8341,6 +8359,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "LabelEncoder", 2),
     ("ai.onnx.ml", "LabelEncoder", 4),
     ("ai.onnx.ml", "Normalizer", 1),
+    ("ai.onnx.ml", "OneHotEncoder", 1),
     ("ai.onnx.ml", "Scaler", 1),
     ("com.microsoft", "Attention", 1),
     ("com.microsoft", "BiasGelu", 1),

@@ -56,7 +56,7 @@ fn canonical_key(key: u64) -> u64 {
     }
 }
 
-fn words(value: u64) -> [i32; 2] {
+pub(super) fn words(value: u64) -> [i32; 2] {
     [value as i32, (value >> 32) as i32]
 }
 

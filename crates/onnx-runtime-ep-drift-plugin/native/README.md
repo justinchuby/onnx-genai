@@ -133,13 +133,13 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 329 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
-| macOS arm64, OpenCL | Physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, Metal | Physical M1 Max passed 330 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, OpenCL | Physical M1 Max passed 328 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 328 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 328 strict Session checks and the SmolLM2 fixed-shape decoder test. |
 | iOS 17 target, arm64 | The iPhone 17 simulator passed 312 strict Session checks, including batched shared tensors, native control flow, and quantized convolution. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
-| Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 316 strict Session checks on Mesa software OpenGL ES, including quantized convolution, packed Gather, and MRotaryEmbedding. Physical GPU validation remains pending. |
+| Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 320 strict Session checks on Mesa software OpenGL ES, including quantized convolution, packed Gather, and MRotaryEmbedding. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
 | Browser | The Linux CI build of the Emscripten 7.0.3 JSPI host and both side modules passed the strict Add integration in Chrome on the Apple GPU. A hardware run of the browser decoder fixture also passed [SmolLM2 prefill and two cached decode steps](decoder-validation.md#browser-webgpu-decoder). |
 

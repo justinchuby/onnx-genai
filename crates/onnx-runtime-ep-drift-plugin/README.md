@@ -163,6 +163,9 @@ inputs with per-input width and zero padding.
 Numeric LabelEncoder maps FP32 or INT64 keys to FP32 or INT64 values using
 a GPU dictionary lookup. Opset 2 compares float keys by their bits, and
 opset 4 matches every NaN payload to a NaN key. Output values preserve their bits.
+Numeric ONNX ML OneHotEncoder accepts FP32, INT32, and INT64 inputs with
+integer categories and `zeros=1`. The GPU appends a category axis and emits
+FP32 rows, with all-zero rows for unknown categories.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.

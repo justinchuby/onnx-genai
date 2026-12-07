@@ -314,6 +314,14 @@ nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
                                 int32_t canonical_float, const int32_t *table,
                                 char *error, size_t error_size);
 
+// Numeric OneHotEncoder uses the same sorted dictionary representation, with
+// the category column in value-low and a final unknown row carrying -1.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_one_hot_encoder(int32_t elements, int32_t storage,
+                                  int32_t categories, int32_t table_rows,
+                                  const int32_t *table, char *error,
+                                  size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
                                      const int32_t *capacities, size_t count,

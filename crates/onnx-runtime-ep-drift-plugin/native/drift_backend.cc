@@ -4296,7 +4296,8 @@ static ml_drift::TensorHandle AttentionScores(
     const ml_drift::TensorHandle *lengths, int32_t query_heads,
     const int32_t *mask_shape, bool scalar_mask, bool causal, int32_t causal_offset,
     float scale, float softcap, bool split_scale, int32_t local_window,
-    const AttentionPadding *padding = nullptr, bool finite_causal_fill = false) {
+    const AttentionPadding *padding = nullptr, bool finite_causal_fill = false,
+    bool bfloat = false) {
   using namespace ml_drift;
   const auto qs = query.tensor_desc.GetBHWCShape();
   const auto ks = key.tensor_desc.GetBHWCShape();
@@ -4373,6 +4374,43 @@ MAIN_FUNCTION($0) {
       } else {
         float score = 0.0f;
         for (int d = 0; d < args.query.Slices(); ++d) {
+)";
+  if (bfloat) {
+    // Normal BF16 operands multiply directly in FP32. If either
+    // operand is a denormal, lift it by an exact power of two before
+    // multiplying, so a large partner can still contribute to the score.
+    op->code_ += R"(
+          float4 q = args.query.Read(qpos, head, d, 0);
+          float4 k = args.key.Read(kpos, key_head, d, 0);
+          for (int feature = 0; feature < min(4, args.query.Channels() - d * 4); ++feature) {
+            uint qb = ucl::Reinterpret<float, uint>(q[feature]);
+            uint kb = ucl::Reinterpret<float, uint>(k[feature]);
+            uint qmag = qb & 0x7fffffffu;
+            uint kmag = kb & 0x7fffffffu;
+            bool q_small = qmag != 0u && qmag < 0x00800000u;
+            bool k_small = kmag != 0u && kmag < 0x00800000u;
+            if (q_small || k_small) {
+              // Two finite subnormal FP32 inputs multiply below the FP32 range.
+              if (!q_small || !k_small) {
+                uint raw = q_small ? qb : kb;
+                float other = q_small ? k[feature] : q[feature];
+                uint fraction = raw & 0x007fffffu;
+                uint exponent = 65u;
+                while ((fraction & 0x00800000u) == 0u) {
+                  fraction <<= 1u;
+                  exponent -= 1u;
+                }
+                float widened = ucl::Reinterpret<uint, float>(
+                    (raw & 0x80000000u) | (exponent << 23u) | (fraction & 0x007fffffu));
+                score += (other * widened) * 5.42101086242752217e-20f;
+              }
+            } else {
+              score += q[feature] * k[feature];
+            }
+          }
+)";
+  } else {
+    op->code_ += R"(
           float4 q = args.query.Read(qpos, head, d, 0) * args.root_scale;
           float4 k = args.key.Read(kpos, key_head, d, 0) * args.root_scale;
           if (d * 4 + 3 < args.query.Channels()) {
@@ -4382,6 +4420,9 @@ MAIN_FUNCTION($0) {
               score += q[feature] * k[feature];
             }
           }
+)";
+  }
+  op->code_ += R"(
         }
 )";
   if (!split_scale) op->code_ += "        score *= args.score_scale;\n";
@@ -5050,7 +5091,7 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
       }
       const auto scores = AttentionScores(builder, qr, kr, segment_bias ? &*segment_bias : nullptr,
                                           nullptr, heads, local_shape, false, false, 0,
-                                          scale, 0.0f, false, -1);
+                                          scale, 0.0f, false, -1, nullptr, false, bfloat);
       const auto values = AttentionValues(builder, AttentionSoftmax(builder, scores), vr, bfloat);
       const auto rows = builder.Transpose(values, BHWC(0, 2, 1, 3));
       parts.push_back(builder.Reshape(rows, BHWC(1, 1, length, v_hidden)));
@@ -5515,48 +5556,83 @@ MAIN_FUNCTION($0) {
 
 } // namespace
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
-                                int32_t value_words, int32_t table_rows,
-                                int32_t canonical_float, const int32_t *table,
-                                char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (elements <= 0 || elements > INT32_MAX / 4 || table_rows < 1 ||
-        table_rows > INT32_MAX / 4 || !table || key_words < 1 || key_words > 2 ||
-        value_words < 1 || value_words > 2 || canonical_float < 0 ||
-        canonical_float > 1 || (canonical_float && key_words != 1)) {
-      throw std::invalid_argument("ML Drift LabelEncoder has invalid word or table geometry");
-    }
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto input = builder.AddTensor(BHWC(1, 1, elements, key_words), DataType::kInt32);
-    const auto output = builder.AddTensor(BHWC(1, 1, elements, value_words), DataType::kInt32);
-    TensorDescriptor descriptor(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
-    descriptor.SetBHWCShape(BHWC(1, 1, table_rows, 4));
-    descriptor.UploadData(table);
-    const auto dictionary = builder.AddConstantTensor(std::move(descriptor));
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("source", input.tensor_desc);
-    op->AddSrcTensor("dictionary", dictionary.tensor_desc);
-    op->AddDstTensor("mapped", output.tensor_desc);
-    op->args_.AddInt("entries", table_rows - 1);
-    op->args_.AddInt("key_words", key_words);
-    op->args_.AddInt("canonical_float", canonical_float);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
+namespace {
+
+enum class LookupKeyMode { kRaw, kCanonicalFloat, kSignExtend, kTruncateFloat };
+
+ml_drift::TensorHandle LowerNumericLookup(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input,
+    int key_words, int value_words, int table_rows, LookupKeyMode mode,
+    const int32_t *table) {
+  using namespace ml_drift;
+  const auto input_shape = input.tensor_desc.GetBHWCShape();
+  const auto output = builder.AddTensor(
+      BHWC(1, 1, input_shape.w, value_words), DataType::kInt32);
+  TensorDescriptor descriptor(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+  descriptor.SetBHWCShape(BHWC(1, 1, table_rows, 4));
+  descriptor.UploadData(table);
+  const auto dictionary = builder.AddConstantTensor(std::move(descriptor));
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("source", input.tensor_desc);
+  op->AddSrcTensor("dictionary", dictionary.tensor_desc);
+  op->AddDstTensor("mapped", output.tensor_desc);
+  op->args_.AddInt("entries", table_rows - 1);
+  op->args_.AddInt("key_words", key_words);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
 MAIN_FUNCTION($0) {
   int x = ucl::GetGlobalId<0>();
   if (x >= args.mapped.Width()) return;
   int4 input_words = args.source.Read(x, 0, 0, 0);
   uint key_low = ucl::Reinterpret<int, uint>(input_words.x);
   uint key_high = args.key_words == 2 ? ucl::Reinterpret<int, uint>(input_words.y) : 0u;
-  if (args.canonical_float != 0) {
-    uint mag = key_low & 0x7fffffffu;
-    if (mag == 0u) key_low = 0u;
-    if (mag > 0x7f800000u) key_low = 0x7fc00000u;
+)";
+  if (mode == LookupKeyMode::kCanonicalFloat) {
+    op->code_ += R"(
+  uint mag = key_low & 0x7fffffffu;
+  if (mag == 0u) key_low = 0u;
+  if (mag > 0x7f800000u) key_low = 0x7fc00000u;
+)";
+  } else if (mode == LookupKeyMode::kSignExtend) {
+    op->code_ += R"(
+  key_high = input_words.x < 0 ? 0xffffffffu : 0u;
+)";
+  } else if (mode == LookupKeyMode::kTruncateFloat) {
+    // Split the IEEE-754 significand before shifting. Portable shader
+    // backends have no shared 64-bit integer instruction set.
+    op->code_ += R"(
+  uint bits = key_low;
+  uint fraction = bits & 0x007fffffu;
+  int exponent = ucl::Reinterpret<uint, int>((bits >> 23u) & 255u) - 127;
+  bool negative = (bits >> 31u) != 0u;
+  if (exponent > 63 || (exponent == 63 && (!negative || fraction != 0u))) {
+    int4 missing = ucl::Init<int4>(0);
+    missing.x = -1;
+    args.mapped.Write(missing, x, 0, 0);
+    return;
   }
+  key_low = 0u;
+  key_high = 0u;
+  if (exponent >= 0) {
+    uint significand = fraction | 0x00800000u;
+    if (exponent <= 23) {
+      key_low = significand >> ucl::Reinterpret<int, uint>(23 - exponent);
+    } else if (exponent < 55) {
+      uint shift = ucl::Reinterpret<int, uint>(exponent - 23);
+      key_low = significand << shift;
+      key_high = significand >> (32u - shift);
+    } else {
+      key_high = significand << ucl::Reinterpret<int, uint>(exponent - 55);
+    }
+  }
+  if (negative) {
+    key_low = 0u - key_low;
+    key_high = ~key_high;
+    if (key_low == 0u) key_high += 1u;
+  }
+)";
+  }
+  op->code_ += R"(
   int left = 0;
   int right = args.entries;
   while (left < right) {
@@ -5582,13 +5658,98 @@ MAIN_FUNCTION($0) {
   args.mapped.Write(result, x, 0, 0);
 }
 )";
-    builder.AddGpuOperation({input, dictionary}, output, std::move(op), "onnx_ml_label_encoder");
+  builder.AddGpuOperation({input, dictionary}, output, std::move(op), "onnx_ml_dictionary_lookup");
+  return output;
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
+                                int32_t value_words, int32_t table_rows,
+                                int32_t canonical_float, const int32_t *table,
+                                char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (elements <= 0 || elements > INT32_MAX / 4 || table_rows < 1 ||
+        table_rows > INT32_MAX / 4 || !table || key_words < 1 || key_words > 2 ||
+        value_words < 1 || value_words > 2 || canonical_float < 0 ||
+        canonical_float > 1 || (canonical_float && key_words != 1)) {
+      throw std::invalid_argument("ML Drift LabelEncoder has invalid word or table geometry");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(BHWC(1, 1, elements, key_words), DataType::kInt32);
+    const auto output = LowerNumericLookup(
+        builder, input, key_words, value_words, table_rows,
+        canonical_float ? LookupKeyMode::kCanonicalFloat : LookupKeyMode::kRaw,
+        table);
     graph->inputs = {input.id};
     graph->outputs = {output.id};
     graph->input_ports = {{input.tensor_desc.GetBHWCShape(), DataType::kInt32}};
     graph->output_ports = {{output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift LabelEncoder",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_one_hot_encoder(int32_t elements, int32_t storage,
+                                  int32_t categories, int32_t table_rows,
+                                  const int32_t *table, char *error,
+                                  size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (elements <= 0 || storage < 0 || storage > 2 || categories <= 0 ||
+        categories >= INT32_MAX / 4 || table_rows < 2 ||
+        table_rows > categories + 1 || !table ||
+        elements > INT32_MAX / ((categories + 3) / 4 * 4)) {
+      throw std::invalid_argument("ML Drift OneHotEncoder has invalid word or table geometry");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const int key_words = storage == 2 ? 2 : 1;
+    const auto input = builder.AddTensor(BHWC(1, 1, elements, key_words), DataType::kInt32);
+    const auto mode = storage == 0 ? LookupKeyMode::kTruncateFloat
+                    : storage == 1 ? LookupKeyMode::kSignExtend
+                                   : LookupKeyMode::kRaw;
+    const auto indices = LowerNumericLookup(builder, input, key_words, 1,
+                                            table_rows, mode, table);
+    const auto output = builder.AddTensor(BHWC(1, 1, elements, categories), DataType::kFloat32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("indices", indices.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || slice >= args.dst.Slices()) return;
+  int4 selection = args.indices.Read(x, 0, 0, 0);
+  float4 result = ucl::Init<float4>(0.0f);
+  int lane = selection.x - 4 * slice;
+  if (lane >= 0 && lane < 4) result[lane] = 1.0f;
+  args.dst.Write(result, x, 0, slice, 0);
+}
+)";
+    builder.AddGpuOperation({indices}, output, std::move(op), "onnx_ml_one_hot_encoder");
+    graph->inputs = {input.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift OneHotEncoder",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

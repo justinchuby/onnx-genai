@@ -45,6 +45,7 @@ mod multi_head_attention;
 mod non_max_suppression;
 mod nonzero;
 mod one_hot;
+mod one_hot_encoder;
 mod packed_attention;
 mod quantized_conv;
 mod random;
@@ -149,6 +150,7 @@ struct Backend {
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
     compile_one_hot: one_hot::Compile,
+    compile_one_hot_encoder: one_hot_encoder::Compile,
     compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
     compile_col2im: col2im::Compile,
@@ -343,6 +345,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_window: *library
                     .get(b"nxrt_drift_compile_window")
+                    .map_err(symbol_error)?,
+                compile_one_hot_encoder: *library
+                    .get(b"nxrt_drift_compile_one_hot_encoder")
                     .map_err(symbol_error)?,
                 compile_one_hot: *library
                     .get(b"nxrt_drift_compile_one_hot")
@@ -1395,6 +1400,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if one_hot_encoder::matches(node, opset) {
+            if let Err(error) = one_hot_encoder::admit(node, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if label_encoder::matches(node, opset) {
             if let Err(error) = label_encoder::admit(node, opset, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1909,6 +1925,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if ml_preprocess::matches(node, opset) {
             return ml_preprocess::prepare(node, Arc::clone(&self.backend));
+        }
+        if one_hot_encoder::matches(node, opset) {
+            return one_hot_encoder::prepare(node, Arc::clone(&self.backend));
         }
         if label_encoder::matches(node, opset) {
             return label_encoder::prepare(node, opset, Arc::clone(&self.backend));
