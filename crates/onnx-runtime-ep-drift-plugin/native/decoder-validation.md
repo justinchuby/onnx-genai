@@ -459,6 +459,19 @@ runs per phase after warmup.
 | Cached decode 1 | 9.367 ms | 9.603 ms |
 | Cached decode 2 | 9.772 ms | 9.678 ms |
 
+### Release comparison on `ec530cd7f`
+
+A repeat used the same M1 Max, FP32 model, 32-token prompt, and nine
+timed runs per phase. Both EPs reached each phase as one GPU partition
+with zero host nodes and returned tokens 44, 18 and 23. Drift wrote 60
+shared KV tensors per phase with zero host binding transfers.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 17.083 ms | 17.182 ms |
+| Cached decode 1 | 10.231 ms | 9.370 ms |
+| Cached decode 2 | 10.019 ms | 10.854 ms |
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
