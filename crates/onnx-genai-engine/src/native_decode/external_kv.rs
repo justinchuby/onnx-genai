@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull, sync:
 use anyhow::{Context, bail, ensure};
 use onnx_genai_metadata::DecoderAbi;
 use onnx_runtime_ep_api::ExecutionProvider;
+use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
 use onnx_runtime_ir::{DataType, as_static_shape};
 use onnx_runtime_session::{
     DeviceBindingTransferStats, ExternalMemorySpec, InferenceSession, PreparedSessionModel,
@@ -67,6 +68,24 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         abi: DecoderAbi,
         shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
     ) -> anyhow::Result<Self> {
+        Self::with_host_resources(
+            model,
+            device,
+            abi,
+            shape_axes,
+            CpuMemoryResources::default(),
+        )
+    }
+
+    /// Use the Engine's original Host resources when preparing each shape profile.
+    /// Explicit plugin arenas require Host funding in these resources.
+    pub fn with_host_resources(
+        model: PathBuf,
+        device: NativeDecodeDevice,
+        abi: DecoderAbi,
+        shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
+        host_resources: CpuMemoryResources,
+    ) -> anyhow::Result<Self> {
         let NativeDecodeDevice::Plugin {
             library,
             registration_name,
@@ -85,11 +104,13 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             "declare the native decoder port axes for query and KV lengths"
         );
         let cpu: Arc<dyn ExecutionProvider> = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                Default::default(),
-            )
-            .context("initialize host services for the external KV decoder")?,
+            CpuExecutionProvider::initialized_with_resources(host_resources)
+                .context("initialize host services for the external KV decoder")?,
         );
+        if host_arenas.is_some() {
+            crate::native_decode_device::plugin_host_funding(cpu.as_ref())
+                .context("validate external KV decoder Host arenas before model admission")?;
+        }
         let host_arenas = host_arenas.map(|capacities| (library.clone(), capacities));
         let provider: Arc<dyn ExecutionProvider> = Arc::new(
             crate::native_decode_device::plugin_execution_provider(
@@ -275,5 +296,48 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         self.past = next;
         self.prefix_len = total;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_host_arenas_require_funding_before_model_admission() {
+        enum Unallocated {}
+
+        // SAFETY: this uninhabitable allocation is never constructed or bound.
+        // Its methods cannot provide an address to the runtime.
+        unsafe impl NativeExternalKvBuffer for Unallocated {
+            fn address(&self) -> NonNull<c_void> {
+                match *self {}
+            }
+            fn byte_len(&self) -> usize {
+                match *self {}
+            }
+        }
+
+        let device = NativeDecodeDevice::Plugin {
+            library: "unused-plugin-library".into(),
+            registration_name: None,
+            provider_name: "test-provider".into(),
+            require_full_graph: true,
+            dimension_overrides: vec![],
+            host_arenas: Some(crate::NativePluginHostArenaCapacities {
+                weights: 4096,
+                session_workspace: 4096,
+                step_workspace: 4096,
+            }),
+        };
+        let error = NativeExternalKvDecoder::<Unallocated>::new(
+            "unused-model.onnx".into(),
+            device,
+            DecoderAbi::default(),
+            vec![("tokens".into(), 1, NativeDecodeExtent::Query)],
+        )
+        .err()
+        .expect("ungoverned explicit arenas should fail before loading a model");
+        assert!(format!("{error:#}").contains("require governed CPU Host resources"));
     }
 }

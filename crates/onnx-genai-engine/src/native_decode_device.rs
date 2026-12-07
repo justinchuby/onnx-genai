@@ -86,6 +86,26 @@ pub(crate) fn plugin_execution_provider(
     })
 }
 
+#[cfg(feature = "native-backend")]
+pub(crate) fn plugin_host_funding(
+    cpu: &dyn onnx_runtime_ep_api::ExecutionProvider,
+) -> anyhow::Result<(
+    &onnx_runtime_ep_api::resources::ResourceDomain,
+    onnx_runtime_ep_api::resources::ResourceFunding,
+)> {
+    use anyhow::Context;
+    use onnx_runtime_memory_api::DeviceKey;
+    let domain = cpu.resource_domain().context("explicit native plugin Host arenas require governed CPU Host resources; supply the Engine's actual Host resources or leave host_arenas unset for unscoped execution")?;
+    let funding = domain.funding(DeviceKey::HOST).context("explicit native plugin arenas require the same model domain's actual Host funding; register its original Host authority before loading")?;
+    if let Some(proof) = cpu.host_payload_funding() {
+        anyhow::ensure!(
+            funding.matches_host_payload(&proof),
+            "explicit plugin arenas and CPU Host payloads require the same actual process manager and Host authority; bind the provider's original governed resources before loading"
+        );
+    }
+    Ok((domain, funding))
+}
+
 /// Prepare a plugin's explicit retained capacity before model compilation.
 /// The unscoped path must not install an empty envelope: resource-enabled
 /// plugins interpret envelope presence as requiring their native scopes.
@@ -100,18 +120,10 @@ pub(crate) fn prepare_plugin_host_arenas(
         abi::native_arena::NativeArenaFactory,
         resources::{ExecutionResources, ResourceClass},
     };
-    use onnx_runtime_memory_api::DeviceKey;
     let Some(capacities) = capacities else {
         return Ok(None);
     };
-    let domain = cpu.resource_domain().context("explicit native plugin Host arenas require governed CPU Host resources; supply the Engine's actual Host resources or leave host_arenas unset for unscoped execution")?;
-    let funding = domain.funding(DeviceKey::HOST).context("explicit native plugin arenas require the same model domain's actual Host funding; register its original Host authority before loading")?;
-    if let Some(proof) = cpu.host_payload_funding() {
-        anyhow::ensure!(
-            funding.matches_host_payload(&proof),
-            "explicit plugin arenas and CPU Host payloads require the same actual process manager and Host authority; bind the provider's original governed resources before loading"
-        );
-    }
+    let (domain, funding) = plugin_host_funding(cpu)?;
     let factory = NativeArenaFactory::load(library).with_context(||format!("load native arena factory from plugin '{}'; select a resource-enabled plugin exporting nxrt_get_native_arena_factory", library.display()))?;
     let mut scopes = Vec::with_capacity(3);
     for (class, requested) in [
