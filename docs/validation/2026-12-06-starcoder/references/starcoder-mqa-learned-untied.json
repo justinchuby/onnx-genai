@@ -1,0 +1,1422 @@
+{
+  "status": "passed supplied Native observations versus independent original-source NumPy",
+  "cohort": "starcoder-mqa-learned-untied",
+  "source_sha256": "ecdd3ff6ae51571cf4a2175fa8ff36a6ee2efce3d57633bdeb707083d04e3181",
+  "source_bytes": 32864,
+  "native_sha256": "67ec026a80179d2ec0f959d38cfb595de59f011eb764acd24746b1c9b7528b22",
+  "reader_source_identity": [
+    16777234,
+    362563470,
+    32864,
+    1796626962798832897,
+    1796626962798832897
+  ],
+  "native_array_count": 102,
+  "native": [
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 144,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 42,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 120,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 35,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 30,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 30,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 30,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 30,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 48,
+      "max_abs": 3.8743019104003906e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 12,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 12,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 12,
+      "max_abs": 8.940696716308594e-08
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 12,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 18,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 18,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 18,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 18,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 48,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 3.2782554626464844e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 30,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 30,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 30,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 30,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 6,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 6,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 6,
+      "max_abs": 1.043081283569336e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 6,
+      "max_abs": 8.940696716308594e-08
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 12,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 12,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 12,
+      "max_abs": 1.043081283569336e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 12,
+      "max_abs": 8.940696716308594e-08
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 18,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 18,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 18,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 18,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 24,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 24,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.862645149230957e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.0.key",
+      "values": 30,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.0.value",
+      "values": 30,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.1.key",
+      "values": 30,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.1.value",
+      "values": 30,
+      "max_abs": 2.4586915969848633e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.0.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.0.value",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.1.key",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.1.value",
+      "values": 36,
+      "max_abs": 2.4586915969848633e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 48,
+      "max_abs": 3.8743019104003906e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 12,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 12,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 12,
+      "max_abs": 8.940696716308594e-08
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 12,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 18,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 18,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 18,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 18,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 48,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 3.2782554626464844e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 30,
+      "max_abs": 1.1175870895385742e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 30,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 30,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 30,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 24,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 36,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 36,
+      "max_abs": 1.7881393432617188e-07
+    }
+  ],
+  "wrong_controls": {
+    "wrong_position_clock": {
+      "status": "finite-distinguished-at-fixed-Native-tolerance",
+      "max_abs": 1.4457757472991943
+    },
+    "missing_position": {
+      "status": "finite-distinguished-at-fixed-Native-tolerance",
+      "max_abs": 0.8963581323623657
+    },
+    "rms_not_layer": {
+      "status": "finite-distinguished-at-fixed-Native-tolerance",
+      "max_abs": 0.11441147327423096
+    },
+    "drop_bias": {
+      "status": "finite-distinguished-at-fixed-Native-tolerance",
+      "max_abs": 0.4508048892021179
+    },
+    "silu_not_gelu": {
+      "status": "finite-distinguished-at-fixed-Native-tolerance",
+      "max_abs": 0.06447526812553406
+    }
+  },
+  "actual_hf_array_count": 0,
+  "direct_native_hf_array_count": 0,
+  "actual_hf": {
+    "status": "not_applicable",
+    "array_count": 0,
+    "reason": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only"
+  },
+  "geometry": {
+    "hidden": 24,
+    "query_heads": 4,
+    "kv_heads": 1,
+    "head_width": 6,
+    "intermediate": 37,
+    "layers": 2,
+    "vocab": 7,
+    "learned_position_rows": 19,
+    "canonical_fused_qkv": true,
+    "qkv_bias": true,
+    "tied_output": false
+  },
+  "helpers": {
+    "starcoder_reference.py": "de0d9c0604f56a6aa8ee410583fbd2101de3144c81c3a93c99af426b46631331",
+    "matrix.json": "c51e7dcb3dc6f7cf2cf937e2c149e9832d6d7a6aaa6e7a8b45b877e6f6ef203f",
+    "sources.json": "7f50c4665eeb6ed55f22fdf11b9ab4b19f8e57c1fdf763df3b484c2af1d0c2a3"
+  },
+  "pins_sha256": "7f50c4665eeb6ed55f22fdf11b9ab4b19f8e57c1fdf763df3b484c2af1d0c2a3",
+  "scope": "Authored original F32 StarCoder only; complete final hidden/logits/all-layer K/V, cached and InputsEmbeds. No RoPE or coefficient permutation; learned table indices are explicit and cache causality is chronological; actual HF custom-source compatibility unverified/N/A0. Producing gate supplies actual Native execution/binary/source provenance. No actual CPP, checkpoint/tokenizer, quantized-family, GPU or performance claim."
+}

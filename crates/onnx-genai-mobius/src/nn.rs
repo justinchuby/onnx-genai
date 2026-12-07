@@ -75,15 +75,21 @@ impl Linear {
         }
         let shape = &weight.binding().logical_shape;
         if shape.len() != 2 || shape.contains(&0) {
-            return Err(invalid(
-                "linear weight must have positive [output,input] dimensions",
-            ));
+            return Err(invalid(format!(
+                "linear weight {:?} has actual logical shape {shape:?}; expected positive [output,input] dimensions; correct the original projection geometry",
+                weight.binding().name
+            )));
         }
-        if bias
-            .as_ref()
-            .is_some_and(|b| b.binding().logical_shape != [shape[0]])
+        if let Some(bias) = &bias
+            && bias.binding().logical_shape != [shape[0]]
         {
-            return Err(invalid("linear bias must match the actual output width"));
+            return Err(invalid(format!(
+                "linear weight {:?} has actual logical shape {shape:?}, but bias {:?} has actual logical shape {:?}; expected one bias value per projection output feature, shape [{}]; supply the original bias matching this weight's output width",
+                weight.binding().name,
+                bias.binding().name,
+                bias.binding().logical_shape,
+                shape[0]
+            )));
         }
         Ok(Self {
             weight,
