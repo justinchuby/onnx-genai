@@ -365,6 +365,78 @@ fn check_scatter_words(
     Ok(())
 }
 
+fn check_tensor_scatter(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let cache_shape = [2, 2, 3, 2];
+    let update_shape = [2, 2, 2, 2];
+    let cache = Tensor::from_f32(&cache_shape, &[0.0; 24])?;
+    let values: Vec<_> = (1..=16).map(|value| value as f32).collect();
+    let update = Tensor::from_f32(&update_shape, &values)?;
+    for (mode, starts, expected_starts) in [
+        ("linear", None, [0, 0]),
+        ("linear", Some([0, 1]), [0, 1]),
+        ("circular", Some([2, i64::MAX]), [2, 1]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        let past = graph.create_named_value("cache", DataType::Float32, static_shape(cache_shape));
+        let new = graph.create_named_value("update", DataType::Float32, static_shape(update_shape));
+        let present =
+            graph.create_named_value("present", DataType::Float32, static_shape(cache_shape));
+        graph.add_input(past);
+        graph.add_input(new);
+        graph.add_output(present);
+        let mut ports = vec![Some(past), Some(new)];
+        if starts.is_some() {
+            let indices = graph.create_named_value("starts", DataType::Int64, static_shape([2]));
+            graph.add_input(indices);
+            ports.push(Some(indices));
+        }
+        let mut node = Node::new(NodeId(0), "TensorScatter", ports, vec![present]);
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let starts_tensor = match starts {
+            Some(values) => Some(Tensor::from_i64(&[2], &values)?),
+            None => None,
+        };
+        let mut inputs = vec![("cache", &cache), ("update", &update)];
+        if let Some(indices) = &starts_tensor {
+            inputs.push(("starts", indices));
+        }
+        let result = session.run(&inputs)?;
+        let mut expected = [0.0; 24];
+        for (batch, start) in expected_starts.into_iter().enumerate() {
+            for head in 0..2 {
+                for step in 0..2 {
+                    let source = (batch * 2 + head) * 4 + step * 2;
+                    let target = (batch * 2 + head) * 6 + ((start + step) % 3) * 2;
+                    expected[target..target + 2].copy_from_slice(&values[source..source + 2]);
+                }
+            }
+        }
+        anyhow::ensure!(
+            result[0].shape == cache_shape && result[0].to_vec_f32() == expected,
+            "TensorScatter {mode} changed the batch, head or sequence layout"
+        );
+        if starts.is_some() {
+            let invalid = if mode == "linear" { [2, 0] } else { [-1, 0] };
+            let invalid = Tensor::from_i64(&[2], &invalid)?;
+            let error = session
+                .run(&[("cache", &cache), ("update", &update), ("starts", &invalid)])
+                .unwrap_err();
+            anyhow::ensure!(error.to_string().contains("write_indices[0]"), "{error}");
+        }
+        println!(
+            "PASS: strict TensorScatter mode={mode}, explicit indices={}",
+            starts.is_some()
+        );
+    }
+    Ok(())
+}
+
 fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let shape = [2, 3, 2];
     for (axis, dtype, cond_len) in [(Some(-2), DataType::Float32, 4), (None, DataType::Int64, 5)] {
@@ -4859,6 +4931,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_scatter_elements(build)?;
     check_scatter_nd(build)?;
     check_scatter_words(build)?;
+    check_tensor_scatter(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

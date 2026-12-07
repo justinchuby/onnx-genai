@@ -15,6 +15,14 @@ use super::{Backend, DeviceGraph, diagnostic, normalize_indices, words_per_eleme
 pub(super) type Compile = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
 enum Indexing {
+    Cache {
+        batch: usize,
+        prefix: usize,
+        capacity: usize,
+        sequence: usize,
+        inner: usize,
+        circular: bool,
+    },
     Elements {
         axis: usize,
         update_steps: Vec<i64>,
@@ -38,6 +46,9 @@ pub(super) struct Scatter {
 
 impl Scatter {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type == "TensorScatter" {
+            return Self::parse_cache(node, opset, shapes);
+        }
         let (name, minimum_opset, allowed_attributes): (_, _, &[_]) = match node.op_type.as_str() {
             "Scatter" => ("Scatter", 9, &["axis"]),
             "ScatterElements" => ("ScatterElements", 11, &["axis", "reduction"]),
@@ -104,6 +115,82 @@ impl Scatter {
                 opset,
             }
         };
+        Self::with_indexing(name, shapes, data, updates, indexing, reduction)
+    }
+
+    fn parse_cache(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || opset < 24
+            || !matches!(
+                node.inputs.as_slice(),
+                [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
+            )
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || node
+                .attributes
+                .keys()
+                .any(|attr| !matches!(attr.as_str(), "axis" | "mode"))
+        {
+            return None;
+        }
+        let [data, update, write_indices @ ..] = shapes else {
+            return None;
+        };
+        let raw_axis = match node.attr("axis") {
+            Some(axis) => axis.as_int()?,
+            None => -2,
+        };
+        let circular = match node.attr("mode") {
+            None => false,
+            Some(mode) => match mode.as_str()? {
+                "linear" => false,
+                "circular" => true,
+                _ => return None,
+            },
+        };
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], data.len()).ok()?[0];
+        if axis == 0
+            || data.len() != update.len()
+            || data[axis] == 0
+            || update[axis] > data[axis]
+            || data
+                .iter()
+                .zip(update)
+                .enumerate()
+                .any(|(dim, (a, b))| dim != axis && a != b)
+            || !matches!(write_indices, [] | [_])
+            || write_indices
+                .first()
+                .is_some_and(|indices| indices.as_slice() != [data[0]])
+        {
+            return None;
+        }
+        let indexing = Indexing::Cache {
+            batch: data[0],
+            prefix: checked_numel(&data[1..axis])?,
+            capacity: data[axis],
+            sequence: update[axis],
+            inner: checked_numel(&data[axis + 1..])?,
+            circular,
+        };
+        Self::with_indexing(
+            "TensorScatter",
+            shapes,
+            data,
+            update,
+            indexing,
+            ScatterReduction::None,
+        )
+    }
+
+    fn with_indexing(
+        name: &'static str,
+        shapes: &[Vec<usize>],
+        data: &[usize],
+        updates: &[usize],
+        indexing: Indexing,
+        reduction: ScatterReduction,
+    ) -> Option<Self> {
         let count = |shape: &[usize]| {
             i32::try_from(checked_numel(shape)?)
                 .ok()
@@ -136,6 +223,10 @@ impl Scatter {
     }
 
     pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        if matches!(self.indexing, Indexing::Cache { .. }) {
+            return matches!(dtypes, [data, update] | [data, update, DataType::Int64]
+                if data == update && self.word_counts(*data).is_some());
+        }
         if let Indexing::Tuples { opset, .. } = self.indexing
             && dtypes
                 .get(1)
@@ -166,12 +257,25 @@ impl Kernel for ScatterKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let failure =
             |reason: &str| EpError::KernelFailed(format!("ML Drift {}: {reason}", self.spec.name));
-        let ([data, indices, updates], [output]) = (inputs, outputs) else {
-            return Err(failure("expected data, indices, updates and one output"));
+        let [output] = outputs else {
+            return Err(failure("expected one output"));
         };
-        if !self
-            .spec
-            .supports(&[data.dtype, indices.dtype, updates.dtype])
+        let (data, updates, indices) = match (&self.spec.indexing, inputs) {
+            (Indexing::Cache { .. }, [data, updates]) => (data, updates, None),
+            (Indexing::Cache { .. }, [data, updates, indices]) => (data, updates, Some(indices)),
+            (_, [data, indices, updates]) => (data, updates, Some(indices)),
+            _ => {
+                return Err(failure(
+                    "input count does not match the compiled index operation",
+                ));
+            }
+        };
+        let mut dtypes = [DataType::Undefined; 3];
+        for (slot, input) in dtypes.iter_mut().zip(inputs) {
+            *slot = input.dtype;
+        }
+        if inputs.len() != self.spec.shapes.len()
+            || !self.spec.supports(&dtypes[..inputs.len()])
             || inputs.iter().zip(&self.spec.shapes).any(|(input, shape)| {
                 input.shape != shape
                     || input.is_absent()
@@ -209,9 +313,50 @@ impl Kernel for ScatterKernel {
         };
         // Push updates in reverse so each reduction walks them in source order.
         match &self.spec.indexing {
+            Indexing::Cache {
+                batch,
+                prefix,
+                capacity,
+                sequence,
+                inner,
+                circular,
+            } if update_count != 0 => {
+                for row in 0..*batch {
+                    let start = indices.map_or(0, |view| {
+                        // SAFETY: the validated INT64 vector has one entry per batch row.
+                        unsafe { view.data_ptr::<i64>().add(row).read_unaligned() }
+                    });
+                    let start = u64::try_from(start).map_err(|_| {
+                        failure(&format!("write_indices[{row}]={start} must be nonnegative"))
+                    })?;
+                    let start = if *circular {
+                        (start % *capacity as u64) as usize
+                    } else if start > (*capacity - *sequence) as u64 {
+                        return Err(failure(&format!(
+                            "write_indices[{row}]={start} with update length {sequence} exceeds linear cache capacity {capacity}; use a smaller index or circular mode"
+                        )));
+                    } else {
+                        start as usize
+                    };
+                    for group in row * prefix..(row + 1) * prefix {
+                        for step in 0..*sequence {
+                            let position = (start + step) % capacity;
+                            let source = (group * sequence + step) * inner;
+                            let destination = (group * capacity + position) * inner;
+                            for offset in 0..*inner {
+                                link_update(destination + offset, source + offset);
+                            }
+                        }
+                    }
+                }
+            }
+            Indexing::Cache { .. } => {}
             Indexing::Elements { axis, update_steps } if update_count != 0 => {
-                let selected = normalize_indices(indices, data.shape[*axis] as i32)
-                    .map_err(|err| failure(&err.to_string()))?;
+                let selected = normalize_indices(
+                    indices.ok_or_else(|| failure("missing element indices"))?,
+                    data.shape[*axis] as i32,
+                )
+                .map_err(|err| failure(&err.to_string()))?;
                 for (linear, &index) in selected.iter().enumerate().rev() {
                     let mut remaining = linear as i64;
                     let mut target = 0;
@@ -236,6 +381,7 @@ impl Kernel for ScatterKernel {
                 slice_len,
                 ..
             } => {
+                let indices = indices.ok_or_else(|| failure("missing tuple indices"))?;
                 let read = |index| {
                     // SAFETY: indices is a validated dense tensor and each index lies within its tuple.
                     unsafe {
