@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 
 #include "ml_drift/common/gpu_model_builder.h"
@@ -5586,6 +5587,542 @@ nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
     GpuModel model;
     nxrt_drift::Check(
         "Finalize ML Drift Einsum",
+        builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+namespace {
+
+using namespace ml_drift;
+
+TensorHandle RecurrentZero(GpuModelBuilder &builder, const BHWC &shape) {
+  TensorFloat32 value;
+  value.shape = shape;
+  value.data.resize(shape.DimensionsProduct(), 0.0f);
+  return builder.AddConstantTensor(value, DataType::kFloat32);
+}
+
+TensorHandle RecurrentMatMul(GpuModelBuilder &builder, const TensorHandle &left,
+                             const TensorHandle &right) {
+  BatchedMatMulAttributes attrs;
+  attrs.transpose_right = true;
+  auto product = builder.BatchedMatMul(left, right, attrs);
+  nxrt_drift::Check("Lower ML Drift recurrent projection", product.status());
+  return *product;
+}
+
+TensorHandle RecurrentJoin(GpuModelBuilder &builder,
+                           std::vector<TensorHandle> values, Axis axis) {
+  while (values.size() > 1) {
+    std::vector<TensorHandle> next;
+    for (size_t i = 0; i < values.size(); i += 2) {
+      next.push_back(i + 1 == values.size()
+                         ? values[i]
+                         : builder.Concat(values[i], values[i + 1], axis));
+    }
+    values = std::move(next);
+  }
+  return values.front();
+}
+
+void RecurrentActivation(GPUOperation &op, const std::string &value,
+                         const NxrtDriftRecurrentActivation &activation,
+                         bool clip) {
+  const auto alpha = "alpha_" + value;
+  const auto beta = "beta_" + value;
+  if (clip) {
+    op.code_ += "if (" + value + " < -args.clip_limit) { " + value +
+                " = -args.clip_limit; } else if (" + value +
+                " > args.clip_limit) { " + value + " = args.clip_limit; }\n";
+  }
+  std::string result;
+  switch (activation.kind) {
+  case 0:
+    result = "tanh(" + value + ")";
+    break;
+  case 1:
+    result = "(" + value + " < 0.0f ? 0.0f : " + value + ")";
+    break;
+  case 2:
+    result = "1.0f / (1.0f + exp(-" + value + "))";
+    break;
+  case 3:
+    result = "args." + alpha + " * " + value + " + args." + beta;
+    break;
+  case 4:
+    result = "(" + value + " >= 0.0f ? " + value + " : args." + alpha + " * " +
+             value + ")";
+    break;
+  case 5:
+    result = "(" + value + " >= args." + alpha + " ? " + value + " : 0.0f)";
+    break;
+  case 6:
+    result = "args." + alpha + " * tanh(args." + beta + " * " + value + ")";
+    break;
+  case 7:
+    result = "clamp(args." + alpha + " * " + value + " + args." + beta +
+             ", 0.0f, 1.0f)";
+    break;
+  case 8:
+    result = "(" + value + " >= 0.0f ? " + value + " : args." + alpha +
+             " * (exp(" + value + ") - 1.0f))";
+    break;
+  case 9:
+    // Avoid inf/inf in the limiting case while preserving NaNs.
+    result = "(ucl::Reinterpret<float, uint>(fabs(" + value +
+             ")) == 0x7f800000u ? sign(" + value + ") : " + value +
+             " / (1.0f + fabs(" + value + ")))";
+    break;
+  case 10: {
+    const auto exponential = "exp_" + value;
+    op.code_ += "float " + exponential + " = exp(-fabs(" + value + "));\n";
+    result = "max(" + value + ", 0.0f) + (" + exponential + " < 0.0001f ? " +
+             exponential + " * (1.0f - 0.5f * " + exponential +
+             ") : log(1.0f + " + exponential + "))";
+    break;
+  }
+  default:
+    throw std::invalid_argument(
+        "ML Drift recurrent activation kind is invalid");
+  }
+  if (activation.kind >= 3 && activation.kind <= 8)
+    op.args_.AddFloat(alpha, activation.alpha);
+  if (activation.kind == 3 || activation.kind == 6 || activation.kind == 7) {
+    op.args_.AddFloat(beta, activation.beta);
+  }
+  op.code_ += value + " = " + result + ";\n";
+}
+
+std::unique_ptr<GPUOperation> RecurrentProgram(const TensorHandle &dst) {
+  auto op = std::make_unique<GPUOperation>();
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->AddDstTensor("dst", dst.tensor_desc);
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.dst.Width() || slice >= args.dst.Slices()) return;
+)";
+  return op;
+}
+
+TensorHandle RecurrentMask(GpuModelBuilder &builder, const TensorHandle &active,
+                           const std::optional<TensorHandle> &inactive,
+                           const TensorHandle &lengths, int time) {
+  const auto output =
+      builder.AddTensor(active.tensor_desc.GetBHWCShape(), DataType::kFloat32);
+  auto op = RecurrentProgram(output);
+  op->AddSrcTensor("active_state", active.tensor_desc);
+  op->AddSrcTensor("lengths", lengths.tensor_desc);
+  op->args_.AddInt("time", time);
+  std::vector<TensorHandle> inputs{active, lengths};
+  if (inactive) {
+    inputs.push_back(*inactive);
+    op->AddSrcTensor("inactive_state", inactive->tensor_desc);
+  }
+  op->code_ += R"(
+  int actual_length = args.lengths.Read(0, 0, row / 4)[row % 4];
+  float4 choice = ucl::Init<float4>(0.0f);
+  if (args.time < actual_length) {
+    choice = args.active_state.Read(row, 0, slice);
+  }
+)";
+  if (inactive) {
+    op->code_ +=
+        "  else { choice = args.inactive_state.Read(row, 0, slice); }\n";
+  }
+  op->code_ += "  args.dst.Write(choice, row, 0, slice);\n}\n";
+  builder.AddGpuOperation(inputs, output, std::move(op),
+                          "onnx_recurrent_sequence_mask");
+  return output;
+}
+
+enum class RecurrentStage { Cell, GruReset, GruFinish };
+
+std::pair<TensorHandle, TensorHandle>
+RecurrentStep(GpuModelBuilder &builder, const NxrtDriftRecurrent &plan,
+              int direction, const TensorHandle &x_projection,
+              const TensorHandle &h_projection, const TensorHandle &previous_h,
+              const std::optional<TensorHandle> &previous_c,
+              const std::optional<TensorHandle> &peepholes,
+              RecurrentStage stage,
+              const std::optional<TensorHandle> &update_gate = std::nullopt,
+              const std::optional<TensorHandle> &rnn_bias = std::nullopt) {
+  const auto shape = previous_h.tensor_desc.GetBHWCShape();
+  auto output_h = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = RecurrentProgram(output_h);
+  std::vector<TensorHandle> sources;
+  std::vector<TensorHandle> outputs{output_h};
+  auto source = [&](const char *name, const TensorHandle &tensor) {
+    sources.push_back(tensor);
+    op->AddSrcTensor(name, tensor.tensor_desc);
+  };
+  source("x_proj", x_projection);
+  source("h_proj", h_projection);
+  if (plan.cell == 1)
+    source("previous_h", previous_h);
+  if (previous_c)
+    source("previous_c", *previous_c);
+  if (peepholes)
+    source("peephole_weights", *peepholes);
+  if (update_gate)
+    source("update_gate", *update_gate);
+  if (rnn_bias)
+    source("rnn_bias", *rnn_bias);
+  TensorHandle extra{};
+  const bool output_extra = plan.cell == 2 || stage == RecurrentStage::GruReset;
+  if (output_extra) {
+    extra = builder.AddTensor(shape, DataType::kFloat32);
+    outputs.push_back(extra);
+    op->AddDstTensor("extra", extra.tensor_desc);
+    op->code_ += "  float4 extra_values = ucl::Init<float4>(0.0f);\n";
+  }
+  const bool clip = std::isfinite(plan.clip) && plan.clip >= 0;
+  if (clip)
+    op->args_.AddFloat("clip_limit", plan.clip);
+  op->code_ += R"(
+  float4 state = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = 4 * slice + lane;
+    if (channel >= args.dst.Channels()) continue;
+)";
+  auto read = [](const std::string &name, const std::string &at,
+                 const std::string &row = "row") {
+    return "args." + name + ".Read(" + row + ", 0, (" + at + ") / 4)[(" + at +
+           ") % 4]";
+  };
+  auto index = [&](int gate) {
+    return gate == 0 ? std::string("channel")
+                     : "channel + " + std::to_string(gate * plan.hidden);
+  };
+  auto gates = [&](int gate) {
+    auto at = index(gate);
+    return read("x_proj", at) + " + " + read("h_proj", at);
+  };
+  auto activate = [&](const std::string &name, int slot,
+                      bool clip_input = true) {
+    RecurrentActivation(*op, name, plan.activations[direction][slot],
+                        clip && clip_input);
+  };
+  if (plan.cell == 0) {
+    op->code_ += "float hidden_value = " + gates(0) + ";\n";
+    if (rnn_bias) {
+      op->code_ += "hidden_value += args.rnn_bias.Read(0, 0, slice)[lane];\n";
+    }
+    activate("hidden_value", 0);
+    op->code_ += "state[lane] = hidden_value;\n";
+  } else if (plan.cell == 1) {
+    if (stage != RecurrentStage::GruFinish) {
+      op->code_ += "float update_value = " + gates(0) + ";\n";
+      op->code_ += "float reset_value = " + gates(1) + ";\n";
+      activate("update_value", 0);
+      activate("reset_value", 0);
+    } else {
+      op->code_ +=
+          "float update_value = args.update_gate.Read(row, 0, slice)[lane];\n";
+    }
+    op->code_ +=
+        "float previous_value = args.previous_h.Read(row, 0, slice)[lane];\n";
+    if (stage == RecurrentStage::GruReset) {
+      op->code_ += "state[lane] = reset_value * "
+                   "previous_value;\nextra_values[lane] = update_value;\n";
+    } else {
+      const auto x_candidate = read("x_proj", index(2));
+      const auto h_candidate =
+          stage == RecurrentStage::GruFinish
+              ? read("h_proj", "channel")
+              : "reset_value * " + read("h_proj", index(2));
+      op->code_ +=
+          "float candidate = " + x_candidate + " + " + h_candidate + ";\n";
+      activate("candidate", 1);
+      op->code_ += "state[lane] = (1.0f - update_value) * candidate + "
+                   "update_value * previous_value;\n";
+    }
+  } else {
+    op->code_ +=
+        "float previous_value = args.previous_c.Read(row, 0, slice)[lane];\n";
+    op->code_ += "float input_value = " + gates(0) + ";\n";
+    if (peepholes) {
+      op->code_ += "input_value += previous_value * " +
+                   read("peephole_weights", index(0), "0") + ";\n";
+    }
+    activate("input_value", 0);
+    if (plan.input_forget) {
+      op->code_ += "float forget_value = 1.0f - input_value;\n";
+    } else {
+      op->code_ += "float forget_value = " + gates(2) + ";\n";
+      if (peepholes) {
+        op->code_ += "forget_value += previous_value * " +
+                     read("peephole_weights", index(2), "0") + ";\n";
+      }
+      activate("forget_value", 0);
+    }
+    op->code_ += "float candidate = " + gates(3) + ";\n";
+    activate("candidate", 1);
+    op->code_ += "float cell_value = forget_value * previous_value + "
+                 "input_value * candidate;\n";
+    op->code_ += "float output_value = " + gates(1) + ";\n";
+    if (peepholes) {
+      op->code_ += "output_value += cell_value * " +
+                   read("peephole_weights", index(1), "0") + ";\n";
+    }
+    activate("output_value", 0);
+    op->code_ += "extra_values[lane] = cell_value;\n";
+    activate("cell_value", 2, false);
+    op->code_ += "state[lane] = output_value * cell_value;\n";
+  }
+  op->code_ += "  }\n  args.dst.Write(state, row, 0, slice);\n";
+  if (output_extra)
+    op->code_ += "  args.extra.Write(extra_values, row, 0, slice);\n";
+  op->code_ += "}\n";
+  builder.AddGpuOperation(sources, outputs, std::move(op),
+                          "onnx_recurrent_cell");
+  return {output_h, extra};
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_recurrent(const NxrtDriftRecurrent *plan, char *error,
+                             size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!plan || plan->cell < 0 || plan->cell > 2 || plan->time < 0 ||
+        plan->batch <= 0 || plan->hidden <= 0 || plan->input < 0 ||
+        plan->directions < 1 || plan->directions > 2 || plan->outputs == 0 ||
+        (plan->outputs & ~(plan->cell == 2 ? 7u : 3u)) != 0 ||
+        (plan->inputs & ~(plan->cell == 2 ? 255u : 63u)) != 0) {
+      throw std::invalid_argument(
+          "ML Drift recurrent graph has invalid cell or shape descriptors");
+    }
+    const int t = plan->time, b = plan->batch, i = plan->input,
+              h = plan->hidden, d = plan->directions;
+    const int gates = plan->cell == 0 ? 1 : (plan->cell == 1 ? 3 : 4);
+    const int32_t gate_dims[] = {gates, h};
+    const int gh = Channels(gate_dims, 2);
+    const int32_t state_dims[] = {d, b, h};
+    Channels(state_dims, 3);
+    if (t != 0) {
+      const int32_t project_dims[] = {t, b, gh};
+      Channels(project_dims, 3);
+      if (plan->outputs & 1u) {
+        const int32_t sequence_dims[] = {t, d, b, h};
+        Channels(sequence_dims, 4);
+      }
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    auto input = [&](const BHWC &shape, DataType dtype = DataType::kFloat32) {
+      const int32_t dims[] = {shape.b, shape.h, shape.w, shape.c};
+      Channels(dims, 4);
+      auto handle = builder.AddTensor(shape, dtype);
+      graph->inputs.push_back(handle.id);
+      graph->input_ports.push_back({shape, dtype});
+      return handle;
+    };
+    auto publish = [&](const TensorHandle &handle) {
+      graph->outputs.push_back(handle.id);
+      graph->output_ports.push_back({handle.tensor_desc.GetBHWCShape(),
+                                     handle.tensor_desc.GetDataType()});
+    };
+    const BHWC state_shape(1, plan->batch_first ? b : d,
+                           plan->batch_first ? d : b, h);
+    if (t == 0) {
+      if (plan->inputs != 0 || (plan->outputs & 1u) != 0) {
+        throw std::invalid_argument(
+            "ML Drift empty recurrent sequence requires only state outputs");
+      }
+      // A one-word source keeps the fill valid on GLES as well.
+      const auto dummy = input(BHWC(1, 1, 1, 1), DataType::kInt32);
+      const auto flat_shape = BHWC(1, 1, d * b, h);
+      for (auto slot : {1u, 2u}) {
+        if ((plan->outputs & (1u << slot)) == 0)
+          continue;
+        const auto dst = builder.AddTensor(flat_shape, DataType::kInt32);
+        auto op = RecurrentProgram(dst);
+        op->AddSrcTensor("dummy", dummy.tensor_desc);
+        op->code_ +=
+            "  args.dst.Write(args.dummy.Read(0, 0, 0), row, 0, slice);\n}\n";
+        builder.AddGpuOperation({dummy}, dst, std::move(op),
+                                "onnx_recurrent_empty_state");
+        publish(dst);
+      }
+    } else {
+      const auto present = [&](unsigned slot) {
+        return (plan->inputs & (1u << slot)) != 0;
+      };
+      if (!present(2) || (i != 0 && (!present(0) || !present(1)))) {
+        throw std::invalid_argument(
+            "ML Drift recurrent graph requires X, W and R when nonempty");
+      }
+      std::optional<TensorHandle> x, w, bias, lengths, h_initial, c_initial,
+          peepholes;
+      if (i != 0) {
+        const BHWC x_shape(1, plan->batch_first ? b : t,
+                           plan->batch_first ? t : b, i);
+        x = input(x_shape);
+        w = input(BHWC(1, d, gh, i));
+      }
+      const auto r = input(BHWC(1, d, gh, h));
+      if (present(3)) {
+        const int32_t bias_dims[] = {2, gh};
+        bias = input(BHWC(1, d, 1, Channels(bias_dims, 2)));
+      }
+      if (present(4))
+        lengths = input(BHWC(1, 1, 1, b), DataType::kInt32);
+      if (present(5))
+        h_initial = input(state_shape);
+      if (present(6))
+        c_initial = input(state_shape);
+      if (present(7)) {
+        const int32_t peephole_dims[] = {3, h};
+        peepholes = input(BHWC(1, d, 1, Channels(peephole_dims, 2)));
+      }
+      if (plan->batch_first) {
+        if (x)
+          x = builder.Transpose(*x, BHWC(0, 2, 1, 3));
+        if (h_initial)
+          h_initial = builder.Transpose(*h_initial, BHWC(0, 2, 1, 3));
+        if (c_initial)
+          c_initial = builder.Transpose(*c_initial, BHWC(0, 2, 1, 3));
+      }
+      if (x)
+        x = builder.Reshape(*x, BHWC(1, 1, t * b, i));
+
+      auto direction = [&](const TensorHandle &source, int dir) {
+        auto shape = source.tensor_desc.GetBHWCShape();
+        if (d == 1)
+          return source;
+        shape.h = 1;
+        return builder.SubTensor(source, BHWC(0, dir, 0, 0), shape);
+      };
+      const auto zero_state = RecurrentZero(builder, BHWC(1, 1, b, h));
+      std::vector<TensorHandle> final_h, final_c, sequence;
+      for (int dir = 0; dir < d; ++dir) {
+        const auto rd = direction(r, dir);
+        const auto gd = i == 0
+                            ? RecurrentZero(builder, BHWC(1, 1, t * b, gh))
+                            : RecurrentMatMul(builder, *x, direction(*w, dir));
+        auto x_proj = gd;
+        std::optional<TensorHandle> r_bias, rnn_bias, p;
+        if (bias) {
+          const auto bd = direction(*bias, dir);
+          const auto w_bias =
+              builder.SubTensor(bd, BHWC(0, 0, 0, 0), BHWC(1, 1, 1, gh));
+          const auto rb =
+              builder.SubTensor(bd, BHWC(0, 0, 0, gh), BHWC(1, 1, 1, gh));
+          if (plan->cell == 0) {
+            rnn_bias = builder.Add(w_bias, rb);
+          } else {
+            r_bias = rb;
+            x_proj = builder.Add(x_proj, w_bias);
+          }
+        }
+        if (peepholes)
+          p = direction(*peepholes, dir);
+        auto previous_h = h_initial ? direction(*h_initial, dir) : zero_state;
+        std::optional<TensorHandle> previous_c;
+        if (plan->cell == 2)
+          previous_c = c_initial ? direction(*c_initial, dir) : zero_state;
+        std::optional<TensorHandle> candidate_weights, candidate_bias;
+        if (plan->cell == 1 && !plan->linear_before_reset) {
+          candidate_weights =
+              builder.SubTensor(rd, BHWC(0, 0, 2 * h, 0), BHWC(1, 1, h, h));
+          if (r_bias)
+            candidate_bias = builder.SubTensor(*r_bias, BHWC(0, 0, 0, 2 * h),
+                                               BHWC(1, 1, 1, h));
+        }
+        std::vector<TensorHandle> steps;
+        if (plan->outputs & 1u)
+          steps.resize(t);
+        for (int step = 0; step < t; ++step) {
+          const int time =
+              plan->reverse_first || dir == 1 ? t - 1 - step : step;
+          const auto xp = builder.SubTensor(x_proj, BHWC(0, 0, time * b, 0),
+                                            BHWC(1, 1, b, gh));
+          auto hp = RecurrentMatMul(builder, previous_h, rd);
+          if (r_bias)
+            hp = builder.Add(hp, *r_bias);
+          TensorHandle next_h{}, next_c{};
+          if (candidate_weights) {
+            const auto [reset_h, update] = RecurrentStep(
+                builder, *plan, dir, xp, hp, previous_h, std::nullopt,
+                std::nullopt, RecurrentStage::GruReset);
+            auto candidate =
+                RecurrentMatMul(builder, reset_h, *candidate_weights);
+            if (candidate_bias)
+              candidate = builder.Add(candidate, *candidate_bias);
+            next_h = RecurrentStep(builder, *plan, dir, xp, candidate,
+                                   previous_h, std::nullopt, std::nullopt,
+                                   RecurrentStage::GruFinish, update)
+                         .first;
+          } else {
+            std::tie(next_h, next_c) = RecurrentStep(
+                builder, *plan, dir, xp, hp, previous_h, previous_c, p,
+                RecurrentStage::Cell, std::nullopt, rnn_bias);
+          }
+          if (!steps.empty()) {
+            steps[time] = lengths ? RecurrentMask(builder, next_h, std::nullopt,
+                                                  *lengths, time)
+                                  : next_h;
+          }
+          previous_h = lengths ? RecurrentMask(builder, next_h, previous_h,
+                                               *lengths, time)
+                               : next_h;
+          if (previous_c) {
+            previous_c = lengths ? RecurrentMask(builder, next_c, previous_c,
+                                                 *lengths, time)
+                                 : next_c;
+          }
+        }
+        if (!steps.empty()) {
+          sequence.push_back(builder.Reshape(
+              RecurrentJoin(builder, std::move(steps), Axis::kHeight),
+              BHWC(1, t, 1, b * h)));
+        }
+        if (plan->outputs & 2u) {
+          final_h.push_back(lengths ? RecurrentMask(builder, previous_h,
+                                                    std::nullopt, *lengths, 0)
+                                    : previous_h);
+        }
+        if (plan->outputs & 4u) {
+          final_c.push_back(lengths ? RecurrentMask(builder, *previous_c,
+                                                    std::nullopt, *lengths, 0)
+                                    : *previous_c);
+        }
+      }
+      if (!sequence.empty()) {
+        auto y = RecurrentJoin(builder, std::move(sequence), Axis::kWidth);
+        if (plan->batch_first) {
+          y = builder.Transpose(builder.Reshape(y, BHWC(t, d, b, h)),
+                                BHWC(2, 0, 1, 3));
+        }
+        publish(y);
+      }
+      auto publish_state = [&](std::vector<TensorHandle> states) {
+        if (states.empty())
+          return;
+        auto state = RecurrentJoin(builder, std::move(states), Axis::kHeight);
+        if (plan->batch_first)
+          state = builder.Transpose(state, BHWC(0, 2, 1, 3));
+        publish(state);
+      };
+      publish_state(std::move(final_h));
+      publish_state(std::move(final_c));
+    }
+    GpuModel model;
+    nxrt_drift::Check(
+        "Finalize ML Drift recurrent graph",
         builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

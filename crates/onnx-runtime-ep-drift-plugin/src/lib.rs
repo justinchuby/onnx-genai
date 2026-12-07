@@ -37,6 +37,7 @@ mod non_max_suppression;
 mod nonzero;
 mod one_hot;
 mod range;
+mod recurrent;
 mod reduction;
 mod region;
 mod resize;
@@ -140,6 +141,7 @@ struct Backend {
     compile_fourier: fourier::Compile,
     compile_det: det::Compile,
     compile_einsum: einsum::Compile,
+    compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -228,6 +230,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_recurrent: *library
+                    .get(b"nxrt_drift_compile_recurrent")
                     .map_err(symbol_error)?,
                 compile_einsum: *library
                     .get(b"nxrt_drift_compile_einsum")
@@ -1110,6 +1115,17 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if onnx_runtime_ep_api::rnn::CellKind::from_node(node).is_some() {
+            if let Err(error) = recurrent::admit(node, shapes, dtypes, opset) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "STFT" {
             if !stft::supports(node, dtypes)
                 || stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).is_none()
@@ -1570,6 +1586,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if onnx_runtime_ep_api::rnn::CellKind::from_node(node).is_some() {
+            return recurrent::prepare(node, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == "STFT" {
             let mode =

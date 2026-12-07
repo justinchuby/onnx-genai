@@ -309,6 +309,23 @@ nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                        const float *chirp, const float *spectrum,
                        char *error, size_t error_size);
 
+typedef struct NxrtDriftRecurrentActivation {
+  int32_t kind;
+  float alpha, beta;
+} NxrtDriftRecurrentActivation;
+
+typedef struct NxrtDriftRecurrent {
+  int32_t cell, time, batch, input, hidden, directions;
+  int32_t batch_first, reverse_first, linear_before_reset, input_forget;
+  float clip;
+  uint32_t inputs, outputs;
+  NxrtDriftRecurrentActivation activations[2][3];
+} NxrtDriftRecurrent;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_recurrent(const NxrtDriftRecurrent *plan, char *error,
+                            size_t error_size);
+
 // Maps a dense target to the source using element strides, including stride
 // zero for broadcast and combined strides for repeated labels.
 typedef struct NxrtDriftEinsumMap {

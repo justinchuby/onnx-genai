@@ -103,7 +103,8 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         match (op, opset) {
             ("Det", 11..)
             | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)
-            | ("RNN", 1 | 14)
+            | ("RNN", 1)
+            | ("RNN" | "GRU" | "LSTM", 7..)
             | ("GridSample", 16..)
             | ("RoiAlign", 10..)
             | ("MaxRoiPool", 1..)

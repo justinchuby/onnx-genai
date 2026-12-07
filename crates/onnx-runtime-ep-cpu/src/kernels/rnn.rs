@@ -239,7 +239,7 @@ macro_rules! recurrence {
                                 let clip = clip as $float;
                                 value = value.clamp(-clip, clip);
                             }
-                            *target = $act(value, c.activations[dir]);
+                            *target = $act(value, c.activation(dir, 0));
                         }
                         if let Some(y) = &mut y {
                             let offset = if g.batch_first {

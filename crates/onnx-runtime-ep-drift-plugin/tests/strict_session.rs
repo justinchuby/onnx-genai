@@ -4097,6 +4097,207 @@ fn det_graph(shape: &[usize], dtype: DataType) -> Graph {
     graph
 }
 
+fn check_gated_recurrence(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    // ORT 1.32.0 CPU goldens for seq=3, batch=2, input=2, hidden=1,
+    // bidirectional, clip=.28 and sequence lengths [0,2]. Both directions
+    // start from nonzero initial states and skip different padded positions.
+    let cases = [
+        (
+            "GRU",
+            "linear_before_reset",
+            0,
+            [0.104_65, -0.025_810_722, -0.003_001_449, -0.129_410_46],
+            [0.0, 0.0],
+        ),
+        (
+            "GRU",
+            "linear_before_reset",
+            1,
+            [0.104_65, -0.148_645_39, -0.033_005_033, -0.205_207_21],
+            [0.0, 0.0],
+        ),
+        (
+            "LSTM",
+            "input_forget",
+            0,
+            [-0.026_223_036, -0.029_492_606, 0.070_807_13, -0.069_548_46],
+            [0.126_420_3, -0.051_829_007],
+        ),
+        (
+            "LSTM",
+            "input_forget",
+            1,
+            [-0.037_205_04, -0.046_828_8, 0.064_125_65, -0.084_711_976],
+            [0.114_233_54, -0.082_407_29],
+        ),
+    ];
+    for (
+        operation,
+        mode_attr,
+        mode,
+        [first, reverse_last, last, reverse_first],
+        [cell_forward, cell_reverse],
+    ) in cases
+    {
+        for (opset, batch_first) in [(7, false), (22, false), (22, true)] {
+            let lstm = operation == "LSTM";
+            let gates = if lstm { 4 } else { 3 };
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), opset);
+            let x = if batch_first {
+                vec![2, 3, 2]
+            } else {
+                vec![3, 2, 2]
+            };
+            let specifications = [
+                ("X", x),
+                ("W", vec![2, gates, 2]),
+                ("R", vec![2, gates, 1]),
+                ("B", vec![2, gates * 2]),
+                ("sequence_lens", vec![2]),
+                ("initial_h", vec![2, 2, 1]),
+                ("initial_c", vec![2, 2, 1]),
+                ("P", vec![2, 3]),
+            ];
+            let mut feeds = Vec::new();
+            let mut ids = Vec::new();
+            for (slot, (name, shape)) in specifications
+                .into_iter()
+                .take(if lstm { 8 } else { 6 })
+                .enumerate()
+            {
+                let dtype = if slot == 4 {
+                    DataType::Int32
+                } else {
+                    DataType::Float32
+                };
+                let id = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+                graph.add_input(id);
+                ids.push(Some(id));
+                let tensor = if slot == 4 {
+                    Tensor::from_raw(
+                        dtype,
+                        shape,
+                        &[0i32.to_le_bytes(), 2i32.to_le_bytes()].concat(),
+                    )?
+                } else {
+                    let cells: usize = shape.iter().product();
+                    let original: Vec<_> = (0..cells)
+                        .map(|index| (((index * 7 + (slot + 1) * 3) % 13) as f32 - 6.0) * 0.065)
+                        .collect();
+                    let data: Vec<_> = if batch_first && slot == 0 {
+                        [0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11]
+                            .map(|index| original[index])
+                            .to_vec()
+                    } else if batch_first && matches!(slot, 5 | 6) {
+                        [0, 2, 1, 3].map(|index| original[index]).to_vec()
+                    } else {
+                        original
+                    };
+                    Tensor::from_f32(&shape, &data)?
+                };
+                feeds.push((name, tensor));
+            }
+            let y_shape = if batch_first {
+                vec![2, 3, 2, 1]
+            } else {
+                vec![3, 2, 2, 1]
+            };
+            let y = graph.create_named_value("Y", DataType::Float32, static_shape(y_shape));
+            let yh = graph.create_named_value("Y_h", DataType::Float32, static_shape([2, 2, 1]));
+            let mut outputs = vec![y, yh];
+            if lstm {
+                outputs.push(graph.create_named_value(
+                    "Y_c",
+                    DataType::Float32,
+                    static_shape([2, 2, 1]),
+                ));
+            }
+            for &output in &outputs {
+                graph.add_output(output);
+            }
+            let mut node = Node::new(NodeId(0), operation, ids, outputs);
+            if opset >= 14 {
+                node.attributes
+                    .insert("layout".into(), Attribute::Int(i64::from(batch_first)));
+            }
+            node.attributes.insert(
+                "direction".into(),
+                Attribute::String(b"bidirectional".to_vec()),
+            );
+            node.attributes
+                .insert("hidden_size".into(), Attribute::Int(1));
+            node.attributes
+                .insert("clip".into(), Attribute::Float(0.28));
+            let mode = if opset == 7 && mode != 0 { 2 } else { mode };
+            node.attributes
+                .insert(mode_attr.into(), Attribute::Int(mode));
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            let feeds: Vec<_> = feeds.iter().map(|(name, tensor)| (*name, tensor)).collect();
+            let actual = session.run(&feeds)?;
+            let expected_y = if batch_first {
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    first,
+                    reverse_last,
+                    last,
+                    reverse_first,
+                    0.0,
+                    0.0,
+                ]
+            } else {
+                [
+                    0.0,
+                    first,
+                    0.0,
+                    reverse_last,
+                    0.0,
+                    last,
+                    0.0,
+                    reverse_first,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]
+            };
+            let expected_state = |forward, reverse| {
+                if batch_first {
+                    [0.0, 0.0, forward, reverse]
+                } else {
+                    [0.0, forward, 0.0, reverse]
+                }
+            };
+            let yh = expected_state(last, reverse_last);
+            let yc = expected_state(cell_forward, cell_reverse);
+            let expected = [&expected_y[..], &yh[..], &yc[..]];
+            assert_eq!(actual.len(), if lstm { 3 } else { 2 });
+            for (slot, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                let values = actual.to_vec_f32();
+                assert_eq!(values.len(), expected.len(), "{operation} output {slot}");
+                for (index, (value, expected)) in values.iter().zip(expected).enumerate() {
+                    assert!(
+                        (value - expected).abs() <= 5e-6,
+                        "{operation} {mode_attr}={mode} batch_first={batch_first} output {slot}[{index}]: {value} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+    println!(
+        "PASS: strict GRU and LSTM directions, layouts, masks, clipping, biases, initial states and gate modes"
+    );
+    Ok(())
+}
+
 fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (equation, input_shapes, output_shape) in [
         ("ik,kj->ji", vec![vec![3, 5], vec![5, 7]], vec![7, 3]),
@@ -4360,6 +4561,333 @@ fn check_det_fp16(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         assert_eq!(output[0].as_bytes(), encode(results), "FP16 Det {shape:?}");
     }
     println!("PASS: strict FP16 Det packed tails, GPU pivoting, IEEE rounding and empty shapes");
+    Ok(())
+}
+
+fn check_rnn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    #[derive(Clone, Copy)]
+    struct Case {
+        label: &'static str,
+        direction: &'static str,
+        names: &'static [&'static str],
+        alpha: &'static [f32],
+        beta: &'static [f32],
+        batch_first: bool,
+        clip: Option<f32>,
+        // Optional inputs are B, sequence_lens, then initial_h.
+        optional: [bool; 3],
+        requested: [bool; 2],
+        dimensions: [usize; 4],
+        data: Option<[&'static [f32]; 6]>,
+        tolerance_floor: f32,
+    }
+
+    let bidirectional = Case {
+        label: "bidirectional",
+        direction: "bidirectional",
+        names: &["Tanh", "Sigmoid"],
+        alpha: &[],
+        beta: &[],
+        batch_first: false,
+        clip: None,
+        optional: [true, true, true],
+        requested: [true, true],
+        dimensions: [5, 3, 3, 5],
+        data: None,
+        tolerance_floor: 1.0,
+    };
+    let cases = [
+        bidirectional,
+        Case {
+            label: "batch-first with clip and mixed coefficient consumption",
+            names: &["Relu", "Affine"],
+            alpha: &[0.75],
+            beta: &[-0.125],
+            batch_first: true,
+            clip: Some(0.45),
+            ..bidirectional
+        },
+        Case {
+            label: "leaky and thresholded ReLU",
+            names: &["LeakyRelu", "ThresholdedRelu"],
+            alpha: &[0.375, 0.125],
+            ..bidirectional
+        },
+        Case {
+            label: "scaled Tanh and hard sigmoid with omitted initial state",
+            names: &["ScaledTanh", "HardSigmoid"],
+            alpha: &[1.25, 0.625],
+            beta: &[0.875, 0.375],
+            batch_first: true,
+            optional: [true, true, false],
+            ..bidirectional
+        },
+        Case {
+            label: "ELU and Softsign with omitted bias and output Y",
+            names: &["Elu", "Softsign"],
+            alpha: &[0.75],
+            batch_first: true,
+            optional: [false, true, true],
+            requested: [false, true],
+            ..bidirectional
+        },
+        Case {
+            label: "reverse Softplus with omitted Y_h",
+            direction: "reverse",
+            names: &["Softplus"],
+            optional: [false, true, false],
+            requested: [true, false],
+            ..bidirectional
+        },
+        Case {
+            label: "forward default attributes and omitted inputs",
+            direction: "forward",
+            names: &[],
+            optional: [false, false, false],
+            ..bidirectional
+        },
+        Case {
+            label: "initial state behind empty input slots",
+            direction: "reverse",
+            names: &[],
+            optional: [false, false, true],
+            requested: [false, true],
+            ..bidirectional
+        },
+        Case {
+            label: "bias follows cancellation of the two projections",
+            direction: "forward",
+            names: &["Relu"],
+            optional: [true, false, true],
+            dimensions: [1, 1, 1, 1],
+            data: Some([&[1.0], &[1e20], &[-1e20], &[1.0, 0.0], &[], &[1.0]]),
+            ..bidirectional
+        },
+        Case {
+            label: "negative Softplus tail",
+            direction: "forward",
+            names: &["Softplus"],
+            optional: [false, false, false],
+            dimensions: [1, 1, 1, 1],
+            data: Some([&[-20.0], &[1.0], &[0.0], &[], &[], &[]]),
+            tolerance_floor: 1e-20,
+            ..bidirectional
+        },
+        Case {
+            label: "zero timesteps leaves Y_h zero",
+            batch_first: true,
+            dimensions: [0, 3, 3, 5],
+            ..bidirectional
+        },
+        Case {
+            label: "zero batch",
+            dimensions: [5, 0, 3, 5],
+            ..bidirectional
+        },
+        Case {
+            label: "zero input features still uses state and bias",
+            dimensions: [5, 3, 0, 5],
+            ..bidirectional
+        },
+    ];
+
+    for case in cases {
+        let [time, batch, features, hidden] = case.dimensions;
+        let directions = if case.direction == "bidirectional" {
+            2
+        } else {
+            1
+        };
+        let x_shape = if case.batch_first {
+            [batch, time, features]
+        } else {
+            [time, batch, features]
+        };
+        let y_shape = if case.batch_first {
+            [batch, time, directions, hidden]
+        } else {
+            [time, directions, batch, hidden]
+        };
+        let yh_shape = if case.batch_first {
+            [batch, directions, hidden]
+        } else {
+            [directions, batch, hidden]
+        };
+        let mut graph = Graph::new();
+        // Exercise both a resolved RNN-14 schema and newer model opset imports.
+        graph
+            .opset_imports
+            .insert(String::new(), if case.batch_first { 22 } else { 14 });
+        let shapes = [
+            x_shape.to_vec(),
+            vec![directions, hidden, features],
+            vec![directions, hidden, hidden],
+            vec![directions, 2 * hidden],
+            vec![batch],
+            yh_shape.to_vec(),
+        ];
+        let input_names = ["x", "w", "r", "b", "lengths", "initial_h"];
+        let input_types = [
+            DataType::Float32,
+            DataType::Float32,
+            DataType::Float32,
+            DataType::Float32,
+            DataType::Int32,
+            DataType::Float32,
+        ];
+        let mut inputs = Vec::new();
+        let mut tensors = Vec::new();
+        for (slot, ((name, dtype), shape)) in input_names
+            .into_iter()
+            .zip(input_types)
+            .zip(&shapes)
+            .enumerate()
+        {
+            if slot >= 3 && !case.optional[slot - 3] {
+                inputs.push(None);
+                continue;
+            }
+            let val = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+            graph.add_input(val);
+            inputs.push(Some(val));
+            if slot == 4 {
+                continue;
+            }
+            let count = shape.iter().product::<usize>();
+            let scale = [0.125, 0.035, 0.025, 0.0625, 0.0, 0.0875][slot];
+            let data = case.data.map_or_else(
+                || {
+                    (0..count)
+                        .map(|i| (((i * 7 + slot * 3 + 4) % 23) as f32 - 11.0) * scale)
+                        .collect()
+                },
+                |data| data[slot].to_vec(),
+            );
+            tensors.push((name, Tensor::from_f32(shape, &data)?));
+        }
+        while inputs.last() == Some(&None) {
+            inputs.pop();
+        }
+        let mut outputs: Vec<_> = ["y", "yh"]
+            .into_iter()
+            .zip([y_shape.as_slice(), yh_shape.as_slice()])
+            .zip(case.requested)
+            .map(|((name, shape), enabled)| {
+                enabled.then(|| {
+                    let val = graph.create_named_value(
+                        name,
+                        DataType::Float32,
+                        static_shape(shape.iter().copied()),
+                    );
+                    graph.add_output(val);
+                    val
+                })
+            })
+            .collect();
+        if outputs.last() == Some(&None) {
+            outputs.pop();
+        }
+        let mut node = Node::new_with_output_slots(NodeId(0), "RNN", inputs, outputs);
+        node.attributes
+            .insert("hidden_size".into(), Attribute::Int(hidden as i64));
+        if case.direction != "forward" {
+            node.attributes.insert(
+                "direction".into(),
+                Attribute::String(case.direction.as_bytes().to_vec()),
+            );
+        }
+        if case.batch_first {
+            node.attributes.insert("layout".into(), Attribute::Int(1));
+        }
+        if !case.names.is_empty() {
+            node.attributes.insert(
+                "activations".into(),
+                Attribute::Strings(
+                    case.names
+                        .iter()
+                        .map(|name| name.as_bytes().to_vec())
+                        .collect(),
+                ),
+            );
+        }
+        for (name, values) in [
+            ("activation_alpha", case.alpha),
+            ("activation_beta", case.beta),
+        ] {
+            if !values.is_empty() {
+                node.attributes
+                    .insert(name.into(), Attribute::Floats(values.to_vec()));
+            }
+        }
+        if let Some(clip) = case.clip {
+            node.attributes
+                .insert("clip".into(), Attribute::Float(clip));
+        }
+        graph.insert_node(node);
+
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut drift = build(graph.clone())
+            .map_err(|error| anyhow::anyhow!("build strict RNN {}: {error:#}", case.label))?;
+        for variant in 0..=usize::from(case.optional[1]) {
+            let lengths: Vec<_> = (0..batch)
+                .flat_map(|i| ([0, time / 2, time][(i + variant) % 3] as i32).to_le_bytes())
+                .collect();
+            let lengths = Tensor::from_raw(DataType::Int32, vec![batch], &lengths)?;
+            let mut feeds: Vec<_> = tensors
+                .iter()
+                .map(|(name, tensor)| (*name, tensor))
+                .collect();
+            if case.optional[1] {
+                feeds.push(("lengths", &lengths));
+            }
+            let expected = cpu.run(&feeds)?;
+            let actual = drift
+                .run(&feeds)
+                .map_err(|error| anyhow::anyhow!("run strict RNN {}: {error:#}", case.label))?;
+            assert_eq!(actual.len(), expected.len(), "RNN {}", case.label);
+            for (got, expected) in actual.iter().zip(expected.iter()) {
+                assert_eq!(got.dtype, DataType::Float32);
+                assert_eq!(got.shape, expected.shape, "RNN {}", case.label);
+                for (i, (got, expected)) in got
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(expected.to_vec_f32())
+                    .enumerate()
+                {
+                    assert!(
+                        (got - expected).abs() <= 1e-5 * expected.abs().max(case.tolerance_floor),
+                        "RNN {}, variant {variant}, output element {i}: {got} != {expected}",
+                        case.label
+                    );
+                }
+            }
+        }
+        if case.label == bidirectional.label {
+            for invalid in [-1, time as i32 + 1] {
+                let values: Vec<_> = [0, invalid, 0]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect();
+                let lengths = Tensor::from_raw(DataType::Int32, vec![batch], &values)?;
+                let mut feeds: Vec<_> = tensors
+                    .iter()
+                    .map(|(name, tensor)| (*name, tensor))
+                    .collect();
+                feeds.push(("lengths", &lengths));
+                let error = build(graph.clone())?
+                    .run(&feeds)
+                    .expect_err("invalid RNN sequence length");
+                let error = format!("{error:#}");
+                assert!(
+                    error.contains("sequence_lens[1]") && error.contains(&invalid.to_string()),
+                    "{error}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict FP32 RNN all activations, both layouts, directional sequence lengths, optional ports and empty dimensions"
+    );
     Ok(())
 }
 
@@ -7263,6 +7791,8 @@ fn strict_session() -> anyhow::Result<()> {
     check_det(build)?;
     check_det_fp16(build)?;
     check_einsum(build)?;
+    check_gated_recurrence(build)?;
+    check_rnn(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;
