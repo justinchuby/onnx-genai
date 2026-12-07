@@ -303,6 +303,11 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
 
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_roi_align(const int32_t shape[5], int32_t output_height,
+                             int32_t output_width, int32_t max_pool,
+                             int32_t output_elements, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
                          int32_t rank, int32_t nearest, float extrapolation,
                          char *error, size_t error_size);

@@ -33,6 +33,7 @@ mod reduction;
 mod region;
 mod resize;
 mod reverse_sequence;
+mod roi_align;
 mod rotary;
 mod scatter;
 mod semantic_state;
@@ -120,6 +121,7 @@ struct Backend {
     compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
+    compile_roi_align: roi_align::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -205,6 +207,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_roi_align: *library
+                    .get(b"nxrt_drift_compile_roi_align")
                     .map_err(symbol_error)?,
                 compile_resize: *library
                     .get(b"nxrt_drift_compile_resize")
@@ -1062,6 +1067,30 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "RoiAlign" {
+            use onnx_runtime_ir::roi_align::RoiAlign;
+            if dtypes != [DataType::Float32, DataType::Float32, DataType::Int64] {
+                return KernelMatch::unsupported(
+                    "ML Drift RoiAlign needs FP32 X and rois and INT64 batch_indices",
+                );
+            }
+            let [x, rois, indices] = shapes else {
+                return KernelMatch::unsupported(
+                    "ML Drift RoiAlign needs X, rois and batch_indices",
+                );
+            };
+            if let Err(reason) = RoiAlign::parse(node, opset).and_then(|_| {
+                RoiAlign::validate_shapes(Some(x), Some(rois), Some(indices), |dim| dim.as_static())
+            }) {
+                return KernelMatch::unsupported(reason);
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 3]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "Resize" {
             if !resize::supports(node, dtypes, opset)
                 || shapes
@@ -1364,6 +1393,11 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "RoiAlign" {
+            let spec = onnx_runtime_ir::roi_align::RoiAlign::parse(node, opset)
+                .map_err(EpError::KernelFailed)?;
+            return Ok(roi_align::prepare(spec, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Resize" {
             let plan = shapes

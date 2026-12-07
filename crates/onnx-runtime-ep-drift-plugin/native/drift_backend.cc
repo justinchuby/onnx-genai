@@ -4643,6 +4643,148 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_roi_align(const int32_t shape[5], int32_t output_height,
+                             int32_t output_width, int32_t max_pool,
+                             int32_t output_elements, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (shape[0] <= 0 || shape[1] <= 0 || shape[2] < 0 || shape[3] < 0 ||
+        shape[4] < 1 || shape[4] > (INT32_MAX - 3) / 8 ||
+        (max_pool != 0 && max_pool != 1)) {
+      throw std::invalid_argument("ML Drift RoiAlign has invalid feature or ROI geometry");
+    }
+    const bool empty_plane = shape[2] == 0 || shape[3] == 0;
+    const int32_t output_factors[] = {shape[4], shape[1], output_height, output_width};
+    const int32_t actual_output = Channels(output_factors, 4);
+    if (actual_output != output_elements) {
+      throw std::invalid_argument("ML Drift RoiAlign output does not match the pooled geometry");
+    }
+    const BHWC input_shape(1, 1, 1, empty_plane ? 1 : Channels(shape, 4));
+    const BHWC output_shape(1, 1, 1, actual_output);
+    const BHWC metadata_shape(1, 1, 1, shape[4] * 8);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto data = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto boxes = builder.AddTensor(metadata_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    const int slices = (actual_output + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("data", data.tensor_desc);
+    op->AddSrcTensor("boxes", boxes.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("channels", shape[1]);
+    op->args_.AddInt("height", shape[2]);
+    op->args_.AddInt("width", shape[3]);
+    op->args_.AddInt("out_h", output_height);
+    op->args_.AddInt("out_w", output_width);
+    op->args_.AddInt("max_pool", max_pool);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels() || args.height == 0 || args.width == 0) continue;
+    int px = index % args.out_w;
+    index /= args.out_w;
+    int py = index % args.out_h;
+    index /= args.out_h;
+    int channel = index % args.channels;
+    int roi = index / args.channels;
+    int4 bounds = args.boxes.Read(0, 0, 2 * roi);
+    int4 sampling = args.boxes.Read(0, 0, 2 * roi + 1);
+    int nx = sampling.y;
+    int ny = sampling.z;
+    if (nx == 0 || ny == 0) continue;
+    float bin_x = ucl::Reinterpret<int, float>(bounds.z);
+    float bin_y = ucl::Reinterpret<int, float>(bounds.w);
+    float origin_x = ucl::Reinterpret<int, float>(bounds.x) + ucl::Convert<float>(px) * bin_x;
+    float origin_y = ucl::Reinterpret<int, float>(bounds.y) + ucl::Convert<float>(py) * bin_y;
+    int base = ((sampling.x * args.channels + channel) * args.height) * args.width;
+    float sum = 0.0f;
+    for (int iy = 0; iy < ny; ++iy) {
+      float sy = origin_y + ((ucl::Convert<float>(iy) + 0.5f) / ucl::Convert<float>(ny)) * bin_y;
+      for (int ix = 0; ix < nx; ++ix) {
+        float sx = origin_x + ((ucl::Convert<float>(ix) + 0.5f) / ucl::Convert<float>(nx)) * bin_x;
+        float sampled_value = 0.0f;
+        if (sy >= -1.0f && sy <= ucl::Convert<float>(args.height) &&
+            sx >= -1.0f && sx <= ucl::Convert<float>(args.width)) {
+          float y = clamp(sy, 0.0f, ucl::Convert<float>(args.height - 1));
+          float x = clamp(sx, 0.0f, ucl::Convert<float>(args.width - 1));
+          int yl = args.height - 1;
+          int xl = args.width - 1;
+          if (y < 2147483648.0f) yl = min(yl, ucl::Convert<int>(y));
+          if (x < 2147483648.0f) xl = min(xl, ucl::Convert<int>(x));
+          int yh = min(yl + 1, args.height - 1);
+          int xh = min(xl + 1, args.width - 1);
+          float ly = y - ucl::Convert<float>(yl);
+          float lx = x - ucl::Convert<float>(xl);
+          float hy = 1.0f - ly;
+          float hx = 1.0f - lx;
+          int a = base + yl * args.width + xl;
+          int b = base + yl * args.width + xh;
+          int c = base + yh * args.width + xl;
+          int d = base + yh * args.width + xh;
+          float va = hy * hx * args.data.Read(0, 0, a / 4)[a % 4];
+          float vb = hy * lx * args.data.Read(0, 0, b / 4)[b % 4];
+          float vc = ly * hx * args.data.Read(0, 0, c / 4)[c % 4];
+          float vd = ly * lx * args.data.Read(0, 0, d / 4)[d % 4];
+          sampled_value = va + vb + vc + vd;
+          if (args.max_pool != 0) {
+            sampled_value = va;
+            if (vb > sampled_value) sampled_value = vb;
+            if (vc > sampled_value) sampled_value = vc;
+            if (vd > sampled_value) sampled_value = vd;
+          }
+        } else {
+          sampled_value = 0.0f * args.data.Read(0, 0, base / 4)[base % 4];
+        }
+        if (args.max_pool == 0) {
+          sum += sampled_value;
+        } else if ((iy == 0 && ix == 0) || sampled_value > sum) {
+          sum = sampled_value;
+        }
+      }
+    }
+    if (args.max_pool == 0) {
+      sum /= ucl::Convert<float>(nx) * ucl::Convert<float>(ny);
+    }
+    result[lane] = sum;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({data, boxes}, output, std::move(op), "onnx_roi_align");
+    graph->inputs = {data.id, boxes.id};
+    graph->input_ports = {{input_shape}, {metadata_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift RoiAlign",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
                          int32_t rank, int32_t nearest, float extrapolation,
                          char *error, size_t error_size) {

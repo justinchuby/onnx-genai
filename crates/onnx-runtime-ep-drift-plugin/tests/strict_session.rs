@@ -3868,6 +3868,111 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_roi_align(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (opset, mode, ratio, half_pixel, feature_shape) in [
+        (10, "avg", 2, false, [2, 2, 4, 5]),
+        (16, "max", 0, true, [2, 2, 4, 5]),
+        (22, "avg", 0, false, [2, 2, 4, 5]),
+        (22, "max", 2, true, [2, 2, 0, 5]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let count = Dim::Symbolic(graph.intern_symbol("num_rois"));
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(feature_shape));
+        let rois = graph.create_named_value("rois", DataType::Float32, vec![count, Dim::Static(4)]);
+        let indices = graph.create_named_value("indices", DataType::Int64, vec![count]);
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            vec![count, Dim::Static(2), Dim::Static(2), Dim::Static(3)],
+        );
+        for port in [x, rois, indices] {
+            graph.add_input(port);
+        }
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "RoiAlign",
+            vec![Some(x), Some(rois), Some(indices)],
+            vec![output],
+        );
+        for (name, value) in [
+            ("output_height", 2),
+            ("output_width", 3),
+            ("sampling_ratio", ratio),
+        ] {
+            node.attributes.insert(name.into(), Attribute::Int(value));
+        }
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        node.attributes
+            .insert("spatial_scale".into(), Attribute::Float(0.5));
+        if opset >= 16 {
+            let coordinate = if half_pixel {
+                "half_pixel"
+            } else {
+                "output_half_pixel"
+            };
+            node.attributes.insert(
+                "coordinate_transformation_mode".into(),
+                Attribute::String(coordinate.into()),
+            );
+        }
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph.clone())?;
+        let data: Vec<_> = (0..feature_shape.iter().product::<usize>())
+            .map(|i| ((i * 7 % 29) as f32 - 14.0) * 0.125)
+            .collect();
+        let x = Tensor::from_f32(&feature_shape, &data)?;
+        let coordinates = [
+            -4.25, -2.0, 9.75, 8.0, 0.0, 0.0, 9.0, 8.0, 2.0, 2.0, 2.0, 2.0, 14.0, 12.0, 20.0, 19.0,
+        ];
+        if opset == 16 {
+            let rois = Tensor::from_f32(&[1, 4], &coordinates[..4])?;
+            let indices = Tensor::from_i64(&[1], &[2])?;
+            let error = build(graph.clone())?
+                .run(&[("x", &x), ("rois", &rois), ("indices", &indices)])
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("batch_indices[0] is 2"),
+                "{error:#}"
+            );
+            let rois = Tensor::from_f32(&[1, 4], &[f32::NAN, 0.0, 3.0, 3.0])?;
+            let indices = Tensor::from_i64(&[1], &[0])?;
+            let error = build(graph.clone())?
+                .run(&[("x", &x), ("rois", &rois), ("indices", &indices)])
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("non-finite"), "{error:#}");
+        }
+        for count in [4, 1, 0, 4] {
+            let rois = Tensor::from_f32(&[count, 4], &coordinates[..count * 4])?;
+            let indices = Tensor::from_i64(&[count], &[1, 0, 1, 0][..count])?;
+            let feeds = [("x", &x), ("rois", &rois), ("indices", &indices)];
+            let expected = reference.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, [count, 2, 2, 3]);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    (actual - expected).abs() <= 2e-5,
+                    "RoiAlign {opset} {mode}, {count} ROIs: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict RoiAlign legacy and half-pixel coordinates, fixed and adaptive sampling, avg and max pooling, and invalid inputs"
+    );
+    Ok(())
+}
+
 fn check_resize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (opset, use_sizes, mode, coordinate, roi) in [
         (10, false, "nearest", "asymmetric", false),
@@ -6081,6 +6186,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_roi_align(build)?;
     check_resize(build)?;
     check_grid_sample(build)?;
     check_col2im(build)?;
