@@ -36,7 +36,9 @@ fi
 package_dir=$(mktemp -d "$drift_dir/nxrt_drift_backend.XXXXXX")
 backend_files=(BUILD backend_internal.h drift_backend.cc drift_backend.h
              gl_backend.cc metal_backend.mm opencl_backend.cc webgpu_backend.cc)
+staged_library=
 cleanup() {
+  if [[ -n $staged_library ]]; then rm -f "$staged_library"; fi
   for file in "${backend_files[@]}"; do rm -f "$package_dir/$file"; done
   rmdir "$package_dir"
 }
@@ -64,5 +66,10 @@ if [[ ! -f "$library" ]]; then
   printf 'Expected one shared library for %s, got %s\n' "$library_target" "$library" >&2
   exit 1
 fi
-cp "$library" "$output_library"
+# Bazel's library can be read-only. Stage the new file in the destination
+# directory and replace the old library only after copying succeeds.
+staged_library=$(mktemp "$(dirname "$output_library")/.nxrt-drift.XXXXXX")
+install -m 0755 "$library" "$staged_library"
+mv -f "$staged_library" "$output_library"
+staged_library=
 printf '%s\n' "$output_library"
