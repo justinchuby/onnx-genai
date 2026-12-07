@@ -1,5 +1,5 @@
 {
-  "status": "verified actual compact MPT evidence; manifest excludes itself",
+  "status": "verified compact MPT evidence including updated-main integration; manifest excludes itself",
   "records": [
     {
       "path": "CONTRACT.json",
@@ -7,9 +7,64 @@
       "sha256": "6bb95ce95c51d4a6127d8e60eae2e846bd3fcfba631fe167d21cf6630a5a9f44"
     },
     {
+      "path": "README.md",
+      "bytes": 6086,
+      "sha256": "23c5fd2e376d8a68185232ae033aa210b22d93f88fae21227cb89045133740e8"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 47663,
+      "sha256": "ba3a979af48bd98456cfb49e284ddfeb1c2d319c2e2916620fd617acf4b5ad23"
+    },
+    {
       "path": "engine-test-correction.json",
       "bytes": 871,
       "sha256": "af0060163e47168ecf13f9ed42936737278b34d43bb2f3102a85cb03ed731d90"
+    },
+    {
+      "path": "integration-main/mpt-engine.json",
+      "bytes": 23831,
+      "sha256": "8b2ed692f35af6b4f945940ba13e12ad84beb82521de312f07189963f9d44046"
+    },
+    {
+      "path": "integration-main/mpt-gqa-learned-alibi-tied-zero-clip-native.json",
+      "bytes": 223354,
+      "sha256": "c01360314c6db2ce7e90439b2c43a969124245591342866a897083f4de47fa6a"
+    },
+    {
+      "path": "integration-main/mpt-gqa-learned-alibi-tied-zero-clip-numpy.json",
+      "bytes": 75239,
+      "sha256": "bbbece2a149b11d89edca3f00b38008e2d39d665e365867fe5a345d4e9e44cdd"
+    },
+    {
+      "path": "integration-main/mpt-gqa-three-head-alibi-biased-clipped-native.json",
+      "bytes": 120017,
+      "sha256": "7bf29aec6dd015293c622aafa9383002d49202ef8958e28ef252904609acd986"
+    },
+    {
+      "path": "integration-main/mpt-gqa-three-head-alibi-biased-clipped-numpy.json",
+      "bytes": 75198,
+      "sha256": "ccddd1540785370b19e7c57d745027fabfee89ff790f0f00713588d302986913"
+    },
+    {
+      "path": "integration-main/mpt-mha-position-order-no-alibi-tied-native.json",
+      "bytes": 294427,
+      "sha256": "3e9ca42d2ca55e3fe68328ea279b8d695d2f63f3390a689d29220700cd8c15e5"
+    },
+    {
+      "path": "integration-main/mpt-mha-position-order-no-alibi-tied-numpy.json",
+      "bytes": 74494,
+      "sha256": "53f95c11b32814ebde0c855586fb5692f21cd79e3511e6696ea7a008aefa064c"
+    },
+    {
+      "path": "integration-main/receipt.json",
+      "bytes": 14652,
+      "sha256": "613218bb8ef2d946b4c5c11c30297dfed653f40e56c01f056c8158325109de13"
+    },
+    {
+      "path": "integration-main/retained-dense-engine.json",
+      "bytes": 7212,
+      "sha256": "1080cc6de6bc8ddda9a560f9e026ce9da80a05727fcd9df2cbd076331a233d81"
     },
     {
       "path": "mpt-engine.json",
@@ -110,16 +165,6 @@
       "path": "source-proof.json",
       "bytes": 1751,
       "sha256": "952e2e5df48cc76655194bbb881b8b989af48ce11ad5805ed82c028020612c93"
-    },
-    {
-      "path": "acceptance.json",
-      "bytes": 32324,
-      "sha256": "db1dbdd0f9f3b86d8b7fc7d9a7662a0c4604ed5ded096f5c0e7754299f865acd"
-    },
-    {
-      "path": "README.md",
-      "bytes": 5203,
-      "sha256": "b421d68f411cd8c9471defb944facfc160e3c3fb5d15fbbc3c2132a769092349"
     }
   ]
 }

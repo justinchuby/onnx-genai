@@ -26,3 +26,7 @@ Primary and reader provenance:
 - https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/vec.h (SHA256 438716d27a30d8229ce6107ee0bd25741ed146fb4b7fdb8cf9e29cac03b3212a)
 - /Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py (SHA256 d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83)
 - /private/tmp/nxrt-mpt-source-r1/CONTRACT.json (SHA256 6bb95ce95c51d4a6127d8e60eae2e846bd3fcfba631fe167d21cf6630a5a9f44)
+
+## Updated main integration
+
+The [latest integration](integration-main/receipt.json) repeats all 94 Mobius definitions, 357 independent Native/NumPy arrays, 15 Engine definitions and one Session definition on top of main `ee543c1f0dca43c8c9eec596ccec11587a72acca`. Fresh complete Native observations, independent comparison reports and Engine case files are retained under `integration-main/`; their original GGUF bytes equal the sources above. The disk-interrupted run retains its failure status: only seven completed stages are reused after exact source identity checks, and four remaining stages passed separately. Maximum absolute differences: {"mpt-mha-position-order-no-alibi-tied": 8.344650268554688e-07, "mpt-gqa-three-head-alibi-biased-clipped": 9.5367431640625e-07, "mpt-gqa-learned-alibi-tied-zero-clip": 8.717179298400879e-07}. The subsequent commit adds evidence only.
