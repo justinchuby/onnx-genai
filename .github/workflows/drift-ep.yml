@@ -96,6 +96,9 @@ jobs:
             --test strict_session -- strict_session --exact --ignored --nocapture \
             | tee drift-artifacts/strict-session.log
           grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+      - name: Verify native model-function admission rules
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release -p onnx-runtime-ir --lib
       - name: Compile the native GenAI Engine integration
         if: runner.os == 'Linux'
         run: |

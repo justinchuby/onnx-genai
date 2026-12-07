@@ -189,14 +189,35 @@ mod tests {
         let f = sum_to_shape_template(25);
         assert!(is_sum_to_shape_function(&f));
         let mut bad = f.clone();
-        bad.node[17].attribute[0].i = 0;
+        let reduction = bad
+            .node
+            .iter_mut()
+            .find(|node| node.op_type == "ReduceSum")
+            .expect("canonical body contains a reduction");
+        reduction.attribute[0].i = 0;
         assert!(!is_sum_to_shape_function(&bad));
+
         let mut bad = f.clone();
-        bad.node[17].input[1] = bad.node[3].output[0].clone();
+        let gradient = bad.input[0].clone();
+        let reduction = bad
+            .node
+            .iter_mut()
+            .find(|node| node.op_type == "ReduceSum")
+            .expect("canonical body contains a reduction");
+        reduction.input[1] = gradient;
         assert!(!is_sum_to_shape_function(&bad));
+
         let mut bad = f.clone();
-        bad.node[14].attribute[0].t.as_mut().unwrap().int64_data[0] = 0;
+        let last_axis = bad
+            .node
+            .iter_mut()
+            .flat_map(|node| &mut node.attribute)
+            .filter_map(|attribute| attribute.t.as_mut())
+            .find(|tensor| tensor.int64_data == [-1])
+            .expect("canonical body contains a last-axis constant");
+        last_axis.int64_data[0] = 0;
         assert!(!is_sum_to_shape_function(&bad));
+
         let mut bad = f;
         bad.node.push(NodeProto::default());
         assert!(!is_sum_to_shape_function(&bad));
