@@ -67,8 +67,10 @@ with CPU fallback disabled. It checks exact Add output and runs QMoE three
 times with immutable packed expert banks, changing router logits, and a
 signed-zero tie. It runs GroupedMatMul twice with different INT64 routes and
 checks the exact output order. It loads a serialized ONNX model with a
-canonical SumToShape function and verifies the retained GPU partition. It also decodes a PPM stream through
-ImageDecoder and checks the runtime HWC shape and exact RGB pixels. The GPU graphs submit hardware
+canonical SumToShape function and verifies the retained GPU partition. It
+checks the value gradient of a real exported ONNX attention model, then
+decodes PPM and CMYK JPEG 2000 through ImageDecoder and checks the runtime
+HWC shapes and exact RGB pixels. The GPU graphs submit hardware
 WebGPU work and map output buffers asynchronously.
 
 Application hosts can link `native/emscripten/preload.c`, export

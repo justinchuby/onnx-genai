@@ -179,6 +179,43 @@ fn run_grouped_matmul(
     Ok(())
 }
 
+fn run_onnax_attention_dv(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let model = include_bytes!("../fixtures/onnax-attention-dv-op25.onnx");
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_bytes(model.to_vec())
+        .execution_provider(provider)
+        .build()?;
+    let q = Tensor::from_f32(&[1, 2, 2, 32], &[0.0; 128])?;
+    let k = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let mut gradient = [0.0; 128];
+    for lane in (0..gradient.len()).step_by(32) {
+        gradient[lane] = 1.0;
+    }
+    let g = Tensor::from_f32(&[1, 2, 2, 32], &gradient)?;
+    let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+    let dv = &outputs[1];
+    if dv.shape != [1, 1, 3, 32]
+        || dv
+            .to_vec_f32()
+            .into_iter()
+            .enumerate()
+            .any(|(index, value)| {
+                let expected = if index % 32 == 0 { 4.0 / 3.0 } else { 0.0 };
+                !value.is_finite() || (value - expected).abs() > 1e-6
+            })
+    {
+        return Err(
+            "incorrect browser output for the exported ONNX attention value gradient".into(),
+        );
+    }
+    println!("PASS strict browser Session for exported ONNX attention value gradients");
+    Ok(())
+}
+
 fn run_image_decoder(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -206,13 +243,24 @@ fn run_image_decoder(
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider)
         .build()?;
-    let image = b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00";
-    let encoded = Tensor::from_raw(DataType::Uint8, vec![image.len()], image)?;
-    let output = &session.run(&[("encoded", &encoded)])?[0];
-    if output.shape != [1, 2, 3] || output.as_bytes() != [255, 0, 0, 0, 255, 0] {
-        return Err("incorrect browser ImageDecoder dimensions or RGB pixels".into());
+    let fixtures: [(&[u8], [u8; 6]); 2] = [
+        (
+            b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00",
+            [255, 0, 0, 0, 255, 0],
+        ),
+        (
+            include_bytes!("../fixtures/color-cmyk.jp2"),
+            [255, 255, 255, 0, 174, 239],
+        ),
+    ];
+    for (image, expected) in fixtures {
+        let encoded = Tensor::from_raw(DataType::Uint8, vec![image.len()], image)?;
+        let output = &session.run(&[("encoded", &encoded)])?[0];
+        if output.shape != [1, 2, 3] || output.as_bytes() != expected {
+            return Err("incorrect browser ImageDecoder dimensions or RGB pixels".into());
+        }
     }
-    println!("PASS strict browser Session ImageDecoder with runtime-sized HWC pixels");
+    println!("PASS strict browser Session ImageDecoder for PPM and CMYK JPEG 2000");
     Ok(())
 }
 
@@ -271,6 +319,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_qmoe(provider.clone())?;
     run_grouped_matmul(provider.clone())?;
     run_sum_to_shape(provider.clone())?;
+    run_onnax_attention_dv(provider.clone())?;
     run_image_decoder(provider)
 }
 
