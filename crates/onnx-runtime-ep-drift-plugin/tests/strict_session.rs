@@ -3131,14 +3131,17 @@ fn check_multi_head_attention(
 
     let mut graph = Graph::new();
     graph.opset_imports.insert("com.microsoft".into(), 1);
-    let mut value = |name, dims: &[usize]| {
-        graph.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()))
-    };
-    let q = value("q", &[1, 1, 1]);
-    let k = value("k", &[1, 1, 2, 1]);
-    let v = value("v", &[1, 1, 2, 1]);
-    let y = value("y", &[1, 1, 1]);
-    let qk = value("qk", &[1, 1, 1, 2]);
+    let length = Dim::Symbolic(graph.intern_symbol("kv_length"));
+    let kv_shape = vec![Dim::Static(1), Dim::Static(1), length, Dim::Static(1)];
+    let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1]));
+    let k = graph.create_named_value("k", DataType::Float32, kv_shape.clone());
+    let v = graph.create_named_value("v", DataType::Float32, kv_shape);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 1]));
+    let qk = graph.create_named_value(
+        "qk",
+        DataType::Float32,
+        vec![Dim::Static(1), Dim::Static(1), Dim::Static(1), length],
+    );
     for input in [q, k, v] {
         graph.add_input(input);
     }
@@ -3161,13 +3164,18 @@ fn check_multi_head_attention(
 
     // A single decode query attends every supplied token even in causal mode.
     let q = Tensor::from_f32(&[1, 1, 1], &[0.0])?;
-    let k = Tensor::from_f32(&[1, 1, 2, 1], &[1.0, 2.0])?;
-    let v = Tensor::from_f32(&[1, 1, 2, 1], &[4.0, 8.0])?;
-    let actual = build(graph)?.run(&[("q", &q), ("k", &k), ("v", &v)])?;
-    anyhow::ensure!(
-        actual[0].to_vec_f32() == [6.0] && actual[1].to_vec_f32() == [0.0, 0.0],
-        "strict MultiHeadAttention decode with absent cache outputs did not return context and logits"
-    );
+    let mut session = build(graph)?;
+    for count in [2, 3, 2] {
+        let k = Tensor::from_f32(&[1, 1, count, 1], &[1.0, 2.0, 3.0][..count])?;
+        let v = Tensor::from_f32(&[1, 1, count, 1], &[4.0, 8.0, 9.0][..count])?;
+        let actual = session.run(&[("q", &q), ("k", &k), ("v", &v)])?;
+        let expected = if count == 2 { 6.0 } else { 7.0 };
+        anyhow::ensure!(
+            (actual[0].to_vec_f32()[0] - expected).abs() < 1e-6
+                && actual[1].to_vec_f32() == vec![0.0; count],
+            "strict MultiHeadAttention decode with symbolic KV length {count} and absent cache outputs"
+        );
+    }
     println!(
         "PASS: strict MultiHeadAttention projection and additive bias, four padding layouts, causal cache and logits"
     );

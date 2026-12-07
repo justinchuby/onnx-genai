@@ -5,12 +5,122 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, checked_dims, diagnostic};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "MultiHeadAttention" && opset == 1
+}
+
+struct Attributes {
+    heads: usize,
+    causal: bool,
+    filter: f32,
+    scale: f32,
+}
+
+impl Attributes {
+    fn from_node(node: &Node, opset: u64) -> Option<Self> {
+        if !matches(node, opset)
+            || !(3..=8).contains(&node.inputs.len())
+            || !(1..=4).contains(&node.outputs.len())
+            || node.inputs[..3].iter().any(Option::is_none)
+            || node.outputs[0].is_none()
+        {
+            return None;
+        }
+        if node.inputs.get(6).is_some_and(Option::is_some)
+            != node.inputs.get(7).is_some_and(Option::is_some)
+        {
+            return None;
+        }
+
+        let mut heads = None;
+        let mut causal = false;
+        let mut filter = -10000.0;
+        let mut scale = 0.0;
+        for (name, attribute) in &node.attributes {
+            match name.as_str() {
+                "num_heads" => heads = usize::try_from(attribute.as_int()?).ok(),
+                "unidirectional" => match attribute.as_int()? {
+                    0 => {}
+                    1 => causal = true,
+                    _ => return None,
+                },
+                "scale" => scale = attribute.as_float()?,
+                "mask_filter_value" => filter = attribute.as_float()?,
+                _ => return None,
+            }
+        }
+        let heads = heads.filter(|&value| value != 0)?;
+        if !scale.is_finite() || scale < 0.0 || !filter.is_finite() {
+            return None;
+        }
+
+        Some(Self {
+            heads,
+            causal,
+            filter,
+            scale,
+        })
+    }
+}
+
+fn supports_dtype(slot: usize, dtype: DataType) -> bool {
+    match dtype {
+        DataType::Int32 if slot == 4 => true,
+        DataType::Int64 if slot == 4 => cfg!(target_endian = "little"),
+        DataType::Float32 if slot != 4 => true,
+        _ => false,
+    }
+}
+
+pub(super) fn admits(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    if Attributes::from_node(node, opset).is_none() {
+        return false;
+    }
+    let concrete = node
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            if name.is_none() {
+                return Some(Vec::new());
+            }
+            shapes
+                .get(slot)?
+                .iter()
+                .map(|dim| dim.as_static())
+                .collect()
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(shapes) = concrete {
+        return MultiHeadAttention::parse(node, opset, &shapes, dtypes).is_some();
+    }
+
+    // Runtime geometry is validated again against concrete input shapes at dispatch.
+    // Before placement, require known ranks and storage types for each supplied input.
+    if shapes.get(1).map(Vec::len) != shapes.get(2).map(Vec::len) {
+        return false;
+    }
+    node.inputs.iter().enumerate().all(|(slot, name)| {
+        if name.is_none() {
+            return true;
+        }
+        let Some((shape, dtype)) = shapes.get(slot).zip(dtypes.get(slot)) else {
+            return false;
+        };
+        let rank = shape.len();
+        supports_dtype(slot, *dtype)
+            && match slot {
+                0 => rank == 3,
+                1 | 2 => rank == 3 || rank == 4,
+                3 => rank == 1,
+                4 => (1..=3).contains(&rank),
+                _ => rank == 4,
+            }
+    })
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
@@ -74,40 +184,13 @@ impl MultiHeadAttention {
         shapes: &[Vec<usize>],
         dtypes: &[DataType],
     ) -> Option<Self> {
-        if !matches(node, opset)
-            || !(3..=8).contains(&node.inputs.len())
-            || !(1..=4).contains(&node.outputs.len())
-            || node.inputs[..3].iter().any(Option::is_none)
-            || node.outputs[0].is_none()
-        {
-            return None;
-        }
+        let Attributes {
+            heads,
+            causal,
+            filter,
+            mut scale,
+        } = Attributes::from_node(node, opset)?;
         let has = |slot| node.inputs.get(slot).is_some_and(Option::is_some);
-        if has(6) != has(7) {
-            return None;
-        }
-
-        let mut heads = None;
-        let mut causal = false;
-        let mut filter = -10000.0;
-        let mut scale = 0.0;
-        for (name, attribute) in &node.attributes {
-            match name.as_str() {
-                "num_heads" => heads = usize::try_from(attribute.as_int()?).ok(),
-                "unidirectional" => match attribute.as_int()? {
-                    0 => {}
-                    1 => causal = true,
-                    _ => return None,
-                },
-                "scale" => scale = attribute.as_float()?,
-                "mask_filter_value" => filter = attribute.as_float()?,
-                _ => return None,
-            }
-        }
-        let heads = heads.filter(|&value| value != 0)?;
-        if !scale.is_finite() || scale < 0.0 || !filter.is_finite() {
-            return None;
-        }
 
         let inputs = node
             .inputs
@@ -118,11 +201,8 @@ impl MultiHeadAttention {
                     return Some(None);
                 }
                 let dtype = *dtypes.get(slot)?;
-                match dtype {
-                    DataType::Int32 if slot == 4 => {}
-                    DataType::Int64 if slot == 4 && cfg!(target_endian = "little") => {}
-                    DataType::Float32 if slot != 4 => {}
-                    _ => return None,
+                if !supports_dtype(slot, dtype) {
+                    return None;
                 }
                 Some(Some((shapes.get(slot)?.clone(), dtype)))
             })

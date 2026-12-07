@@ -16,7 +16,6 @@ mod affine_grid;
 mod affine_quantization;
 mod arg_reduce;
 mod attention;
-mod multi_head_attention;
 mod bit_cast;
 mod bitwise;
 mod col2im;
@@ -36,6 +35,7 @@ mod matmul_nbits;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
+mod multi_head_attention;
 mod non_max_suppression;
 mod nonzero;
 mod one_hot;
@@ -1177,6 +1177,19 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if multi_head_attention::matches(node, opset) {
+            if !multi_head_attention::admits(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift MultiHeadAttention requires FP32 activations and compatible Q/K/V, mask, and cache ranks",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if deform_conv::matches(node) {
             if let Err(error) = deform_conv::validate(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1533,9 +1546,6 @@ impl ExecutionProvider for DriftProvider {
             }
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
-            }
-            if multi_head_attention::matches(node, opset) {
-                return multi_head_attention::MultiHeadAttention::parse(node, opset, shapes, dtypes).is_some();
             }
             if node.op_type == "GroupQueryAttention" {
                 return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
@@ -1961,7 +1971,10 @@ impl ExecutionProvider for DriftProvider {
             return reduction.compile(Arc::clone(&self.backend), shapes);
         }
         if multi_head_attention::matches(node, opset) {
-            return Ok(multi_head_attention::prepare(node, Arc::clone(&self.backend)));
+            return Ok(multi_head_attention::prepare(
+                node,
+                Arc::clone(&self.backend),
+            ));
         }
         if let Some(spec) = group_query_attention::GroupQueryAttention::parse(node, opset, shapes) {
             return Ok(spec.prepare(Arc::clone(&self.backend)));

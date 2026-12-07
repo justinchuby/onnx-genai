@@ -272,6 +272,9 @@ optional present K/V outputs. Short masks are padded with masked scores. Opset 2
 can instead consume an external KV cache with per-batch valid lengths.
 FP32 `com.microsoft::GroupQueryAttention` supports separate or packed Q/K/V,
 ragged KV cache updates, and local sliding windows.
+FP32 `com.microsoft::MultiHeadAttention` admits rank-three and pretransposed
+rank-four K/V, dynamic sequence lengths, optional past/present K/V and QK
+outputs, projection and attention bias, and padding masks.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.
