@@ -18,6 +18,7 @@ pub(super) struct Attention<'a> {
     geometry: [i32; 12],
     mask: Option<[i32; 4]>,
     has_past: bool,
+    external_cache: bool,
 }
 
 impl<'a> Attention<'a> {
@@ -35,12 +36,15 @@ impl<'a> Attention<'a> {
         let [Some(_), Some(_), Some(_), ..] = node.inputs.as_slice() else {
             return None;
         };
-        if node.inputs.len() > 7 || node.inputs.get(6).is_some_and(Option::is_some) {
+        if node.inputs.len() > 7 {
             return None;
         }
         let mask_present = node.inputs.get(3).is_some_and(Option::is_some);
         let has_past = node.inputs.get(4).is_some_and(Option::is_some);
-        if has_past != node.inputs.get(5).is_some_and(Option::is_some) {
+        let external_cache = node.inputs.get(6).is_some_and(Option::is_some);
+        if has_past != node.inputs.get(5).is_some_and(Option::is_some)
+            || (external_cache && (opset < 24 || has_past || node.outputs.len() != 1))
+        {
             return None;
         }
 
@@ -103,6 +107,9 @@ impl<'a> Attention<'a> {
         } else {
             0
         };
+        if external_cache && inputs.get(6)?.as_slice() != [batch] {
+            return None;
+        }
         let total = kseq.checked_add(past)?;
         checked_dims(&[batch, kvh, total, depth])?;
         checked_dims(&[batch, kvh, total, vd])?;
@@ -113,7 +120,12 @@ impl<'a> Attention<'a> {
             if !dims
                 .iter()
                 .zip(score_shape)
-                .all(|(&actual, extent)| actual == 1 || actual as usize == extent)
+                .enumerate()
+                .all(|(axis, (&actual, extent))| {
+                    actual == 1
+                        || actual as usize == extent
+                        || (axis == 3 && (actual as usize) < extent)
+                })
             {
                 return None;
             }
@@ -142,13 +154,16 @@ impl<'a> Attention<'a> {
         } else {
             scale
         };
-        let flags =
-            i32::from(causal) | (i32::from(present) << 1) | (i32::from(sequence_first) << 2);
+        let flags = i32::from(causal)
+            | (i32::from(present) << 1)
+            | (i32::from(sequence_first) << 2)
+            | (i32::from(external_cache) << 3);
         Some(Self {
             inputs,
             outputs,
             mask,
             has_past,
+            external_cache,
             geometry: [
                 batch as i32,
                 qh as i32,
@@ -161,7 +176,7 @@ impl<'a> Attention<'a> {
                 flags,
                 scale.to_bits() as i32,
                 softcap.to_bits() as i32,
-                0,
+                i32::from(mask_present && inputs[3].is_empty()),
             ],
         })
     }
@@ -173,6 +188,7 @@ impl<'a> Attention<'a> {
         ) && (self.mask.is_none()
             || matches!(types.get(3), Some(DataType::Bool | DataType::Float32)))
             && (!self.has_past || types.get(4..6) == Some(&[DataType::Float32, DataType::Float32]))
+            && (!self.external_cache || types.get(6) == Some(&DataType::Int64))
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
@@ -201,6 +217,8 @@ impl<'a> Attention<'a> {
             mask: self.mask.is_some(),
             has_past: self.has_past,
             past: self.geometry[5] as usize,
+            external_cache: self.external_cache,
+            cache_length: self.geometry[4],
         }))
     }
 }
@@ -212,6 +230,8 @@ struct AttentionKernel {
     mask: bool,
     has_past: bool,
     past: usize,
+    external_cache: bool,
+    cache_length: i32,
 }
 
 impl Kernel for AttentionKernel {
@@ -275,6 +295,29 @@ impl Kernel for AttentionKernel {
                         .ok_or_else(invalid)?;
                 }
             }
+        }
+        let lengths;
+        if self.external_cache {
+            let view = input(6)
+                .filter(|view| view.dtype == DataType::Int64)
+                .ok_or_else(invalid)?;
+            let pointer = view.data_ptr::<i64>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(invalid());
+            }
+            // SAFETY: the validated dense INT64 vector has one entry per batch.
+            let raw = unsafe { std::slice::from_raw_parts(pointer, view.shape[0]) };
+            lengths = raw.iter().enumerate().map(|(index, &length)| {
+                if (0..=i64::from(self.cache_length)).contains(&length) {
+                    Ok(length as i32)
+                } else {
+                    Err(EpError::KernelFailed(format!(
+                        "ML Drift Attention nonpad_kv_seqlen[{index}]={length} must be in 0..={}",
+                        self.cache_length,
+                    )))
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            sources.push(lengths.as_ptr().cast());
         }
         if outputs.len() != self.outputs.len() {
             return Err(invalid());

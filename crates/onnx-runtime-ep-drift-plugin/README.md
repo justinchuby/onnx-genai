@@ -89,7 +89,8 @@ heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
 Standard FP32 Attention supports rank-three and rank-four Q/K/V, grouped
 heads, causal and broadcast boolean/additive masks, a past K/V pair, and
-optional present K/V outputs.
+optional present K/V outputs. Short masks are padded with masked scores. Opset 24
+can instead consume an external KV cache with per-batch valid lengths.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

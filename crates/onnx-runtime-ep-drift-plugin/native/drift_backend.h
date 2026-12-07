@@ -229,7 +229,8 @@ nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
                           size_t error_size);
 
 // FP32 attention wires bind Q, K, V, an optional additive mask, and optional
-// nonempty past K/V. Cache outputs, when requested, use B,H,S,D layout.
+// nonempty past K/V or a vector of INT32 valid lengths for external caches.
+// Cache outputs, when requested, use B,H,S,D layout.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_attention(const int32_t geometry[12], const int32_t mask_shape[4],
                             char *error, size_t error_size);

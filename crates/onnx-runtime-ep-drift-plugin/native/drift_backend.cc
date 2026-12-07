@@ -245,7 +245,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 }
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kAttentionExp
+  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kAttentionExp, kAttentionNormalize
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -295,7 +295,8 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kShiftedExp ||
                action == FloatBinaryAction::kAttentionExp) {
       if (action == FloatBinaryAction::kAttentionExp) {
-        op->code_ += "  if (ucl::Reinterpret<float, uint>(" + b + ") == 0xff800000u) {\n"
+        op->code_ += "  if (ucl::Reinterpret<float, uint>(" + a + ") == 0xff800000u || "
+                     "ucl::Reinterpret<float, uint>(" + b + ") == 0xff800000u) {\n"
                      "    " + result_lane + " = 0.0f;\n  } else ";
       }
 
@@ -303,6 +304,10 @@ MAIN_FUNCTION($0) {
       op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
                    result_lane + " = " + a + " == " + b + " ? 1.0f : 0.0f;\n";
       op->code_ += "  } else {\n    " + result_lane + " = exp(" + a + " - " + b + ");\n  }\n";
+    } else if (action == FloatBinaryAction::kAttentionNormalize) {
+      op->code_ += "  " + result_lane + " = 0.0f;\n"
+                   "  if (" + b + " != 0.0f) { " + result_lane + " = " +
+                   a + " / " + b + "; }\n";
     } else if (action == FloatBinaryAction::kNormalize) {
       const std::string denominator = std::string("denom_") + lane;
       op->code_ += "  float " + denominator + " = " + b + ";\n"
@@ -2979,7 +2984,9 @@ MAIN_FUNCTION($0) {
 static ml_drift::TensorHandle AttentionScores(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &query,
     const ml_drift::TensorHandle &key, const ml_drift::TensorHandle *mask,
-    int32_t causal_offset, float scale, float softcap) {
+    const ml_drift::TensorHandle *lengths, int32_t query_heads,
+    const int32_t *mask_shape, bool scalar_mask, bool causal, int32_t causal_offset,
+    float scale, float softcap) {
   using namespace ml_drift;
   const auto qs = query.tensor_desc.GetBHWCShape();
   const auto ks = key.tensor_desc.GetBHWCShape();
@@ -2989,38 +2996,55 @@ static ml_drift::TensorHandle AttentionScores(
   op->AddSrcTensor("key", key.tensor_desc);
   std::vector<TensorHandle> inputs{query, key};
   if (mask) {
+    op->args_.AddInt("mask_batches", mask_shape[0]);
+    op->args_.AddInt("mask_heads", mask_shape[1]);
+    op->args_.AddInt("scalar_mask", scalar_mask);
     op->AddSrcTensor("mask", mask->tensor_desc);
     inputs.push_back(*mask);
   }
+  if (lengths) {
+    op->AddSrcTensor("lengths", lengths->tensor_desc);
+    inputs.push_back(*lengths);
+  }
   op->AddDstTensor("dst", output.tensor_desc);
   op->args_.AddInt("head_group", qs.h / ks.h);
+  op->args_.AddInt("query_heads", query_heads);
   op->args_.AddInt("causal_offset", causal_offset);
+  op->args_.AddInt("causal", causal);
   op->args_.AddInt("masked_bits", std::bit_cast<int32_t>(0xff800000u));
   op->args_.AddFloat("root_scale", std::sqrt(scale));
   if (softcap > 0.0f) op->args_.AddFloat("softcap", softcap);
   op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   op->code_ = R"(
 MAIN_FUNCTION($0) {
-  int linear = ucl::GetGlobalId<0>();
-  int batch = linear % args.dst.Batch();
-  int qpos = linear / args.dst.Batch();
+  int qpos = ucl::GetGlobalId<0>();
   int head = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (qpos >= args.dst.Width() || head >= args.dst.Height() ||
       slice >= args.dst.Slices()) return;
+  int batch = head / args.query_heads;
   int key_head = head / args.head_group;
+  int causal_frontier = args.causal_offset;
+  int valid = args.dst.Channels();
+)";
+  if (lengths) op->code_ += R"(
+  args.lengths::type entries = args.lengths.Read(0, 0, batch / 4, 0);
+  valid = entries[batch % 4];
+  causal_frontier = valid - args.dst.Width();
+)";
+  op->code_ += R"(
   float negative_infinity = ucl::Reinterpret<int, float>(args.masked_bits);
   float4 result = args.dst::zero_value;
   for (int lane = 0; lane < 4; ++lane) {
     int kpos = slice * 4 + lane;
     if (kpos < args.dst.Channels()) {
-      if (args.causal_offset >= 0 && kpos - qpos > args.causal_offset) {
+      if (kpos >= valid || (args.causal != 0 && kpos - qpos > causal_frontier)) {
         result[lane] = negative_infinity;
       } else {
         float score = 0.0f;
         for (int d = 0; d < args.query.Slices(); ++d) {
-          float4 q = args.query.Read(qpos, head, d, batch) * args.root_scale;
-          float4 k = args.key.Read(kpos, key_head, d, batch) * args.root_scale;
+          float4 q = args.query.Read(qpos, head, d, 0) * args.root_scale;
+          float4 k = args.key.Read(kpos, key_head, d, 0) * args.root_scale;
           if (d * 4 + 3 < args.query.Channels()) {
             score += dot(q, k);
           } else {
@@ -3035,22 +3059,26 @@ MAIN_FUNCTION($0) {
 )";
   if (mask) op->code_ += R"(
         int mb = batch;
-        int mh = head;
+        int mh = head % args.query_heads;
         int mq = qpos;
         int mk = kpos;
-        if (args.mask.Batch() == 1) { mb = 0; }
-        if (args.mask.Height() == 1) { mh = 0; }
+        if (args.mask_batches == 1) { mb = 0; }
+        if (args.mask_heads == 1) { mh = 0; }
         if (args.mask.Width() == 1) { mq = 0; }
-        if (args.mask.Channels() == 1) { mk = 0; }
-        float4 bias = args.mask.Read(mq, mh, mk / 4, mb);
-        score += bias[mk % 4];
+        if (args.scalar_mask != 0) { mk = 0; }
+        if (mk >= args.mask.Channels()) {
+          score = negative_infinity;
+        } else {
+          float4 bias = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+          score += bias[mk % 4];
+        }
 )";
   op->code_ += R"(
         result[lane] = score;
       }
     }
   }
-  args.dst.Write(result, qpos, head, slice, batch);
+  args.dst.Write(result, qpos, head, slice, 0);
 }
 )";
   builder.AddGpuOperation(inputs, output, std::move(op), "onnx_attention_scores");
@@ -3072,9 +3100,7 @@ static ml_drift::TensorHandle AttentionValues(
   op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   op->code_ = R"(
 MAIN_FUNCTION($0) {
-  int linear = ucl::GetGlobalId<0>();
-  int batch = linear % args.dst.Batch();
-  int qpos = linear / args.dst.Batch();
+  int qpos = ucl::GetGlobalId<0>();
   int head = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (qpos >= args.dst.Width() || head >= args.dst.Height() ||
@@ -3082,15 +3108,15 @@ MAIN_FUNCTION($0) {
   int value_head = head / args.head_group;
   float4 sum = args.dst::zero_value;
   for (int block = 0; block < args.probabilities.Slices(); ++block) {
-    float4 prob = args.probabilities.Read(qpos, head, block, batch);
+    float4 prob = args.probabilities.Read(qpos, head, block, 0);
     for (int lane = 0; lane < 4; ++lane) {
       int token = block * 4 + lane;
       if (token < args.values.Width() && prob[lane] != 0.0f) {
-        sum += prob[lane] * args.values.Read(token, value_head, slice, batch);
+        sum += prob[lane] * args.values.Read(token, value_head, slice, 0);
       }
     }
   }
-  args.dst.Write(sum, qpos, head, slice, batch);
+  args.dst.Write(sum, qpos, head, slice, 0);
 }
 )";
   builder.AddGpuOperation({probabilities, value}, output, std::move(op), "onnx_attention_values");
@@ -3110,9 +3136,11 @@ nxrt_drift_compile_attention(const int32_t geometry[12], const int32_t mask_shap
     const float softcap = std::bit_cast<float>(geometry[10]);
     const bool causal = (flags & 1) != 0, present = (flags & 2) != 0;
     const bool sequence_first = (flags & 4) != 0;
+    const bool external_cache = (flags & 8) != 0;
     if (batch <= 0 || q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0 ||
         queries <= 0 || keys <= 0 || past < 0 || past > INT32_MAX - keys ||
-        depth <= 0 || value_depth <= 0 || flags < 0 || flags > 7 ||
+        depth <= 0 || value_depth <= 0 || flags < 0 || flags > 15 ||
+        (external_cache && (past != 0 || present)) ||
         !(scale > 0.0f) || !std::isfinite(scale) || softcap < 0.0f || !std::isfinite(softcap)) {
       throw std::invalid_argument("ML Drift Attention has invalid head, cache, or scale geometry");
     }
@@ -3129,7 +3157,8 @@ nxrt_drift_compile_attention(const int32_t geometry[12], const int32_t mask_shap
     if (mask_shape) {
       Channels(mask_shape, 4);
       for (int i = 0; i < 4; ++i) {
-        if (mask_shape[i] != 1 && mask_shape[i] != scores[i]) {
+        if (mask_shape[i] != 1 && mask_shape[i] != scores[i] &&
+            !(i == 3 && mask_shape[i] < scores[i])) {
           throw std::invalid_argument("ML Drift Attention mask cannot broadcast to scores");
         }
       }
@@ -3138,39 +3167,46 @@ nxrt_drift_compile_attention(const int32_t geometry[12], const int32_t mask_shap
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto bind = [&](const BHWC &shape) {
-      const auto tensor = builder.AddTensor(shape, DataType::kFloat32);
+    const auto bind = [&](const BHWC &shape, DataType dtype = DataType::kFloat32) {
+      const auto tensor = builder.AddTensor(shape, dtype);
       graph->inputs.push_back(tensor.id);
-      graph->input_ports.push_back({shape});
+      graph->input_ports.push_back({shape, dtype});
       return tensor;
     };
     const auto bind_activation = [&](int32_t heads, int32_t seq, int32_t channels) {
+      const BHWC flattened(1, batch * heads, seq, channels);
       if (sequence_first) {
         const auto value = bind(BHWC(batch, seq, heads, channels));
-        return builder.Transpose(value, BHWC(0, 2, 1, 3));
+        return builder.Reshape(builder.Transpose(value, BHWC(0, 2, 1, 3)), flattened);
       }
-      return bind(BHWC(batch, heads, seq, channels));
+      return bind(flattened);
     };
     const auto q = bind_activation(q_heads, queries, depth);
     auto k = bind_activation(kv_heads, keys, depth);
     auto v = bind_activation(kv_heads, keys, value_depth);
     std::optional<TensorHandle> mask;
-    if (mask_shape) mask = bind(BHWC(mask_shape[0], mask_shape[1], mask_shape[2], mask_shape[3]));
+    if (mask_shape) mask = bind(BHWC(1, mask_shape[0] * mask_shape[1], mask_shape[2], mask_shape[3]));
     if (past > 0) {
-      const auto past_key = bind(BHWC(batch, kv_heads, past, depth));
-      const auto past_value = bind(BHWC(batch, kv_heads, past, value_depth));
+      const auto past_key = bind(BHWC(1, batch * kv_heads, past, depth));
+      const auto past_value = bind(BHWC(1, batch * kv_heads, past, value_depth));
       k = builder.Concat(past_key, k, Axis::kWidth);
       v = builder.Concat(past_value, v, Axis::kWidth);
     }
+    std::optional<TensorHandle> lengths;
+    if (external_cache) lengths = bind(BHWC(1, 1, 1, batch), DataType::kInt32);
     const auto logits = AttentionScores(builder, q, k, mask ? &*mask : nullptr,
-                                        causal ? past : -1, scale, softcap);
+                                        lengths ? &*lengths : nullptr, q_heads, mask_shape,
+                                        geometry[11] != 0, causal, past, scale, softcap);
     const auto maximum = builder.Reduce(logits, Reduce::Type::kMaximum, {Axis::kChannels});
     const auto shifted =
         FloatBinary(builder, logits, maximum, FloatBinaryAction::kAttentionExp);
     const auto summed = builder.Reduce(shifted, Reduce::Type::kSum, {Axis::kChannels});
-    const auto probabilities = FloatBinary(builder, shifted, summed, FloatBinaryAction::kNormalize);
+    const auto probabilities = FloatBinary(builder, shifted, summed, FloatBinaryAction::kAttentionNormalize);
     auto output = AttentionValues(builder, probabilities, v);
-    if (sequence_first) output = builder.Transpose(output, BHWC(0, 2, 1, 3));
+    if (sequence_first) {
+      output = builder.Reshape(output, BHWC(batch, q_heads, queries, value_depth));
+      output = builder.Transpose(output, BHWC(0, 2, 1, 3));
+    }
     graph->outputs = {output.id};
     graph->output_ports = {{output.tensor_desc.GetBHWCShape()}};
     if (present) {

@@ -1361,6 +1361,122 @@ fn check_attention(
     Ok(())
 }
 
+fn check_external_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for causal in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        let qshape = if causal {
+            vec![3, 2, 2]
+        } else {
+            vec![3, 1, 2, 1]
+        };
+        let kvshape = if causal {
+            vec![3, 4, 1]
+        } else {
+            vec![3, 1, 4, 1]
+        };
+        let q = graph.create_named_value("q", DataType::Float32, static_shape(qshape.clone()));
+        let k = graph.create_named_value("k", DataType::Float32, static_shape(kvshape.clone()));
+        let v = graph.create_named_value("v", DataType::Float32, static_shape(kvshape.clone()));
+        let lengths = graph.create_named_value("lengths", DataType::Int64, static_shape([3]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(qshape.clone()));
+        for id in [q, k, v, lengths] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mask = if causal {
+            None
+        } else {
+            let id = graph.create_named_value("mask", DataType::Float32, static_shape([1, 3]));
+            graph.add_input(id);
+            Some(id)
+        };
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), mask, None, None, Some(lengths)],
+            vec![y],
+        );
+        node.attributes
+            .insert("is_causal".into(), Attribute::Int(i64::from(causal)));
+        if causal {
+            node.attributes
+                .insert("q_num_heads".into(), Attribute::Int(2));
+            node.attributes
+                .insert("kv_num_heads".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+
+        let q = Tensor::from_f32(&qshape, &vec![0.; qshape.iter().product()])?;
+        let k = Tensor::from_f32(&kvshape, &[0.; 12])?;
+        let v = Tensor::from_f32(&kvshape, &[2., 4., 8., 16.].repeat(3))?;
+        let mask = Tensor::from_f32(&[1, 3], &[0.; 3])?;
+        let mut session = build(graph)?;
+        let cases = if causal {
+            [
+                ([0_i64, 2, 4], [0., 0., 2., 3., 14. / 3., 7.5]),
+                ([1, 0, 3], [0., 2., 0., 0., 3., 14. / 3.]),
+            ]
+        } else {
+            [
+                ([0_i64, 2, 4], [0., 0., 3., 3., 14. / 3., 14. / 3.]),
+                ([1, 0, 3], [2., 2., 0., 0., 14. / 3., 14. / 3.]),
+            ]
+        };
+        for (ids, expected) in cases {
+            let bytes = ids
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<_>>();
+            let lengths = Tensor::from_raw(DataType::Int64, vec![3], &bytes)?;
+            let mut feeds = vec![("q", &q), ("k", &k), ("v", &v), ("lengths", &lengths)];
+            if !causal {
+                feeds.push(("mask", &mask));
+            }
+            let actual = session.run(&feeds)?[0].to_vec_f32();
+            let expected = if causal {
+                expected
+                    .into_iter()
+                    .flat_map(|value| [value, value])
+                    .collect::<Vec<_>>()
+            } else {
+                expected.to_vec()
+            };
+            anyhow::ensure!(
+                actual.len() == expected.len()
+                    && actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-5),
+                "strict external Attention causal={causal}, lengths={ids:?}: got {actual:?}, expected {expected:?}"
+            );
+        }
+        let bytes = [0_i64, 5, 4]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let invalid = Tensor::from_raw(DataType::Int64, vec![3], &bytes)?;
+        let mut feeds = vec![("q", &q), ("k", &k), ("v", &v), ("lengths", &invalid)];
+        if !causal {
+            feeds.push(("mask", &mask));
+        }
+        let error = session
+            .run(&feeds)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("external Attention accepted an out-of-range length"))?;
+        anyhow::ensure!(
+            error.to_string().contains("nonpad_kv_seqlen[1]=5"),
+            "unexpected bounds error: {error}"
+        );
+        println!(
+            "PASS: strict external Attention causal={causal} with changing per-batch KV lengths"
+        );
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -3010,6 +3126,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_matmul_nbits(build)?;
     check_rotary(build)?;
     check_attention(build)?;
+    check_external_attention(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;
