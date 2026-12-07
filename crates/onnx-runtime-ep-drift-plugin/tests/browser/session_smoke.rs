@@ -364,6 +364,57 @@ fn run_packed_log_softmax(
     Ok(())
 }
 
+fn run_packed_rms_normalization(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 23);
+    let x = graph.create_named_value("x", DataType::Float16, static_shape([1, 3]));
+    let scale = graph.create_named_value("scale", DataType::BFloat16, static_shape([3]));
+    let y = graph.create_named_value("y", DataType::BFloat16, static_shape([1, 3]));
+    graph.add_input(x);
+    graph.add_input(scale);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![y],
+    );
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    let encode = |words: [u16; 3]| {
+        words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let x = Tensor::from_raw(
+        DataType::Float16,
+        vec![1, 3],
+        &encode([0x3c00, 0xbc00, 0x3c00]),
+    )?;
+    let scale = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![3],
+        &encode([0x3f00, 0x4000, 0x4080]),
+    )?;
+    let outputs = session.run(&[("x", &x), ("scale", &scale)])?;
+    if outputs[0].dtype != DataType::BFloat16
+        || outputs[0].shape != [1, 3]
+        || outputs[0].as_bytes() != encode([0x3f00, 0xc000, 0x4080])
+    {
+        return Err("strict browser RMSNormalization failed mixed input and scale dtypes".into());
+    }
+    println!("PASS strict browser RMSNormalization with FP16 input and BF16 scale");
+    Ok(())
+}
+
 fn run_image_decoder(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -470,6 +521,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_onnax_attention_dv(provider.clone())?;
     run_packed_top_k(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
+    run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)
 }
 
