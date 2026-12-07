@@ -505,9 +505,11 @@ Each main buffer used one dispatch to pack 60 input KV tensors and one to
 unpack the outputs. CPU readback of the main buffer took under 0.01 ms
 at the median. A trace with native graph labels identified four smaller
 command buffers per decode in the same nxrt partition: embedding Gather,
-two INT64-to-FP32 casts, and a Tile graph. In the timed trace, cached decode
-1 finished before cached decode 2. The trace measures the Drift
-command-buffer breakdown separately from the cross-EP latency above.
+two INT64-to-FP32 casts, and a float binary graph with a Tile. Direct
+broadcast indexing in the float binary kernel removed that Tile dispatch
+from prefill and both cached decode stages. The same three greedy tokens
+and logit errors were reproduced. The instrumented timing describes the
+Drift command-buffer breakdown separately from the cross-EP latency above.
 
 ### Native GenAI validation after the matrix operator batch
 
