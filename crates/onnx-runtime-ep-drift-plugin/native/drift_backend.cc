@@ -283,6 +283,60 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
     }
     return builder.Elementwise(source, std::move(descriptor), "onnx_erf");
   }
+  if (opcode == NXRT_DRIFT_SIN || opcode == NXRT_DRIFT_COS) {
+    // Driver trig approximations vary with the target and angle.
+    // Reduce into [-pi/4, pi/4] and evaluate in FP32. Above 4096 the
+    // split-constant reduction loses accuracy, so retain the driver intrinsic.
+    const bool sine = opcode == NXRT_DRIFT_SIN;
+    ElementwiseDescriptor descriptor;
+    for (char lane : {'x', 'y', 'z', 'w'}) {
+      descriptor.code += std::string("{ float value = in_value.") + lane + ";\n";
+      descriptor.code += R"(
+  uint bits = ucl::Reinterpret<float, uint>(value);
+  uint magnitude = bits & 0x7fffffffu;
+  if (magnitude >= 0x7f800000u) {
+    value = ucl::Reinterpret<uint, float>(0x7fc00000u | (bits & 0x80000000u));
+  } else if (magnitude <= 0x45800000u) {
+    float x = fabs(value);
+    float multiple = floor(x * 0.63661977236758134f + 0.5f);
+    int quadrant = ucl::Convert<int>(multiple);
+    // Subtract the high multiple in integer space. The remaining terms
+    // are small even if the shader compiler reassociates the FP32 sum.
+    float r;
+    if (magnitude >= 0x3f800000u) {
+      uint exponent = (magnitude >> 23u) - 127u;
+      uint fractional_bits = 14u - exponent;
+      uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+      int high = ucl::Convert<int>(significand >> fractional_bits);
+      uint fraction = significand & ((1u << fractional_bits) - 1u);
+      float unit = ucl::Reinterpret<uint, float>((104u + exponent) << 23u);
+      r = ucl::Convert<float>(high - quadrant * 804) * 0.001953125f +
+          ucl::Convert<float>(fraction) * unit - multiple * 0.00048382679489661923f;
+    } else {
+      r = (x - multiple * 1.5703125f) - multiple * 0.00048382679489661923f;
+    }
+    float rr = r * r;
+)";
+      if (!sine) descriptor.code += "    quadrant += 1;\n";
+      descriptor.code += R"(
+    if ((quadrant & 1) == 0) {
+      value = r * (1.0f + rr * (-0.166666666667f + rr *
+          (0.008333333333f + rr * (-0.000198412698f + rr *
+          (0.000002755732f - rr * 0.000000025052f)))));
+    } else {
+      value = 1.0f + rr * (-0.5f + rr * (0.041666666667f + rr *
+          (-0.001388888889f + rr * (0.000024801587f - rr * 0.000000275573f))));
+    }
+    if ((quadrant & 2) != 0) value = -value;
+)";
+      if (sine) descriptor.code += "    if ((bits & 0x80000000u) != 0u) value = -value;\n";
+      descriptor.code += sine ? "  } else { value = sin(value); }\n"
+                              : "  } else { value = cos(value); }\n";
+      descriptor.code += std::string("  out_value.") + lane + " = value; }\n";
+    }
+    return builder.Elementwise(source, std::move(descriptor),
+                               sine ? "onnx_sin" : "onnx_cos");
+  }
   if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
     return builder.Elementwise(source, UnaryOperation(opcode));
   }

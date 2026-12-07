@@ -73,7 +73,7 @@ and both cached decode steps against the native CPU decoder.
 | --- | --- |
 | macOS arm64, Metal | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
 | macOS arm64, OpenCL | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. SmolLM2 prefill matched the CPU greedy token, with maximum logit error 0.00960 against a 0.005 limit. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. SmolLM2 native GenAI prefill and two cached decode steps matched CPU greedy tokens after the FP32 trigonometry fix. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical Apple M1 Max GPU passed strict Session and native GenAI SmolLM2 prefill plus two cached steps. |
 | iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed 254 strict Session checks. Signed physical-device execution remains pending. |
 | Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |

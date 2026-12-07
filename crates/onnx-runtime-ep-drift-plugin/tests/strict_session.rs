@@ -3626,6 +3626,55 @@ fn check_space_depth(
     Ok(())
 }
 
+fn check_trigonometry(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let angles = [
+        -4096.0f32,
+        -1000.25,
+        -PI,
+        -FRAC_PI_2,
+        -FRAC_PI_4,
+        -0.0,
+        0.0,
+        0.00021,
+        0.125,
+        FRAC_PI_4,
+        FRAC_PI_2,
+        PI,
+        7.0,
+        48.01,
+        2048.0,
+        4096.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let input = Tensor::from_f32(&[angles.len()], &angles)?;
+    for (op, reference) in [("Sin", f32::sin as fn(f32) -> f32), ("Cos", f32::cos)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let a = graph.create_named_value("angles", DataType::Float32, static_shape([angles.len()]));
+        let y = graph.create_named_value("values", DataType::Float32, static_shape([angles.len()]));
+        graph.add_input(a);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(a)], vec![y]));
+        let output = build(graph)?.run(&[("angles", &input)])?;
+        for (angle, actual) in angles.into_iter().zip(output[0].to_vec_f32()) {
+            let expected = reference(angle);
+            anyhow::ensure!(
+                (actual.is_nan() && expected.is_nan())
+                    || (expected == 0.0 && actual.to_bits() == expected.to_bits())
+                    || (expected != 0.0 && (actual - expected).abs() <= 0.000002),
+                "{op}({angle:?}) expected {expected:?}, got {actual:?}"
+            );
+        }
+        println!("PASS: strict FP32 {op} range reduction and non-finite values");
+    }
+    Ok(())
+}
+
 fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let bases = [
         -2.0f32,
@@ -5033,6 +5082,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_conv2d(build)?;
     check_space_depth(build)?;
+    check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;
     check_gather_elements(build)?;

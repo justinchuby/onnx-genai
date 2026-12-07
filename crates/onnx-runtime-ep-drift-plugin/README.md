@@ -99,6 +99,8 @@ and signed tensors from opset 28. Left shifts discard overflow bits. Signed
 right shifts extend the sign bit, including for out-of-range counts.
 Integer Mod supports the same widths and broadcast shapes, with both floor
 and truncating remainder modes.
+FP32 Sin and Cos use portable range reduction and polynomial evaluation
+for angles through 4096 radians, with driver trigonometry for larger angles.
 FP32 Pow handles negative bases with integer exponents, signed zero,
 infinity, and NaN consistently across shader backends.
 FP32 Mod supports truncating remainder since opset 10 and floor remainder
