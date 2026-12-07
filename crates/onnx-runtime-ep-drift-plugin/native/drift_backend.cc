@@ -6817,6 +6817,210 @@ nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
+                              char *error, size_t error_size) {
+  using namespace ml_drift;
+  try {
+    if (!descriptor) {
+      throw std::invalid_argument("ML Drift DeformConv needs a geometry descriptor");
+    }
+    const auto &g = *descriptor;
+    if (g.batch <= 0 || g.input_channels < 0 || g.output_channels <= 0 ||
+        g.groups <= 0 || g.offset_groups <= 0 ||
+        g.input_channels % g.groups != 0 ||
+        g.output_channels % g.groups != 0 ||
+        g.input_channels % g.offset_groups != 0) {
+      throw std::invalid_argument("ML Drift DeformConv has invalid batch or channel groups");
+    }
+    for (int axis = 0; axis < 2; ++axis) {
+      if (g.input[axis] < 0 || g.output[axis] <= 0 || g.kernel[axis] <= 0 ||
+          g.strides[axis] <= 0 || g.dilations[axis] <= 0 || g.pads[axis] < 0) {
+        throw std::invalid_argument("ML Drift DeformConv has invalid spatial extents or stepping");
+      }
+      const int64_t last_center =
+          int64_t(g.output[axis] - 1) * g.strides[axis] +
+          int64_t(g.kernel[axis] - 1) * g.dilations[axis] - g.pads[axis];
+      if (last_center > INT32_MAX) {
+        throw std::invalid_argument("ML Drift DeformConv sampling center exceeds GPU index range");
+      }
+    }
+    const int input_per_group = g.input_channels / g.groups;
+    const int output_per_group = g.output_channels / g.groups;
+    const int input_per_offset_group = g.input_channels / g.offset_groups;
+    const int output_area = Channels(g.output, 2);
+    const int kernel_area = Channels(g.kernel, 2);
+    const int32_t mask_factors[] = {g.offset_groups, kernel_area};
+    const int mask_channels = Channels(mask_factors, 2);
+    const int32_t offset_factors[] = {g.batch, mask_channels, 2, output_area};
+    const int32_t mask_count_factors[] = {g.batch, mask_channels, output_area};
+    const int32_t source_factors[] = {g.batch, g.input_channels, g.input[0], g.input[1]};
+    const int32_t weight_factors[] = {g.output_channels, input_per_group, kernel_area};
+    const int32_t result_factors[] = {g.batch, g.output_channels, output_area};
+    const bool empty_source = g.input_channels == 0 || g.input[0] == 0 || g.input[1] == 0;
+    const int source_count = empty_source ? 1 : Channels(source_factors, 4);
+    const int weight_count = input_per_group == 0 ? 1 : Channels(weight_factors, 3);
+
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    std::vector<TensorHandle> inputs;
+    auto add_input = [&](int count) {
+      const BHWC shape(1, 1, 1, count);
+      inputs.push_back(builder.AddTensor(shape, DataType::kFloat32));
+      graph->inputs.push_back(inputs.back().id);
+      graph->input_ports.push_back({shape, DataType::kFloat32});
+    };
+    add_input(source_count);
+    add_input(weight_count);
+    add_input(Channels(offset_factors, 4));
+    if (g.has_bias) add_input(g.output_channels);
+    if (g.has_mask) add_input(Channels(mask_count_factors, 3));
+    const BHWC output_shape(1, 1, 1, Channels(result_factors, 3));
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto op = FlatOutputProgram(output);
+    op->AddSrcTensor("image", inputs[0].tensor_desc);
+    op->AddSrcTensor("weights", inputs[1].tensor_desc);
+    op->AddSrcTensor("offsets", inputs[2].tensor_desc);
+    int optional = 3;
+    if (g.has_bias) op->AddSrcTensor("bias", inputs[optional++].tensor_desc);
+    if (g.has_mask) op->AddSrcTensor("mask", inputs[optional].tensor_desc);
+    op->args_.AddInt("input_h", g.input[0]);
+    op->args_.AddInt("input_w", g.input[1]);
+    op->args_.AddInt("input_c", g.input_channels);
+    op->args_.AddInt("output_c", g.output_channels);
+    op->args_.AddInt("output_w", g.output[1]);
+    op->args_.AddInt("output_area", output_area);
+    op->args_.AddInt("kernel_h", g.kernel[0]);
+    op->args_.AddInt("kernel_w", g.kernel[1]);
+    op->args_.AddInt("kernel_area", kernel_area);
+    op->args_.AddInt("stride_y", g.strides[0]);
+    op->args_.AddInt("stride_x", g.strides[1]);
+    op->args_.AddInt("dilation_y", g.dilations[0]);
+    op->args_.AddInt("dilation_x", g.dilations[1]);
+    op->args_.AddInt("pad_y", g.pads[0]);
+    op->args_.AddInt("pad_x", g.pads[1]);
+    op->args_.AddInt("group_input_c", input_per_group);
+    op->args_.AddInt("group_output_c", output_per_group);
+    op->args_.AddInt("offset_input_c", std::max(1, input_per_offset_group));
+    op->args_.AddInt("offset_planes_per_batch", mask_channels);
+    // One invocation gathers and accumulates directly into the output. This
+    // avoids an expanded spatial-by-kernel workspace and intermediate transfers.
+    op->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int element = 4 * slice + lane;
+    if (element >= args.dst.Channels()) continue;
+    int point = element % args.output_area;
+    int output_c = (element / args.output_area) % args.output_c;
+    int batch = (element / args.output_area) / args.output_c;
+    int group_start = (output_c / args.group_output_c) * args.group_input_c;
+    int output_y = point / args.output_w;
+    int output_x = point % args.output_w;
+    int2 extents = ucl::Init<int2>(args.input_h, args.input_w);
+    float acc = 0.0f;
+    for (int local_c = 0; local_c < args.group_input_c; ++local_c) {
+      int channel = group_start + local_c;
+      int offset_group = channel / args.offset_input_c;
+      for (int ky = 0; ky < args.kernel_h; ++ky) {
+        for (int kx = 0; kx < args.kernel_w; ++kx) {
+          int kernel_index = ky * args.kernel_w + kx;
+          int mask_channel = batch * args.offset_planes_per_batch +
+                             offset_group * args.kernel_area + kernel_index;
+          int offset_index = (mask_channel * 2) * args.output_area + point;
+          int next_offset = offset_index + args.output_area;
+          float2 delta = ucl::Init<float2>(
+              args.offsets.Read(0, 0, offset_index / 4)[offset_index % 4],
+              args.offsets.Read(0, 0, next_offset / 4)[next_offset % 4]);
+          float2 integral = floor(delta);
+          float2 fraction = delta - integral;
+          uint2 center = ucl::Init<uint2>(
+              ucl::Convert<uint>(output_y) * ucl::Convert<uint>(args.stride_y) +
+                  ucl::Convert<uint>(ky) * ucl::Convert<uint>(args.dilation_y) -
+                  ucl::Convert<uint>(args.pad_y),
+              ucl::Convert<uint>(output_x) * ucl::Convert<uint>(args.stride_x) +
+                  ucl::Convert<uint>(kx) * ucl::Convert<uint>(args.dilation_x) -
+                  ucl::Convert<uint>(args.pad_x));
+          int2 lower = ucl::Init<int2>(0);
+          bool valid = true;
+          for (int dimension = 0; dimension < 2; ++dimension) {
+            float shift = integral[dimension];
+            if (!(shift > -4294967296.0f && shift < 4294967296.0f)) {
+              valid = false;
+              break;
+            }
+            // Compose the integer parts without losing spatial precision
+            // when a large center and an opposite offset cancel.
+            uint biased = center[dimension] ^ 0x80000000u;
+            uint magnitude = ucl::Convert<uint>(fabs(shift));
+            if (shift < 0.0f) {
+              if (magnitude > biased) { valid = false; break; }
+              biased -= magnitude;
+            } else {
+              if (magnitude > 0xffffffffu - biased) { valid = false; break; }
+              biased += magnitude;
+            }
+            lower[dimension] = ucl::Reinterpret<uint, int>(biased ^ 0x80000000u);
+            if (lower[dimension] < -1 || lower[dimension] >= extents[dimension]) {
+              valid = false;
+              break;
+            }
+          }
+          float sampled = 0.0f;
+          if (valid) {
+            float4 stencil = ucl::Init<float4>(0.0f);
+            for (int sy = 0; sy < 2; ++sy) {
+              int py = lower.x + sy;
+              if (py < 0 || py >= args.input_h || (sy == 1 && fraction.x == 0.0f)) continue;
+              for (int sx = 0; sx < 2; ++sx) {
+                int px = lower.y + sx;
+                if (px < 0 || px >= args.input_w || (sx == 1 && fraction.y == 0.0f)) continue;
+                int source = ((batch * args.input_c + channel) * args.input_h + py) *
+                             args.input_w + px;
+                stencil[2 * sy + sx] = args.image.Read(0, 0, source / 4)[source % 4];
+              }
+            }
+            sampled =
+                (stencil.x * (1.0f - fraction.y) + stencil.y * fraction.y) *
+                    (1.0f - fraction.x) +
+                (stencil.z * (1.0f - fraction.y) + stencil.w * fraction.y) *
+                    fraction.x;
+          }
+)";
+    if (g.has_mask) {
+      op->code_ += R"(
+          int mask_index = mask_channel * args.output_area + point;
+          sampled *= args.mask.Read(0, 0, mask_index / 4)[mask_index % 4];
+)";
+    }
+    op->code_ += R"(
+          int weight = (output_c * args.group_input_c + local_c) * args.kernel_area +
+                       kernel_index;
+          acc += sampled * args.weights.Read(0, 0, weight / 4)[weight % 4];
+        }
+      }
+    }
+)";
+    if (g.has_bias)
+      op->code_ += "    acc += args.bias.Read(0, 0, output_c / 4)[output_c % 4];\n";
+    op->code_ += "    result[lane] = acc;\n  }\n  args.dst.Write(result, 0, 0, slice);\n}\n";
+    builder.AddGpuOperation(inputs, output, std::move(op), "onnx_deform_conv");
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift DeformConv",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size) {
   try {

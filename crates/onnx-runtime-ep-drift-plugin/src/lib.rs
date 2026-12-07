@@ -20,6 +20,7 @@ mod bit_cast;
 mod bitwise;
 mod col2im;
 mod compress;
+mod deform_conv;
 mod det;
 mod dft;
 mod dropout;
@@ -145,6 +146,7 @@ struct Backend {
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
     compile_det: det::Compile,
+    compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
     compile_sampler: sampler::Compile,
@@ -244,6 +246,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_deform_conv: *library
+                    .get(b"nxrt_drift_compile_deform_conv")
                     .map_err(symbol_error)?,
                 compile_recurrent: *library
                     .get(b"nxrt_drift_compile_recurrent")
@@ -1167,6 +1172,17 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if deform_conv::matches(node) {
+            if let Err(error) = deform_conv::validate(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if onnx_runtime_ep_api::rnn::CellKind::from_node(node).is_some() {
             if let Err(error) = recurrent::admit(node, shapes, dtypes, opset) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1665,6 +1681,9 @@ impl ExecutionProvider for DriftProvider {
     ) -> Result<Box<dyn Kernel>> {
         if metadata_op(node, opset) {
             return self.host.get_kernel(node, shapes, opset);
+        }
+        if deform_conv::matches(node) {
+            return deform_conv::prepare(node, Arc::clone(&self.backend));
         }
         if random::matches(node) {
             return random::prepare(node, opset, Arc::clone(&self.backend));

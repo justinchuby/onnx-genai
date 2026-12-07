@@ -6759,6 +6759,189 @@ fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     Ok(())
 }
 
+fn check_deform_conv(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let make_graph = |with_bias,
+                      with_mask,
+                      group,
+                      offset_group,
+                      kernel: [usize; 2],
+                      strides: [i64; 2],
+                      dilations: [i64; 2],
+                      pads: [i64; 4],
+                      channels: usize,
+                      output_channels: usize| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let batch = Dim::Symbolic(graph.intern_symbol("deform_batch"));
+        let height = Dim::Symbolic(graph.intern_symbol("deform_height"));
+        let width = Dim::Symbolic(graph.intern_symbol("deform_width"));
+        let out_h = Dim::Symbolic(graph.intern_symbol("deform_out_height"));
+        let out_w = Dim::Symbolic(graph.intern_symbol("deform_out_width"));
+        let mask_channels = offset_group as usize * kernel.iter().product::<usize>();
+        let mut make_input = |name, shape| {
+            let id = graph.create_named_value(name, DataType::Float32, shape);
+            graph.add_input(id);
+            id
+        };
+        let x = make_input("x", vec![batch, channels.into(), height, width]);
+        let w = make_input(
+            "w",
+            static_shape([
+                output_channels,
+                channels / group as usize,
+                kernel[0],
+                kernel[1],
+            ]),
+        );
+        let offset = make_input(
+            "offset",
+            vec![batch, (mask_channels * 2).into(), out_h, out_w],
+        );
+        let mut inputs = vec![Some(x), Some(w), Some(offset)];
+        if with_bias || with_mask {
+            inputs.push(with_bias.then(|| make_input("bias", static_shape([output_channels]))));
+        }
+        if with_mask {
+            inputs.push(Some(make_input(
+                "mask",
+                vec![batch, mask_channels.into(), out_h, out_w],
+            )));
+        }
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![batch, output_channels.into(), out_h, out_w],
+        );
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "DeformConv", inputs, vec![y]);
+        node.attributes
+            .insert("group".into(), Attribute::Int(group));
+        node.attributes
+            .insert("offset_group".into(), Attribute::Int(offset_group));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(strides.into()));
+        node.attributes
+            .insert("dilations".into(), Attribute::Ints(dilations.into()));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(pads.into()));
+        graph.insert_node(node);
+        graph
+    };
+
+    let input = Tensor::from_f32(&[1, 1, 3, 3], &[0., 1., 2., 3., 4., 5., 6., 7., 8.])?;
+    let weight = Tensor::from_f32(&[1, 1, 2, 2], &[1.; 4])?;
+    let offset = Tensor::from_f32(&[1, 8, 2, 2], &[0.; 32])?;
+    let simple = make_graph(false, false, 1, 1, [2, 2], [1, 1], [1, 1], [0; 4], 1, 1);
+    let mut drift = build(simple)?;
+    assert_eq!(
+        drift.run(&[("x", &input), ("w", &weight), ("offset", &offset)])?[0].to_vec_f32(),
+        [8., 12., 20., 24.]
+    );
+
+    for (with_bias, with_mask) in [(true, true), (false, true), (true, false)] {
+        // Convolution groups contain three channels each, and offset groups
+        // contain two. One offset group therefore straddles a convolution group.
+        let graph = make_graph(
+            with_bias,
+            with_mask,
+            2,
+            3,
+            [2, 2],
+            [2, 2],
+            [2, 1],
+            [1, 2, 0, 1],
+            6,
+            4,
+        );
+        let mut drift = build(graph.clone())?;
+        let mut cpu = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        for (n, h, w, out_h, out_w) in [(2, 4, 5, 2, 4), (1, 6, 4, 3, 3), (1, 0, 4, 0, 3)] {
+            let x = Tensor::from_f32(
+                &[n, 6, h, w],
+                &(0..n * 6 * h * w)
+                    .map(|i| (i % 19) as f32 * 0.0625 - 0.5)
+                    .collect::<Vec<_>>(),
+            )?;
+            let weight = Tensor::from_f32(
+                &[4, 3, 2, 2],
+                &(0..48)
+                    .map(|i| (i % 13) as f32 * 0.03125 - 0.25)
+                    .collect::<Vec<_>>(),
+            )?;
+            let offset = Tensor::from_f32(
+                &[n, 24, out_h, out_w],
+                &(0..n * 24 * out_h * out_w)
+                    .map(|i| match i % 23 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        _ => (i % 9) as f32 * 0.25 - 1.0,
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            let bias = Tensor::from_f32(&[4], &[0.5, -0.5, 0.75, -0.75])?;
+            let mask = Tensor::from_f32(
+                &[n, 12, out_h, out_w],
+                &(0..n * 12 * out_h * out_w)
+                    .map(|i| (i % 8) as f32 * 0.25 - 0.5)
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut feeds = vec![("x", &x), ("w", &weight), ("offset", &offset)];
+            if with_bias {
+                feeds.push(("bias", &bias));
+            }
+            if with_mask {
+                feeds.push(("mask", &mask));
+            }
+            let expected = cpu.run(&feeds)?;
+            let actual = drift.run(&feeds)?;
+            assert_eq!(actual[0].shape, [n, 4, out_h, out_w]);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    (actual - expected).abs() <= 0.00002 * expected.abs().max(1.0),
+                    "DeformConv bias={with_bias}, mask={with_mask}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    let empty_source = make_graph(
+        true,
+        false,
+        1,
+        1,
+        [1, 1],
+        [1, 1],
+        [1, 1],
+        [1, 0, 1, 0],
+        2,
+        2,
+    );
+    let x = Tensor::from_f32(&[1, 2, 0, 3], &[])?;
+    let w = Tensor::from_f32(&[2, 2, 1, 1], &[1.; 4])?;
+    let offsets = Tensor::from_f32(&[1, 2, 2, 3], &[0.; 12])?;
+    let bias = Tensor::from_f32(&[2], &[7., -3.])?;
+    let output =
+        build(empty_source)?.run(&[("x", &x), ("w", &w), ("offset", &offsets), ("bias", &bias)])?;
+    assert_eq!(
+        output[0].to_vec_f32(),
+        [7., 7., 7., 7., 7., 7., -3., -3., -3., -3., -3., -3.]
+    );
+    println!(
+        "PASS: strict FP32 DeformConv offsets, interleaved groups, optional mask and bias, dynamic and empty shapes"
+    );
+    Ok(())
+}
+
 fn check_grid_sample(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8872,6 +9055,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_roi_align(build)?;
     check_resize(build)?;
     check_grid_sample(build)?;
+    check_deform_conv(build)?;
     check_col2im(build)?;
     check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;
