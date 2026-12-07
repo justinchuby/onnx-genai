@@ -472,6 +472,20 @@ shared KV tensors per phase with zero host binding transfers.
 | Cached decode 1 | 10.231 ms | 9.370 ms |
 | Cached decode 2 | 10.019 ms | 10.854 ms |
 
+### Release comparison on `b78bcfa84`
+
+The same 32-token prompt ran on the M1 Max in Drift, MLX, MLX, Drift order.
+Each entry gives the range of two medians of nine runs, excluding Session
+construction. Every phase ran in one GPU partition with zero host nodes
+and matched the nxrt CPU greedy tokens 44, 18 and 23. Drift used shared Metal
+KV bindings and MLX used ordinary KV bindings.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 16.308–17.607 ms | 17.239–17.290 ms |
+| Cached decode 1 | 9.540–10.371 ms | 9.287–9.362 ms |
+| Cached decode 2 | 9.807–10.593 ms | 9.341–10.169 ms |
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
