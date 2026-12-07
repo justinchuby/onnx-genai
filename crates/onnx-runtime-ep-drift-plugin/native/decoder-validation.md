@@ -162,6 +162,16 @@ check still failed against nxrt CPU at 64 and 128 tokens, with maximum
 absolute errors of 0.053843 and 0.010327 respectively. The trace confirmed
 60 device-written KV outputs per step with zero host binding transfers.
 
+A separate 64-token diagnostic exposed intermediate values and compared
+Metal and nxrt CPU with ONNX Runtime CPU. Through layer 10, all sampled
+Metal values met the tolerance. The first sampled nxrt CPU deviation was
+in the layer 10 MLP output projection. In layer 11, the post-attention
+normalization outputs differed from ONNX Runtime CPU by at most 4.19e-5
+(Metal) and 4.89e-5 (nxrt CPU). The gated MLP amplified those differences,
+reaching 0.5601 and 0.7314 at the output projection. Each inspected operator
+passed the unchanged tolerance when recomputed in FP64 using that provider's
+own captured inputs. The tolerance is `3e-4 + 3e-4 * abs(reference)`.
+
 ```sh
 cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib
 NXRT_DECODER_REQUIRE_FULL_EP=1 \
