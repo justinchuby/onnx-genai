@@ -182,6 +182,133 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a built Drift Metal plugin and backend library"]
+    fn engine_external_kv_runs_declared_workflow_and_releases_scheduler() -> anyhow::Result<()> {
+        use crate::{
+            Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+            NativeDecodeExtent, NativeExternalKvDecoder,
+        };
+        use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+        use prost::Message;
+
+        let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .ok_or_else(|| anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN to the Drift plugin"))?;
+        let backend = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").ok_or_else(|| {
+            anyhow::anyhow!("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend")
+        })?;
+        // SAFETY: the trusted device test supplies the same native backend to both callers.
+        let backend = unsafe { SharedBackend::load(std::path::Path::new(&backend)) }?;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        let package = tempfile::tempdir()?;
+        let model = package.path().join("model.onnx");
+        let source = std::fs::read_to_string(fixture.join("model.onnx.textproto"))?;
+        std::fs::write(
+            &model,
+            onnx_std::textproto::from_textproto(&source)?
+                .to_proto()?
+                .encode_to_vec(),
+        )?;
+        let metadata = std::fs::read_to_string(fixture.join("inference_metadata.yaml"))?
+            .replace("artifact: model.onnx.textproto", "artifact: model.onnx");
+        std::fs::write(package.path().join("inference_metadata.yaml"), metadata)?;
+        std::fs::copy(
+            fixture.join("tokenizer.json"),
+            package.path().join("tokenizer.json"),
+        )?;
+        let mut engine = Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )?;
+        let make_decoder = || {
+            let kv_inputs = vec![
+                "past_key_values.0.key".into(),
+                "past_key_values.0.value".into(),
+            ];
+            let kv_outputs = vec!["present.0.key".into(), "present.0.value".into()];
+            let mut axes = vec![
+                ("input_ids".into(), 1, NativeDecodeExtent::Query),
+                ("position_ids".into(), 1, NativeDecodeExtent::Query),
+                ("attention_mask".into(), 1, NativeDecodeExtent::QueryAndPast),
+            ];
+            for (past, present) in kv_inputs.iter().zip(&kv_outputs) {
+                axes.push((String::clone(past), 2, NativeDecodeExtent::Past));
+                axes.push((String::clone(present), 2, NativeDecodeExtent::QueryAndPast));
+            }
+            let dimensions = axes
+                .iter()
+                .map(|(name, _, _)| (name.clone(), 0, 1))
+                .collect();
+            NativeExternalKvDecoder::new(
+                model.clone(),
+                NativeDecodeDevice::Plugin {
+                    library: plugin.clone().into(),
+                    registration_name: Some("ml_drift:metal".into()),
+                    provider_name: "metal".into(),
+                    require_full_graph: true,
+                    dimension_overrides: dimensions,
+                    host_arenas: None,
+                },
+                onnx_genai_metadata::DecoderAbi {
+                    token_input: Some("input_ids".into()),
+                    position_ids_input: Some("position_ids".into()),
+                    attention_mask_input: Some("attention_mask".into()),
+                    logits_output: Some("logits".into()),
+                    kv_inputs: Some(kv_inputs),
+                    kv_outputs: Some(kv_outputs),
+                    ..Default::default()
+                },
+                axes,
+            )
+        };
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
+        request.options.greedy = true;
+        request.options.max_new_tokens = 3;
+        request.options.stop_on_eos = false;
+        let error = engine
+            .generate_with_external_kv(
+                request.clone(),
+                make_decoder()?,
+                |_, _| -> anyhow::Result<SharedTensor> {
+                    anyhow::bail!("injected KV allocation error")
+                },
+                None,
+            )
+            .err()
+            .expect("allocation error must reach the caller");
+        assert!(
+            format!("{error:#}").contains("injected KV allocation error"),
+            "{error:#}"
+        );
+        assert_eq!(engine.scheduler.running_count(), 0);
+
+        let mut events = Vec::new();
+        let mut cache_lengths = Vec::new();
+        let result = engine.generate_with_external_kv(
+            request,
+            make_decoder()?,
+            |dtype, shape| {
+                assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
+                cache_lengths.push(shape[2]);
+                Ok(backend.allocate(shape.to_vec())?)
+            },
+            Some(&mut |event| {
+                events.push(event.token_id);
+                Ok(())
+            }),
+        )?;
+        assert_eq!(result.token_ids, vec![1, 1, 1]);
+        assert_eq!(events, result.token_ids);
+        assert_eq!(cache_lengths, [1, 1, 2, 2, 3, 3]);
+        assert_eq!(engine.scheduler.running_count(), 0);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a configured backend"]
     fn drift_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> {
         use crate::NativeDecodeSession;

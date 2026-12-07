@@ -62,6 +62,17 @@ on the decoder directly.
 For other backends, use `NativeDecodeSession` with the selected plugin and
 explicit shape overrides.
 
+With `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` set,
+run the end-to-end Engine test on Metal:
+
+```sh
+cargo test -p onnx-genai-engine --lib engine_external_kv_runs_declared_workflow_and_releases_scheduler -- --ignored --nocapture
+```
+
+The test uses a local fixture, streams three tokens through the package
+workflow, and checks that an allocation failure releases the scheduler slot
+before a second request succeeds.
+
 The native GenAI decoder has an opt-in SmolLM2 hardware test. Run it
 with an ONNX export and the matching plugin and backend libraries:
 
