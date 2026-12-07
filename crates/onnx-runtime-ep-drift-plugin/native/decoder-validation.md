@@ -546,6 +546,26 @@ used shared KV bindings and MLX used ordinary KV bindings.
 | Cached decode 1 | 10.260–11.017 ms | 10.195–10.434 ms |
 | Cached decode 2 | 10.372–10.480 ms | 10.078–10.102 ms |
 
+### Metal command-buffer count after the second cast fusion
+
+On `fc486ee83`, a private INT64 CastView feeding a supported FP32 Add
+can use the same typed GPU input as the earlier MatMul case. In the
+instrumented 128-token replay, each stage fell from three to two Metal
+submissions. Only the embedding Gather and the main graph submitted
+command buffers. Each stage still had one GPU partition and zero host
+nodes, and CPU parity preserved the three tokens and logit errors above.
+
+The uninstrumented comparison repeated the same alternating order and
+nine-run medians. The ranges overlapped after the second cast fusion.
+The replay establishes the submission reduction, while the observed
+latency difference depended on the run.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 22.595–24.308 ms | 23.708–23.984 ms |
+| Cached decode 1 | 9.192–10.549 ms | 9.797–10.136 ms |
+| Cached decode 2 | 10.541–10.563 ms | 9.494–10.948 ms |
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
