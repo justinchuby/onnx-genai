@@ -49,6 +49,34 @@ keys and have no GGUF field or filename conventions. Original factor banks and
 whole concatenated gate/up matrices retain their source bindings; only selected
 factor roles and actual coefficient consumers become graph initializers.
 
+Granite and original MiniCPM use shared Dense gains: embeddings are scaled once,
+each complete sequential attention/FFN branch is scaled before its residual add,
+and complete output logits are scaled before any softcap. Original coefficients,
+affine biases and tied token/output tables retain their source mappings. Finite
+signed gains are supported; generic zero is literal zero. Their GGUF embedding
+and residual zero sentinels instead select identity, and Granite's zero attention
+scale selects the default attention scale. Logit divisors must have a finite
+Float32 reciprocal; invalid or missing required facts are refused explicitly.
+Signed attention coefficients lower through standard operations: negative values
+negate Q and use their positive magnitude, while explicit generic zero zeros Q
+before unit-scale Attention. Positive/default attention and original K/V remain
+unchanged, preserving the [ONNX Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
+square-root scaling contract.
+
+MiniCPM's absent historical scalar defaults remain distinct from explicit modern
+source values: embedding gain is 12, residual gain is `1.4 / sqrt(original_layers)`,
+and logits gain is `original_hidden / 256`. An explicitly authored logit divisor
+instead produces its reciprocal. These cold profiles initially cover sequential
+pre-RMS SwiGLU, supported original separate/contiguous fused QKV, full conventional
+rotary geometry and none/linear scaling. Deepstack, experts, disabled rotary and
+other unrepresented topology facts are refused.
+[Validation](../../docs/validation/2026-12-06-scaled-dense/) records 113 actual
+Native definitions across 15 selected binaries, 510 complete Native/NumPy arrays
+(maximum absolute error `1.8358230590820312e-5`) and five Engine source/cache/reset/
+context-refusal/retry cases. The 56 freshly re-exported identity artifacts remain
+byte-identical; 60 other pinned artifacts are inherited evidence, not rerun.
+Actual HF is N/A (zero arrays); full checkpoints, GPU and performance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,

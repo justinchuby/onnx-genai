@@ -50,7 +50,10 @@ fn write_source(
 fn projection(roles: &BTreeMap<String, String>, original: &str) -> LinearWeights {
     LinearWeights {
         weight: roles[original].clone(),
-        bias: None,
+        bias: original
+            .strip_suffix(".weight")
+            .and_then(|stem| roles.get(&format!("{stem}.bias")))
+            .cloned(),
     }
 }
 fn definition(
@@ -93,8 +96,14 @@ fn definition(
             declared_value_width: Some(width),
             declared_feed_forward: Some(2 * fixture.hidden),
             weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
+                attention_post_norm: fixture.post_attention_norm.then(|| NormalizationWeights {
+                    scale: roles[&key("post_attention_norm")].clone(),
+                    bias: None,
+                }),
+                feed_forward_post_norm: fixture.post_ffn_norm.then(|| NormalizationWeights {
+                    scale: roles[&key("post_ffw_norm")].clone(),
+                    bias: None,
+                }),
                 query_key_norm: QueryKeyNorm::None,
                 attention_norm: Some(NormalizationWeights {
                     scale: roles[&key("attn_norm")].clone(),
@@ -125,6 +134,8 @@ fn definition(
         final_softcap: None,
         normalization: onnx_genai_mobius::models::dense::NormalizationKind::Rms,
         embedding_gain: 1.,
+        residual_gain: 1.,
+        logits_gain: 1.,
         activation: onnx_genai_mobius::nn::Activation::Silu,
         hidden: fixture.hidden,
         max_sequence_length: 64,
@@ -339,9 +350,54 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
 
 #[test]
 fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
-    for (gain, tied) in [(1.0f32, false), (2.25, false), (1.0, true), (2.25, true)] {
+    for (gain, tied, residual_gain, logits_gain, biased, attention_scale) in [
+        (1.0f32, false, 1., 1., false, None),
+        (2.25, false, 1., 1., false, None),
+        (1.0, true, 1., 1., false, None),
+        (2.25, true, 1., 1., false, None),
+        (0., false, -0.75, -0.5, true, None),
+        (-1.25, false, -0.75, -0.5, true, None),
+        (1., false, 0., 0., true, None),
+        (1., false, 1., 1., true, Some(0.)),
+        (1., false, 1., 1., true, Some(-0.2)),
+    ] {
         let mut fixture = oracle::Fixture::new(24, vec![2, 4, 6]);
         fixture.embedding_gain = gain;
+        fixture.residual_gain = residual_gain;
+        fixture.logits_gain = logits_gain;
+        fixture.attention_scale = attention_scale;
+        if biased {
+            fixture.post_attention_norm = true;
+            fixture.post_ffn_norm = true;
+            fixture.final_softcap = Some(0.7);
+            let mut add = |name: String, values: Vec<f32>| {
+                fixture.wire.push((
+                    name.clone(),
+                    0,
+                    vec![values.len() as u64],
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ));
+                assert!(fixture.weights.insert(name, values).is_none());
+            };
+            for layer in 0..3 {
+                for (role, base) in [("attn_output.bias", 0.13), ("ffn_down.bias", -0.21)] {
+                    add(
+                        format!("blk.{layer}.{role}"),
+                        (0..24).map(|i| base + (i + layer) as f32 * 0.003).collect(),
+                    );
+                }
+                for role in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
+                    add(
+                        format!("blk.{layer}.{role}"),
+                        (0..24).map(|i| 0.9 + i as f32 * 0.002).collect(),
+                    );
+                }
+            }
+            add(
+                "output.bias".into(),
+                (0..7).map(|i| 0.17 - i as f32 * 0.04).collect(),
+            );
+        }
         if tied {
             fixture.weights.remove("output.weight");
             fixture.wire.retain(|tensor| tensor.0 != "output.weight");
@@ -351,6 +407,10 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         let (bytes, sources, roles) = write_source(&fixture, &path);
         let mut def = definition(&fixture, &bytes, &sources, &roles);
         def.embedding_gain = gain;
+        def.residual_gain = residual_gain;
+        def.logits_gain = logits_gain;
+        def.attention_scale = attention_scale;
+        def.final_softcap = fixture.final_softcap;
         let spec = dense::resolve(def, 8, 256).unwrap();
         let module = dense::DenseDecoder::new(spec, 65536).unwrap();
         let model = dense::CausalLMTask {

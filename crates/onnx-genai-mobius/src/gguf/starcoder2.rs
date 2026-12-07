@@ -216,6 +216,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             final_softcap: None,
             normalization: NormalizationKind::Layer,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation,
             hidden: scalar(index, &key("embedding_length"))?,
             max_sequence_length: scalar(index, &key("context_length"))?,

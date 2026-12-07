@@ -250,6 +250,10 @@ pub struct DenseDefinition {
     /// InputsEmbeds supplies raw embedding vectors. The declared embedding
     /// gain is applied inside this graph exactly once, as for token lookups.
     pub embedding_gain: f32,
+    /// Finite multiplier on each complete sequential residual branch.
+    pub residual_gain: f32,
+    /// Finite multiplier after the complete output head and before final softcap.
+    pub logits_gain: f32,
     pub activation: Activation,
     pub hidden: usize,
     pub max_sequence_length: usize,
@@ -279,6 +283,8 @@ struct DenseLayer {
 pub struct ResolvedDenseModel {
     normalization: NormalizationKind,
     embedding_gain: f32,
+    residual_gain: f32,
+    logits_gain: f32,
     hidden: usize,
     max_sequence_length: usize,
     input_vocab: usize,
@@ -509,11 +515,31 @@ pub fn resolve(
         def.hidden > 0 && def.max_sequence_length > 0,
         "hidden width and context length must be positive",
     )?;
-    require(
-        "embedding gain",
-        def.embedding_gain.is_finite() && def.embedding_gain > 0.,
-        "lookup gain must be finite and positive; it never changes the raw tied output weights",
-    )?;
+    for (field, gain) in [
+        ("embedding gain", def.embedding_gain),
+        ("residual gain", def.residual_gain),
+        ("logits gain", def.logits_gain),
+    ] {
+        if !gain.is_finite() {
+            return Err(invalid(
+                field,
+                format!(
+                    "actual gain {gain:?} must be finite; zero and signed finite gains are valid"
+                ),
+            ));
+        }
+    }
+    for (layer, definition) in def.layers.iter().enumerate() {
+        if def.residual_gain != 1. && definition.residual != ResidualKind::Sequential {
+            return Err(invalid(
+                "residual gain",
+                format!(
+                    "layer {layer} policy {:?} does not support actual gain {:?}; use identity gain or Sequential residuals",
+                    definition.residual, def.residual_gain
+                ),
+            ));
+        }
+    }
     require(
         "norm epsilon",
         def.epsilon.is_finite() && def.epsilon > 0.,
@@ -843,6 +869,8 @@ pub fn resolve(
     Ok(ResolvedDenseModel {
         normalization: def.normalization,
         embedding_gain: def.embedding_gain,
+        residual_gain: def.residual_gain,
+        logits_gain: def.logits_gain,
         hidden: def.hidden,
         max_sequence_length: def.max_sequence_length,
         input_vocab,
@@ -1056,6 +1084,18 @@ pub(crate) fn causal_attention(
         past_key = op.cast(&past_key, DataType::Float32)?;
         past_value = op.cast(&past_value, DataType::Float32)?;
     }
+    // Attention distributes sqrt(scale) over Q and K. Retain a signed
+    // source coefficient by moving only its exact sign onto Q; an explicit
+    // zero must not be confused with an operator's default-scale sentinel.
+    // Positive and absent scales keep their original graph unchanged.
+    let (query, scale) = match scale {
+        Some(0.) => (
+            op.onnx("Mul", &[Input::Value(&query), Input::F32(0.)], &[])?,
+            Some(1.),
+        ),
+        Some(scale) if scale < 0. => (op.unary("Neg", &query)?, Some(-scale)),
+        scale => (query, scale),
+    };
     let mut attributes = vec![
         ("is_causal", Attribute::Int(1)),
         ("q_num_heads", Attribute::Int(query_heads as i64)),
@@ -1108,6 +1148,13 @@ pub(crate) fn causal_attention(
     }
     Ok((context, KvValues { key, value }))
 }
+fn apply_gain(op: &mut OpBuilder<'_>, value: Value, gain: f32) -> Result<Value> {
+    if gain == 1. {
+        Ok(value)
+    } else {
+        op.onnx("Mul", &[Input::Value(&value), Input::F32(gain)], &[])
+    }
+}
 /// One sequential residual/FFN envelope shared by dense and mixed-state decoders.
 pub(crate) fn sequential_finish<N, F>(
     op: &mut OpBuilder<'_>,
@@ -1116,11 +1163,13 @@ pub(crate) fn sequential_finish<N, F>(
     norm: Option<&N>,
     mlp: &F,
     post: Option<&N>,
+    gain: f32,
 ) -> Result<Value>
 where
     N: Module<Inputs = Value, Outputs = Value>,
     F: Module<Inputs = Value, Outputs = Value>,
 {
+    let branch = apply_gain(op, branch, gain)?;
     let residual = op.add(&residual, &branch)?;
     let unit = match norm {
         Some(norm) => norm.forward(op, residual.clone())?,
@@ -1131,6 +1180,7 @@ where
         Some(norm) => norm.forward(op, branch)?,
         None => branch,
     };
+    let branch = apply_gain(op, branch, gain)?;
     op.add(&residual, &branch)
 }
 #[derive(Clone, Copy)]
@@ -1255,6 +1305,7 @@ impl RotarySpec {
 }
 #[derive(Clone)]
 struct DenseBlock {
+    residual_gain: f32,
     window: Option<SlidingWindowMask>,
     attention_norm: Option<NormalizationModule>,
     attention_post_norm: Option<NormalizationModule>,
@@ -1322,6 +1373,7 @@ impl DenseBlock {
                 pre.as_ref(),
                 &self.mlp,
                 post.as_ref(),
+                self.residual_gain,
             )?,
             ResidualModule::Parallel {
                 input: source,
@@ -1350,6 +1402,7 @@ impl DenseBlock {
 /// and representation selection belong to CausalLMTask.
 #[derive(Clone)]
 pub struct DenseDecoder {
+    logits_gain: f32,
     pub input_embedding: Parameter,
     learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
@@ -1506,6 +1559,7 @@ impl DenseDecoder {
                 }),
             };
             blocks.push(DenseBlock {
+                residual_gain: c.residual_gain,
                 window: layer
                     .attention_window
                     .map(SlidingWindowMask::new)
@@ -1552,6 +1606,7 @@ impl DenseDecoder {
             });
         }
         Ok(Self {
+            logits_gain: c.logits_gain,
             input_embedding: parameter(&c, &c.weights.embedding)?,
             learned_position: match &c.position {
                 PositionEncoding::LearnedAbsolute { embedding } => {
@@ -1667,6 +1722,7 @@ impl Module for DenseForward<'_> {
         }
         let hidden = decoder.output_norm.forward(op, hidden)?;
         let logits = decoder.output.forward(op, hidden.clone())?;
+        let logits = apply_gain(op, logits, decoder.logits_gain)?;
         let logits = match &decoder.final_softcap {
             Some(cap) => cap.forward(op, logits)?,
             None => logits,
@@ -1806,6 +1862,8 @@ mod tests {
             final_softcap: None,
             normalization: crate::models::dense::NormalizationKind::Rms,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation: Activation::Silu,
             hidden: 16,
             max_sequence_length: 64,
@@ -1853,6 +1911,39 @@ mod tests {
                 max_inline_bytes,
             },
         )
+    }
+    #[test]
+    fn dense_actual_gains_reject_nonfinite_and_nonunit_parallel_policies() {
+        for (field, bad) in [
+            ("embedding", f32::NAN),
+            ("residual", f32::INFINITY),
+            ("logits", f32::NEG_INFINITY),
+        ] {
+            let mut def = definition();
+            match field {
+                "embedding" => def.embedding_gain = bad,
+                "residual" => def.residual_gain = bad,
+                _ => def.logits_gain = bad,
+            }
+            let error = resolve(def, 4, 64).unwrap_err().to_string();
+            assert!(
+                error.contains(field) && error.contains("must be finite"),
+                "{error}"
+            );
+        }
+        for policy in [
+            ResidualKind::ParallelSharedNorm,
+            ResidualKind::ParallelDualNorm,
+        ] {
+            let mut def = definition();
+            def.residual_gain = -0.75;
+            def.layers[0].residual = policy;
+            let error = resolve(def, 4, 64).unwrap_err().to_string();
+            assert!(
+                error.contains("-0.75") && error.contains(&format!("{policy:?}")),
+                "{error}"
+            );
+        }
     }
     #[test]
     fn shared_dense_semantic_roles_build_without_container_naming() -> Result<()> {

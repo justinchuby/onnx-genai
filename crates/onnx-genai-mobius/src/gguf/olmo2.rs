@@ -203,6 +203,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             final_softcap: None,
             normalization: NormalizationKind::Rms,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation: Activation::Silu,
             hidden,
             max_sequence_length: scalar(index, "olmo2.context_length")?,

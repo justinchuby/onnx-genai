@@ -43,6 +43,8 @@ pub struct Fixture {
     pub rotary_frequency_factors: Option<Vec<f32>>,
     pub rotary_cos_sin_scale: f32,
     pub embedding_gain: f32,
+    pub residual_gain: f32,
+    pub logits_gain: f32,
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
@@ -85,6 +87,8 @@ impl Fixture {
             rotary_frequency_factors: None,
             rotary_cos_sin_scale: 1.,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
             per_head_qk_layer_norm: false,
@@ -418,7 +422,7 @@ impl Fixture {
                 let residual = xs[t]
                     .iter()
                     .zip(&attn)
-                    .map(|(&a, &b)| a + b)
+                    .map(|(&a, &b)| a + b * self.residual_gain)
                     .collect::<Vec<_>>();
                 assert!(
                     !(self.parallel_shared_norm && self.parallel_dual_norm),
@@ -507,7 +511,11 @@ impl Fixture {
                         .map(|((&x, a), f)| x + (a + f))
                         .collect()
                 } else {
-                    residual.iter().zip(down).map(|(&a, b)| a + b).collect()
+                    residual
+                        .iter()
+                        .zip(down)
+                        .map(|(&a, b)| a + b * self.residual_gain)
+                        .collect()
                 };
             }
         }
@@ -532,6 +540,7 @@ impl Fixture {
                     )
                     .into_iter()
                     .map(|value| {
+                        let value = value * self.logits_gain;
                         self.final_softcap
                             .map_or(value, |cap| cap * (value / cap).tanh())
                     })
