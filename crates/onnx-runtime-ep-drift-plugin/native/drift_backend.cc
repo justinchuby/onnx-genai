@@ -5297,6 +5297,92 @@ MAIN_FUNCTION($0) {
 } // namespace
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
+                                int32_t value_words, int32_t table_rows,
+                                int32_t canonical_float, const int32_t *table,
+                                char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (elements <= 0 || elements > INT32_MAX / 4 || table_rows < 1 ||
+        table_rows > INT32_MAX / 4 || !table || key_words < 1 || key_words > 2 ||
+        value_words < 1 || value_words > 2 || canonical_float < 0 ||
+        canonical_float > 1 || (canonical_float && key_words != 1)) {
+      throw std::invalid_argument("ML Drift LabelEncoder has invalid word or table geometry");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(BHWC(1, 1, elements, key_words), DataType::kInt32);
+    const auto output = builder.AddTensor(BHWC(1, 1, elements, value_words), DataType::kInt32);
+    TensorDescriptor descriptor(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+    descriptor.SetBHWCShape(BHWC(1, 1, table_rows, 4));
+    descriptor.UploadData(table);
+    const auto dictionary = builder.AddConstantTensor(std::move(descriptor));
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("source", input.tensor_desc);
+    op->AddSrcTensor("dictionary", dictionary.tensor_desc);
+    op->AddDstTensor("mapped", output.tensor_desc);
+    op->args_.AddInt("entries", table_rows - 1);
+    op->args_.AddInt("key_words", key_words);
+    op->args_.AddInt("canonical_float", canonical_float);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.mapped.Width()) return;
+  int4 input_words = args.source.Read(x, 0, 0, 0);
+  uint key_low = ucl::Reinterpret<int, uint>(input_words.x);
+  uint key_high = args.key_words == 2 ? ucl::Reinterpret<int, uint>(input_words.y) : 0u;
+  if (args.canonical_float != 0) {
+    uint mag = key_low & 0x7fffffffu;
+    if (mag == 0u) key_low = 0u;
+    if (mag > 0x7f800000u) key_low = 0x7fc00000u;
+  }
+  int left = 0;
+  int right = args.entries;
+  while (left < right) {
+    int middle = left + (right - left) / 2;
+    int4 row = args.dictionary.Read(middle, 0, 0, 0);
+    uint low_word = ucl::Reinterpret<int, uint>(row.x);
+    uint high_word = ucl::Reinterpret<int, uint>(row.y);
+    if (high_word < key_high || (high_word == key_high && low_word < key_low)) {
+      left = middle + 1;
+    } else {
+      right = middle;
+    }
+  }
+  int4 pair = args.dictionary.Read(left, 0, 0, 0);
+  if (left < args.entries &&
+      (ucl::Reinterpret<int, uint>(pair.x) != key_low ||
+       ucl::Reinterpret<int, uint>(pair.y) != key_high)) {
+    pair = args.dictionary.Read(args.entries, 0, 0, 0);
+  }
+  int4 result = ucl::Init<int4>(0);
+  result.x = pair.z;
+  result.y = pair.w;
+  args.mapped.Write(result, x, 0, 0);
+}
+)";
+    builder.AddGpuOperation({input, dictionary}, output, std::move(op), "onnx_ml_label_encoder");
+    graph->inputs = {input.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift LabelEncoder",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &exception) {
+    SetError(error, error_size, exception.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
                                const float *scale, const int32_t *imputation,
                                char *error, size_t error_size) {

@@ -300,6 +300,14 @@ nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
                                const float *scale, const int32_t *imputation,
                                char *error, size_t error_size);
 
+// Dictionary rows contain key-low, key-high, value-low, value-high raw words.
+// Sorted keys precede the final row carrying the default value.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
+                                int32_t value_words, int32_t table_rows,
+                                int32_t canonical_float, const int32_t *table,
+                                char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
                                      const int32_t *capacities, size_t count,

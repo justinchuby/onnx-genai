@@ -160,6 +160,9 @@ ArrayFeatureExtractor preserves FP32, FP64, INT32 and INT64 element bits while
 gathering the final axis with INT64 indices. Imputer supports FP32, INT32 and
 INT64 values, and FeatureVectorizer assembles FP32 rows from FP32 or integer
 inputs with per-input width and zero padding.
+Numeric LabelEncoder maps FP32 or INT64 keys to FP32 or INT64 values using
+a GPU dictionary lookup. Opset 2 compares float keys by their bits, and
+opset 4 matches every NaN payload to a NaN key. Output values preserve their bits.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.

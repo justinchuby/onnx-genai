@@ -6690,6 +6690,80 @@ fn check_ml_preprocess(
     Ok(())
 }
 
+fn check_label_encoder(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let nan = f32::from_bits(0x7fc0_0001);
+    let other_nan = f32::from_bits(0xffc0_0300);
+    for opset in [2, 4] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("ai.onnx.ml".into(), opset);
+        let dim = Dim::Symbolic(graph.intern_symbol("label_count"));
+        let x = graph.create_named_value("x", DataType::Float32, vec![dim]);
+        let y = graph.create_named_value("y", DataType::Int64, vec![dim]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes.insert(
+            "keys_floats".into(),
+            Attribute::Floats(vec![0.0, -0.0, nan, 1.0, 1.0]),
+        );
+        node.attributes.insert(
+            "values_int64s".into(),
+            Attribute::Ints(vec![i64::MAX, i64::MIN, 30, 40, 50]),
+        );
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let values = [0.0, -0.0, nan, other_nan, 1.0, -2.0];
+        let outputs = if opset == 2 {
+            [i64::MAX, i64::MIN, 30, -1, 50, -1]
+        } else {
+            [i64::MIN, i64::MIN, 30, 30, 50, -1]
+        };
+        for count in [6, 3, 6] {
+            let input = Tensor::from_f32(&[count], &values[..count])?;
+            let result = session.run(&[("x", &input)])?;
+            assert_eq!(result[0].to_vec_i64(), outputs[..count]);
+        }
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.domain = "ai.onnx.ml".into();
+    node.attributes.insert(
+        "keys_int64s".into(),
+        Attribute::Ints(vec![-1, i64::MIN, i64::MAX]),
+    );
+    node.attributes.insert(
+        "values_floats".into(),
+        Attribute::Floats(vec![2.0, -0.0, other_nan]),
+    );
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let input = Tensor::from_i64(&[4], &[i64::MAX, -1, i64::MIN, 0])?;
+    let result = session.run(&[("x", &input)])?;
+    let expected = [other_nan, 2.0, -0.0, -0.0];
+    assert_eq!(
+        result[0]
+            .to_vec_f32()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        expected.map(f32::to_bits),
+    );
+    println!(
+        "PASS: strict numeric LabelEncoder with versioned NaN/zero keys and exact output bits"
+    );
+    Ok(())
+}
+
 fn check_ml_features(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -10603,6 +10677,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_tfidf(build)?;
     check_ml_preprocess(build)?;
     check_ml_features(build)?;
+    check_label_encoder(build)?;
     check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;
