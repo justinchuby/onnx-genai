@@ -3626,6 +3626,56 @@ fn check_space_depth(
     Ok(())
 }
 
+fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let bases = [
+        -2.0f32,
+        -3.0,
+        -2.0,
+        -2.0,
+        -0.0,
+        -0.0,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for shape in [vec![], vec![bases.len()]] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 15);
+        let a = graph.create_named_value("base", DataType::Float32, static_shape([bases.len()]));
+        let b = graph.create_named_value(
+            "exponent",
+            DataType::Float32,
+            static_shape(shape.iter().copied()),
+        );
+        let y = graph.create_named_value("output", DataType::Float32, static_shape([bases.len()]));
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Pow", vec![Some(a), Some(b)], vec![y]));
+
+        let exponents = if shape.is_empty() {
+            vec![2.0]
+        } else {
+            vec![2.0, 3.0, -3.0, 0.5, 3.0, -3.0, 3.0, 0.0]
+        };
+        let base = Tensor::from_f32(&[bases.len()], &bases)?;
+        let exponent = Tensor::from_f32(&shape, &exponents)?;
+        let output = build(graph)?.run(&[("base", &base), ("exponent", &exponent)])?;
+        for (index, actual) in output[0].to_vec_f32().into_iter().enumerate() {
+            let expected = bases[index].powf(exponents[index % exponents.len()]);
+            anyhow::ensure!(
+                (actual.is_nan() && expected.is_nan())
+                    || (actual.to_bits() == expected.to_bits())
+                    || (expected.is_finite()
+                        && expected != 0.0
+                        && (actual - expected).abs() < 0.0001),
+                "Pow index {index} expected {expected:?}, got {actual:?}"
+            );
+        }
+        println!("PASS: strict FP32 Pow handles signed bases with exponent shape {shape:?}");
+    }
+    Ok(())
+}
+
 fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let values = [
         i64::MIN,
@@ -4983,6 +5033,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_conv2d(build)?;
     check_space_depth(build)?;
+    check_pow(build)?;
     check_gather(build)?;
     check_gather_elements(build)?;
     check_window_pool(build)?;

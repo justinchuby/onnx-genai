@@ -47,20 +47,35 @@ as the third argument. Additional Bazel flags may follow `--`, for example
 Target-specific GPU SDKs and drivers are supplied by the deployment
 environment.
 
-The strict Session example checks partition coverage with CPU fallback
+The strict Session integration test checks partition coverage with CPU fallback
 disabled. The [decoder validation](decoder-validation.md) compares ONNX
 prefill and cached decode logits and KV outputs against nxrt CPU, with
 an option to require every runtime node to execute through the EP.
+
+The native GenAI decoder also has an opt-in SmolLM2 hardware test. Run it
+with an ONNX export and the matching plugin and backend libraries:
+
+```sh
+NXRT_ML_DRIFT_TEST_DECODER=/absolute/path/model-inferred.onnx \
+  NXRT_ML_DRIFT_TEST_PLUGIN=/absolute/path/libonnx_runtime_ep_drift_plugin.dylib \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
+  NXRT_ML_DRIFT_TEST_DEVICE=metal \
+  cargo test -p onnx-genai-engine --lib drift_native_decoder_runs_prefill_and_cached_decode -- --ignored --nocapture
+```
+
+Each phase must compile into one Drift partition. The test transfers
+host KV snapshots between fixed-shape executors and compares prefill
+and both cached decode steps against the native CPU decoder.
 
 ## Platform evidence
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max strict Session and ONNX decoder parity |
-| macOS arm64, OpenCL | Physical M1 Max OpenCL probe and strict Session |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn strict Session on the physical Apple M1 Max GPU. Validated with Dawn release v20261204.172925. |
-| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed strict Session. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
+| macOS arm64, OpenCL | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. SmolLM2 prefill matched the CPU greedy token, with maximum logit error 0.00960 against a 0.005 limit. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical Apple M1 Max GPU passed strict Session and native GenAI SmolLM2 prefill plus two cached steps. |
+| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed 254 strict Session checks. Signed physical-device execution remains pending. |
 | Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
 | Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. A WASM Session build additionally stops on the memory governor's 64-bit allocation hash, getrandom configuration, and the missing target C sysroot. Browser execution needs a WASM Session host, an externally created WebGPU device and suspendable readback through ML Drift's Emscripten path. |
 

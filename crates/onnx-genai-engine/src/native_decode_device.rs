@@ -155,14 +155,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a Metal device"]
-    fn drift_native_decoder_runs_prefill_and_cached_decode_on_metal() -> anyhow::Result<()> {
+    #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a configured backend"]
+    fn drift_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> {
         use crate::NativeDecodeSession;
 
         let model = std::env::var("NXRT_ML_DRIFT_TEST_DECODER")?;
         let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
             anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")
         })?;
+        let backend = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+        let device = match backend.as_str() {
+            "metal" => onnx_runtime_ir::DeviceType::Mlx,
+            "webgpu" => onnx_runtime_ir::DeviceType::WebGpu,
+            "opencl" | "opengl_es" => onnx_runtime_ir::DeviceType::Custom(0),
+            _ => anyhow::bail!("unsupported NXRT_ML_DRIFT_TEST_DEVICE {backend:?}"),
+        };
         let tokens = [1, 42, 314, 209, 15, 7, 91, 12];
         enum Extent {
             Query,
@@ -232,8 +239,8 @@ mod tests {
                 &model,
                 NativeDecodeDevice::Plugin {
                     library: plugin.clone().into(),
-                    registration_name: Some("ml_drift:metal".into()),
-                    provider_name: "metal".into(),
+                    registration_name: Some(format!("ml_drift:{backend}")),
+                    provider_name: backend.clone(),
                     require_full_graph: true,
                     dimension_overrides,
                     host_arenas: None,
@@ -247,7 +254,7 @@ mod tests {
             assert_eq!(node.op_type, "NativePluginFused");
             let placement = node.device.expect("Drift partition placement");
             // The registration also verifies the native backend name.
-            assert_eq!(placement.device_type, onnx_runtime_ir::DeviceType::Mlx);
+            assert_eq!(placement.device_type, device);
             decoder.bind_semantic_payload_scope(scope.clone())?;
             Ok(decoder)
         };
@@ -285,7 +292,7 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_error < 0.005, "{stage} logit max error {max_error}");
             println!(
-                "Metal {stage}: one partition, greedy token {token}, max logit error {max_error}"
+                "Drift {backend} {stage}: one partition, greedy token {token}, max logit error {max_error}"
             );
             if stage != "decode 2" {
                 previous = Some(decoder.snapshot_past()?);

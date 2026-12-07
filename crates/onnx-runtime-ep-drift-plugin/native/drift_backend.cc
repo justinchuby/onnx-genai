@@ -71,7 +71,6 @@ ml_drift::OperationType BinaryOperation(uint32_t op) {
     case NXRT_DRIFT_MINIMUM: return OperationType::kMinimum;
     case NXRT_DRIFT_MUL: return OperationType::kMul;
     case NXRT_DRIFT_DIV: return OperationType::kDiv;
-    case NXRT_DRIFT_POW: return OperationType::kPow;
     default: throw std::invalid_argument("ML Drift binary operation is unsupported");
   }
 }
@@ -344,7 +343,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 }
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize
+  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -391,6 +390,48 @@ MAIN_FUNCTION($0) {
       op->code_ += "  if (" + b + " > 0.0f) {\n    " + result_lane +
                    " = ucl::Reinterpret<uint, float>(0x7f800000u | "
                    "(ucl::Convert<uint>(" + b + ") << 22u));\n  }\n";
+    } else if (action == FloatBinaryAction::kPow) {
+      // WGSL pow has an undefined result for negative bases. Handle the
+      // sign and exceptional values before evaluating the positive magnitude.
+      op->code_ += "  { float base = " + a + "; float exponent = " + b + ";\n";
+      op->code_ += R"(
+    uint base_bits = ucl::Reinterpret<float, uint>(base);
+    uint abs_base = base_bits & 0x7fffffffu;
+    uint abs_exp = ucl::Reinterpret<float, uint>(exponent) & 0x7fffffffu;
+    uint nan_bits = 0x7fc00000u | (base_bits & 0x80000000u);
+    float value;
+    if (abs_exp == 0u || base_bits == 0x3f800000u) {
+      value = 1.0f;
+    } else if (abs_base > 0x7f800000u || abs_exp > 0x7f800000u) {
+      value = ucl::Reinterpret<uint, float>(nan_bits);
+    } else if (abs_exp == 0x7f800000u) {
+      value = 1.0f;
+      if (abs_base != 0x3f800000u) {
+        value = (abs_base > 0x3f800000u) == (exponent > 0.0f)
+            ? ucl::Reinterpret<uint, float>(abs_exp) : 0.0f;
+      }
+    } else if (exponent == 2.0f) {
+      value = base * base;
+    } else {
+      float abs_exponent = fabs(exponent);
+      bool integer = abs_exponent == floor(abs_exponent);
+      uint sign = 0u;
+      if (integer && abs_exponent < 16777216.0f &&
+          (ucl::Convert<uint>(abs_exponent) & 1u) != 0u) {
+        sign = base_bits & 0x80000000u;
+      }
+      if (abs_base == 0u || abs_base == 0x7f800000u) {
+        uint magnitude = (abs_base == 0u) == (exponent < 0.0f) ? 0x7f800000u : 0u;
+        value = ucl::Reinterpret<uint, float>(magnitude | sign);
+      } else if ((base_bits & 0x80000000u) != 0u && !integer) {
+        value = ucl::Reinterpret<uint, float>(nan_bits);
+      } else {
+        float magnitude = pow(fabs(base), exponent);
+        value = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(magnitude) | sign);
+      }
+    }
+)";
+      op->code_ += "    " + result_lane + " = value;\n  }\n";
     } else if (action == FloatBinaryAction::kShiftedExp) {
       // If the maximum is infinite, avoid subtracting infinities.
       op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
@@ -430,6 +471,16 @@ MAIN_FUNCTION($0) {
   builder.AddGpuOperation({left, expanded}, output, std::move(op),
                           "onnx_float_binary");
   return output;
+}
+
+ml_drift::TensorHandle LowerBinary(ml_drift::GpuModelBuilder &builder,
+                                  const ml_drift::TensorHandle &left,
+                                  const ml_drift::TensorHandle &right,
+                                  uint32_t op) {
+  if (op == NXRT_DRIFT_POW) {
+    return FloatBinary(builder, left, right, FloatBinaryAction::kPow);
+  }
+  return builder.Elementwise(left, right, BinaryOperation(op));
 }
 
 ml_drift::TensorHandle SpaceDepth(ml_drift::GpuModelBuilder &builder,
@@ -830,8 +881,7 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
       values.push_back(unary
           ? LowerUnary(builder, values[node.left], node.op,
                        graph->backend->Info())
-          : builder.Elementwise(values[node.left], values[node.right],
-                                BinaryOperation(node.op)));
+          : LowerBinary(builder, values[node.left], values[node.right], node.op));
     }
     for (size_t i = 0; i < output_count; ++i) {
       if (outputs[i] < input_count || outputs[i] >= values.size()) {
@@ -1986,7 +2036,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
               actions[node.op - NXRT_DRIFT_REGION_LEAKY_RELU]));
         } else {
           values.push_back(
-              builder.Elementwise(expanded, right, BinaryOperation(node.op)));
+              LowerBinary(builder, expanded, right, node.op));
         }
       } else {
         throw std::invalid_argument(
@@ -2064,7 +2114,6 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
       output[i] = std::max(left[i], right[i]);
     }
     Channels(output, 4);
-    const auto operation = BinaryOperation(op);
     const BHWC left_shape(left[0], left[1], left[2], left[3]);
     const BHWC right_shape(right[0], right[1], right[2], right[3]);
     const BHWC output_shape(output[0], output[1], output[2], output[3]);
@@ -2074,7 +2123,7 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
     const auto a = builder.AddTensor(left_shape, DataType::kFloat32);
     const auto b = builder.AddTensor(right_shape, DataType::kFloat32);
     const auto expanded = left_shape == output_shape ? a : builder.Tile(a, output_shape);
-    const auto result = builder.Elementwise(expanded, b, operation);
+    const auto result = LowerBinary(builder, expanded, b, op);
     graph->inputs = {a.id, b.id};
     graph->outputs = {result.id};
     graph->input_ports = {{left_shape}, {right_shape}};
