@@ -124,6 +124,8 @@ jobs:
           nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
           nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_backend_name$' drift-backend-symbols.txt
+          grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
+          grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
           grep -E ' _nxrt_plugin_retain_model_function$' drift-plugin-symbols.txt
       - name: Check Windows DLL exports
@@ -136,6 +138,14 @@ jobs:
             throw 'The Drift OpenCL DLL must export nxrt_drift_backend_name.'
           }
           $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not inspect exports in onnx_runtime_ep_drift_plugin.dll.'
+          }
+          foreach ($entry in @('CreateEpFactories', 'ReleaseEpFactory')) {
+            if (!($symbols -match "Name: ${entry}$")) {
+              throw "The nxrt Drift plugin DLL must export ${entry}."
+            }
+          }
           if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_compiled_regions$')) {
             throw 'The nxrt Drift plugin DLL must export nxrt_drift_compiled_regions.'
           }
