@@ -48,6 +48,14 @@ struct KvTensor<B> {
 /// weights. State is committed only after the full forward and logits
 /// validation succeed.
 pub struct NativeExternalKvDecoder<B> {
+    source: Arc<ExternalKvModel>,
+    executor: Option<((usize, usize), NativeDecodeSession)>,
+    past: BTreeMap<String, KvTensor<B>>,
+    prefix_len: usize,
+    binding_stats: Vec<DeviceBindingTransferStats>,
+}
+
+struct ExternalKvModel {
     model: PreparedSessionModel,
     model_path: PathBuf,
     provider: Arc<dyn ExecutionProvider>,
@@ -56,10 +64,6 @@ pub struct NativeExternalKvDecoder<B> {
     base_dimensions: Vec<(String, usize, usize)>,
     abi: DecoderAbi,
     shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
-    executor: Option<((usize, usize), NativeDecodeSession)>,
-    past: BTreeMap<String, KvTensor<B>>,
-    prefix_len: usize,
-    binding_stats: Vec<DeviceBindingTransferStats>,
 }
 
 impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
@@ -135,7 +139,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         let model = builder
             .prepare_model()
             .with_context(|| format!("admit external KV model '{}'", model.display()))?;
-        Ok(Self {
+        Ok(Self::from_source(Arc::new(ExternalKvModel {
             model,
             model_path,
             provider,
@@ -144,15 +148,26 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             base_dimensions,
             abi,
             shape_axes,
+        })))
+    }
+
+    fn from_source(source: Arc<ExternalKvModel>) -> Self {
+        Self {
+            source,
             executor: None,
             past: BTreeMap::new(),
             prefix_len: 0,
             binding_stats: Vec::new(),
-        })
+        }
+    }
+
+    pub(crate) fn request_factory(&self) -> impl Fn() -> Self + Send + Sync + 'static {
+        let source = Arc::clone(&self.source);
+        move || Self::from_source(Arc::clone(&source))
     }
 
     pub(crate) fn model_path(&self) -> &std::path::Path {
-        &self.model_path
+        &self.source.model_path
     }
 
     pub fn prefix_len(&self) -> usize {
@@ -203,23 +218,23 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .is_none_or(|(active, _)| *active != profile)
         {
             let mut builder = InferenceSession::builder()
-                .prepared_model(self.model.clone())
+                .prepared_model(self.source.model.clone())
                 .option("optimization", "basic")
-                .execution_provider(Arc::clone(&self.provider))
-                .fallback_execution_provider(Arc::clone(&self.cpu));
-            if let Some((library, capacities)) = &self.host_arenas
+                .execution_provider(Arc::clone(&self.source.provider))
+                .fallback_execution_provider(Arc::clone(&self.source.cpu));
+            if let Some((library, capacities)) = &self.source.host_arenas
                 && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
-                    self.cpu.as_ref(),
+                    self.source.cpu.as_ref(),
                     library,
                     Some(*capacities),
                 )?
             {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            for (port, axis, extent) in &self.base_dimensions {
+            for (port, axis, extent) in &self.source.base_dimensions {
                 builder = builder.dimension_override(port, *axis, *extent);
             }
-            for (port, axis, extent) in &self.shape_axes {
+            for (port, axis, extent) in &self.source.shape_axes {
                 let value = match extent {
                     NativeDecodeExtent::Query => query,
                     NativeDecodeExtent::Past => past,
@@ -230,7 +245,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             let session = builder.build().with_context(|| {
                 format!("compile external KV decoder for query {query} and past {past}")
             })?;
-            let decoder = NativeDecodeSession::from_session_with_io(session, &self.abi)?;
+            let decoder = NativeDecodeSession::from_session_with_io(session, &self.source.abi)?;
             Some((profile, decoder))
         } else {
             None

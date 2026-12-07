@@ -282,6 +282,8 @@ impl OrtEngineWorkerFactory {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: Some(Arc::clone(&self.session_environment.environment)),
         })
@@ -1280,6 +1282,8 @@ impl Engine {
             sessions: HashMap::new(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: Some(environment),
             session: Some(session),
@@ -2368,6 +2372,8 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         })

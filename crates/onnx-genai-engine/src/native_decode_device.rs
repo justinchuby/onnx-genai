@@ -286,24 +286,37 @@ mod tests {
         );
         assert_eq!(engine.scheduler.running_count(), 0);
 
+        let cache_lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lengths = cache_lengths.clone();
+        engine.configure_external_kv(make_decoder()?, move |dtype, shape| {
+            assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
+            lengths.lock().unwrap().push(shape[2]);
+            Ok(backend.allocate(shape.to_vec())?)
+        })?;
         let mut events = Vec::new();
-        let mut cache_lengths = Vec::new();
-        let result = engine.generate_with_external_kv(
-            request,
-            make_decoder()?,
-            |dtype, shape| {
-                assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
-                cache_lengths.push(shape[2]);
-                Ok(backend.allocate(shape.to_vec())?)
-            },
+        let mut admissions = 0;
+        let result = engine.generate_with_callbacks(
+            request.clone(),
+            Some(&mut || admissions += 1),
             Some(&mut |event| {
                 events.push(event.token_id);
                 Ok(())
             }),
         )?;
+        assert_eq!(admissions, 1);
         assert_eq!(result.token_ids, vec![1, 1, 1]);
         assert_eq!(events, result.token_ids);
-        assert_eq!(cache_lengths, [1, 1, 2, 2, 3, 3]);
+        assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
+        assert_eq!(engine.scheduler.running_count(), 0);
+
+        // A configured Engine has already admitted the graph and its immutable weights.
+        std::fs::rename(&model, package.path().join("admitted-model.onnx"))?;
+        let second = engine.generate(request)?;
+        assert_eq!(second.token_ids, result.token_ids);
+        assert_eq!(
+            *cache_lengths.lock().unwrap(),
+            [1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3]
+        );
         assert_eq!(engine.scheduler.running_count(), 0);
         Ok(())
     }
