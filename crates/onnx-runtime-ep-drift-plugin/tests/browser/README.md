@@ -24,10 +24,12 @@ The test module links Emdawnwebgpu and uses Asyncify because the browser GPU
 readback is asynchronous. It reports adapter identity and both WebGPU counters.
 
 The same build emits `nxrt_drift_browser_backend.wasm` as an Emscripten side
-module. The Rust Drift provider can also be compiled as a side module using
-`CXXFLAGS_wasm32_unknown_emscripten=-fPIC` and the following command.
+module. The Rust Drift provider can also be compiled separately. Use the same
+Emscripten SDK sysroot when generating its C ABI bindings.
 
 ```sh
+BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--sysroot=\"$(em-config CACHE)/sysroot\"" \
+CXXFLAGS_wasm32_unknown_emscripten=-fPIC \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --locked --release --target wasm32-unknown-emscripten \
   -p onnx-runtime-ep-drift-plugin --lib
 ```

@@ -35,6 +35,10 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
 export CARGO_PROFILE_RELEASE_DEBUG=0
 export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 export CXXFLAGS_wasm32_unknown_emscripten="${CXXFLAGS_wasm32_unknown_emscripten:-} -fPIC"
+if [[ -z ${BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten:-} ]]; then
+  emscripten_cache=$(em-config CACHE)
+  export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--sysroot=\"$emscripten_cache/sysroot\""
+fi
 target=wasm32-unknown-emscripten
 build="${CARGO_TARGET_DIR}/$target/release"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-drift-session.XXXXXX")
