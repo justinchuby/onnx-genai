@@ -151,6 +151,72 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_scatter_nd(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [2, 2, 3];
+    let data: Vec<f32> = (0..12).map(|value| value as f32 + 1.).collect();
+    let data_tensor = Tensor::from_f32(&shape, &data)?;
+    for (opset, dtype, reduction) in [
+        (18, DataType::Int64, "none"),
+        (18, DataType::Int64, "add"),
+        (29, DataType::Int32, "max"),
+    ] {
+        let indices_shape = [3, 2];
+        let updates_shape = [3, 3];
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let i = graph.create_named_value("i", dtype, static_shape(indices_shape));
+        let u = graph.create_named_value("u", DataType::Float32, static_shape(updates_shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        for input in [x, i, u] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "ScatterND",
+            vec![Some(x), Some(i), Some(u)],
+            vec![y],
+        );
+        node.attributes
+            .insert("reduction".into(), Attribute::String(reduction.into()));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let changes = [21., -2., 23., 31., 32., -4., 3., 42., 43.];
+        let updates = Tensor::from_f32(&updates_shape, &changes)?;
+        for coordinates in [[0_i32, -1, 1, 0, 0, 1], [1, 1, 1, 1, -1, 0]] {
+            let index = if dtype == DataType::Int64 {
+                Tensor::from_i64(&indices_shape, &coordinates.map(i64::from))?
+            } else {
+                let raw = coordinates.map(i32::to_le_bytes).concat();
+                Tensor::from_raw(dtype, indices_shape.to_vec(), &raw)?
+            };
+            let mut expected = data.clone();
+            for (coords, updates) in coordinates.chunks_exact(2).zip(changes.chunks_exact(3)) {
+                let offset = (coords[0].rem_euclid(2) * 2 + coords[1].rem_euclid(2)) as usize * 3;
+                for (i, &update) in updates.iter().enumerate() {
+                    let value = &mut expected[offset + i];
+                    *value = match reduction {
+                        "add" => *value + update,
+                        "max" => value.max(update),
+                        _ => update,
+                    };
+                }
+            }
+            let result = session.run(&[("x", &data_tensor), ("i", &index), ("u", &updates)])?;
+            anyhow::ensure!(
+                result[0].shape == shape && result[0].to_vec_f32() == expected,
+                "strict ScatterND-{opset} {reduction}: expected {expected:?}, got {:?}",
+                result[0].to_vec_f32()
+            );
+        }
+        println!("PASS: strict FP32 ScatterND-{opset} {reduction} with {dtype:?} slice indices");
+    }
+    Ok(())
+}
+
 fn check_scatter_elements(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4626,6 +4692,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dropout(build)?;
     check_compress(build)?;
     check_scatter_elements(build)?;
+    check_scatter_nd(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

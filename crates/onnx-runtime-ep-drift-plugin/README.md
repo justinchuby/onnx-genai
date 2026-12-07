@@ -56,6 +56,8 @@ The host resolves output length and selected indices; the GPU copies the data.
 ScatterElements supports FP32 replacement, add, multiply, min, and max,
 plus word-preserving INT32 and UINT32 replacement. The host validates and
 groups indices, and the GPU applies updates in their input order.
+ScatterND uses the same update kernel for indexed slices. It accepts INT64
+index tuples and INT32 tuples from opset 29.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
