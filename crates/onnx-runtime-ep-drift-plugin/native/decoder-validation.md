@@ -459,6 +459,18 @@ runs per phase after warmup.
 | Cached decode 1 | 9.367 ms | 9.603 ms |
 | Cached decode 2 | 9.772 ms | 9.678 ms |
 
+### Native GenAI validation after the matrix operator batch
+
+The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
+and the eight-token package prompt. On the Apple M1 Max, Metal, OpenCL, and
+Dawn WebGPU each ran one GPU partition per stage with CPU fallback disabled.
+ANGLE SwiftShader also ran one partition per stage through OpenGL ES. All
+four returned greedy tokens `4093, 198, 1780` and matched the native CPU
+reference within `1.4e-4` maximum absolute logit error across the three stages.
+The Metal package test used `Engine::from_dir` and `Engine::generate`,
+wrote 60 shared KV outputs per stage, and verified zero host binding transfers
+and reuse across requests.
+
 ### Browser WebGPU decoder
 
 Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with

@@ -194,9 +194,9 @@ If, Loop and Scan use the native Session graph compiler for control decisions.
 With fallback disabled, their subgraphs use Drift for admitted tensor
 kernels. Values crossing the graph-kernel ABI boundary must be fixed-width
 tensors. Scan-8 and unbound external initializers are outside that ABI path.
-Optional and Sequence operators use native Session container handling,
-including inside native control-flow bodies. Tensor arithmetic at those
-boundaries uses the same strict Drift placement policy.
+The native Session handles Optional and Sequence containers, including
+SplitToSequence and ConcatFromSequence, inside and outside control flow. The
+strict placement policy still applies to tensor arithmetic at these boundaries.
 ONNX ML Binarizer, Normalizer and Scaler support FP32, INT32 and INT64 inputs.
 Binarizer preserves the input type and compares integral thresholds exactly
 for integer data. Normalizer supports MAX, L1 and L2 row normalization, and
