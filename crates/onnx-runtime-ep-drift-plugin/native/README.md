@@ -121,11 +121,11 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 281 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
-| macOS arm64, OpenCL | Physical M1 Max passed 280 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 280 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 280 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| iOS 17 target, arm64 | The iPhone 17 simulator passed 281 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | Physical M1 Max passed 282 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, OpenCL | Physical M1 Max passed 281 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 281 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 281 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 282 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. Signed physical-device execution remains pending. |
 | Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
 | Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. A WASM Session build additionally stops on the memory governor's 64-bit allocation hash, getrandom configuration, and the missing target C sysroot. Browser execution needs a WASM Session host, an externally created WebGPU device and suspendable readback through ML Drift's Emscripten path. |
 

@@ -4643,6 +4643,95 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
+                       size_t error_size) {
+  try {
+    using namespace ml_drift;
+    const int32_t coordinate_factors[] = {count, 4};
+    Channels(coordinate_factors, 2);
+    if (rows <= 0 || rows > count) {
+      throw std::invalid_argument("ML Drift NonMaxSuppression has invalid tile geometry");
+    }
+    const int words = (count + 31) / 32;
+    const int32_t output_factors[] = {rows, words};
+    const BHWC coords_shape(1, 1, count, 4);
+    const BHWC control_shape(1, 1, 1, 2);
+    const BHWC output_shape(1, 1, 1, Channels(output_factors, 2));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto boxes = builder.AddTensor(coords_shape, DataType::kFloat32);
+    const auto controls = builder.AddTensor(control_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    const int slices = (output_shape.c + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int grid_rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(grid_rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (grid_rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("boxes", boxes.tensor_desc);
+    op->AddSrcTensor("controls", controls.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("words", words);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  int4 control = args.controls.Read(0, 0, 0);
+  float threshold = ucl::Reinterpret<int, float>(control.y);
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int left = control.x + index / args.words;
+    int first = (index % args.words) * 32;
+    if (left >= args.boxes.Width() || first + 31 <= left) continue;
+    float4 a = args.boxes.Read(left, 0, 0);
+    float area_a = max(0.0f, a.z - a.x) * max(0.0f, a.w - a.y);
+    uint mask = 0u;
+    for (int bit = 0; bit < 32; ++bit) {
+      int right = first + bit;
+      if (right <= left || right >= args.boxes.Width()) continue;
+      float4 b = args.boxes.Read(right, 0, 0);
+      float height = max(0.0f, min(a.z, b.z) - max(a.x, b.x));
+      float width = max(0.0f, min(a.w, b.w) - max(a.y, b.y));
+      float area_b = max(0.0f, b.z - b.x) * max(0.0f, b.w - b.y);
+      float intersection = height * width;
+      float union_area = area_a + area_b - intersection;
+      float overlap = 0.0f;
+      if (union_area > 0.0f) overlap = intersection / union_area;
+      if (!(overlap <= threshold)) mask |= 1u << ucl::Convert<uint>(bit);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(mask);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({boxes, controls}, output, std::move(op), "onnx_nms_overlap");
+    graph->inputs = {boxes.id, controls.id};
+    graph->input_ports = {{coords_shape}, {control_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift NonMaxSuppression",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_nonzero(int32_t rank, int32_t count, char *error,
                            size_t error_size) {
   try {

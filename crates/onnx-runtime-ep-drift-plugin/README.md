@@ -84,6 +84,8 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+NonMaxSuppression computes packed overlap masks in GPU tiles, then selects
+boxes in stable descending score order for each batch and class.
 NonZero compacts positions from dense numeric or boolean host inputs,
 then generates axis-major INT64 coordinates on the GPU. Scalar and empty
 inputs use the ONNX zero-storage output shapes.

@@ -29,6 +29,7 @@ mod matmul_nbits;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
+mod non_max_suppression;
 mod nonzero;
 mod one_hot;
 mod range;
@@ -127,6 +128,7 @@ struct Backend {
     compile_roi_pool: roi_align::Compile,
     compile_max_unpool: max_unpool::Compile,
     compile_nonzero: nonzero::Compile,
+    compile_nms: non_max_suppression::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -212,6 +214,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_nms: *library
+                    .get(b"nxrt_drift_compile_nms")
                     .map_err(symbol_error)?,
                 compile_nonzero: *library
                     .get(b"nxrt_drift_compile_nonzero")
@@ -1085,6 +1090,22 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "NonMaxSuppression" {
+            let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
+            if non_max_suppression::parse(node, opset).is_none()
+                || !non_max_suppression::supports(node, dtypes, &ranks)
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift NonMaxSuppression needs rank-3 FP32 boxes and scores and valid optional threshold inputs",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "MaxUnpool" {
             use onnx_runtime_ir::max_unpool as rules;
             if let Err(reason) = rules::validate_claim(node, opset, dtypes).and_then(|()| {
@@ -1441,6 +1462,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(center) = non_max_suppression::parse(node, opset) {
+            return Ok(non_max_suppression::prepare(
+                center,
+                Arc::clone(&self.backend),
+            ));
         }
         if node.is_default_domain() && node.op_type == "MaxUnpool" {
             return max_unpool::prepare(

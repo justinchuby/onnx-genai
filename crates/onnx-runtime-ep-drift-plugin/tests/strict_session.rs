@@ -3868,6 +3868,121 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_non_max_suppression(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    const BOXES: usize = 67;
+    for (opset, center) in [(10, false), (11, true)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let mut ports = Vec::new();
+        for (name, dtype, shape) in [
+            ("boxes", DataType::Float32, vec![2, BOXES, 4]),
+            ("scores", DataType::Float32, vec![2, 2, BOXES]),
+            ("limit", DataType::Int64, vec![]),
+            ("iou", DataType::Float32, vec![]),
+            ("score", DataType::Float32, vec![]),
+        ] {
+            let port = graph.create_named_value(name, dtype, static_shape(shape));
+            graph.add_input(port);
+            ports.push(Some(port));
+        }
+        let selected = Dim::Symbolic(graph.intern_symbol("selected"));
+        let output =
+            graph.create_named_value("output", DataType::Int64, vec![selected, Dim::Static(3)]);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "NonMaxSuppression", ports, vec![output]);
+        node.attributes
+            .insert("center_point_box".into(), Attribute::Int(i64::from(center)));
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph.clone())?;
+        let mut boxes = Vec::new();
+        let mut scores = Vec::new();
+        for batch in 0..2 {
+            for i in 0..BOXES {
+                // Cross the packed-mask word and tile boundaries with repeated, overlapping
+                // and disjoint boxes. Some overlaps have IoU exactly 1/2.
+                let x = if i < 3 {
+                    0.0
+                } else {
+                    ((i - 3) % 27) as f32 * 6.0 + 8.0
+                };
+                let y = batch as f32 * 5.0;
+                let w = if i % 3 == 0 { 1.0 } else { 2.0 };
+                boxes.extend(if center {
+                    [x + w * 0.5, y + 1.0, w, 2.0]
+                } else {
+                    [y + 2.0, x, y, x + w]
+                });
+            }
+            for class in 0..2 {
+                scores.extend((0..BOXES).map(|i| {
+                    if i == 3 {
+                        f32::NAN
+                    } else if i < 3 {
+                        1.0
+                    } else if class == 0 {
+                        0.75
+                    } else {
+                        (i % 5) as f32 * 0.25
+                    }
+                }));
+            }
+        }
+        let boxes = Tensor::from_f32(&[2, BOXES, 4], &boxes)?;
+        let scores = Tensor::from_f32(&[2, 2, BOXES], &scores)?;
+        for (limit, threshold, score_threshold) in [
+            (67, 0.5, 0.25),
+            (67, 1.0, 0.0),
+            (2, 0.0, 0.0),
+            (0, 0.5, 0.25),
+            (67, 0.5, 0.25),
+        ] {
+            let limit = Tensor::from_i64(&[], &[limit])?;
+            let iou = Tensor::from_f32(&[], &[threshold])?;
+            let score = Tensor::from_f32(&[], &[score_threshold])?;
+            let feeds = [
+                ("boxes", &boxes),
+                ("scores", &scores),
+                ("limit", &limit),
+                ("iou", &iou),
+                ("score", &score),
+            ];
+            let expected = reference.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(
+                actual[0].shape, expected[0].shape,
+                "center={center}, IoU={threshold}"
+            );
+            assert_eq!(
+                actual[0].as_bytes(),
+                expected[0].as_bytes(),
+                "center={center}, IoU={threshold}"
+            );
+        }
+        let limit = Tensor::from_i64(&[], &[-1])?;
+        let zero = Tensor::from_f32(&[], &[0.0])?;
+        let error = build(graph)?
+            .run(&[
+                ("boxes", &boxes),
+                ("scores", &scores),
+                ("limit", &limit),
+                ("iou", &zero),
+                ("score", &zero),
+            ])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("max_output_boxes_per_class must be nonnegative"),
+            "{error:#}"
+        );
+    }
+    println!(
+        "PASS: strict NonMaxSuppression tiled overlap, stable score ties, both coordinate modes and runtime limits"
+    );
+    Ok(())
+}
+
 fn check_nonzero(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let make = |dtype, rank: usize| {
         let mut graph = Graph::new();
@@ -6495,6 +6610,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_non_max_suppression(build)?;
     check_nonzero(build)?;
     check_max_unpool(build)?;
     check_max_roi_pool(build)?;
