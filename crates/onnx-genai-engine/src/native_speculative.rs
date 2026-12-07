@@ -615,6 +615,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
             &mut node,
             publication_destination,
+            None,
         )?;
         anyhow::ensure!(
             host.finished.is_none() && host.block.state.generated_tokens.is_empty(),
@@ -813,6 +814,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
                 &mut node,
                 publication_destination,
+                None,
             )?
         };
         while {

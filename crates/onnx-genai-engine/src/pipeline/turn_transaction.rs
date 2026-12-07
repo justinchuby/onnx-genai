@@ -657,7 +657,7 @@ fn clone_committed_output_state(
     })
 }
 
-fn clone_output_state_as_baseline(
+pub(crate) fn clone_output_state_as_baseline(
     value: &CommittedOutputState,
     scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<OutputPublicationBaseline> {

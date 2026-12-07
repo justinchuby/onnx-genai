@@ -1954,6 +1954,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             output_baselines,
             transaction.publication_mode(),
             &engine.worker.session_allocation_scope,
+            super::output::OutputSelection::All,
         )?);
         let begin_error = host
             .as_deref_mut()
@@ -3550,11 +3551,14 @@ impl WorkflowRuntime {
                         values.insert(output.clone(), emitted);
                     }
                     WorkflowEmitMode::Append => {
-                        let appended = if let Some(previous) = values.get(output) {
-                            append_workflow_value(previous, &emitted, append_axis(*axis, &emitted))?
-                        } else {
-                            emitted
-                        };
+                        let appended = retain_append_value(
+                            values.get(output),
+                            emitted,
+                            *axis,
+                            publication_journal
+                                .as_ref()
+                                .is_some_and(|journal| journal.is_partition_output(output)),
+                        )?;
                         values.insert(output.clone(), appended);
                     }
                     WorkflowEmitMode::Event => {
@@ -6334,82 +6338,82 @@ pub(super) fn workflow_row_wise_outputs(node: &WorkflowNode) -> std::collections
     outputs
 }
 
+fn collect_workflow_value_uses(node: &WorkflowNode, uses: &mut HashMap<String, usize>) {
+    let mut used = |value: &str| *uses.entry(value.to_string()).or_default() += 1;
+    match node {
+        WorkflowNode::Sequence { nodes } => {
+            for node in nodes {
+                collect_workflow_value_uses(node, uses);
+            }
+        }
+        WorkflowNode::Invoke { inputs, .. } => {
+            for value in inputs.values() {
+                used(value);
+            }
+        }
+        WorkflowNode::Loop {
+            setup,
+            body,
+            continue_when,
+            max_iterations,
+            carried,
+            ..
+        } => {
+            used(continue_when);
+            used(max_iterations);
+            for carry in carried {
+                used(&carry.current);
+                used(&carry.body_output);
+            }
+            collect_workflow_value_uses(setup, uses);
+            collect_workflow_value_uses(body, uses);
+        }
+        WorkflowNode::Branch {
+            predicate,
+            cases,
+            default,
+            outputs,
+            ..
+        } => {
+            used(predicate);
+            for phi in outputs.values() {
+                for value in phi.cases.values() {
+                    used(value);
+                }
+                if let Some(value) = &phi.default {
+                    used(value);
+                }
+            }
+            for case in cases.values() {
+                collect_workflow_value_uses(case, uses);
+            }
+            if let Some(default) = default {
+                collect_workflow_value_uses(default, uses);
+            }
+        }
+        WorkflowNode::Emit {
+            value,
+            when,
+            valid_length,
+            ..
+        } => {
+            used(value);
+            if let Some(value) = when {
+                used(value);
+            }
+            if let Some(value) = valid_length {
+                used(value);
+            }
+        }
+        WorkflowNode::Transfer { input, .. } => used(input),
+        WorkflowNode::ExecutionIsland { .. } => {}
+    }
+}
+
 pub(super) fn compile_movable_emit_values(
     node: &WorkflowNode,
     workflow: &WorkflowSpec,
 ) -> std::collections::HashSet<String> {
-    fn collect_uses(node: &WorkflowNode, uses: &mut HashMap<String, usize>) {
-        let mut used = |value: &str| *uses.entry(value.to_string()).or_default() += 1;
-        match node {
-            WorkflowNode::Sequence { nodes } => {
-                for node in nodes {
-                    collect_uses(node, uses);
-                }
-            }
-            WorkflowNode::Invoke { inputs, .. } => {
-                for value in inputs.values() {
-                    used(value);
-                }
-            }
-            WorkflowNode::Loop {
-                setup,
-                body,
-                continue_when,
-                max_iterations,
-                carried,
-                ..
-            } => {
-                used(continue_when);
-                used(max_iterations);
-                for carry in carried {
-                    used(&carry.current);
-                    used(&carry.body_output);
-                }
-                collect_uses(setup, uses);
-                collect_uses(body, uses);
-            }
-            WorkflowNode::Branch {
-                predicate,
-                cases,
-                default,
-                outputs,
-                ..
-            } => {
-                used(predicate);
-                for phi in outputs.values() {
-                    for value in phi.cases.values() {
-                        used(value);
-                    }
-                    if let Some(value) = &phi.default {
-                        used(value);
-                    }
-                }
-                for case in cases.values() {
-                    collect_uses(case, uses);
-                }
-                if let Some(default) = default {
-                    collect_uses(default, uses);
-                }
-            }
-            WorkflowNode::Emit {
-                value,
-                when,
-                valid_length,
-                ..
-            } => {
-                used(value);
-                if let Some(value) = when {
-                    used(value);
-                }
-                if let Some(value) = valid_length {
-                    used(value);
-                }
-            }
-            WorkflowNode::Transfer { input, .. } => used(input),
-            WorkflowNode::ExecutionIsland { .. } => {}
-        }
-    }
-
     fn collect_emits(node: &WorkflowNode, emits: &mut std::collections::HashSet<String>) {
         match node {
             WorkflowNode::Sequence { nodes } => {
@@ -6446,7 +6450,7 @@ pub(super) fn compile_movable_emit_values(
     }
 
     let mut uses = HashMap::new();
-    collect_uses(node, &mut uses);
+    collect_workflow_value_uses(node, &mut uses);
     let mut emits = std::collections::HashSet::new();
     collect_emits(node, &mut emits);
     emits.retain(|value| uses.get(value) == Some(&1) && !workflow.inputs.contains_key(value));
@@ -6492,6 +6496,52 @@ pub(super) fn compile_aliasable_output_values(
     let mut outputs = std::collections::HashSet::new();
     collect_single_run_outputs(node, false, &mut outputs);
     outputs
+}
+
+// A cold-proven delivery-only output keeps one current chunk in its VM slot.
+// The canonical journal owns committed delivery; ordinary outputs still aggregate.
+fn retain_append_value(
+    previous: Option<&Value>,
+    emitted: Value,
+    axis: Option<usize>,
+    delivery_only: bool,
+) -> anyhow::Result<Value> {
+    if !delivery_only && let Some(previous) = previous {
+        append_workflow_value(previous, &emitted, append_axis(axis, &emitted))
+    } else {
+        Ok(emitted)
+    }
+}
+
+#[cfg(test)]
+mod delivery_only_append_tests {
+    use super::*;
+
+    #[test]
+    fn selected_delivery_slot_retains_one_chunk_while_ordinary_append_keeps_aggregate()
+    -> anyhow::Result<()> {
+        let mut selected = None;
+        let mut ordinary = None;
+        for i in 0..64 {
+            let chunk = || Value::from_slice_f32(&[i as f32; 6], &[1, 2, 3]);
+            selected = Some(retain_append_value(
+                selected.as_ref(),
+                chunk()?,
+                Some(2),
+                true,
+            )?);
+            ordinary = Some(retain_append_value(
+                ordinary.as_ref(),
+                chunk()?,
+                Some(2),
+                false,
+            )?);
+            assert_eq!(selected.as_ref().unwrap().shape(), &[1, 2, 3]);
+            assert_eq!(selected.as_ref().unwrap().to_vec_f32()?, vec![i as f32; 6]);
+            assert_eq!(ordinary.as_ref().unwrap().shape(), &[1, 2, 3 * (i + 1)]);
+        }
+        Ok(())
+    }
 }
 
 fn append_workflow_value(previous: &Value, next: &Value, axis: usize) -> anyhow::Result<Value> {
@@ -6758,11 +6808,14 @@ fn emit_workflow_rows_with_publications(
                 values.insert(row_output, emitted);
             }
             WorkflowEmitMode::Append => {
-                let appended = if let Some(previous) = values.get(&row_output) {
-                    append_workflow_value(previous, &emitted, append_axis(axis, &emitted))?
-                } else {
-                    emitted
-                };
+                let appended = retain_append_value(
+                    values.get(&row_output),
+                    emitted,
+                    axis,
+                    publication_journal
+                        .as_ref()
+                        .is_some_and(|journal| journal.is_partition_output(output)),
+                )?;
                 values.insert(row_output, appended);
             }
             WorkflowEmitMode::Event => {
@@ -10245,6 +10298,142 @@ impl NativePublicationDestination {
     }
 }
 
+/// Canonical selected-output continuation, owned by exactly one Native response.
+#[cfg(feature = "native-backend")]
+pub(crate) struct NativePcmPublicationState {
+    output: super::audio::StreamingPcmOutput,
+    states: BTreeMap<(String, OutputStreamId), super::turn_transaction::CommittedOutputState>,
+}
+#[cfg(feature = "native-backend")]
+impl NativePcmPublicationState {
+    pub(crate) fn new(output: super::audio::StreamingPcmOutput) -> Self {
+        Self {
+            output,
+            states: BTreeMap::new(),
+        }
+    }
+    pub(crate) fn begin(
+        &self,
+        cursor: &mut WorkflowGenerationCursor,
+        runtime: &WorkflowRuntime,
+    ) -> anyhow::Result<NativePcmPublicationTurn> {
+        let response = cursor
+            .publication_turn
+            .as_ref()
+            .context("selected PCM has no owning Native response transaction")?;
+        anyhow::ensure!(
+            Rc::ptr_eq(&response.origin, &runtime.worker.publication_origin),
+            "selected PCM cursor belongs to another workflow worker; retain the original Native response owner"
+        );
+        let baselines = self
+            .states
+            .iter()
+            .map(|(key, state)| {
+                Ok((
+                    key.clone(),
+                    super::turn_transaction::clone_output_state_as_baseline(
+                        state,
+                        &runtime.worker.session_allocation_scope,
+                    )?,
+                ))
+            })
+            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+        let transaction =
+            TurnTransaction::admit_runtime_participant(runtime.next_turn_transaction_id());
+        let journal = OutputPublicationJournal::new_with_publication_mode(
+            transaction.id(),
+            &runtime.plan.workflow,
+            baselines,
+            TurnPublicationMode::CommitOnly,
+            &runtime.worker.session_allocation_scope,
+            super::output::OutputSelection::Only(&self.output.name),
+        )?;
+        cursor
+            .publication_journal
+            .as_mut()
+            .context("selected PCM lost its response journal")?
+            .attach_partition(journal)?;
+        Ok(NativePcmPublicationTurn {
+            transaction: Some(transaction),
+            origin: Rc::clone(&runtime.worker.publication_origin),
+            output: self.output.clone(),
+        })
+    }
+}
+#[cfg(feature = "native-backend")]
+pub(crate) struct NativePcmPublicationTurn {
+    transaction: Option<TurnTransaction>,
+    origin: Rc<()>,
+    output: super::audio::StreamingPcmOutput,
+}
+#[cfg(feature = "native-backend")]
+impl Drop for NativePcmPublicationTurn {
+    fn drop(&mut self) {
+        if let Some(turn) = &mut self.transaction {
+            let _ = turn.abort(TurnAbortReason::ExecutionFailure);
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+impl NativePcmPublicationTurn {
+    pub(crate) fn prepare(
+        self,
+        cursor: &mut WorkflowGenerationCursor,
+        runtime: &WorkflowRuntime,
+    ) -> anyhow::Result<PreparedNativePcm> {
+        anyhow::ensure!(
+            Rc::ptr_eq(&self.origin, &runtime.worker.publication_origin),
+            "selected PCM preparation belongs to another worker; materialize through its original runtime"
+        );
+        let mut journal = cursor
+            .publication_journal
+            .as_mut()
+            .context("selected PCM lost its response journal")?
+            .detach_partition()
+            .context("selected PCM quantum has no attached canonical journal")?;
+        journal.materialize_payloads(|value| runtime.materialize_workflow_value_copy(value))?;
+        journal.finalize_on_commit()?;
+        let states = journal.committed_states()?;
+        let chunks = journal
+            .prepare_append_payloads(&self.output.name, |value| self.output.encode(value))?;
+        let next = NativePcmPublicationState {
+            output: self.output.clone(),
+            states,
+        };
+        Ok(PreparedNativePcm {
+            turn: self,
+            journal,
+            next,
+            chunks,
+        })
+    }
+}
+/// Prepared before physical commit; released only by the enclosing matching Native quantum.
+#[cfg(feature = "native-backend")]
+pub(crate) struct PreparedNativePcm {
+    turn: NativePcmPublicationTurn,
+    journal: OutputPublicationJournal,
+    next: NativePcmPublicationState,
+    chunks: Vec<super::audio::EncodedAudio>,
+}
+#[cfg(feature = "native-backend")]
+impl PreparedNativePcm {
+    /// The caller must first validate the same response/quantum and physical receipt.
+    pub(crate) fn commit(
+        mut self,
+    ) -> anyhow::Result<(NativePcmPublicationState, super::audio::CommittedPcmBatch)> {
+        let outcome = self
+            .turn
+            .transaction
+            .as_mut()
+            .context("selected PCM participant was already consumed")?
+            .commit_runtime_participant()?;
+        self.journal.record_commit(&outcome)?;
+        self.turn.transaction.take();
+        Ok((self.next, super::audio::CommittedPcmBatch::new(self.chunks)))
+    }
+}
+
 /// The actual canonical output transaction for one stateless Native response.
 /// It is separate from token quanta: CommitOnly output finality belongs to the
 /// completed response. Dropping an unpublished response resolves this private
@@ -10357,6 +10546,88 @@ impl WorkflowGenerationCursor {
         Self::validate_native_external_effects(&runtime.plan.workflow)
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn validate_selected_pcm(
+        runtime: &WorkflowRuntime,
+        output: &super::audio::StreamingPcmOutput,
+    ) -> anyhow::Result<()> {
+        Self::validate_native_publications(runtime)?;
+        // A delivery-only append may discard its aggregate only when no authored
+        // computation reads that output slot. Reuse the existing SSA-use walk,
+        // including loop carries, guards and branch merges, across the whole graph.
+        let mut uses = HashMap::new();
+        collect_workflow_value_uses(&runtime.plan.compiled_workflow.graph, &mut uses);
+        // The VM's ragged append path writes canonical output.row.N slots.
+        // Treat exactly those generated slots as aliases, not arbitrary prefixes.
+        let row_prefix = format!("{}.row.", output.name);
+        let is_output_slot = |name: &str| {
+            name == output.name
+                || name.strip_prefix(&row_prefix).is_some_and(|row| {
+                    row.parse::<usize>()
+                        .is_ok_and(|index| row == index.to_string())
+                })
+        };
+        let state_reads = runtime.plan.workflow.state.values().any(|state| {
+            is_output_slot(&state.initializer)
+                || match &state.recurrence {
+                    onnx_genai_metadata::ShapeRecurrence::Invariant => false,
+                    onnx_genai_metadata::ShapeRecurrence::Growing { increment, max, .. } => {
+                        is_output_slot(increment) || is_output_slot(max)
+                    }
+                    onnx_genai_metadata::ShapeRecurrence::Bounded { max, .. } => {
+                        is_output_slot(max)
+                    }
+                }
+        });
+        anyhow::ensure!(
+            !uses.keys().any(|name| is_output_slot(name)) && !state_reads,
+            "selected streaming PCM output '{}' is read by the workflow; delivery-only streaming cannot discard its aggregate. Read the producer SSA chunk instead or use buffered execution",
+            output.name
+        );
+        super::token_policy::validate_streaming_media_edges(&runtime.plan.workflow, &output.name)?;
+        let WorkflowNode::Loop { setup, body, .. } =
+            sole_generation_loop(&runtime.plan.compiled_workflow.graph)?
+        else {
+            unreachable!("sole_generation_loop proved loop")
+        };
+        anyhow::ensure!(
+            !workflow_emitted_outputs(setup).contains(&output.name),
+            "selected streaming PCM output '{}' is emitted in generation setup; produce actual waveform appends inside each suspendable loop iteration",
+            output.name
+        );
+        let WorkflowNode::Sequence { nodes } = body.as_ref() else {
+            unreachable!("native suspend validator proved a flat body")
+        };
+        let mut emits = 0;
+        for node in nodes {
+            if let WorkflowNode::Emit {
+                output: name,
+                mode,
+                stream,
+                axis,
+                ..
+            } = node
+                && name == &output.name
+            {
+                anyhow::ensure!(
+                    *mode == WorkflowEmitMode::Append
+                        && stream
+                            .as_deref()
+                            .is_none_or(|stream| stream == name.as_str())
+                        && axis.is_none_or(|axis| axis == 2),
+                    "selected streaming PCM output '{name}' requires append on its own planar sample axis 2; actual mode {mode:?}, stream {stream:?}, axis {axis:?}"
+                );
+                emits += 1;
+            }
+        }
+        anyhow::ensure!(
+            emits > 0,
+            "selected streaming PCM output '{}' has no actual append inside the suspendable generation loop; an output declaration or completed waveform cannot provide incremental PCM",
+            output.name
+        );
+        Ok(())
+    }
+
     /// Compiled initial effects also include local SSA ordering for state and
     /// output emits. Only authored external domains require an additional
     /// whole-pass participant; local state/output ownership is handled by the
@@ -10438,6 +10709,7 @@ impl WorkflowGenerationCursor {
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
         publication_destination: &WorkflowRuntime,
+        selected_pcm: Option<&str>,
     ) -> anyhow::Result<Self> {
         let destination = NativePublicationDestination::prepare(runtime, publication_destination)?;
         runtime.discard_committed_output_publications();
@@ -10457,7 +10729,13 @@ impl WorkflowGenerationCursor {
                 .initial_effects
                 .keys()
                 .cloned(),
-            runtime.plan.workflow.outputs.keys().cloned(),
+            runtime
+                .plan
+                .workflow
+                .outputs
+                .keys()
+                .filter(|name| selected_pcm != Some(name.as_str()))
+                .cloned(),
             &runtime.worker.session_state.borrow(),
             &runtime.worker.session_effects.borrow(),
             &runtime.worker.session_outputs.borrow(),
@@ -10470,6 +10748,10 @@ impl WorkflowGenerationCursor {
             transaction.output_baselines()?,
             transaction.publication_mode(),
             &runtime.worker.session_allocation_scope,
+            selected_pcm.map_or(
+                super::output::OutputSelection::All,
+                super::output::OutputSelection::Except,
+            ),
         )?;
         let turn = NativeResponsePublicationTurn {
             transaction,

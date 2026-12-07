@@ -12206,6 +12206,125 @@
       "required_features": [
         "native-backend"
       ]
+    },
+    "speech_host_speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP test; unexecuted until a matching-source positive runtime receipt",
+      "assertions": "Actual Native PCM first committed batch is readable while the worker is held before its second quantum; raw F32/S16 bytes match the independent scalar and buffered output; WAV streaming refuses before healthy retry.",
+      "source_markers": [
+        "speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP test; unexecuted until a matching-source positive runtime receipt",
+      "assertions": "Actual first PCM bytes precede a later nonfinite waveform body error; no JSON framing or silent successful truncation, and the same owner supports a healthy bounded retry.",
+      "source_markers": [
+        "speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP fixture; unexecuted until matching-source positive receipt",
+      "assertions": "Actual empty first append cannot publish headers before later PCM/error; successful empty completion is valid; matching-source execution required.",
+      "source_markers": [
+        "speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP fixture; unexecuted until matching-source positive receipt",
+      "assertions": "Actual admitted PCM drains across shutdown while queued/new work is refused with worker-unavailable and no queued forward; worker joins cleanly.",
+      "source_markers": [
+        "speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP test; unexecuted until a matching-source positive runtime receipt",
+      "assertions": "Actual queued and inflight TCP full close destroys the observed Hyper/Axum handler/body before releasing the held Native worker; neither request forwards again and healthy retry performs two new quanta. Matching-source runtime execution is required.",
+      "source_markers": [
+        "speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal",
+      "execution_contract": "Source-defined Native CPU graph-owned buffered regression; matching-source execution required, not hosted CFG support",
+      "assertions": "A real Native graph sums both conditional/unconditional prompt rows into the waveform; independent PCM16/RIFF bytes distinguish dropping row two, streaming refuses typed400, and the same backing supports buffered retry. It does not claim the hosted single-lane decoder executes multiple guidance rows.",
+      "source_markers": [
+        "speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
+    },
+    "speech_host_speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tests_speech_sampling.rs",
+      "target": "lib",
+      "test": "tests::speech_sampling::speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered",
+      "execution_contract": "Source-defined real Native interpreted-only provider held busy; matching-source positive execution required, no ORT execution claim",
+      "assertions": "Missing actual Native decoder owner returns typed400 before queue reservation while a genuine Native provider occupies the sole worker; active_turns stays1, then the original turn completes and buffered speech retries successfully. Owner presence is necessary but not complete selected-PCM topology admission.",
+      "source_markers": [
+        "speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered"
+      ],
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ]
     }
   },
   "routes": [
@@ -12538,11 +12657,20 @@
       "path": "/audio/speech",
       "scope": "server",
       "evidence": [
-        "speech"
+        "speech",
+        "speech_host_speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match",
+        "speech_host_speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner",
+        "speech_host_speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries",
+        "speech_host_speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure",
+        "speech_host_speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward",
+        "speech_host_speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal",
+        "speech_host_speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered"
       ],
-      "assertions": "Speech aliases preserve PCM rates/channels/sample values.",
+      "assertions": "Declared PCM rates/channels/sample values; Native one-row committed raw streaming first-byte, late-error and cancellation boundaries (source-defined, matching-source execution required).",
       "remaining": [
-        "Broader streaming synthesis and model/device format acceptance."
+        "Streaming WAV, multi-guidance-row speech, non-Native streaming and broader model/device formats remain unsupported. All new streaming assertions await matching-source positive runtime receipts; ordinary buffered-only contracts remain buffered-only.",
+        "Selected streaming PCM must be delivery-only: subsequent computation, state initialization and recurrence may not read it; such consumers are refused. Buffered aggregation retains its original semantics. This restriction is not a total waveform allocation or process RSS bound.",
+        "Buffered/structured composite paths need actual package-supplied state initialization where consumed; runtime-only declarations without a producer are not automatically zero-initialized. Canonical computed-empty Native append seeds require a unique initial-region producer, admitted empty-history contract and matching actual zero-element append geometry; real setup execution remains required and nonempty computed seeds are not automatically supported. Authored initialized fixtures do not prove every runtime-only package executable."
       ]
     },
     {
@@ -12972,11 +13100,20 @@
         "speech_host_speech_multipart_matches_actual_native_json_audio_and_retries_after_rejected_fields",
         "speech_host_speech_sampling_native_policy_changes_actual_codec_wav_and_wire_aliases",
         "speech_host_speech_sampling_seed_replays_topk_and_graph_owned_refuses_without_poisoning_retry",
-        "speech_host_speech_sampling_filters_and_seed_select_actual_codec_tokens"
+        "speech_host_speech_sampling_filters_and_seed_select_actual_codec_tokens",
+        "speech_host_speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match",
+        "speech_host_speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner",
+        "speech_host_speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries",
+        "speech_host_speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure",
+        "speech_host_speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward",
+        "speech_host_speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal",
+        "speech_host_speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered"
       ],
-      "assertions": "Actual WAV/PCM synthesis and rejected unsupported controls.",
+      "assertions": "Declared PCM rates/channels/sample values; Native one-row committed raw streaming first-byte, late-error and cancellation boundaries (source-defined, matching-source execution required).",
       "remaining": [
-        "Broader synthesis voices/formats/streaming capability acceptance."
+        "Streaming WAV, multi-guidance-row speech, non-Native streaming and broader model/device formats remain unsupported. All new streaming assertions await matching-source positive runtime receipts; ordinary buffered-only contracts remain buffered-only.",
+        "Selected streaming PCM must be delivery-only: subsequent computation, state initialization and recurrence may not read it; such consumers are refused. Buffered aggregation retains its original semantics. This restriction is not a total waveform allocation or process RSS bound.",
+        "Buffered/structured composite paths need actual package-supplied state initialization where consumed; runtime-only declarations without a producer are not automatically zero-initialized. Canonical computed-empty Native append seeds require a unique initial-region producer, admitted empty-history contract and matching actual zero-element append geometry; real setup execution remains required and nonempty computed seeds are not automatically supported. Authored initialized fixtures do not prove every runtime-only package executable."
       ]
     },
     {
@@ -12988,11 +13125,20 @@
         "speech_host_speech_multipart_matches_actual_native_json_audio_and_retries_after_rejected_fields",
         "speech_host_speech_sampling_native_policy_changes_actual_codec_wav_and_wire_aliases",
         "speech_host_speech_sampling_seed_replays_topk_and_graph_owned_refuses_without_poisoning_retry",
-        "speech_host_speech_sampling_filters_and_seed_select_actual_codec_tokens"
+        "speech_host_speech_sampling_filters_and_seed_select_actual_codec_tokens",
+        "speech_host_speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw_formats_match",
+        "speech_host_speech_native_committed_pcm_late_nonfinite_is_body_error_and_retry_releases_owner",
+        "speech_host_speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_then_retries",
+        "speech_host_speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_preheader_failure",
+        "speech_host_speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued_without_forward",
+        "speech_host_speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal",
+        "speech_host_speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_busy_and_retries_buffered"
       ],
-      "assertions": "Speech aliases preserve PCM rates/channels/sample values.",
+      "assertions": "Declared PCM rates/channels/sample values; Native one-row committed raw streaming first-byte, late-error and cancellation boundaries (source-defined, matching-source execution required).",
       "remaining": [
-        "Broader streaming synthesis and model/device format acceptance."
+        "Streaming WAV, multi-guidance-row speech, non-Native streaming and broader model/device formats remain unsupported. All new streaming assertions await matching-source positive runtime receipts; ordinary buffered-only contracts remain buffered-only.",
+        "Selected streaming PCM must be delivery-only: subsequent computation, state initialization and recurrence may not read it; such consumers are refused. Buffered aggregation retains its original semantics. This restriction is not a total waveform allocation or process RSS bound.",
+        "Buffered/structured composite paths need actual package-supplied state initialization where consumed; runtime-only declarations without a producer are not automatically zero-initialized. Canonical computed-empty Native append seeds require a unique initial-region producer, admitted empty-history contract and matching actual zero-element append geometry; real setup execution remains required and nonempty computed seeds are not automatically supported. Authored initialized fixtures do not prove every runtime-only package executable."
       ]
     },
     {

@@ -98,6 +98,7 @@ pub(crate) fn port(
             }),
             maximum_extent: variable.map(|(_, _, max)| max),
             initializer: Some(DecoderStateInitializer {
+                origin: onnx_genai_metadata::DecoderStateInitializerOrigin::Literal,
                 contract: initial,
                 value: LiteralValue::Scalar(value),
             }),

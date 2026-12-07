@@ -40,8 +40,58 @@ pub struct PreparedModel {
     provider: Option<crate::memory_authority::SharedMemoryAuthorityProvider>,
     #[cfg(feature = "native-backend")]
     imported: Option<Arc<PreparedImport>>,
+    #[cfg(feature = "native-backend")]
+    file_workflow: Option<Arc<crate::pipeline::PreparedFileWorkflow>>,
 }
 impl PreparedModel {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn hosted_workflow(&self) -> Option<crate::pipeline::HostedWorkflowSource<'_>> {
+        self.file_workflow
+            .as_deref()
+            .map(crate::pipeline::HostedWorkflowSource::Files)
+            .or_else(|| {
+                self.imported
+                    .as_ref()
+                    .and_then(|imported| imported.paired_workflow.as_deref())
+                    .map(crate::pipeline::HostedWorkflowSource::Keyed)
+            })
+    }
+    #[cfg(feature = "native-backend")]
+    pub(super) fn from_file_workflow(
+        original_source: &Path,
+        product: crate::pipeline::PreparedFileWorkflow,
+        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        control: ModelLoadControl,
+    ) -> anyhow::Result<Arc<Self>> {
+        let source = crate::pipeline::HostedWorkflowSource::Files(&product);
+        let name = source.hosted_decoder()?;
+        let directory = source.directory();
+        let tokenizer_asset = directory
+            .tokenizer_assets
+            .per_component
+            .get(name)
+            .or(directory.tokenizer_assets.shared.as_ref())
+            .context("original hosted decoder tokenizer disappeared from its prepared directory")?
+            .clone();
+        let model = ModelDirectory {
+            root: directory.root.clone(),
+            model_path: directory
+                .model_paths
+                .get(name)
+                .with_context(|| format!("original hosted decoder '{name}' has no source path"))?
+                .clone(),
+            tokenizer_asset,
+            metadata_path: directory.metadata_path.clone(),
+        };
+        Ok(Arc::new(Self {
+            directory: model,
+            original_source: original_source.to_path_buf(),
+            control,
+            provider: provider.cloned(),
+            imported: None,
+            file_workflow: Some(Arc::new(product)),
+        }))
+    }
     #[cfg(feature = "native-backend")]
     pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
@@ -93,6 +143,10 @@ impl PreparedModel {
     }
     /// Borrow actual prepared workflow contracts without reading source siblings.
     pub fn pipeline_directory(&self) -> Option<&onnx_genai_model_io::PipelineModelDirectory> {
+        #[cfg(feature = "native-backend")]
+        if let Some(workflow) = &self.file_workflow {
+            return Some(&workflow.directory);
+        }
         #[cfg(feature = "native-backend")]
         if let Some(workflow) = self
             .imported
@@ -170,6 +224,17 @@ impl PreparedModel {
             self.is_imported() || config.gguf_import.hf_config.is_none(),
             "prepared package has no GGUF companion model configuration consumer; remove hf_config or prepare the original GGUF source with that explicit configuration"
         );
+        #[cfg(feature = "native-backend")]
+        if self.file_workflow.is_some() {
+            ensure!(
+                config.decode_backend == EngineDecodeBackend::Native
+                    && config
+                        .native_device
+                        .as_ref()
+                        .is_none_or(|device| device == &crate::NativeDecodeDevice::Cpu),
+                "prepared original hosted workflow requires its actual Native CPU placement; prepare a different source plan before selecting another backend/device"
+            );
+        }
         if self.is_imported() {
             #[cfg(feature = "native-backend")]
             {
@@ -256,6 +321,10 @@ impl PreparedModel {
     /// any files. Ordinary package/file models and non-Native builds return None.
     pub fn inference_metadata(&self) -> Option<&InferenceMetadata> {
         #[cfg(feature = "native-backend")]
+        if let Some(workflow) = &self.file_workflow {
+            return workflow.directory.metadata.as_ref();
+        }
+        #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return Some(&imported.metadata);
         }
@@ -263,6 +332,12 @@ impl PreparedModel {
     }
 
     pub fn tokenizer(&self) -> anyhow::Result<Tokenizer> {
+        #[cfg(feature = "native-backend")]
+        if let Some(workflow) = &self.file_workflow {
+            return Ok(crate::pipeline::HostedWorkflowSource::Files(workflow)
+                .tokenizer()
+                .clone());
+        }
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             return Ok(imported.tokenizer.clone());
@@ -308,6 +383,16 @@ impl PreparedModel {
                 path.display()
             );
         }
+        #[cfg(feature = "native-backend")]
+        if let Some(product) = crate::pipeline::PreparedFileWorkflow::resolve(
+            path,
+            config,
+            session_options,
+            selection,
+        )? {
+            control.check(ModelLoadPhase::OpenSource)?;
+            return Self::from_file_workflow(path, product, provider, control);
+        }
         let directory=ModelDirectory::load_with_package_selection(path,selection)
             .with_context(||format!("resolve model source '{}'; provide a complete package directory or an explicitly supported immutable GGUF file",path.display()))?;
         control.check(ModelLoadPhase::OpenSource)?;
@@ -318,6 +403,8 @@ impl PreparedModel {
             provider: provider.cloned(),
             #[cfg(feature = "native-backend")]
             imported: None,
+            #[cfg(feature = "native-backend")]
+            file_workflow: None,
         }))
     }
     pub(super) fn resolve_gguf(
@@ -343,6 +430,7 @@ impl PreparedModel {
                 control,
                 provider: provider.cloned(),
                 imported: Some(imported),
+                file_workflow: None,
             }))
         }
         #[cfg(not(feature = "native-backend"))]
