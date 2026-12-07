@@ -7501,8 +7501,14 @@ fn check_verified_onnax_attention_model_bytes(
     // Produced by FuseAttentionVJPPass at onnax 2795b70, using the ordinary
     // opset-25 exporter. The dV fixture has explicit scale 0.5, no mask or
     // causality, B=1, Hq=2, Hkv=1, Sq=2, Sk=3, and head width D=32.
-    let dv = include_bytes!("fixtures/onnax-attention-dv-op25.onnx");
-    let dqdk = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    let dv = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let dqdk = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let mut altered = onnx::ModelProto::decode(dqdk.as_slice())?;
     let scatter = altered.functions[0]
         .node
@@ -7516,9 +7522,18 @@ fn check_verified_onnax_attention_model_bytes(
         ..Default::default()
     });
     let altered = altered.encode_to_vec();
-    let rank3 = include_bytes!("fixtures/onnax-attention-dv-rank3-op25.onnx");
-    let recompute = include_bytes!("fixtures/onnax-attention-dv-recompute-op25.onnx");
-    let rank3_recompute = include_bytes!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx");
+    let rank3 = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let recompute = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let rank3_recompute = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     for (bytes, should_retain) in [
         (dv.as_slice(), true),
         (rank3.as_slice(), true),
@@ -7667,8 +7682,14 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
     );
     // Exact function bodies exported by onnax 2795b70. Only the graph name
     // and the output type information were filled in after export.
-    let saved = include_bytes!("fixtures/onnax-attention-dv-causal-op25.onnx");
-    let packed = include_bytes!("fixtures/onnax-attention-dv-rank3-causal-recompute-op25.onnx");
+    let saved = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-causal-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let packed = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-causal-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let build = |model: Vec<u8>| {
         InferenceSession::builder()
             .model_bytes(model)
@@ -7785,9 +7806,18 @@ fn check_verified_onnax_centered_pullback(
         )?
         .without_cpu_fallback(),
     );
-    let saved = include_bytes!("fixtures/onnax-attention-dqdk-explicit-op25.onnx");
-    let causal = include_bytes!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx");
-    let implicit = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    let saved = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-explicit-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let causal = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let implicit = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let build = |model: Vec<u8>| {
         InferenceSession::builder()
             .model_bytes(model)
@@ -7916,9 +7946,18 @@ fn check_verified_onnax_masked_implicit(
     };
     // onnax 2795b70, opset 25. The mask fixtures expose the pullback
     // with symbolic mask width, so each width reaches the same EP.
-    let boolean = include_bytes!("fixtures/onnax-attention-dv-bool-dynamic-op25.onnx");
-    let additive = include_bytes!("fixtures/onnax-attention-dv-bias-causal-op25.onnx");
-    let implicit = include_bytes!("fixtures/onnax-attention-dv-implicit96-op25.onnx");
+    let boolean = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-bool-dynamic-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let additive = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-bias-causal-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let implicit = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-implicit96-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let qs = [1, 2, 2, 32];
     let ks = [1, 1, 3, 32];
     let q = Tensor::from_f32(&qs, &[0.0; 128])?;
@@ -8081,8 +8120,14 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
     // Genuine onnax 2795b70 exports at the first and last registered
     // revisions. The last fixture has all gradients, a rank-four BOOL mask, and
     // causal recompute over packed heads, near the verifier's byte limit.
-    let first = include_bytes!("fixtures/onnax-attention-export-op23.onnx");
-    let last = include_bytes!("fixtures/onnax-attention-export-op28.onnx");
+    let first = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-export-op23.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let last = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-export-op28.onnx.textproto"),
+        &Default::default(),
+    )?;
     for (bytes, packed, width) in [
         (first.as_slice(), false, 8usize),
         (last.as_slice(), true, 32),

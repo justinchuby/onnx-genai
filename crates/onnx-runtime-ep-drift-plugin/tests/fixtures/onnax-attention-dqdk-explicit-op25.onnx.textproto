@@ -1,0 +1,2000 @@
+ir_version: 10
+graph {
+  node {
+    input: "q"
+    input: "k"
+    input: "v"
+    output: "y"
+    name: "node_Attention_0"
+    op_type: "Attention"
+    attribute {
+      name: "scale"
+      f: 0.5
+      type: FLOAT
+    }
+  }
+  node {
+    input: "q"
+    input: "k"
+    input: "v"
+    input: "y"
+    input: "g"
+    input: "attention_vjp_mask"
+    output: "val_150"
+    output: "val_155"
+    name: "node_AttentionVJP_r4_q2_k1_d32_s3f000000_c0_o01_m0_cce5e3295cc0fc8b_0"
+    op_type: "AttentionVJP_r4_q2_k1_d32_s3f000000_c0_o01_m0_cce5e3295cc0fc8b"
+    domain: "pkg.onnax"
+  }
+  name: "onnax_attention_dqdk-explicit"
+  initializer {
+    dims: 1
+    data_type: 9
+    name: "attention_vjp_mask"
+    raw_data: "\001"
+  }
+  input {
+    name: "q"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "k"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "v"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "g"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "y"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "val_150"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "val_155"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "attention_vjp_mask"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  version: 25
+}
+opset_import {
+  domain: "pkg.onnax"
+  version: 1
+}
+functions {
+  name: "AttentionVJP_r4_q2_k1_d32_s3f000000_c0_o01_m0_cce5e3295cc0fc8b"
+  input: "Q"
+  input: "K"
+  input: "V"
+  input: "Y"
+  input: "G"
+  input: "Mask"
+  output: "value_150_0"
+  output: "value_155_0"
+  node {
+    input: "Q"
+    output: "value_0_0"
+    name: "node_0"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_1_0"
+    name: "node_1"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_0_0"
+    input: "value_1_0"
+    output: "value_2_0"
+    name: "node_2"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_3_0"
+    name: "node_3"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_4_0"
+    name: "node_4"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_5_0"
+    name: "node_5"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_4_0"
+    input: "value_5_0"
+    output: "value_6_0"
+    name: "node_6"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_7_0"
+    name: "node_7"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_8_0"
+    name: "node_8"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\003\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_7_0"
+    input: "value_8_0"
+    output: "value_9_0"
+    name: "node_9"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_2_0"
+    input: "value_3_0"
+    input: "value_6_0"
+    input: "value_9_0"
+    output: "value_10_0"
+    name: "node_10"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "Q"
+    input: "value_10_0"
+    output: "value_11_0"
+    name: "node_11"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    output: "value_12_0"
+    name: "node_12"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "K"
+    input: "value_12_0"
+    output: "value_13_0"
+    name: "node_13"
+    op_type: "Unsqueeze"
+  }
+  node {
+    output: "value_14_0"
+    name: "node_14"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "V"
+    input: "value_14_0"
+    output: "value_15_0"
+    name: "node_15"
+    op_type: "Unsqueeze"
+  }
+  node {
+    output: "value_16_0"
+    name: "node_16"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 1
+        raw_data: "\000\000\000?"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_16_0"
+    output: "value_17_0"
+    name: "node_17"
+    op_type: "Sqrt"
+  }
+  node {
+    input: "value_11_0"
+    input: "value_17_0"
+    output: "value_18_0"
+    name: "node_18"
+    op_type: "Mul"
+  }
+  node {
+    input: "value_13_0"
+    input: "value_17_0"
+    output: "value_19_0"
+    name: "node_19"
+    op_type: "Mul"
+  }
+  node {
+    input: "value_19_0"
+    output: "value_20_0"
+    name: "node_20"
+    op_type: "Transpose"
+    attribute {
+      name: "perm"
+      ints: 0
+      ints: 1
+      ints: 2
+      ints: 4
+      ints: 3
+      type: INTS
+    }
+  }
+  node {
+    input: "value_18_0"
+    input: "value_20_0"
+    output: "value_21_0"
+    name: "node_21"
+    op_type: "MatMul"
+  }
+  node {
+    input: "K"
+    output: "value_22_0"
+    name: "node_22"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_23_0"
+    name: "node_23"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_22_0"
+    input: "value_23_0"
+    output: "value_24_0"
+    name: "node_24"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_25_0"
+    name: "node_25"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_26_0"
+    name: "node_26"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_25_0"
+    input: "value_26_0"
+    output: "value_27_0"
+    name: "node_27"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_28_0"
+    name: "node_28"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_29_0"
+    name: "node_29"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_30_0"
+    name: "node_30"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_29_0"
+    input: "value_30_0"
+    output: "value_31_0"
+    name: "node_31"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_27_0"
+    input: "value_28_0"
+    input: "value_31_0"
+    input: "value_24_0"
+    output: "value_32_0"
+    name: "node_32"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_21_0"
+    input: "value_32_0"
+    output: "value_33_0"
+    name: "node_33"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_33_0"
+    output: "value_34_0"
+    name: "node_34"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    output: "value_35_0"
+    name: "node_35"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\377\377\377\377\377\377\377\377"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_34_0"
+    input: "value_35_0"
+    output: "value_36_0"
+    name: "node_36"
+    op_type: "ReduceMax"
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    output: "value_37_0"
+    name: "node_37"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 1
+        raw_data: "\000\000\200\377"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_36_0"
+    input: "value_37_0"
+    output: "value_38_0"
+    name: "node_38"
+    op_type: "Equal"
+  }
+  node {
+    output: "value_39_0"
+    name: "node_39"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 1
+        raw_data: "\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_38_0"
+    input: "value_39_0"
+    input: "value_34_0"
+    output: "value_40_0"
+    name: "node_40"
+    op_type: "Where"
+  }
+  node {
+    input: "value_40_0"
+    output: "value_41_0"
+    name: "node_41"
+    op_type: "Softmax"
+    attribute {
+      name: "axis"
+      i: -1
+      type: INT
+    }
+  }
+  node {
+    output: "value_42_0"
+    name: "node_42"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 1
+        raw_data: "\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_38_0"
+    input: "value_42_0"
+    input: "value_41_0"
+    output: "value_43_0"
+    name: "node_43"
+    op_type: "Where"
+  }
+  node {
+    input: "value_43_0"
+    output: "value_44_0"
+    name: "node_44"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_44_0"
+    output: "value_45_0"
+    name: "node_45"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_46_0"
+    name: "node_46"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_45_0"
+    input: "value_46_0"
+    output: "value_47_0"
+    name: "node_47"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_48_0"
+    name: "node_48"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_44_0"
+    output: "value_49_0"
+    name: "node_49"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_50_0"
+    name: "node_50"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_49_0"
+    input: "value_50_0"
+    output: "value_51_0"
+    name: "node_51"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_44_0"
+    output: "value_52_0"
+    name: "node_52"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_53_0"
+    name: "node_53"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\003\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_52_0"
+    input: "value_53_0"
+    output: "value_54_0"
+    name: "node_54"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_47_0"
+    input: "value_48_0"
+    input: "value_51_0"
+    input: "value_54_0"
+    output: "value_55_0"
+    name: "node_55"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_44_0"
+    input: "value_55_0"
+    output: "value_56_0"
+    name: "node_56"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "G"
+    output: "value_57_0"
+    name: "node_57"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_58_0"
+    name: "node_58"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_57_0"
+    input: "value_58_0"
+    output: "value_59_0"
+    name: "node_59"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_60_0"
+    name: "node_60"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "G"
+    output: "value_61_0"
+    name: "node_61"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_62_0"
+    name: "node_62"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_61_0"
+    input: "value_62_0"
+    output: "value_63_0"
+    name: "node_63"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "G"
+    output: "value_64_0"
+    name: "node_64"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_65_0"
+    name: "node_65"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\003\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_64_0"
+    input: "value_65_0"
+    output: "value_66_0"
+    name: "node_66"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_59_0"
+    input: "value_60_0"
+    input: "value_63_0"
+    input: "value_66_0"
+    output: "value_67_0"
+    name: "node_67"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "G"
+    input: "value_67_0"
+    output: "value_68_0"
+    name: "node_68"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_15_0"
+    output: "value_69_0"
+    name: "node_69"
+    op_type: "Transpose"
+    attribute {
+      name: "perm"
+      ints: 0
+      ints: 1
+      ints: 2
+      ints: 4
+      ints: 3
+      type: INTS
+    }
+  }
+  node {
+    input: "value_68_0"
+    input: "value_69_0"
+    output: "value_70_0"
+    name: "node_70"
+    op_type: "MatMul"
+  }
+  node {
+    input: "K"
+    output: "value_71_0"
+    name: "node_71"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_72_0"
+    name: "node_72"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_71_0"
+    input: "value_72_0"
+    output: "value_73_0"
+    name: "node_73"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_74_0"
+    name: "node_74"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_75_0"
+    name: "node_75"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_74_0"
+    input: "value_75_0"
+    output: "value_76_0"
+    name: "node_76"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_77_0"
+    name: "node_77"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_78_0"
+    name: "node_78"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_79_0"
+    name: "node_79"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_78_0"
+    input: "value_79_0"
+    output: "value_80_0"
+    name: "node_80"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_76_0"
+    input: "value_77_0"
+    input: "value_80_0"
+    input: "value_73_0"
+    output: "value_81_0"
+    name: "node_81"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_70_0"
+    input: "value_81_0"
+    output: "value_82_0"
+    name: "node_82"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_82_0"
+    output: "value_83_0"
+    name: "node_83"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_43_0"
+    output: "value_84_0"
+    name: "node_84"
+    op_type: "Shape"
+  }
+  node {
+    input: "value_83_0"
+    input: "value_84_0"
+    output: "value_85_0"
+    name: "node_85"
+    op_type: "Expand"
+  }
+  node {
+    output: "value_86_0"
+    name: "node_86"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\377\377\377\377\377\377\377\377"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_43_0"
+    output: "value_87_0"
+    name: "node_87"
+    op_type: "ArgMax"
+    attribute {
+      name: "axis"
+      i: -1
+      type: INT
+    }
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    output: "value_88_0"
+    name: "node_88"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\377\377\377\377\377\377\377\377"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_87_0"
+    output: "value_89_0"
+    name: "node_89"
+    op_type: "Size"
+  }
+  node {
+    input: "value_43_0"
+    output: "value_90_0"
+    name: "node_90"
+    op_type: "Shape"
+    attribute {
+      name: "start"
+      i: -1
+      type: INT
+    }
+  }
+  node {
+    output: "value_91_0"
+    name: "node_91"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_90_0"
+    input: "value_91_0"
+    output: "value_92_0"
+    name: "node_92"
+    op_type: "Squeeze"
+  }
+  node {
+    output: "value_93_0"
+    name: "node_93"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    output: "value_94_0"
+    name: "node_94"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_93_0"
+    input: "value_89_0"
+    input: "value_94_0"
+    output: "value_95_0"
+    name: "node_95"
+    op_type: "Range"
+  }
+  node {
+    input: "value_95_0"
+    input: "value_92_0"
+    output: "value_96_0"
+    name: "node_96"
+    op_type: "Mul"
+  }
+  node {
+    input: "value_87_0"
+    input: "value_88_0"
+    output: "value_97_0"
+    name: "node_97"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_96_0"
+    input: "value_97_0"
+    output: "value_98_0"
+    name: "node_98"
+    op_type: "Add"
+  }
+  node {
+    output: "value_99_0"
+    name: "node_99"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\377\377\377\377\377\377\377\377"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_98_0"
+    input: "value_99_0"
+    output: "value_100_0"
+    name: "node_100"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "value_98_0"
+    output: "value_101_0"
+    name: "node_101"
+    op_type: "Shape"
+  }
+  node {
+    input: "value_101_0"
+    output: "value_102_0"
+    name: "node_102"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 1
+        raw_data: "\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_85_0"
+    output: "value_103_0"
+    name: "node_103"
+    op_type: "Shape"
+  }
+  node {
+    input: "value_85_0"
+    input: "value_88_0"
+    output: "value_104_0"
+    name: "node_104"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_104_0"
+    input: "value_98_0"
+    output: "value_105_0"
+    name: "node_105"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_87_0"
+    output: "value_106_0"
+    name: "node_106"
+    op_type: "Shape"
+  }
+  node {
+    input: "value_105_0"
+    input: "value_106_0"
+    output: "value_107_0"
+    name: "node_107"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_85_0"
+    input: "value_107_0"
+    output: "value_108_0"
+    name: "node_108"
+    op_type: "Sub"
+  }
+  node {
+    input: "value_108_0"
+    input: "value_88_0"
+    output: "value_109_0"
+    name: "node_109"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_109_0"
+    input: "value_100_0"
+    input: "value_102_0"
+    output: "value_110_0"
+    name: "node_110"
+    op_type: "ScatterND"
+  }
+  node {
+    input: "value_110_0"
+    input: "value_103_0"
+    output: "value_111_0"
+    name: "node_111"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_43_0"
+    input: "value_111_0"
+    output: "value_112_0"
+    name: "node_112"
+    op_type: "Mul"
+  }
+  node {
+    input: "value_112_0"
+    input: "value_86_0"
+    output: "value_113_0"
+    name: "node_113"
+    op_type: "ReduceSum"
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_111_0"
+    input: "value_113_0"
+    output: "value_114_0"
+    name: "node_114"
+    op_type: "Sub"
+  }
+  node {
+    input: "value_43_0"
+    input: "value_114_0"
+    output: "value_115_0"
+    name: "node_115"
+    op_type: "Mul"
+  }
+  node {
+    input: "value_115_0"
+    input: "value_88_0"
+    output: "value_116_0"
+    name: "node_116"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_116_0"
+    input: "value_100_0"
+    input: "value_102_0"
+    output: "value_117_0"
+    name: "node_117"
+    op_type: "ScatterND"
+  }
+  node {
+    input: "value_117_0"
+    input: "value_103_0"
+    output: "value_118_0"
+    name: "node_118"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_118_0"
+    input: "value_86_0"
+    output: "value_119_0"
+    name: "node_119"
+    op_type: "ReduceSum"
+    attribute {
+      name: "keepdims"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_119_0"
+    output: "value_120_0"
+    name: "node_120"
+    op_type: "Neg"
+  }
+  node {
+    input: "value_120_0"
+    input: "value_88_0"
+    output: "value_121_0"
+    name: "node_121"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_117_0"
+    input: "value_100_0"
+    input: "value_121_0"
+    output: "value_122_0"
+    name: "node_122"
+    op_type: "ScatterND"
+  }
+  node {
+    input: "value_122_0"
+    input: "value_103_0"
+    output: "value_123_0"
+    name: "node_123"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_123_0"
+    output: "value_124_0"
+    name: "node_124"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_124_0"
+    output: "value_125_0"
+    name: "node_125"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_126_0"
+    name: "node_126"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_125_0"
+    input: "value_126_0"
+    output: "value_127_0"
+    name: "node_127"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_128_0"
+    name: "node_128"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_124_0"
+    output: "value_129_0"
+    name: "node_129"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_130_0"
+    name: "node_130"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_129_0"
+    input: "value_130_0"
+    output: "value_131_0"
+    name: "node_131"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_124_0"
+    output: "value_132_0"
+    name: "node_132"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_133_0"
+    name: "node_133"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\003\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_132_0"
+    input: "value_133_0"
+    output: "value_134_0"
+    name: "node_134"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_127_0"
+    input: "value_128_0"
+    input: "value_131_0"
+    input: "value_134_0"
+    output: "value_135_0"
+    name: "node_135"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_124_0"
+    input: "value_135_0"
+    output: "value_136_0"
+    name: "node_136"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_136_0"
+    input: "value_19_0"
+    output: "value_137_0"
+    name: "node_137"
+    op_type: "MatMul"
+  }
+  node {
+    input: "value_137_0"
+    input: "value_17_0"
+    output: "value_138_0"
+    name: "node_138"
+    op_type: "Mul"
+  }
+  node {
+    input: "Q"
+    output: "value_139_0"
+    name: "node_139"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_140_0"
+    name: "node_140"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\003\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_139_0"
+    input: "value_140_0"
+    output: "value_141_0"
+    name: "node_141"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_142_0"
+    name: "node_142"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_143_0"
+    name: "node_143"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_142_0"
+    input: "value_143_0"
+    output: "value_144_0"
+    name: "node_144"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    output: "value_145_0"
+    name: "node_145"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "Q"
+    output: "value_146_0"
+    name: "node_146"
+    op_type: "Shape"
+  }
+  node {
+    output: "value_147_0"
+    name: "node_147"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_146_0"
+    input: "value_147_0"
+    output: "value_148_0"
+    name: "node_148"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_144_0"
+    input: "value_145_0"
+    input: "value_148_0"
+    input: "value_141_0"
+    output: "value_149_0"
+    name: "node_149"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      type: INT
+    }
+  }
+  node {
+    input: "value_138_0"
+    input: "value_149_0"
+    output: "value_150_0"
+    name: "node_150"
+    op_type: "Reshape"
+    attribute {
+      name: "allowzero"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "value_136_0"
+    output: "value_151_0"
+    name: "node_151"
+    op_type: "Transpose"
+    attribute {
+      name: "perm"
+      ints: 0
+      ints: 1
+      ints: 2
+      ints: 4
+      ints: 3
+      type: INTS
+    }
+  }
+  node {
+    input: "value_151_0"
+    input: "value_18_0"
+    output: "value_152_0"
+    name: "node_152"
+    op_type: "MatMul"
+  }
+  node {
+    input: "value_152_0"
+    input: "value_17_0"
+    output: "value_153_0"
+    name: "node_153"
+    op_type: "Mul"
+  }
+  node {
+    output: "value_154_0"
+    name: "node_154"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\002\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "value_153_0"
+    input: "value_154_0"
+    output: "value_155_0"
+    name: "node_155"
+    op_type: "ReduceSum"
+    attribute {
+      name: "keepdims"
+      type: INT
+    }
+  }
+  opset_import {
+    version: 25
+  }
+  domain: "pkg.onnax"
+  value_info {
+    name: "Q"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "K"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "V"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "Y"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "G"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "Mask"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+}
