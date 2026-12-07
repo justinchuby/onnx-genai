@@ -828,12 +828,62 @@ pub fn block_fp4_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     Ok(())
 }
 
+fn cdist(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(a), Some(b), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: "CDist".into(),
+        detail: detail.into(),
+    };
+    let ([m, n], [k, features]) = (a, b) else {
+        return Err(invalid("A and B must be matrices [M,N] and [K,N]"));
+    };
+    if matches!((n.as_const(), features.as_const()), (Some(a), Some(b)) if a != b) {
+        return Err(invalid("A and B feature dimensions must match"));
+    }
+    if !matches!(dtype, DataType::Float32 | DataType::Float64) || Some(dtype) != ctx.input_dtype(1)
+    {
+        return Err(invalid("A and B must share float32 or float64 dtype"));
+    }
+    ctx.set_output(0, dtype, vec![m.clone(), k.clone()]);
+    Ok(())
+}
+
+fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(x), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: "Inverse".into(),
+        detail: detail.into(),
+    };
+    let [.., m, n] = x else {
+        return Err(invalid(
+            "input must have rank >= 2 and square trailing dimensions",
+        ));
+    };
+    if matches!((m.as_const(), n.as_const()), (Some(a), Some(b)) if a != b) {
+        return Err(invalid("input trailing dimensions must be square"));
+    }
+    if !matches!(dtype, DataType::Float32 | DataType::Float64) {
+        return Err(invalid("input must have float32 or float64 dtype"));
+    }
+    let shape = x.to_vec();
+    ctx.set_output(0, dtype, shape);
+    Ok(())
+}
+
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "MatMul", 1, matmul);
     reg.register("", "MatMulInteger", 10, matmul_integer);
     reg.register("", "QLinearMatMul", 10, qlinear_matmul);
     reg.register("", "Gemm", 1, gemm);
     reg.register("", "Det", 11, det);
+    reg.register("com.microsoft", "CDist", 1, cdist);
+    reg.register("com.microsoft", "Inverse", 1, inverse);
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMatMul",

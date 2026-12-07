@@ -244,6 +244,156 @@ fn check_metal_shared_tensor_batch(
     Ok(())
 }
 
+fn check_log_cum_sum_exp(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let graph = |dtype, rank: usize, axis: Option<i64>| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let shape: Vec<_> = (0..rank)
+            .map(|i| Dim::Symbolic(graph.intern_symbol(&format!("scan_dim_{i}"))))
+            .collect();
+        let x = graph.create_named_value("x", dtype, shape.clone());
+        let y = graph.create_named_value("y", dtype, shape);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "LogCumSumExp", vec![Some(x)], vec![y]);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        graph.insert_node(node);
+        graph
+    };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let round = |x| match dtype {
+            DataType::Float16 => half::f16::from_f32(x).to_f32(),
+            DataType::BFloat16 => half::bf16::from_f32(x).to_f32(),
+            _ => x,
+        };
+        let verify = |session: &mut InferenceSession,
+                      shape: &[usize],
+                      axis: usize,
+                      data: &[f32]|
+         -> anyhow::Result<()> {
+            let raw: Vec<_> = match dtype {
+                DataType::Float16 => data
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => data
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                    .collect(),
+                _ => data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            let input = Tensor::from_raw(dtype, shape.to_vec(), &raw)?;
+            let outputs = session.run(&[("x", &input)])?;
+            let output = &outputs[0];
+            assert_eq!(output.dtype, dtype);
+            assert_eq!(output.shape, shape);
+            let actual = if dtype == DataType::Float32 {
+                output.to_vec_f32()
+            } else {
+                output
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|bytes| {
+                        let bits = u16::from_le_bytes(bytes.try_into().unwrap());
+                        if dtype == DataType::Float16 {
+                            half::f16::from_bits(bits).to_f32()
+                        } else {
+                            half::bf16::from_bits(bits).to_f32()
+                        }
+                    })
+                    .collect()
+            };
+            let stride = shape[axis + 1..].iter().product::<usize>();
+            let reference_data: Vec<_> =
+                data.iter().map(|&value| f64::from(round(value))).collect();
+            for (i, &output) in actual.iter().enumerate() {
+                let first = i - (i / stride % shape[axis]) * stride;
+                let prefix = (first..=i).step_by(stride).map(|j| reference_data[j]);
+                let maximum = prefix.clone().fold(f64::NEG_INFINITY, f64::max);
+                let expected = if prefix.clone().any(f64::is_nan) {
+                    f32::NAN
+                } else if maximum.is_infinite() {
+                    maximum as f32
+                } else {
+                    // Evaluate a separate FP64 reference using each entire prefix.
+                    let mut values = prefix.collect::<Vec<_>>();
+                    let argmax = values.iter().position(|&value| value == maximum).unwrap();
+                    values.swap_remove(argmax);
+                    round(
+                        (maximum
+                            + values
+                                .into_iter()
+                                .map(|value| (value - maximum).exp())
+                                .sum::<f64>()
+                                .ln_1p()) as f32,
+                    )
+                };
+                if expected.is_nan() {
+                    assert!(output.is_nan(), "{dtype:?} {shape:?} {axis} {i}: {output}");
+                } else if expected.is_infinite() || expected == 0.0 {
+                    assert_eq!(output, expected, "{dtype:?} {shape:?} {axis} {i}");
+                } else {
+                    let tolerance = match dtype {
+                        DataType::Float16 => 0.001,
+                        DataType::BFloat16 => 0.008,
+                        _ => 0.000004,
+                    };
+                    assert!(
+                        (output - expected).abs() <= tolerance * expected.abs(),
+                        "{dtype:?} {shape:?} {axis} {i}: {output} != {expected}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        let mut default = build(graph(dtype, 1, None))?;
+        verify(
+            &mut default,
+            &[9],
+            0,
+            &[-200., -100., 100., 0., 99.5, 100.125, 90., 101., 100.5],
+        )?;
+        verify(&mut default, &[2], 0, &[-15., 0.])?;
+        verify(&mut default, &[2049], 0, &vec![0.; 2049])?;
+        verify(&mut default, &[1], 0, &[1.75])?;
+        verify(&mut default, &[0], 0, &[])?;
+
+        if dtype == DataType::Float32 {
+            let large = 1e8f32;
+            let input = Tensor::from_f32(&[2049], &vec![large; 2049])?;
+            let output = default.run(&[("x", &input)])?;
+            let actual = output[0].to_vec_f32();
+            assert_eq!(actual[2048], (f64::from(large) + 2049f64.ln()) as f32);
+            assert!(actual[2048] > large);
+        }
+
+        let mut strided = build(graph(dtype, 3, Some(-2)))?;
+        let values: Vec<_> = (1..=30).map(|value| (value as f32).ln()).collect();
+        verify(&mut strided, &[2, 5, 3], 1, &values)?;
+        verify(&mut strided, &[2, 0, 3], 1, &[])?;
+
+        let mut special = build(graph(dtype, 2, Some(-1)))?;
+        use std::f32::{INFINITY as INF, NAN, NEG_INFINITY as NINF};
+        verify(
+            &mut special,
+            &[5, 4],
+            1,
+            &[
+                NINF, NINF, NINF, NINF, NINF, 0., INF, NINF, 0., INF, INF, 1., 0., NAN, INF, NINF,
+                INF, NINF, NAN, 0.,
+            ],
+        )?;
+    }
+    println!(
+        "PASS: strict LogCumSumExp stable GPU prefixes, dynamic axes, packed floats and IEEE boundaries"
+    );
+    Ok(())
+}
+
 fn check_stable_unary(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5050,6 +5200,159 @@ fn check_paged_attention_options(
     }
     println!(
         "PASS: strict PagedAttention offset rotary, head sinks, Q/K normalization, symbolic cache pages, window and softcap"
+    );
+    Ok(())
+}
+
+fn check_cdist_and_inverse(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for metric in [None, Some("sqeuclidean"), Some("euclidean")] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let m = Dim::Symbolic(graph.intern_symbol("left_rows"));
+        let k = Dim::Symbolic(graph.intern_symbol("right_rows"));
+        let n = Dim::Symbolic(graph.intern_symbol("coordinates"));
+        let a = graph.create_named_value("a", DataType::Float32, vec![m, n]);
+        let b = graph.create_named_value("b", DataType::Float32, vec![k, n]);
+        let y = graph.create_named_value("y", DataType::Float32, vec![m, k]);
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        let mut op = Node::new(NodeId(0), "CDist", vec![Some(a), Some(b)], vec![y]);
+        op.domain = "com.microsoft".into();
+        if let Some(metric) = metric {
+            op.attributes
+                .insert("metric".into(), Attribute::String(metric.into()));
+        }
+        graph.insert_node(op);
+        let mut session = build(graph)?;
+        let assert_case = |session: &mut InferenceSession,
+                           a: Tensor,
+                           b: Tensor,
+                           expected: &[f32]|
+         -> anyhow::Result<()> {
+            let outputs = session.run(&[("a", &a), ("b", &b)])?;
+            assert_eq!(outputs[0].shape, [a.shape[0], b.shape[0]]);
+            let values = outputs[0].to_vec_f32();
+            for (a, e) in values.into_iter().zip(expected) {
+                let expected = if metric == Some("euclidean") {
+                    e.sqrt()
+                } else {
+                    *e
+                };
+                if expected.is_nan() {
+                    assert!(a.is_nan(), "CDist must propagate NaN");
+                } else {
+                    assert_eq!(
+                        a.to_bits(),
+                        expected.to_bits(),
+                        "CDist {metric:?}: {a} != {expected}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        assert_case(
+            &mut session,
+            Tensor::from_f32(&[2, 2], &[100_000., -100_000., 100_001., -100_000.])?,
+            Tensor::from_f32(
+                &[3, 2],
+                &[100_001., -100_000., 100_003., -99_996., 100_000., -100_000.],
+            )?,
+            &[1., 25., 0., 0., 20., 1.],
+        )?;
+        assert_case(
+            &mut session,
+            Tensor::from_f32(&[1, 1], &[f32::INFINITY])?,
+            Tensor::from_f32(&[2, 1], &[f32::INFINITY, 0.])?,
+            &[f32::NAN, f32::INFINITY],
+        )?;
+        let tiny = f32::from_bits(57 << 23); // 2^-70, whose square is subnormal.
+        let half_tie = f32::from_bits(52 << 23); // 2^-75.
+        let normal_root = f32::from_bits(64 << 23); // 2^-63.
+        assert_case(
+            &mut session,
+            Tensor::from_f32(&[1, 2], &[0., 0.])?,
+            Tensor::from_f32(&[3, 2], &[tiny, tiny, normal_root, tiny, half_tie, 0.])?,
+            &[f32::from_bits(1024), f32::from_bits(0x0080_0200), 0.],
+        )?;
+        assert_case(
+            &mut session,
+            Tensor::from_f32(&[2, 0], &[])?,
+            Tensor::from_f32(&[3, 0], &[])?,
+            &[0.; 6],
+        )?;
+        assert_case(
+            &mut session,
+            Tensor::from_f32(&[0, 3], &[])?,
+            Tensor::from_f32(&[1, 3], &[1., 2., 3.])?,
+            &[],
+        )?;
+    }
+    let inverse_graph = || {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+        let order = Dim::Symbolic(graph.intern_symbol("order"));
+        let x = graph.create_named_value("x", DataType::Float32, vec![batch, order, order]);
+        let y = graph.create_named_value("y", DataType::Float32, vec![batch, order, order]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut op = Node::new(NodeId(0), "Inverse", vec![Some(x)], vec![y]);
+        op.domain = "com.microsoft".into();
+        graph.insert_node(op);
+        graph
+    };
+    let mut session = build(inverse_graph())?;
+    for (batch, order, x) in [
+        (2, 2, vec![0., 2., 1., 3., 4., 7., 2., 6.]),
+        (1, 3, vec![0., 2., 1., 0., 1., 3., 2., 4., 5.]),
+        (1, 1, vec![1.0e-30]),
+        (2, 0, vec![]),
+        (0, 50_000, vec![]),
+    ] {
+        let shape = [batch, order, order];
+        let tensor = Tensor::from_f32(&shape, &x)?;
+        let outputs = session.run(&[("x", &tensor)])?;
+        assert_eq!(outputs[0].shape, shape);
+        let actual = outputs[0].to_vec_f32();
+        for i in 0..batch {
+            for row in 0..order {
+                for col in 0..order {
+                    let base = i * order * order;
+                    for (a, b) in [(&x, &actual), (&actual, &x)] {
+                        let sum = (0..order)
+                            .map(|k| a[base + row * order + k] * b[base + k * order + col])
+                            .sum::<f32>();
+                        let expected = if row == col { 1.0 } else { 0.0 };
+                        anyhow::ensure!(
+                            (sum - expected).abs() < 1.0e-5,
+                            "Inverse batch {i}, residual ({row},{col}) is {sum} instead of {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (bad, reason) in [
+        ([1., 2., 2., 4.], "singular matrix"),
+        ([f32::INFINITY, 0., 0., 1.], "nonfinite input"),
+    ] {
+        let mut session = build(inverse_graph())?;
+        let x = Tensor::from_f32(
+            &[2, 2, 2],
+            &[1., 0., 0., 1., bad[0], bad[1], bad[2], bad[3]],
+        )?;
+        let error = session.run(&[("x", &x)]).unwrap_err();
+        let expected = format!("batch matrix 1: {reason}");
+        anyhow::ensure!(
+            error.to_string().contains(&expected),
+            "Inverse must report the failing matrix: {error}"
+        );
+    }
+    println!(
+        "PASS: strict FP32 CDist and batched Inverse, dynamic shapes, empty dimensions, and explicit errors"
     );
     Ok(())
 }
@@ -13716,6 +14019,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     // SAFETY: the region diagnostic remains backed by the live library.
     check_stable_unary(build)?;
+    check_log_cum_sum_exp(build)?;
     check_unary_math(build, || unsafe { region_count() })?;
     let mut squeeze = Graph::new();
     squeeze.opset_imports.insert(String::new(), 13);
@@ -13814,6 +14118,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_multi_head_attention(build)?;
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
+    check_cdist_and_inverse(build)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;

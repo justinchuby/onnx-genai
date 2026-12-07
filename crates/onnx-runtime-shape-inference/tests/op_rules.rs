@@ -771,11 +771,37 @@ fn block_fp4_matmul_preserves_prefix_and_checks_packed_k() {
 }
 
 #[test]
+fn contrib_cdist_and_inverse_validate_matrix_geometry() {
+    let distance = with_domain(node("CDist", 2, 1), "com.microsoft");
+    let inputs = vec![
+        tin(DataType::Float64, vec![sym(1), c(3)]),
+        tin(DataType::Float64, vec![c(5), c(3)]),
+    ];
+    let output = run(&distance, inputs, 1);
+    assert_eq!(out_shape(&output), vec![sym(1), c(5)]);
+    assert_eq!(out_dtype(&output), DataType::Float64);
+    assert!(
+        try_run(
+            &distance,
+            vec![f32in(vec![c(2), c(3)]), f32in(vec![c(5), c(4)])],
+            1
+        )
+        .is_err()
+    );
+
+    let inverse = with_domain(node("Inverse", 1, 1), "com.microsoft");
+    let shape = vec![sym(1), c(5), c(5)];
+    let output = run(&inverse, vec![f32in(shape.clone())], 1);
+    assert_eq!(out_shape(&output), shape);
+    assert!(try_run(&inverse, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        269,
+        271,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -784,7 +810,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        334,
+        336,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8604,6 +8630,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "Attention", 1),
     ("com.microsoft", "BiasAdd", 1),
     ("com.microsoft", "BiasGelu", 1),
+    ("com.microsoft", "CDist", 1),
     ("com.microsoft", "CausalConvWithState", 1),
     ("com.microsoft", "CompressedSparseAttention", 1),
     ("com.microsoft", "FastGelu", 1),
@@ -8617,6 +8644,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "Gelu", 1),
     ("com.microsoft", "GroupQueryAttention", 1),
     ("com.microsoft", "IsAllFinite", 1),
+    ("com.microsoft", "Inverse", 1),
     ("com.microsoft", "LayerNormalization", 1),
     ("com.microsoft", "LinearAttention", 1),
     ("com.microsoft", "LinearAttentionGate", 1),

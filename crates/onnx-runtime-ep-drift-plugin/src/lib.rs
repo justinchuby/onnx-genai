@@ -39,9 +39,11 @@ mod group_query_attention;
 mod image_decoder;
 mod label_encoder;
 mod linear_attention;
+mod log_cum_sum_exp;
 mod loss;
 mod matmul_integer;
 mod matmul_nbits;
+mod matrix_ops;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
@@ -186,7 +188,10 @@ struct Backend {
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
+    compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
     compile_det: det::Compile,
+    compile_cdist: matrix_ops::Compile,
+    compile_inverse: matrix_ops::Compile,
     compile_causal_conv: causal_conv::Compile,
     compile_linear_attention: linear_attention::Compile,
     compile_elementary_contrib: elementary_contrib::Compile,
@@ -345,11 +350,20 @@ impl Backend {
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
                     .map_err(symbol_error)?,
+                compile_log_cum_sum_exp: *library
+                    .get(b"nxrt_drift_compile_log_cum_sum_exp")
+                    .map_err(symbol_error)?,
                 compile_stable_unary: *library
                     .get(b"nxrt_drift_compile_stable_unary")
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_cdist: *library
+                    .get(b"nxrt_drift_compile_cdist")
+                    .map_err(symbol_error)?,
+                compile_inverse: *library
+                    .get(b"nxrt_drift_compile_inverse")
                     .map_err(symbol_error)?,
                 compile_linear_attention: *library
                     .get(b"nxrt_drift_compile_linear_attention")
@@ -1504,6 +1518,19 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if log_cum_sum_exp::matches(node) {
+            if let Err(error) =
+                log_cum_sum_exp::validate(node, opset, shapes.first().map_or(0, Vec::len), dtypes)
+            {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if stable_unary::opcode(node, opset).is_some() {
             return if matches!(dtypes, [dtype] if stable_unary::supports(*dtype)) {
                 KernelMatch::Supported {
@@ -1603,6 +1630,17 @@ impl ExecutionProvider for DriftProvider {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
+            if let Err(error) = kind.admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -2105,6 +2143,14 @@ impl ExecutionProvider for DriftProvider {
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
         }
+        if log_cum_sum_exp::matches(node) {
+            return log_cum_sum_exp::prepare(
+                node,
+                opset,
+                shapes.first().map_or(0, Vec::len),
+                Arc::clone(&self.backend),
+            );
+        }
         if let Some(op) = stable_unary::opcode(node, opset) {
             return Ok(stable_unary::prepare(op, Arc::clone(&self.backend)));
         }
@@ -2131,6 +2177,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));
+        }
+        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
+            return kind.prepare(node, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(

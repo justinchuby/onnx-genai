@@ -8613,6 +8613,152 @@ nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
+                                 int32_t storage, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (count <= 0 || count > INT32_MAX - 3 || length <= 0 || inner <= 0 ||
+        int64_t(length) * inner > count || count % (length * inner) != 0 ||
+        storage < 0 || storage > 2) {
+      throw std::invalid_argument("ML Drift LogCumSumExp requires valid flat scan geometry");
+    }
+    const bool packed = storage != 0;
+    const auto dtype = packed ? DataType::kInt32 : DataType::kFloat32;
+    const BHWC port_shape(1, 1, 1, packed ? (count + 1) / 2 : count);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(port_shape, dtype);
+    graph->inputs = {input.id};
+    graph->input_ports = {{port_shape, dtype}};
+    // An axis of length one has no work and preserves the original bit pattern.
+    auto values = input;
+    if (length == 1) {
+      values = builder.AddTensor(port_shape, dtype);
+      auto copy = FlatOutputProgram(values);
+      copy->AddSrcTensor("src", input.tensor_desc);
+      copy->code_ += R"(
+  args.dst.Write(args.src.Read(0, 0, slice), 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({input}, values, std::move(copy), "onnx_log_cum_sum_exp_identity");
+    } else {
+      if (packed) values = UnpackFloat16Words(builder, values, count, storage == 2);
+      const BHWC value_shape(1, 1, 1, count);
+      // Keep max and shifted sum separate across the scan to avoid dropping
+      // a small contribution when the running log result has a large offset.
+      // The sum excludes one maximum so the final log1p preserves small tails.
+      std::optional<TensorHandle> tails;
+      for (int64_t distance = 1; distance < length; distance *= 2) {
+        auto maximum = builder.AddTensor(value_shape, DataType::kFloat32);
+        auto tail = builder.AddTensor(value_shape, DataType::kFloat32);
+        auto scan = FlatOutputProgram(maximum);
+        scan->AddDstTensor("dst_tail", tail.tensor_desc);
+        scan->AddSrcTensor("src", values.tensor_desc);
+        std::vector<TensorHandle> sources{values};
+        if (tails) {
+          scan->AddSrcTensor("src_tail", tails->tensor_desc);
+          sources.push_back(*tails);
+        }
+        scan->args_.AddInt("inner", inner);
+        scan->args_.AddInt("length", length);
+        scan->args_.AddInt("distance", static_cast<int>(distance));
+        scan->code_ += R"(
+  float4 high = args.src.Read(0, 0, slice);
+  float4 tail = ucl::Init<float4>(0.0f);
+)";
+        if (tails) scan->code_ += "  tail = args.src_tail.Read(0, 0, slice);\n";
+        scan->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int position = (index / args.inner) % args.length;
+    if (position < args.distance) continue;
+    int offset = index - args.distance * args.inner;
+    float left = args.src.Read(0, 0, offset / 4)[offset % 4];
+    float right = high[lane];
+    float left_tail = 0.0f;
+)";
+        if (tails) scan->code_ += R"(
+    left_tail = args.src_tail.Read(0, 0, offset / 4)[offset % 4];
+)";
+        scan->code_ += R"(
+    uint left_bits = ucl::Reinterpret<float, uint>(left);
+    uint right_bits = ucl::Reinterpret<float, uint>(right);
+    uint left_abs = left_bits & 0x7fffffffu;
+    uint right_abs = right_bits & 0x7fffffffu;
+    // Test the encodings so backend fast math cannot hide NaNs or infinities.
+    if (left_abs > 0x7f800000u) {
+      high[lane] = left;
+      tail[lane] = 0.0f;
+    } else if (right_abs > 0x7f800000u) {
+      tail[lane] = 0.0f;
+    } else if (left_bits == 0x7f800000u || right_bits == 0xff800000u) {
+      high[lane] = left;
+      tail[lane] = left_tail;
+    } else if (right_bits == 0x7f800000u || left_bits == 0xff800000u) {
+      continue;
+    } else if (left >= right) {
+      high[lane] = left;
+      tail[lane] = left_tail + exp(right - left) * (1.0f + tail[lane]);
+    } else {
+      tail[lane] += exp(left - right) * (1.0f + left_tail);
+    }
+  }
+  args.dst.Write(high, 0, 0, slice);
+  args.dst_tail.Write(tail, 0, 0, slice);
+}
+)";
+        builder.AddGpuOperation(sources, std::vector<TensorHandle>{maximum, tail},
+                                std::move(scan), "onnx_log_cum_sum_exp_scan");
+        values = maximum;
+        tails = tail;
+      }
+      const auto committed = builder.AddTensor(value_shape, DataType::kFloat32);
+      auto finish = FlatOutputProgram(committed);
+      finish->AddSrcTensor("maximum", values.tensor_desc);
+      finish->AddSrcTensor("tail", tails->tensor_desc);
+      finish->code_ += R"(
+  float4 result = args.maximum.Read(0, 0, slice);
+  float4 tails = args.tail.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    float x = tails[lane];
+    if (x == 0.0f) continue;
+    float correction;
+    if (x <= 0.0625f) {
+      correction = x * (1.0f + x * (-0.5f + x * (0.333333333333f +
+          x * (-0.25f + x * (0.2f + x * (-0.166666666667f + x * 0.142857142857f))))));
+    } else {
+      float sum = 1.0f + x;
+      correction = log(sum) + (x - (sum - 1.0f)) / sum;
+    }
+    result[lane] += correction;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({values, *tails}, committed, std::move(finish),
+                              "onnx_log_cum_sum_exp_finish");
+      values = committed;
+      if (packed) values = PackFloat16Words(builder, values, count, storage == 2);
+    }
+    graph->outputs = {values.id};
+    graph->output_ports = {{port_shape, dtype}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift LogCumSumExp",
+                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_stable_unary(int32_t count, uint32_t opcode, int32_t storage,
                                char *error, size_t error_size) {
   try {
@@ -8690,6 +8836,335 @@ nxrt_drift_compile_stable_unary(int32_t count, uint32_t opcode, int32_t storage,
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Expm1/Log1p",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+// One invocation writes four pairwise distances. Direct differences avoid
+// cancellation and need only the two input matrices and output storage.
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_cdist(const int32_t geometry[4], char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift CDist requires matrix geometry");
+    const int m = geometry[0], k = geometry[1], features = geometry[2];
+    const int euclidean = geometry[3];
+    if (features < 0 || (euclidean != 0 && euclidean != 1)) {
+      throw std::invalid_argument("ML Drift CDist feature width or metric is invalid");
+    }
+    const int32_t output_dims[] = {m, k}, a_dims[] = {m, features}, b_dims[] = {k, features};
+    const BHWC out_shape(1, 1, 1, Channels(output_dims, 2));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto output = builder.AddTensor(out_shape, DataType::kFloat32);
+    auto op = FlatOutputProgram(output);
+    auto add_source = [&](const char *name, int count) {
+      const BHWC shape(1, 1, 1, count);
+      const auto tensor = builder.AddTensor(shape, DataType::kFloat32);
+      graph->inputs.push_back(tensor.id);
+      graph->input_ports.push_back({shape, DataType::kFloat32});
+      op->AddSrcTensor(name, tensor.tensor_desc);
+      return tensor;
+    };
+    std::vector<TensorHandle> sources;
+    if (features == 0) {
+      // A live zero transport word supports the empty contraction on GLES.
+      sources.push_back(add_source("zero", 1));
+      op->code_ += R"(
+  args.dst.Write(ucl::Init<float4>(args.zero.Read(0, 0, 0).x), 0, 0, slice);
+}
+)";
+    } else {
+      sources.push_back(add_source("a", Channels(a_dims, 2)));
+      sources.push_back(add_source("b", Channels(b_dims, 2)));
+      op->args_.AddInt("k", k);
+      op->args_.AddInt("features", features);
+      op->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int pair = slice * 4 + lane;
+    if (pair >= args.dst.Channels()) continue;
+    int ai = pair / args.k * args.features;
+    int bi = pair % args.k * args.features;
+    uint sum = 0u;
+    for (int n = 0; n < args.features; ++n) {
+      int x = ai + n;
+      int y = bi + n;
+      float delta = args.a.Read(0, 0, x / 4)[x % 4] - args.b.Read(0, 0, y / 4)[y % 4];
+      uint magnitude = ucl::Reinterpret<float, uint>(delta) & 0x7fffffffu;
+      uint term = 0u;
+      if (magnitude >= 0x20000000u) {
+        term = ucl::Reinterpret<float, uint>(delta * delta);
+      } else if (magnitude >= 0x1a000000u) {
+        // |delta| in [2^-75, 2^-63): round its exact 48-bit significand
+        // square directly in subnormal units (2^-149), independent of FTZ.
+        uint sig = (magnitude & 0x007fffffu) | 0x00800000u;
+        uint low = sig & 4095u;
+        uint high = sig >> 12u;
+        uint low_product = low * low;
+        uint middle = 2u * low * high + (low_product >> 12u);
+        uint lower = ((middle & 4095u) << 12u) | (low_product & 4095u);
+        uint upper = high * high + (middle >> 12u);
+        uint shift = 23u - 2u * ((magnitude >> 23u) - 52u);
+        term = upper >> shift;
+        uint halfway = 1u << (shift - 1u);
+        uint trailing = upper & ((1u << shift) - 1u);
+        if (trailing > halfway ||
+            (trailing == halfway && (lower != 0u || (term & 1u) != 0u))) {
+          term += 1u;
+        }
+      }
+      if (sum == 0u) {
+        sum = term;
+      } else if (term != 0u) {
+        if (sum >= 0x00800000u && term >= 0x00800000u) {
+          sum = ucl::Reinterpret<float, uint>(
+              ucl::Reinterpret<uint, float>(sum) + ucl::Reinterpret<uint, float>(term));
+        } else if (sum >= 0x0d000000u || term >= 0x0d000000u) {
+          // At this exponent a subnormal cannot change the rounded larger addend.
+          sum = max(sum, term);
+        } else {
+          // Scale by 2^24 before adding so neither operand is flushed. A
+          // subnormal sum is still an exact integer number of 2^-149 units.
+          float unit = ucl::Reinterpret<uint, float>(0x01000000u);
+          float a = ucl::Convert<float>(sum) * unit;
+          float b = ucl::Convert<float>(term) * unit;
+          if (sum >= 0x00800000u) a = ucl::Reinterpret<uint, float>(sum + 0x0c000000u);
+          if (term >= 0x00800000u) b = ucl::Reinterpret<uint, float>(term + 0x0c000000u);
+          float lifted = a + b;
+          uint lifted_bits = ucl::Reinterpret<float, uint>(lifted);
+          if (lifted_bits >= 0x0c800000u) {
+            sum = lifted_bits - 0x0c000000u;
+          } else {
+            sum = ucl::Convert<uint>(lifted * ucl::Reinterpret<uint, float>(0x7e000000u));
+          }
+        }
+      }
+    }
+)";
+      if (euclidean) {
+        op->code_ += R"(
+    if (sum > 0u && sum < 0x00800000u) {
+      float lifted = ucl::Convert<float>(sum) * ucl::Reinterpret<uint, float>(0x01000000u);
+      result[lane] = sqrt(lifted) * 0.000244140625f;
+    } else {
+      result[lane] = sqrt(ucl::Reinterpret<uint, float>(sum));
+    }
+)";
+      } else {
+        op->code_ += "    result[lane] = ucl::Reinterpret<uint, float>(sum);\n";
+      }
+      op->code_ += R"(
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    }
+    builder.AddGpuOperation(sources, output, std::move(op), "onnx_cdist");
+    graph->outputs = {output.id};
+    graph->output_ports = {{out_shape, DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift CDist", builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_inverse(const int32_t geometry[4], char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift Inverse requires matrix geometry");
+    const int batch = geometry[0], order = geometry[1];
+    const int32_t matrix_dims[] = {batch, order, order};
+    const int32_t tableau_dims[] = {batch, order, order, 2};
+    const int matrix_elements = Channels(matrix_dims, 3);
+    const int tableau_elements = Channels(tableau_dims, 4);
+    const BHWC matrix_shape(1, 1, 1, matrix_elements);
+    const BHWC tableau_shape(1, 1, 1, tableau_elements);
+    const int32_t pivot_dims[] = {batch, 4};
+    const BHWC pivot_shape(1, 1, 1, Channels(pivot_dims, 2));
+    const BHWC status_shape(1, 1, 1, batch);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(matrix_shape, DataType::kFloat32);
+    auto tableau = builder.AddTensor(tableau_shape, DataType::kFloat32);
+    auto augment = FlatOutputProgram(tableau);
+    augment->AddSrcTensor("matrix", input.tensor_desc);
+    augment->args_.AddInt("order", order);
+    augment->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int width = 2 * args.order;
+    int col = i % width;
+    int row = i / width;
+    if (col < args.order) {
+      int at = row * args.order + col;
+      result[lane] = args.matrix.Read(0, 0, at / 4)[at % 4];
+    } else if (col - args.order == row % args.order) {
+      result[lane] = 1.0f;
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input}, tableau, std::move(augment), "onnx_inverse_augment");
+
+    TensorHandle previous;
+    // Partial-pivot Gauss-Jordan on [X|I]. Each pass selects one pivot per
+    // matrix and computes all output lanes in parallel from the old tableau.
+    for (int step = 0; step < order; ++step) {
+      const auto pivots = builder.AddTensor(pivot_shape, DataType::kInt32);
+      auto select = FlatOutputProgram(pivots);
+      select->AddSrcTensor("tableau", tableau.tensor_desc);
+      select->args_.AddInt("step", step);
+      select->args_.AddInt("order", order);
+      std::vector<TensorHandle> inputs{tableau};
+      if (step == 0) {
+        select->AddSrcTensor("matrix", input.tensor_desc);
+        inputs.push_back(input);
+        select->code_ += R"(
+  int4 pivot = ucl::Init<int4>(0);
+  int count = args.order * args.order;
+  int base = slice * count;
+  for (int i = 0; i < count; ++i) {
+    int at = base + i;
+    float value = args.matrix.Read(0, 0, at / 4)[at % 4];
+    if ((ucl::Reinterpret<float, uint>(value) & 0x7fffffffu) >= 0x7f800000u) {
+      pivot.z = 2;
+      break;
+    }
+  }
+)";
+      } else {
+        select->AddSrcTensor("previous", previous.tensor_desc);
+        inputs.push_back(previous);
+        select->code_ += "  int4 pivot = args.previous.Read(0, 0, slice);\n";
+      }
+      select->code_ += R"(
+  if (pivot.z == 0) {
+    int width = 2 * args.order;
+    int base = slice * args.order * width;
+    uint largest = 0u;
+    for (int row = args.step; row < args.order; ++row) {
+      int at = base + row * width + args.step;
+      uint bits = ucl::Reinterpret<float, uint>(args.tableau.Read(0, 0, at / 4)[at % 4]);
+      uint magnitude = bits & 0x7fffffffu;
+      if (magnitude >= 0x7f800000u) {
+        pivot.z = 3;
+        break;
+      }
+      if (magnitude > largest) {
+        largest = magnitude;
+        pivot.x = row;
+        pivot.y = ucl::Reinterpret<uint, int>(bits);
+      }
+    }
+    if (pivot.z == 0 && largest == 0u) pivot.z = 1;
+  }
+  args.dst.Write(pivot, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation(inputs, pivots, std::move(select), "onnx_inverse_select_pivot");
+
+      const auto reduced = builder.AddTensor(tableau_shape, DataType::kFloat32);
+      auto eliminate = FlatOutputProgram(reduced);
+      eliminate->AddSrcTensor("tableau", tableau.tensor_desc);
+      eliminate->AddSrcTensor("pivots", pivots.tensor_desc);
+      eliminate->args_.AddInt("step", step);
+      eliminate->args_.AddInt("order", order);
+      eliminate->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int width = 2 * args.order;
+    int row = (i / width) % args.order;
+    int column = i % width;
+    int batch = i / (width * args.order);
+    int4 pivot = args.pivots.Read(0, 0, batch);
+    if (pivot.z != 0) continue;
+    if (column == args.step) {
+      if (row == args.step) result[lane] = 1.0f;
+      continue;
+    }
+    int base = batch * width * args.order;
+    int top_at = base + pivot.x * width + column;
+    float top = args.tableau.Read(0, 0, top_at / 4)[top_at % 4];
+    float diagonal = ucl::Reinterpret<int, float>(pivot.y);
+    if (row == args.step) {
+      result[lane] = top / diagonal;
+    } else {
+      if (row == pivot.x) row = args.step;
+      int start = base + row * width;
+      int at = start + column;
+      float value = args.tableau.Read(0, 0, at / 4)[at % 4];
+      at = start + args.step;
+      float factor = args.tableau.Read(0, 0, at / 4)[at % 4];
+      if (factor != 0.0f) value -= (factor / diagonal) * top;
+      result[lane] = value;
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({tableau, pivots}, reduced, std::move(eliminate), "onnx_inverse_eliminate");
+      tableau = reduced;
+      previous = pivots;
+    }
+
+    const auto output = builder.AddTensor(matrix_shape, DataType::kFloat32);
+    auto extract = FlatOutputProgram(output);
+    extract->AddSrcTensor("tableau", tableau.tensor_desc);
+    extract->args_.AddInt("order", order);
+    extract->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int at = (i / args.order) * (2 * args.order) + args.order + i % args.order;
+    result[lane] = args.tableau.Read(0, 0, at / 4)[at % 4];
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({tableau}, output, std::move(extract), "onnx_inverse_extract");
+    const auto status = builder.AddTensor(status_shape, DataType::kInt32);
+    auto gather = FlatOutputProgram(status);
+    gather->AddSrcTensor("pivots", previous.tensor_desc);
+    gather->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i < args.dst.Channels()) result[lane] = args.pivots.Read(0, 0, i).z;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({previous}, status, std::move(gather), "onnx_inverse_status");
+    graph->inputs = {input.id};
+    graph->input_ports = {{matrix_shape, DataType::kFloat32}};
+    graph->outputs = {output.id, status.id};
+    graph->output_ports = {{matrix_shape, DataType::kFloat32}, {status_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Inverse", builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;

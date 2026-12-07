@@ -141,6 +141,12 @@ Det computes batched FP32 and FP16 determinants on the GPU using partial
 pivoting and FP32 elimination. The FP16 route unpacks on the GPU and rounds
 the scaled pivot product directly to FP16. Both types return one for each
 empty square matrix.
+FP32 `com.microsoft::CDist` computes squared Euclidean or Euclidean row
+distances directly on the GPU. It uses no pairwise feature workspace and
+preserves subnormal squares even on devices that flush them. FP32
+`com.microsoft::Inverse` inverts batched square matrices with GPU partial
+pivoting and reports singular or nonfinite input with its batch index.
+Both accept symbolic extents and empty tensors.
 FP32 Einsum uses the shared ONNX equation planner. Compatible contractions run
 through batched GPU MatMul. A GPU product-and-sum kernel covers other equations,
 including repeated labels, ellipsis broadcasting and variadic inputs. Sessions
@@ -338,6 +344,11 @@ MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
 accuracy levels use FP32 arithmetic.
+Opset-29 LogCumSumExp runs inclusive GPU prefixes along any valid
+axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates
+and rounds packed outputs after all stages. NaN takes precedence over
+positive infinity, and negative infinity contributes zero to each prefix.
+
 Opset-29 Expm1 and Log1p support FLOAT, FLOAT16 and BFLOAT16. The GPU kernels
 preserve tiny inputs and signed zero and handle IEEE domain boundaries.
 Opset-29 Pack and Unpack implement the shared fixed-width and grouped-radix

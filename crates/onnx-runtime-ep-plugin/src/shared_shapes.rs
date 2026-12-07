@@ -100,7 +100,9 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if node.domain == "com.microsoft"
         && matches!(
             op,
-            "MultiHeadAttention"
+            "CDist"
+                | "Inverse"
+                | "MultiHeadAttention"
                 | "PackedMultiHeadAttention"
                 | "PagedAttention"
                 | "MatMulBlockQuantizedFp4Weight"
