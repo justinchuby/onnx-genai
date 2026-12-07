@@ -148,6 +148,30 @@ and genuinely tied GQA with source-zero clipping disabled. Actual HF/custom
 compatibility is N/A (zero arrays); pretrained checkpoint/tokenizer,
 quantized-family, GPU and performance acceptance are not claimed.
 
+Original Command-R (`command-r`) reuses scale-only centered LayerNorm, one
+normalized input shared by parallel causal attention and SwiGLU, and a genuinely
+tied token/output table, including InputsEmbeds. Optional original Q/K head
+normalization requires complete two-dimensional scale pairs in every layer or
+none; admission follows the source roles, not a layer-count heuristic. Original
+separate or whole fused QKV and optional QKV biases stay source mapped. Adjacent
+rotary supports an explicit even prefix and ordinary none/linear scaling. Source
+logit scale converts to finite F32 first: zero, including signed or underflow
+zero, selects identity; a nonzero signed value scales logits only. Other Cohere
+families and advanced rotary/topology extensions are outside this cold profile.
+Evidence is limited to authored F32 sources; pretrained checkpoint/tokenizer,
+quantized-family, GPU and performance acceptance are not established.
+
+[Actual validation](../../docs/validation/2026-12-07-command-r/) records 17
+selected definitions across five Native binaries, including one source-only
+roundtrip/conditioning-proof definition; 2414 complete Native/independent NumPy
+array comparisons (maximum absolute difference `1.3113021850585938e-5`); and two
+prepared Native Engine wrappers covering 11 cases. Three authored F32 sources
+cover default MHA with source-zero gain, biased fused GQA with partial rotary,
+linear scaling and negative gain, and 64-layer paired-head GQA with a separately
+certified conditioned original Q/K bias source. Independent raw-payload
+certification and all-suite NumPy selfchecks preceded the new Native
+observations. Actual HF/custom compatibility is N/A (zero arrays).
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,

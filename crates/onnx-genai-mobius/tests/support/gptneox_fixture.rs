@@ -14,7 +14,11 @@ impl Fixture {
         f.rotary_width = rotary;
         f.kv_heads = kv_heads;
         f.feed_forward_width = Some(ffn);
-        f.parallel_dual_norm = parallel;
+        f.residual_layout = if parallel {
+            ResidualLayout::ParallelDualNorm
+        } else {
+            ResidualLayout::Sequential
+        };
         for layer in 0..2 {
             let gate = format!("blk.{layer}.ffn_gate.weight");
             f.weights.remove(&gate);
@@ -128,7 +132,9 @@ impl Fixture {
             (
                 "gptneox.use_parallel_residual".into(),
                 7,
-                vec![u8::from(self.parallel_dual_norm)],
+                vec![u8::from(
+                    self.residual_layout == ResidualLayout::ParallelDualNorm,
+                )],
             ),
             (
                 "gptneox.rope.freq_base".into(),
