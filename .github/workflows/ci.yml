@@ -216,6 +216,11 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: "-D warnings"
+      # Match the Rust quality lane's disk budget. Full debug information
+      # in the combined offline test binaries can exhaust the hosted disk.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
       # This lane runs `onnx-runtime-ep-cpu`'s placement falsifiers, so the
       # absence of what they need -- two physical cores, and a kernel that
       # accepts `sched_setaffinity` -- is a defect here rather than a fact about
@@ -269,7 +274,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-bounded-v1-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-bounded-v2-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
