@@ -101,7 +101,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             return Some(&[1]);
         }
         match (op, opset) {
-            ("Det", 11)
+            ("Det", 11..)
             | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)
             | ("RNN", 1 | 14)
             | ("GridSample", 16..)
@@ -351,6 +351,28 @@ mod tests {
         device: DeviceId,
     ) -> TensorView<'a> {
         TensorView::new(DevicePtr(data.cast()), dtype, shape, strides, device)
+    }
+
+    #[test]
+    fn determinant_uses_metadata_at_and_after_its_initial_opset() {
+        let x = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 3, 4, 4],
+            &[48, 16, 4, 1],
+            DeviceId::cpu(),
+        );
+        assert_eq!(native_shape_operands(&node_at("Det", 1, Some(10))), None);
+        for opset in [11, 22, 29] {
+            let node = node_at("Det", 1, Some(opset));
+            let operands = native_shape_operands(&node).expect("metadata-only Det rule");
+            assert!(operands.is_empty());
+            assert_eq!(
+                infer_native_node(&node, std::slice::from_ref(&x), |index| operands
+                    .contains(&index)),
+                SharedShapeResult::Resolved(vec![vec![2, 3]])
+            );
+        }
     }
 
     #[test]

@@ -69,10 +69,15 @@ impl Kernel for DetKernel {
         if batch == 0 {
             return Ok(());
         }
-        // Empty matrices need no source port. DeviceGraph::run still expects an array argument.
-        let source = input.data_ptr::<f32>();
+        // The zero-order graph runs a GPU fill with one placeholder input word.
+        let zero = 0.0f32;
+        let source = if order == 0 {
+            std::ptr::from_ref(&zero)
+        } else {
+            input.data_ptr::<f32>()
+        };
         let destination = output.data_ptr_mut::<f32>();
-        if (order != 0 && !source.is_aligned()) || !destination.is_aligned() {
+        if !source.is_aligned() || !destination.is_aligned() {
             return Err(failure("FP32 input and output must be naturally aligned"));
         }
         let mut compiled = self

@@ -4959,7 +4959,7 @@ nxrt_drift_compile_det(int32_t batch, int32_t order, char *error,
     const int32_t matrix_factors[] = {batch, order, order};
     const int state_channels = Channels(state_factors, 2);
     const int matrix_channels = order == 0 ? 0 : Channels(matrix_factors, 3);
-    const BHWC input_shape(1, 1, 1, matrix_channels);
+    const BHWC input_shape(1, 1, 1, order == 0 ? 1 : matrix_channels);
     const BHWC state_shape(1, 1, 1, state_channels);
     const BHWC result_shape(1, 1, 1, batch);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
@@ -4986,12 +4986,13 @@ MAIN_FUNCTION($0) {
 )";
       return op;
     };
-    TensorHandle remaining, state;
-    if (order != 0) {
-      remaining = builder.AddTensor(input_shape, DataType::kFloat32);
-      graph->inputs = {remaining.id};
-      graph->input_ports = {{input_shape}};
-    }
+    // Supply one zero word for the empty matrix fill. OpenGL ES requires a
+    // bound input buffer even though the logical matrix has no elements.
+    const auto input_type = order == 0 ? DataType::kInt32 : DataType::kFloat32;
+    auto remaining = builder.AddTensor(input_shape, input_type);
+    TensorHandle state;
+    graph->inputs = {remaining.id};
+    graph->input_ports = {{input_shape, input_type}};
 
     // Each step chooses the largest absolute pivot in the leading column,
     // then writes the next trailing Schur complement into a separate tensor.
@@ -5131,8 +5132,11 @@ MAIN_FUNCTION($0) {
     auto write = program(output);
     std::vector<TensorHandle> write_inputs;
     if (order == 0) {
+      write->AddSrcTensor("src", remaining.tensor_desc);
+      write_inputs = {remaining};
       write->code_ += R"(
-  args.dst.Write(ucl::Init<int4>(0x3f800000), 0, 0, slice);
+  int one_bits = args.src.Read(0, 0, 0).x | 0x3f800000;
+  args.dst.Write(ucl::Init<int4>(one_bits), 0, 0, slice);
 }
 )";
     } else if (order == 1) {
