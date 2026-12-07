@@ -3,9 +3,8 @@
 //! No graph operation construction lives in this input frontend.
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-    FeedForwardWeights, NormalizationWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout,
-    RoutedWeights,
+    self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+    NormalizationWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout, RoutedWeights,
 };
 use crate::nn::{Routing, SelectedNormalization};
 use crate::{MobiusError, Result};
@@ -348,69 +347,50 @@ pub(super) fn resolve_dense(
         }
         layers.push(DenseLayerDefinition {
             residual: crate::models::dense::ResidualKind::Sequential,
-            attention_window,
-            query_heads: qh,
-            kv_heads: kh,
-            rotary_width,
-            declared_key_width: optional_layer_integer(
-                index,
-                &key("attention.key_length"),
-                i,
-                count,
-            )?,
-            declared_value_width: optional_layer_integer(
-                index,
-                &key("attention.value_length"),
-                i,
-                count,
-            )?,
-            declared_feed_forward: if matches!(profile, DenseProfile::Qwen3Moe) {
-                let selected = scalar(index, &key("expert_used_count"))?;
-                let explicit =
-                    optional_layer_integer(index, &key("expert_feed_forward_length"), i, count)?;
-                Some(match explicit.filter(|&n| n != 0) {
-                    Some(n) => n,
-                    None => layer_integer(index, &key("feed_forward_length"), i, count, None)?
-                        .checked_div(selected)
-                        .ok_or_else(|| {
-                            invalid(
-                                &key("expert_used_count"),
-                                "selected expert count must be positive",
-                            )
-                        })?,
-                })
-            } else {
-                optional_layer_integer(index, &key("feed_forward_length"), i, count)?
-            },
-            weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: match profile {
-                    DenseProfile::Qwen3 | DenseProfile::Qwen3Moe => QueryKeyNorm::PerHeadRms {
-                        query: format!("{stem}.attn_q_norm.weight"),
-                        key: format!("{stem}.attn_k_norm.weight"),
-                        epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)?
-                            as f32,
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: None,
+                    }),
+                    post_norm: None,
+                    qkv: crate::models::dense::QkvWeights::Separate {
+                        query: projection(&tensors, &format!("{stem}.attn_q")),
+                        key: projection(&tensors, &format!("{stem}.attn_k")),
+                        value: projection(&tensors, &format!("{stem}.attn_v")),
                     },
-                    DenseProfile::Llama | DenseProfile::Qwen2 | DenseProfile::Gemma => {
-                        QueryKeyNorm::None
-                    }
+                    output: projection(&tensors, &format!("{stem}.attn_output")),
+                    query_key_norm: match profile {
+                        DenseProfile::Qwen3 | DenseProfile::Qwen3Moe => QueryKeyNorm::PerHeadRms {
+                            query: format!("{stem}.attn_q_norm.weight"),
+                            key: format!("{stem}.attn_k_norm.weight"),
+                            epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)?
+                                as f32,
+                        },
+                        DenseProfile::Llama | DenseProfile::Qwen2 | DenseProfile::Gemma => {
+                            QueryKeyNorm::None
+                        }
+                    },
+                    attention_window,
+                    query_heads: qh,
+                    kv_heads: kh,
+                    rotary_width,
+                    declared_key_width: optional_layer_integer(
+                        index,
+                        &key("attention.key_length"),
+                        i,
+                        count,
+                    )?,
+                    declared_value_width: optional_layer_integer(
+                        index,
+                        &key("attention.value_length"),
+                        i,
+                        count,
+                    )?,
                 },
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: None,
-                }),
-                feed_forward_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.ffn_norm.weight"),
-                    bias: None,
-                }),
-                qkv: crate::models::dense::QkvWeights::Separate {
-                    query: projection(&tensors, &format!("{stem}.attn_q")),
-                    key: projection(&tensors, &format!("{stem}.attn_k")),
-                    value: projection(&tensors, &format!("{stem}.attn_v")),
-                },
-                attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                feed_forward: if matches!(profile, DenseProfile::Qwen3Moe) {
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(if matches!(profile, DenseProfile::Qwen3Moe) {
                     FeedForwardWeights::Routed(RoutedWeights {
                         router: projection(&tensors, &format!("{stem}.ffn_gate_inp")),
                         gate: format!("{stem}.ffn_gate_exps.weight"),
@@ -433,6 +413,33 @@ pub(super) fn resolve_dense(
                         },
                         down: projection(&tensors, &format!("{stem}.ffn_down")),
                     }
+                }),
+                norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: None,
+                }),
+                post_norm: None,
+                declared_width: if matches!(profile, DenseProfile::Qwen3Moe) {
+                    let selected = scalar(index, &key("expert_used_count"))?;
+                    let explicit = optional_layer_integer(
+                        index,
+                        &key("expert_feed_forward_length"),
+                        i,
+                        count,
+                    )?;
+                    Some(match explicit.filter(|&n| n != 0) {
+                        Some(n) => n,
+                        None => layer_integer(index, &key("feed_forward_length"), i, count, None)?
+                            .checked_div(selected)
+                            .ok_or_else(|| {
+                                invalid(
+                                    &key("expert_used_count"),
+                                    "selected expert count must be positive",
+                                )
+                            })?,
+                    })
+                } else {
+                    optional_layer_integer(index, &key("feed_forward_length"), i, count)?
                 },
             },
         });

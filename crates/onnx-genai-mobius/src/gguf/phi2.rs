@@ -7,9 +7,9 @@ use crate::{
     MobiusError, Result,
     component::{LinearWeights, TensorBinding},
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm,
-        ResidualKind, ResolvedDenseModel, RotaryLayout,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm, ResidualKind,
+        ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
@@ -186,28 +186,32 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         let rotary = layer_integer(index, "phi2.rope.dimension_count", layer, count, None)?;
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::ParallelSharedNorm,
-            attention_window: None,
-            query_heads: heads,
-            kv_heads,
-            rotary_width: Some(rotary),
-            declared_key_width: Some(key_width),
-            declared_value_width: Some(value_width),
-            declared_feed_forward: Some(feed_forward),
-            weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: QueryKeyNorm::None,
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: Some(format!("{stem}.attn_norm.bias")),
-                }),
-                qkv: qkv(&tensors, &stem, hidden)?,
-                attention_output: biased(&tensors, &format!("{stem}.attn_output"))?,
-                feed_forward_norm: None,
-                feed_forward: FeedForwardWeights::Plain {
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: Some(format!("{stem}.attn_norm.bias")),
+                    }),
+                    post_norm: None,
+                    qkv: qkv(&tensors, &stem, hidden)?,
+                    output: biased(&tensors, &format!("{stem}.attn_output"))?,
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: None,
+                    query_heads: heads,
+                    kv_heads,
+                    rotary_width: Some(rotary),
+                    declared_key_width: Some(key_width),
+                    declared_value_width: Some(value_width),
+                },
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Plain {
                     up: biased(&tensors, &format!("{stem}.ffn_up"))?,
                     down: biased(&tensors, &format!("{stem}.ffn_down"))?,
-                },
+                }),
+                norm: None,
+                post_norm: None,
+                declared_width: Some(feed_forward),
             },
         });
     }

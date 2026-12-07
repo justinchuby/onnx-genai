@@ -6,10 +6,9 @@ use super::{
 use crate::{
     MobiusError, Result,
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, GateUpWeights, NormalizationKind, NormalizationWeights,
-        PositionEncoding, QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryFactors,
-        RotaryLayout,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        GateUpWeights, NormalizationKind, NormalizationWeights, PositionEncoding, QueryKeyNorm,
+        ResidualKind, ResolvedDenseModel, RotaryFactors, RotaryLayout,
     },
     nn::Activation,
 };
@@ -361,34 +360,38 @@ pub(super) fn resolve(
         }
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
-            attention_window: None,
-            query_heads: heads,
-            kv_heads: kv,
-            rotary_width: Some(rotary),
-            declared_key_width: Some(width),
-            declared_value_width: Some(value),
-            declared_feed_forward: Some(ff),
-            weights: DenseLayerWeights {
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: None,
-                }),
-                feed_forward_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.ffn_norm.weight"),
-                    bias: None,
-                }),
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: QueryKeyNorm::None,
-                qkv: super::projection::qkv(&tensors, &stem, [qw, kw, kw])?,
-                attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                feed_forward: FeedForwardWeights::Gated {
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: None,
+                    }),
+                    post_norm: None,
+                    qkv: super::projection::qkv(&tensors, &stem, [qw, kw, kw])?,
+                    output: projection(&tensors, &format!("{stem}.attn_output")),
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: None,
+                    query_heads: heads,
+                    kv_heads: kv,
+                    rotary_width: Some(rotary),
+                    declared_key_width: Some(width),
+                    declared_value_width: Some(value),
+                },
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Gated {
                     gate_up: GateUpWeights::Separate {
                         gate: projection(&tensors, &format!("{stem}.ffn_gate")),
                         up: projection(&tensors, &format!("{stem}.ffn_up")),
                     },
                     down: projection(&tensors, &format!("{stem}.ffn_down")),
-                },
+                }),
+                norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: None,
+                }),
+                post_norm: None,
+                declared_width: Some(ff),
             },
         });
     }

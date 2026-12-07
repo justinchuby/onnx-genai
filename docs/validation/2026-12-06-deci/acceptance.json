@@ -1,0 +1,2122 @@
+{
+  "status": "verified actual joint typed Dense and DECI evidence; publisher executed no runtime",
+  "actual_receipt_sha256": "5d4887f1086a6f0923fe7898f7e325a355f201d3a48ea3ec176ee5c4c11a3d7e",
+  "actual_outer_guard": {
+    "path": "/private/tmp/nxrt-deci-native-r158-watchdog/receipt.json",
+    "sha256": "7c9e294d317e76b15c1273a25a2f662a575ea898c7d445377345680c49cf99c8",
+    "status": "process exited zero; main receipt required for smoke acceptance",
+    "exit": 0,
+    "watchdog_reason": null,
+    "deadline_seconds": 7200,
+    "command": [
+      "/opt/homebrew/opt/python@3.15/bin/python3.15",
+      "/private/tmp/nxrt-deci-targeted-gate-source-r4/gate.py",
+      "--execute",
+      "--out",
+      "/private/tmp/nxrt-deci-native-r158"
+    ],
+    "scope": "coarse owned group RSS/pressure observations, mapped RSS is observational, not a private-memory cap"
+  },
+  "accepted_base": {
+    "head": "9c3726e03884c2ad2b688c7b92ec4f3042e0c5f1",
+    "tree": "a21dd764cb564fcc7aff5b776b018586b7158f5b"
+  },
+  "package_manifest_pins": {
+    "/private/tmp/nxrt-typed-dense-projection-negative-source-r1": "006f6ed700a1ac8dc76ec2c56b6774a73da4f9dba55bd1fc31ee2b37ca770c73",
+    "/private/tmp/nxrt-deci-half-storage-observation-delta-r1": "5b2668b75c452fb60610a611b1200b561645dd54481c1864a4a33055bb550fca",
+    "/private/tmp/nxrt-typed-dense-ffn-diagnostic-delta-r1": "29cb0ea2c9fff9b4990c643ee4d496d484a87ff17a31519ac26acee09294cda0",
+    "/private/tmp/nxrt-deci-targeted-gate-source-r4": "3b5c9a651ea9df441aff296683c8d6e3f99b8a4477a736a51b8c4c1e35b25bbe",
+    "/private/tmp/nxrt-deci-source-r1": "ddc327ef031839df866f28c0e8dde60d6ce72b6237ac8b93d95a53db6473dba5",
+    "/private/tmp/nxrt-shared-typed-dense-block-source-r1": "9eb6e88c2f75c1fda055f2bb518c4d524fdf8df1fa3c46a752dcf1ef4ef9b7f0",
+    "/private/tmp/nxrt-typed-dense-box-shorthand-delta-r1": "d75fddd3ff6ffacabca840cda1e00abb416d939f0706d82c34bef471dfebea98",
+    "/private/tmp/nxrt-deci-reference-source-r1": "c7989853527c8258295f4bff84bedf9d1af81c254598ea221e0e68bd00b0c8d0"
+  },
+  "source_fence": {
+    "count": 9798,
+    "canonical_sha256": "00d360b30bbb7522f2bb935b9083cf5b69a388bc59d253d214255b0fb0df2baf"
+  },
+  "compiled_source_join": {
+    "count": 27,
+    "canonical_sha256": "12b85237849a80da2a729f73f7e8cf4e0372523219d3c6077e7b689beff1c997"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/metadata.log",
+      "sha256": "bd40615f7a202d8a3255409a70b3b9df1b5a86ec54f2709531056d3936ddee72"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-mobius-engine-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/strict-mobius-engine-all-targets.log",
+      "sha256": "7780c81f83f0ffa9f3510bdfed7b3229eb36ecce8cd84299a3c69f007371f958"
+    },
+    {
+      "name": "deci-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--no-fail-fast",
+        "--test",
+        "nn_modules_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "hybrid_backbone_native",
+        "--test",
+        "routed_with_shared_native",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "qwen3next_native",
+        "--test",
+        "arcee_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "phi3_native",
+        "--test",
+        "olmoe_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "orion_native",
+        "--test",
+        "jais2_native",
+        "--test",
+        "exaone_native",
+        "--test",
+        "deci_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/deci-native-discover.log",
+      "sha256": "a3d546287e4c0d319bc74aed8560fd25e015d244b0f2d5c56b101497e9db309a"
+    },
+    {
+      "name": "deci-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--lib",
+        "--no-fail-fast",
+        "--test",
+        "nn_modules_native",
+        "--test",
+        "direct_dense_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--test",
+        "hybrid_backbone_native",
+        "--test",
+        "routed_with_shared_native",
+        "--test",
+        "qwen35_native",
+        "--test",
+        "qwen3next_native",
+        "--test",
+        "arcee_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "phi3_native",
+        "--test",
+        "olmoe_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "gemma2_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "orion_native",
+        "--test",
+        "jais2_native",
+        "--test",
+        "exaone_native",
+        "--test",
+        "deci_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/deci-native-execute.log",
+      "sha256": "575de420a1583440f31a2fc2ed2fab7ccbeada3315fd355e5eaada5aec0efde6"
+    },
+    {
+      "name": "reference-deci-heterogeneous-causal",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-deci-reference-source-r1/deci_reference.py",
+        "/private/tmp/nxrt-deci-native-r158/reference-deci-heterogeneous-causal",
+        "--gguf",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-heterogeneous-causal.gguf",
+        "--native",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-heterogeneous-causal-native.json",
+        "--cohort",
+        "deci-heterogeneous-causal"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/reference-deci-heterogeneous-causal.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-deci-mixed-sparse-cache",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-deci-reference-source-r1/deci_reference.py",
+        "/private/tmp/nxrt-deci-native-r158/reference-deci-mixed-sparse-cache",
+        "--gguf",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-mixed-sparse-cache.gguf",
+        "--native",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-mixed-sparse-cache-native.json",
+        "--cohort",
+        "deci-mixed-sparse-cache"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/reference-deci-mixed-sparse-cache.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-deci-dummy-projection-preserve",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-deci-reference-source-r1/deci_reference.py",
+        "/private/tmp/nxrt-deci-native-r158/reference-deci-dummy-projection-preserve",
+        "--gguf",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-dummy-projection-preserve.gguf",
+        "--native",
+        "/private/tmp/nxrt-deci-native-r158/original-gguf/deci-dummy-projection-preserve-native.json",
+        "--cohort",
+        "deci-dummy-projection-preserve"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/reference-deci-dummy-projection-preserve.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "prepared-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::olmoe_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::internlm2_original_prepared_native_engine_nine_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::qwen_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::exaone_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::arcee_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::granite_minicpm_original_prepared_native_engine_five_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::deci_original_prepared_native_engine_three_schedules_sparse_cache_whole_reset_cap_retry",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/prepared-engine-discover.log",
+      "sha256": "bf95eb49a55b555597601830c836cf92f49363353ba4847b8a745950d68d2382"
+    },
+    {
+      "name": "prepared-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::olmoe_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::internlm2_original_prepared_native_engine_nine_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::qwen_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::exaone_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::arcee_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::granite_minicpm_original_prepared_native_engine_five_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::deci_original_prepared_native_engine_three_schedules_sparse_cache_whole_reset_cap_retry",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-deci-native-r158/prepared-engine-execute.log",
+      "sha256": "c21da947d3bfff9aaf3eda09eaead8dfd3d001226b7956b31b7fe05d03658f23"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-deci-native-r158/metadata.log": "bd40615f7a202d8a3255409a70b3b9df1b5a86ec54f2709531056d3936ddee72",
+    "/private/tmp/nxrt-deci-native-r158/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-deci-native-r158/strict-mobius-engine-all-targets.log": "7780c81f83f0ffa9f3510bdfed7b3229eb36ecce8cd84299a3c69f007371f958",
+    "/private/tmp/nxrt-deci-native-r158/deci-native-discover.log": "a3d546287e4c0d319bc74aed8560fd25e015d244b0f2d5c56b101497e9db309a",
+    "/private/tmp/nxrt-deci-native-r158/deci-native-execute.log": "575de420a1583440f31a2fc2ed2fab7ccbeada3315fd355e5eaada5aec0efde6",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-heterogeneous-causal.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-mixed-sparse-cache.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-dummy-projection-preserve.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-deci-native-r158/prepared-engine-discover.log": "bf95eb49a55b555597601830c836cf92f49363353ba4847b8a745950d68d2382",
+    "/private/tmp/nxrt-deci-native-r158/prepared-engine-execute.log": "c21da947d3bfff9aaf3eda09eaead8dfd3d001226b7956b31b7fe05d03658f23",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-heterogeneous-causal/receipt.json": "768e02c9a41d5cc971ab32bc2b4405de7bda58689849f5074168344110a6e70f",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-mixed-sparse-cache/receipt.json": "a3bc65013b2ced28f0a7f50450990d74853aae0e017717866bb66a84624145f3",
+    "/private/tmp/nxrt-deci-native-r158/reference-deci-dummy-projection-preserve/receipt.json": "6a02a29e727de47f33796e1681fbd6434f38808ab748bf384fbbcadfd45bc237",
+    "/private/tmp/nxrt-deci-native-r158/engine-dense_frontends/receipt.json": "08d9eb6f72762243c79627cd0221a13046abf0b29fb7510cda869f37723e84b5",
+    "/private/tmp/nxrt-deci-native-r158/engine-olmoe/receipt.json": "c75b7220e588c366f9c2714520491c67e7b6c850637a4d68f6de9ead1cdfcf13",
+    "/private/tmp/nxrt-deci-native-r158/engine-internlm2/receipt.json": "b9052e095427e560e58b00449d0f01a47ef645aec68c35872e9002958ad6ec9a",
+    "/private/tmp/nxrt-deci-native-r158/engine-phi3/receipt.json": "b61f3e63807233e10cb99a80eeb8fe2b83019a8084385bfa4b63e273b3d0595f",
+    "/private/tmp/nxrt-deci-native-r158/engine-orion/receipt.json": "31ea8a9c03481375ddf55127c2fe93d093443f138fb210bc8acf832ece0af639",
+    "/private/tmp/nxrt-deci-native-r158/engine-qwen/receipt.json": "d60a7f4294b1ed0cec7e7f3beedf78c3276b10d076e70e74b54af79a947eecc0",
+    "/private/tmp/nxrt-deci-native-r158/engine-exaone/receipt.json": "885b00d94659e4a79b796fc89ddb1c0c58aca6e521699af1bfffeb912bbfca2e",
+    "/private/tmp/nxrt-deci-native-r158/engine-arcee/receipt.json": "c66ab682b43fad01fa178990022cab97a72ba8dae32625064cfc55cb7de7d2e5",
+    "/private/tmp/nxrt-deci-native-r158/engine-scaled_dense/receipt.json": "01a98024855310607d485c29f17463e09e501dbab0f0c2c6f00c67dd7aefa69e",
+    "/private/tmp/nxrt-deci-native-r158/engine-jais2/receipt.json": "ef5a73376b7e9ba60d49e63127121be45bc98c3e6ae75c21b6afede89d81641a",
+    "/private/tmp/nxrt-deci-native-r158/engine-deci/receipt.json": "5d765b4fddd3c5bfd022b178cb1bae6d81e0a83a269ac010810c2d8d2cd37e69"
+  },
+  "actual_Native_targets": [
+    {
+      "target": "Running unittests src/lib.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_mobius-93411787a11907b4)",
+      "names": [
+        "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+        "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+        "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+        "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+        "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+        "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+        "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+        "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+        "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+        "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+        "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+        "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+        "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+        "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+        "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+        "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+        "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+        "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+        "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+        "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+        "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+        "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+        "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+        "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+        "gguf::source_values::tests::cold_factor_values_scan_both_original_reordered_members_and_retry_after_each_invalid_bank",
+        "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+        "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+        "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+        "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+        "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+        "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+        "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+        "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+        "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+        "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+        "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+        "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+        "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+        "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+        "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+        "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+        "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+        "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+        "models::dense::tests::context_selected_rotary_is_cold_lowered_from_effective_capacity_and_keeps_original_roles",
+        "models::dense::tests::dense_actual_gains_reject_nonfinite_and_nonunit_parallel_policies",
+        "models::dense::tests::full_projection_query_key_norm_uses_distinct_q_and_k_widths",
+        "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+        "models::dense::tests::optional_pre_norm_slots_are_explicit_identity_and_parallel_contracts_stay_strict",
+        "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+        "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+        "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+        "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+        "nn::head_layer_norm::tests::head_layer_norm_large_declared_width_emits_only_bounded_scalar_shape_literals",
+        "nn::head_layer_norm::tests::head_layer_norm_refuses_dtype_before_emitting_then_healthy_retry",
+        "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+        "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+        "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+        "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+        "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+        "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation"
+      ],
+      "count": 61
+    },
+    {
+      "target": "Running tests/arcee_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/arcee_native-401ea40779736bce)",
+      "names": [
+        "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+        "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/deci_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/deci_native-83ac571aa86b5a2e)",
+      "names": [
+        "deci_original_heterogeneous_and_sparse_schedules_full_arrays_cache_embeddings_and_owners",
+        "deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped_retry"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/direct_dense_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/direct_dense_native-8b3b6bac891b6ee7)",
+      "names": [
+        "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+        "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+        "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions",
+        "scaled_profiles::granite_minicpm_original_scaling_facts_roles_and_nonfinite_refuse_then_mapped_retry",
+        "scaled_profiles::granite_minicpm_original_scaling_full_arrays_cache_embeddings_and_source_owners"
+      ],
+      "count": 5
+    },
+    {
+      "target": "Running tests/exaone_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/exaone_native-f3d2b6f723e314ad)",
+      "names": [
+        "exaone_original_full_rope_roles_and_factor_values_refuse_then_mapped_retry",
+        "exaone_original_full_rotary_gqa_mha_tied_static_native_arrays_and_owners"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/gemma2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gemma2_native-042a83c6ef08d4f6)",
+      "names": [
+        "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+        "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+        "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+        "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+        "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+        "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+        "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+        "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding"
+      ],
+      "count": 8
+    },
+    {
+      "target": "Running tests/gpt2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gpt2_native-ef398bd1b1dc5359)",
+      "names": [
+        "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+        "gpt2_learned_positions_half_kv_boundaries"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/gptneox_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gptneox_native-46a0c6c3f92f3525)",
+      "names": [
+        "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+        "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+        "gptneox_original_parallel_and_sequential_full_native_arrays",
+        "gptneox_source_default_full_rope_and_explicit_grouped_heads"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/hybrid_backbone_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/hybrid_backbone_native-644ac26786727272)",
+      "names": [
+        "hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter_then_retry",
+        "hybrid_backbone_original_merged_sources_native_whole_vs_eos_chunks_all_outputs_and_states"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/jais2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/jais2_native-cdc53f9141a7cbd9)",
+      "names": [
+        "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry",
+        "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/nn_modules_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/nn_modules_native-8b8d7aa060fedcab)",
+      "names": [
+        "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+        "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+        "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+        "original_f32_activation_views_match_independent_scalar",
+        "original_half_activation_views_match_rounded_scalar",
+        "unpacked_parameter_geometry_refuses_before_registration_then_native_retry"
+      ],
+      "count": 8
+    },
+    {
+      "target": "Running tests/olmoe_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/olmoe_native-77f7910810fa62ed)",
+      "names": [
+        "olmoe_original_fused_qkv_bias_executes_against_scalar",
+        "olmoe_original_fused_qkv_is_an_activation_view",
+        "olmoe_original_separate_projection_and_experts_preserve_complete_cached_arrays",
+        "olmoe_original_separate_qkv_bias_executes_against_scalar"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/orion_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/orion_native-3324e0f0dc6d9bfd)",
+      "names": [
+        "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+        "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/phi2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/phi2_native-10bd153687ab9192)",
+      "names": [
+        "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+        "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+        "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+        "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/phi3_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/phi3_native-f037bcb8a6e4bbb8)",
+      "names": [
+        "phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid_source_retries",
+        "phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap",
+        "phi3_original_context_selected_and_ordinary_sources_native_complete_arrays_and_owners"
+      ],
+      "count": 3
+    },
+    {
+      "target": "Running tests/qwen35_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen35_native-a628d55f1cb83cbf)",
+      "names": [
+        "qwen35_kernel_one_preserves_real_empty_convolution_history",
+        "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+        "qwen35moe_nonperiodic_original_fused_and_separate_banks"
+      ],
+      "count": 3
+    },
+    {
+      "target": "Running tests/qwen3next_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/qwen3next_native-f4f74fd3731578eb)",
+      "names": [
+        "qwen3next_kernel_one_keeps_empty_history",
+        "qwen3next_original_grouped_legacy_and_optimized_sources",
+        "qwen3next_original_per_key_fields_distinguish_wrong_global_halves",
+        "qwen3next_rejects_duplicate_and_incomplete_original_layouts"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/routed_with_shared_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/routed_with_shared_native-9e98538ea6dda6d3)",
+      "names": [
+        "routed_with_shared_f16_original_storage_explicit_f32_compute_matches_scalar",
+        "routed_with_shared_f32_original_sources_scalar_all_values_reuse_and_foreign_retry",
+        "routed_with_shared_original_vector_gate_f32_and_half_storage_full_scalar_retry"
+      ],
+      "count": 3
+    },
+    {
+      "target": "Running tests/shared_dense_safetensors_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/shared_dense_safetensors_native-bf54c6c39a1db0d9)",
+      "names": [
+        "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+        "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+        "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays"
+      ],
+      "count": 3
+    },
+    {
+      "target": "Running tests/stablelm_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/stablelm_native-b0454debe513b19f)",
+      "names": [
+        "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+        "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+      ],
+      "count": 2
+    }
+  ],
+  "actual_Native_count": 126,
+  "required_new_names": [
+    "deci_original_heterogeneous_and_sparse_schedules_full_arrays_cache_embeddings_and_owners",
+    "deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped_retry",
+    "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays"
+  ],
+  "actual_Native_names": [
+    "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+    "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+    "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+    "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+    "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+    "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+    "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+    "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+    "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+    "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+    "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+    "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+    "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+    "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+    "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+    "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+    "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+    "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+    "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+    "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+    "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+    "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+    "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+    "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+    "gguf::source_values::tests::cold_factor_values_scan_both_original_reordered_members_and_retry_after_each_invalid_bank",
+    "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+    "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+    "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+    "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+    "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+    "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+    "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+    "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+    "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+    "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+    "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+    "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+    "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+    "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+    "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+    "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+    "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+    "models::dense::tests::context_selected_rotary_is_cold_lowered_from_effective_capacity_and_keeps_original_roles",
+    "models::dense::tests::dense_actual_gains_reject_nonfinite_and_nonunit_parallel_policies",
+    "models::dense::tests::full_projection_query_key_norm_uses_distinct_q_and_k_widths",
+    "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+    "models::dense::tests::optional_pre_norm_slots_are_explicit_identity_and_parallel_contracts_stay_strict",
+    "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+    "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+    "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+    "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+    "nn::head_layer_norm::tests::head_layer_norm_large_declared_width_emits_only_bounded_scalar_shape_literals",
+    "nn::head_layer_norm::tests::head_layer_norm_refuses_dtype_before_emitting_then_healthy_retry",
+    "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+    "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+    "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+    "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+    "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+    "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation",
+    "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+    "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry",
+    "deci_original_heterogeneous_and_sparse_schedules_full_arrays_cache_embeddings_and_owners",
+    "deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped_retry",
+    "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+    "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+    "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions",
+    "scaled_profiles::granite_minicpm_original_scaling_facts_roles_and_nonfinite_refuse_then_mapped_retry",
+    "scaled_profiles::granite_minicpm_original_scaling_full_arrays_cache_embeddings_and_source_owners",
+    "exaone_original_full_rope_roles_and_factor_values_refuse_then_mapped_retry",
+    "exaone_original_full_rotary_gqa_mha_tied_static_native_arrays_and_owners",
+    "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+    "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+    "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+    "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+    "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+    "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+    "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+    "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding",
+    "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+    "gpt2_learned_positions_half_kv_boundaries",
+    "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+    "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+    "gptneox_original_parallel_and_sequential_full_native_arrays",
+    "gptneox_source_default_full_rope_and_explicit_grouped_heads",
+    "hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter_then_retry",
+    "hybrid_backbone_original_merged_sources_native_whole_vs_eos_chunks_all_outputs_and_states",
+    "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry",
+    "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners",
+    "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+    "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+    "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+    "original_f32_activation_views_match_independent_scalar",
+    "original_half_activation_views_match_rounded_scalar",
+    "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+    "olmoe_original_fused_qkv_bias_executes_against_scalar",
+    "olmoe_original_fused_qkv_is_an_activation_view",
+    "olmoe_original_separate_projection_and_experts_preserve_complete_cached_arrays",
+    "olmoe_original_separate_qkv_bias_executes_against_scalar",
+    "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+    "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries",
+    "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+    "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+    "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+    "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+    "phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid_source_retries",
+    "phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap",
+    "phi3_original_context_selected_and_ordinary_sources_native_complete_arrays_and_owners",
+    "qwen35_kernel_one_preserves_real_empty_convolution_history",
+    "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+    "qwen35moe_nonperiodic_original_fused_and_separate_banks",
+    "qwen3next_kernel_one_keeps_empty_history",
+    "qwen3next_original_grouped_legacy_and_optimized_sources",
+    "qwen3next_original_per_key_fields_distinguish_wrong_global_halves",
+    "qwen3next_rejects_duplicate_and_incomplete_original_layouts",
+    "routed_with_shared_f16_original_storage_explicit_f32_compute_matches_scalar",
+    "routed_with_shared_f32_original_sources_scalar_all_values_reuse_and_foreign_retry",
+    "routed_with_shared_original_vector_gate_f32_and_half_storage_full_scalar_retry",
+    "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+    "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+    "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays",
+    "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+    "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+  ],
+  "actual_Native_extras": [
+    "builder::tests::automatic_facts_preserve_partial_shape_through_symbolic_ceil_div_and_module",
+    "builder::tests::canonical_shape_data_flows_across_multiple_ops_without_manual_output_facts",
+    "builder::tests::coarse_inline_limit_rejects_atomic_operation_and_allows_valid_retry",
+    "builder::tests::constants_deduplicate_by_exact_bits_and_inference_failure_does_not_commit",
+    "builder::tests::dynamic_pad_keeps_unpadded_batch_and_channel_and_query_reshape_relations",
+    "builder::tests::explicit_registry_contract_and_unknown_rank_remain_honest",
+    "builder::tests::foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry",
+    "builder::tests::module_reuses_parameters_but_not_ssa_and_can_lower_into_another_graph",
+    "builder::tests::optional_input_slots_and_multiple_outputs_preserve_canonical_types",
+    "builder::tests::packed_parameter_registration_preserves_distinct_source_and_decoded_geometry",
+    "builder::tests::parameter_key_geometry_conflict_refuses_without_replacing_original",
+    "builder::tests::task_kv_output_keeps_actual_attention_producer_and_aliases_only_second_name",
+    "builder::tests::task_output_preserves_input_parameter_names_and_rejects_foreign_or_duplicate_ports",
+    "builder::tests::trailing_optional_operands_are_omitted_without_changing_interior_slots",
+    "gguf::companion::tests::explicit_companion_is_immutable_bounded_object_with_unique_root_facts",
+    "gguf::dense::tests::direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts",
+    "gguf::dense::tests::direct_dense_expansion_is_bounded_before_graph_construction",
+    "gguf::dense::tests::direct_dense_rejects_false_geometry_and_unconsumed_tensor_semantics",
+    "gguf::dense::tests::direct_dense_tied_output_keeps_single_original_embedding_source",
+    "gguf::dense::tests::direct_dense_unknown_architecture_facts_refuse_then_same_index_retries",
+    "gguf::dense::tests::gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain",
+    "gguf::dense::tests::llama_explicit_uniform_window_masks_only_when_declared_and_rejects_pattern",
+    "gguf::dense::tests::qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries",
+    "gguf::dense::tests::qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace",
+    "gguf::source_values::tests::cold_factor_values_scan_both_original_reordered_members_and_retry_after_each_invalid_bank",
+    "graph_recipe::catalog::tests::catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias",
+    "graph_recipe::catalog::tests::catalog_refuses_tiny_logical_inventory_before_collecting_selections",
+    "graph_recipe::catalog::tests::catalog_rejects_unknown_architecture_semantics_and_missing_required_facts",
+    "graph_recipe::catalog::tests::catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory",
+    "graph_recipe::gguf_facts::tests::canonical_typed_arrays_are_bounded_before_destination_allocation",
+    "graph_recipe::gguf_facts::tests::missing_optional_facts_stay_absent_and_invalid_selected_facts_name_the_key",
+    "graph_recipe::gguf_facts::tests::selected_facts_preserve_u64_and_packed_physical_vs_logical_geometry",
+    "graph_recipe::recipe_tests::companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports",
+    "graph_recipe::recipe_tests::companion_product_refuses_missing_semantics_extra_graph_ports_and_output_overflow",
+    "graph_recipe::recipe_tests::dense_recipe_applies_global_rotary_factors_to_every_consuming_layer",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_unconsumed_tensor_roles_and_inconsistent_projection_geometry",
+    "graph_recipe::recipe_tests::dense_recipe_rejects_wrong_architecture_and_inconsistent_or_unimplemented_semantics",
+    "graph_recipe::recipe_tests::dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types",
+    "graph_recipe::recipe_tests::dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts",
+    "graph_recipe::tests::missing_facts_and_inexact_or_overflowing_geometry_refuse_with_the_parameter",
+    "graph_recipe::tests::output_capacity_and_operation_fuel_are_separate_enforced_limits",
+    "graph_recipe::tests::recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser",
+    "io::tests::typed_ir_projection_preserves_real_symbolic_axes_without_serialization",
+    "metadata::tests::decoder_metadata_publishes_resolved_tokens_and_rejects_competing_inventory",
+    "models::dense::tests::context_selected_rotary_is_cold_lowered_from_effective_capacity_and_keeps_original_roles",
+    "models::dense::tests::dense_actual_gains_reject_nonfinite_and_nonunit_parallel_policies",
+    "models::dense::tests::full_projection_query_key_norm_uses_distinct_q_and_k_widths",
+    "models::dense::tests::learned_position_policy_preserves_source_table_and_rejects_rotary_prefix",
+    "models::dense::tests::optional_pre_norm_slots_are_explicit_identity_and_parallel_contracts_stay_strict",
+    "models::dense::tests::shared_dense_geometry_is_validated_before_build_and_retries",
+    "models::dense::tests::shared_dense_semantic_roles_build_without_container_naming",
+    "nn::attention_window::tests::local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry",
+    "nn::attention_window::tests::local_mask_rejects_late_foreign_cache_before_any_node_or_literal",
+    "nn::head_layer_norm::tests::head_layer_norm_large_declared_width_emits_only_bounded_scalar_shape_literals",
+    "nn::head_layer_norm::tests::head_layer_norm_refuses_dtype_before_emitting_then_healthy_retry",
+    "nn::learned_position::tests::absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter",
+    "nn::projection::tests::projection3_checks_widths_and_foreign_origin_before_source_registration_then_reuses",
+    "nn::routed::tests::concatenated_packed_experts_keep_original_decode_shape_and_single_matmul",
+    "nn::routed::tests::packed_routed_module_declares_standard_decode_and_is_canonically_fusible",
+    "nn::routed::tests::routed_module_reuses_original_parameters_across_calls_and_graphs",
+    "nn::softcap::tests::softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation",
+    "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+    "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry",
+    "direct_ir_native_dense_matches_scalar_full_outputs_and_multistep_kv",
+    "direct_ir_native_packed_q4_matches_authored_levels_and_multistep_kv",
+    "llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_positions",
+    "scaled_profiles::granite_minicpm_original_scaling_facts_roles_and_nonfinite_refuse_then_mapped_retry",
+    "scaled_profiles::granite_minicpm_original_scaling_full_arrays_cache_embeddings_and_source_owners",
+    "exaone_original_full_rope_roles_and_factor_values_refuse_then_mapped_retry",
+    "exaone_original_full_rotary_gqa_mha_tied_static_native_arrays_and_owners",
+    "gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actual_masks",
+    "gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_and_retry",
+    "gemma2_half_kv_rounding_keeps_complete_original_gqa_state",
+    "gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry",
+    "gemma2_original_explicit_attention_multiplier_executes_same_declared_math",
+    "gemma2_original_folded_norms_softcaps_alternating_windows_full_and_cached_match_scalar",
+    "gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_gain",
+    "reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_rounding",
+    "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+    "gpt2_learned_positions_half_kv_boundaries",
+    "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+    "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+    "gptneox_original_parallel_and_sequential_full_native_arrays",
+    "gptneox_source_default_full_rope_and_explicit_grouped_heads",
+    "hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter_then_retry",
+    "hybrid_backbone_original_merged_sources_native_whole_vs_eos_chunks_all_outputs_and_states",
+    "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry",
+    "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners",
+    "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+    "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+    "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+    "original_f32_activation_views_match_independent_scalar",
+    "original_half_activation_views_match_rounded_scalar",
+    "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+    "olmoe_original_fused_qkv_bias_executes_against_scalar",
+    "olmoe_original_fused_qkv_is_an_activation_view",
+    "olmoe_original_separate_projection_and_experts_preserve_complete_cached_arrays",
+    "olmoe_original_separate_qkv_bias_executes_against_scalar",
+    "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+    "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries",
+    "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+    "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+    "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+    "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+    "phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid_source_retries",
+    "phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap",
+    "phi3_original_context_selected_and_ordinary_sources_native_complete_arrays_and_owners",
+    "qwen35_kernel_one_preserves_real_empty_convolution_history",
+    "qwen35_nonperiodic_dense_merged_and_separate_original_sources",
+    "qwen35moe_nonperiodic_original_fused_and_separate_banks",
+    "qwen3next_kernel_one_keeps_empty_history",
+    "qwen3next_original_grouped_legacy_and_optimized_sources",
+    "qwen3next_original_per_key_fields_distinguish_wrong_global_halves",
+    "qwen3next_rejects_duplicate_and_incomplete_original_layouts",
+    "routed_with_shared_f16_original_storage_explicit_f32_compute_matches_scalar",
+    "routed_with_shared_f32_original_sources_scalar_all_values_reuse_and_foreign_retry",
+    "routed_with_shared_original_vector_gate_f32_and_half_storage_full_scalar_retry",
+    "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+    "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+    "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+    "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+  ],
+  "native_numpy_arrays": 306,
+  "actual_HF_arrays": 0,
+  "HF_scope": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+  "fixed_native_numpy_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "max_abs": {
+    "native_numpy": 5.245208740234375e-06
+  },
+  "cohorts": {
+    "deci-heterogeneous-causal": {
+      "source_sha256": "1559339e43521c67428b67f6e13b781d6b6d479ec078b0336cd03bcf7ed7febf",
+      "source_bytes": 62176,
+      "native_sha256": "e477613ff41b74e15f8218a0ec2b69e11d621fae356eb482d4524f858001ad00",
+      "reference_sha256": "768e02c9a41d5cc971ab32bc2b4405de7bda58689849f5074168344110a6e70f",
+      "native_numpy_arrays": 136,
+      "cache_ordinals": [
+        0,
+        1,
+        2
+      ],
+      "native_numpy_max_abs": 3.814697265625e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+      "wrong_controls": {
+        "wrong_split_half": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "logits"
+          ],
+          "max_abs": 0.634585976600647
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "head_width": 6,
+        "query_heads": [
+          4,
+          2,
+          4
+        ],
+        "kv_heads": [
+          2,
+          1,
+          4
+        ],
+        "feed_forward": [
+          37,
+          41,
+          43
+        ],
+        "layers": 3,
+        "vocab": 7,
+        "fused_qkv": false,
+        "bias": true,
+        "tied": false,
+        "frequency_scale": 1.0
+      }
+    },
+    "deci-mixed-sparse-cache": {
+      "source_sha256": "3d988c5a051c219a1dba626970e1d3be381a7b310f9fe7676af6c25a046cab75",
+      "source_bytes": 55664,
+      "native_sha256": "c6ec118cb8ed499af408ad26dc61759bc458f203c505d20c580d9f8216481a80",
+      "reference_sha256": "a3bc65013b2ced28f0a7f50450990d74853aae0e017717866bb66a84624145f3",
+      "native_numpy_arrays": 102,
+      "cache_ordinals": [
+        0,
+        3
+      ],
+      "native_numpy_max_abs": 5.245208740234375e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+      "wrong_controls": {
+        "wrong_split_half": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "logits"
+          ],
+          "max_abs": 0.37741053104400635
+        },
+        "wrong_ff0_attention_residual": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "logits"
+          ],
+          "max_abs": 2.081319570541382
+        },
+        "wrong_cache_only_values": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "present.3.key",
+            "present.3.value"
+          ],
+          "max_abs": 1.0297585725784302
+        },
+        "wrong_missing_ffn_residual": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "logits"
+          ],
+          "max_abs": 2.635556221008301
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "head_width": 6,
+        "query_heads": [
+          4,
+          0,
+          4,
+          4
+        ],
+        "kv_heads": [
+          2,
+          0,
+          0,
+          1
+        ],
+        "feed_forward": [
+          37,
+          41,
+          43,
+          0
+        ],
+        "layers": 4,
+        "vocab": 7,
+        "fused_qkv": true,
+        "bias": true,
+        "tied": true,
+        "frequency_scale": 1.0
+      }
+    },
+    "deci-dummy-projection-preserve": {
+      "source_sha256": "4b192f3322c8170779fd73ef1d6c5fd21038c138c7245154024112837b6186b3",
+      "source_bytes": 23104,
+      "native_sha256": "541a21373defa466b34d90853ba46735a7d34e00ddbebda8fe20379d4cb61cb3",
+      "reference_sha256": "6a02a29e727de47f33796e1681fbd6434f38808ab748bf384fbbcadfd45bc237",
+      "native_numpy_arrays": 68,
+      "cache_ordinals": [
+        0
+      ],
+      "native_numpy_max_abs": 3.6954879760742188e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+      "wrong_controls": {
+        "wrong_split_half": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "observations": [
+            "logits"
+          ],
+          "max_abs": 0.2341286540031433
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "head_width": 6,
+        "query_heads": [
+          4,
+          0,
+          4
+        ],
+        "kv_heads": [
+          2,
+          0,
+          0
+        ],
+        "feed_forward": [
+          37,
+          0,
+          0
+        ],
+        "layers": 3,
+        "vocab": 7,
+        "fused_qkv": false,
+        "bias": false,
+        "tied": false,
+        "frequency_scale": 2.0
+      }
+    }
+  },
+  "actual_Engine_names": [
+    "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::olmoe_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::internlm2_original_prepared_native_engine_nine_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::phi3_original_prepared_native_engine_five_loaded_contexts_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::orion_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::qwen_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::exaone_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::arcee_original_prepared_native_engine_four_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::granite_minicpm_original_prepared_native_engine_five_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::deci_original_prepared_native_engine_three_schedules_sparse_cache_whole_reset_cap_retry"
+  ],
+  "actual_Engine_cases": {
+    "DENSE_FRONTENDS": [
+      {
+        "label": "neox-sequential",
+        "prepared_identity": "1ca081ef0c4543ce985c6b5c81f15c55de0b1730d51cab9e5388ead870023abb",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "b08b2d6f6432e3ae6b10ac2aae359256fc87c48667b3a100347426c49cdaf128",
+        "wrapped_sha256": "045d7ee1ff57644961e81a7f836b8e9c6f117ca7445deaf98407ba7e89603b23",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "neox-dual-parallel",
+        "prepared_identity": "3bcf1eb1658ebcdb3788e9b945e1cc35e85bf9a2bd8fd724477a2f2860a16808",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "291a7cd69cb52e55988aa8649111058bf641c815fa201472abb4a97e4dfddc94",
+        "wrapped_sha256": "abe3cd01773097345135c1fc15bec4d1ac8eabc9944ef18455b3e13f86b31b76",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-sequential-plain",
+        "prepared_identity": "9eaf97ecbd5d7946bb7d84b1e499071698c424f72eae8f0114f8bb81aa441afe",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "59051e0cd2e9ac1c33ac0cb7eddd94334c0c2ed8378d509574ed2a77cf30e137",
+        "wrapped_sha256": "dc6925e043ed4aa987eff659ecc643a4f776e2149164da46986bd4c6bae05586",
+        "original_bytes": 22560,
+        "wrapped_bytes": 23200,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-parallel-head-layernorm-fused",
+        "prepared_identity": "2c3e096808b47a06ccbeb1f5077e1660c10762b106874ef4c53ab09b06190de8",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "c843b381fe24635cb5733f8b6085a40125c8eafc6b186ffb6abad40aaa69fed1",
+        "wrapped_sha256": "47fa0629fb8079bfff1f29bf78387400a7eb63d577535968eeae2c951281412e",
+        "original_bytes": 22112,
+        "wrapped_bytes": 22784,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-separate-qkv-experts",
+        "prepared_identity": "22a148867dfdb226eec6d50c577026d3a2b51a3e4cc9151dc298554e983c68c9",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "2912d98ff42cf6866ccd1da07d90a5a14d456cc41f238e42aa17e3bfa8db237c",
+        "wrapped_sha256": "c852802d5f946d5f7be009667bc4419ccbbb044f758254461423b3cbe1804e5f",
+        "original_bytes": 31936,
+        "wrapped_bytes": 32576,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-fused-qkv-experts",
+        "prepared_identity": "670f9ef8b6718b65f20612844588e7ce1229ca8ea4eae427ca2bf54741394080",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "53ef82197497cc008d4771d2230a731295820cff1a4ab98616d5373a106ce235",
+        "wrapped_sha256": "06d807105b73e558e626cd5885848c9c92b6982f15e6fbd9f931c5b0b0bdda20",
+        "original_bytes": 31072,
+        "wrapped_bytes": 31744,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-separate",
+        "prepared_identity": "29a631811b151a033c8fb343c4e30cc28b6c6870241bbb23d94b7d76d9e3f591",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2421e35e95f84b276dc46574503102a3f781da2c9f13794e0e175c1287295f8d",
+        "wrapped_sha256": "b465c6645ebfe1ca85e5ee4933bf2927cb1c33c3a373e3a24ec5ea68b891a958",
+        "original_bytes": 40928,
+        "wrapped_bytes": 41600,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-fused",
+        "prepared_identity": "1b90d337d0b5c5adb1e7ee985dec838bf57b9d84d9b1fc0bf516e9431f94822d",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "33e337a15ba53b12afcc4de8ef4d0e586ba74bdc611f560f879a308605008670",
+        "wrapped_sha256": "7567f168e2b684c560e573e3d03f766324e3079bf206664594759922084310b5",
+        "original_bytes": 40704,
+        "wrapped_bytes": 41344,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "OLMOE": [
+      {
+        "label": "olmoe-separate-bias0",
+        "prepared_identity": "3d30fc37fe0b917d51a054d36507737b52d62a9c43907debc6362ef69f148316",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3c570a2abfdbb5a0809e0b3538dcd01e022257d591115421976c49ea716c845a",
+        "wrapped_sha256": "dcdffddb5957de220e03bf8d30a4b1b93ef14ccaf9bb2358571e490e8b1b0968",
+        "original_bytes": 139104,
+        "wrapped_bytes": 139744,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmoe-fused-bias0",
+        "prepared_identity": "d290031c3524e68e3bb003fac8ad6333b83035a8056174734b7c94e915057207",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "f1582cb7aad155b3a5eba9df1a4333a8287c78a05067389a294d642df9aaab93",
+        "wrapped_sha256": "17f7fe4a9d840c07b1661758fb0a4fac1c87548c6a98c7dc8049e064ac1686e0",
+        "original_bytes": 138848,
+        "wrapped_bytes": 139520,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmoe-separate-bias1",
+        "prepared_identity": "dd5bb9d066df3c1a3146270e447a2bfa11e4935279e93f457e9ec9e9162d0d77",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "0c4b796a218c740d18ad8e5c73ab53cc4d285814f00aa7e1a50b023d32c7940a",
+        "wrapped_sha256": "6e82a2d5ed3ff5172e1b5d8fc8d1a919955712f6ba228c683f63e02390047621",
+        "original_bytes": 139968,
+        "wrapped_bytes": 140640,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmoe-fused-bias1",
+        "prepared_identity": "f40be93722b54cb21ad933962d55c59ce1c27d33f172649ceeff41a9607dda1e",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "a5a15c0fbf15dc011b3d3b961c5a7f811b550262feb3033c8eb9a2ef3be6b1a5",
+        "wrapped_sha256": "494c693215a8d4b69688021cd95b96830681e4663cf6a72a0025eada05c89da7",
+        "original_bytes": 139552,
+        "wrapped_bytes": 140192,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "INTERNLM2": [
+      {
+        "label": "internlm2-gqa-separate-bias0",
+        "prepared_identity": "339f98455b1765eac13992a26c9f115c67739bbc81245bc697eda85d07216c0d",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "32e2ba417f5399c167a8c9283a6fc8868d181b029d1c0d8c6c47dfd87fd4bcca",
+        "wrapped_sha256": "82c61365a9b1ac02fd6c7a2f73eacfbafec632c5e0119fccd4bb17720449d6c5",
+        "original_bytes": 40384,
+        "wrapped_bytes": 41056,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-gqa-fused-bias0",
+        "prepared_identity": "22983f0f530525dd04816cc297de33405f55cc953373a7467102c0f237955591",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "00f0680b8f7e44e30bcb5af1210597803345dd04019b055ab1e8721b540a74c9",
+        "wrapped_sha256": "ec5261ee083669d0c2105c843d377275afad2234a03fc3cb982b9269c0c62a2a",
+        "original_bytes": 40160,
+        "wrapped_bytes": 40832,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-gqa-separate-bias1",
+        "prepared_identity": "6e7734fd9e3e45fca18e53d33a4e7bd97bfc33cbf2d08ff521d26afce23177bc",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3443c7e8f81d9395ec4627e7526280524e654cb091ae798eff9770c55a3f3a66",
+        "wrapped_sha256": "b57b0cd96aa921b195015086e0cbf0210c8e88e67f1ba8a7541b1697e2724e58",
+        "original_bytes": 41104,
+        "wrapped_bytes": 41776,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-gqa-fused-bias1",
+        "prepared_identity": "cb31a401787758a1f7b2f6f3291e73434d1d75d00afa3d66b513c7717e9201cd",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "cb0467d47b5cbf424c58d62e83dac6615ea77d1d023eec2b91948cb75895b3fe",
+        "wrapped_sha256": "629c1e5dfde4c34f04bd047c48da698b537661b2c5c067654db393a6962524af",
+        "original_bytes": 40640,
+        "wrapped_bytes": 41312,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-mha-separate-bias0",
+        "prepared_identity": "6a6bb0a2de104ed39522bf58d2a69534e72a24fea3480acf0517837dcd8f032a",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "c94da5ebc19ec58039b9b072fb8f3fba05af8ed8e5f86ec0a43c6bbab14aa963",
+        "wrapped_sha256": "3a4c7424553844468cc1040f355a3b498e60dfb168871739fce4540558f92e68",
+        "original_bytes": 69920,
+        "wrapped_bytes": 70592,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-mha-fused-bias0",
+        "prepared_identity": "0a813093e8555ca4f6710f156d1fb3d50f5666213f655a0cd0d9bd8d864c2f6c",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "a48402620db02914ea850b07dfabdf2f5b78e0612240aab127ac58865999121b",
+        "wrapped_sha256": "b895a10be019d38418479a5087aa7d088e6a0c9f85c2d2184ac67f3981e1f007",
+        "original_bytes": 69696,
+        "wrapped_bytes": 70368,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-mha-separate-bias1",
+        "prepared_identity": "788bf98910c8e14ce51c629780740bd38feb1d529d8590fdcc2b21a5ff33c4fe",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3481887d3bda05c2a9fe508ec7d1893a0ef11d2605ac60847e6721d524fc1765",
+        "wrapped_sha256": "7cc0bf42860de5b146557017a7de49c48e09f8e0d695ec7c0f3407640b8262ce",
+        "original_bytes": 70976,
+        "wrapped_bytes": 71648,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-mha-fused-bias1",
+        "prepared_identity": "2bd879ddbe79d7bad33a20fae33dda9c47a76960e53e74aef592c326b083967c",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "17d32ac514b67e6c720b43e24c49dfe4659840c8c1d402475232cbf2a8800701",
+        "wrapped_sha256": "362741076dab68f69f6969fd0affefb0fbfbb891c549c2875d22f98f69b0c832",
+        "original_bytes": 70560,
+        "wrapped_bytes": 71232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "internlm2-gqa-separate-linear2",
+        "prepared_identity": "6ce13e336f6cd4a7a77158ac04bc7e1b58e6112d58aac6488e03669571857892",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2da856b0bf25bd0bba108f9ecd2ab317a626306d124b20b6150e80f2d2139830",
+        "wrapped_sha256": "0e74ac12212e970564b50eb80cce9ca68959f31db8ba1ac8f352f6e015731246",
+        "original_bytes": 40480,
+        "wrapped_bytes": 41152,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "PHI3": [
+      {
+        "label": "phi3-partial-gqa-cap6",
+        "prepared_identity": "91ed51e9a42bf9616b9513547bde67d95492e10eb0f592cb608522e06e3e434e",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "short",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-partial-gqa-cap8",
+        "prepared_identity": "c1fe78187468bad0fab1bd6fa6c1400fd02f9deb31f0765ee6ddb8298521a0b6",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 8,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "short",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-partial-gqa-cap12",
+        "prepared_identity": "ec3cfca55070341295ee0fceaf53b23ff56d1982bcbffdf084bae210d24dd06e",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "21f83ccc65159f737e2cf734ea1b602e7d64eb4bb3c8f4d70d7506537caf2170",
+        "wrapped_sha256": "84166a6943beb63e7ec6faa0141c07ae46bf01b1502d87a50742432a7e041764",
+        "original_bytes": 40264,
+        "wrapped_bytes": 40936,
+        "source_context": 19,
+        "effective_context": 12,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "long",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-full-mha-cap12",
+        "prepared_identity": "b52897671173dbf28c906ed4e19c230e35bc230a4e829a93bae1b9a8d7817634",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3e3ff0ba80e25fbfbc379c3996282743d9844b61b31212b844a8a5032060d7c1",
+        "wrapped_sha256": "2e9f7d9203f61f08d29d028b25fd6bdba6641e65480cc48e304abaa133af1949",
+        "original_bytes": 44940,
+        "wrapped_bytes": 45612,
+        "source_context": 19,
+        "effective_context": 12,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": "long",
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      },
+      {
+        "label": "phi3-ordinary-tied-cap6",
+        "prepared_identity": "94326e8fbcbf171dbf61146e6442bad404d7fa4462f944c892f5bd46945be874",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "ce16649aa6ff4925c32b334c8252fb5e84bf9397dfe8d9875d0a9027ef8065d9",
+        "wrapped_sha256": "e9c5ac9bed2253fb1c1a0f875c6d87fb64f6dbd1fef8379a24743f9251513812",
+        "original_bytes": 39392,
+        "wrapped_bytes": 40064,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+        "expected_selected_bank": null,
+        "position_scope": "actual Engine TokenIds uses its contiguous position clock; explicit high/nonconsecutive positions and InputsEmbeds are covered by the separate Native suite"
+      }
+    ],
+    "ORION": [
+      {
+        "label": "orion-mha-separate-bias0-defaults",
+        "prepared_identity": "2b7b71b98fc2a866d97df7fc14814cf2e163a8c5734f49f37f737569b51b5300",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "c137442cdb224f296194ef54d37cd59f851b2fbaa6cf8c5d8b1ae471a9eaf404",
+        "wrapped_sha256": "c3f8e2bdba0996b73112a14a4c0867628fe3009b60ae87c4a18669996540156a",
+        "original_bytes": 45664,
+        "wrapped_bytes": 46336,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "orion-mha-fused-bias1",
+        "prepared_identity": "ba778f0e8e9f3081dd17e2baf896abdde91387eb33ea1891ef1c0cb56b4ad79f",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "73c5c6527188331b5cb403ff241f5cac3931ff599b93eb4ac720336a3b25b232",
+        "wrapped_sha256": "93c17ef093c336ec46ea57381b454aa18f695c5b268dc2ba59ba04b85226e8fd",
+        "original_bytes": 46336,
+        "wrapped_bytes": 46976,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "orion-gqa-separate-bias1",
+        "prepared_identity": "22ea23f555ff1d977a5040e1e624d7e34f8325440cd78c9d3bac81891030be55",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "e1a6fc23624467a0a113ada28d695a2b010c025424c3aab3239697c172268966",
+        "wrapped_sha256": "c9613f2ddb414741d669b237358ddd23175415f55d43a958b14077f6590e3b74",
+        "original_bytes": 40288,
+        "wrapped_bytes": 40960,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "orion-gqa-fused-bias0-linear2",
+        "prepared_identity": "8d1c168874f2da7d93fa51fcd0459527ec0adb7b6d312fa79a1246c2a5796e07",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "6ddeda92ee5e889a0af935b5241ae7c0646d613b4406e233ae1a9f8c4a764a26",
+        "wrapped_sha256": "ded2ea84b146ef119de2d74a9380484fcba48f305416508a3ea4325a49f86d72",
+        "original_bytes": 39392,
+        "wrapped_bytes": 40064,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "QWEN": [
+      {
+        "label": "qwen-full-defaults-legacy-epsilon",
+        "prepared_identity": "9579a3c15558ad73c037d3e3f89fc0a235288387361f8b8c7c52cdf8c2440e5e",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3afca52c922aed142c5f769b393b1fc3d42a700683b97f78a32f978015774991",
+        "wrapped_sha256": "6ad3629dad083db13d810e5ed3f805c47b098ce5771f1b138e80b8e396dbdca1",
+        "original_bytes": 43584,
+        "wrapped_bytes": 44256,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen-partial-explicit-rms-epsilon",
+        "prepared_identity": "dd23f8d8b4dd08214d000e8ae7ec5e8f3b402d09897ccb8ca28cbbdfce5af569",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "d31d55cec600cbdfa4ce6d96393cd5de9210c60cb9a450a115bad1123ed7b148",
+        "wrapped_sha256": "076bf818fffd01118ec7ac0e834a5195b42f1c4ef39e040a8c0ed445b6569cbb",
+        "original_bytes": 70624,
+        "wrapped_bytes": 71296,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen-full-explicit-linear2",
+        "prepared_identity": "85e2db5dbf2bb51db5a6eff7d9e5c15fd53db157b31e4ac2782b90411f4c8783",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "a6c3038f84a027ef87cc581d4b1efc68451543f96f4610a0b407aa1490dfd862",
+        "wrapped_sha256": "61192c8776faee2b5a629c3337fb254ad4bd67c1ac6dbde96430fb00ef403be4",
+        "original_bytes": 43872,
+        "wrapped_bytes": 44544,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "EXAONE": [
+      {
+        "label": "exaone-gqa-separate-untied-legacy-defaults",
+        "prepared_identity": "dc08ca230a48b1a886ec7e39687dac96d6346860c15aa667093b01bd5e29cb3f",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "22bbca2be01b34b6854459dd1aafe0d4e106411b0cbef367e7eaab23a826aace",
+        "wrapped_sha256": "046e4a87ef9594f4c2d9d0799d529be13797f039400eac7a518f9c9e9b3cbe3a",
+        "original_bytes": 38592,
+        "wrapped_bytes": 39264,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "exaone-mha-fused-bias-linear2",
+        "prepared_identity": "2abd19f69dd5140954034bb93de2836411a5a880e0d0574cce5728869da021ca",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2a0d2987e3614e4e05cdc6f629b5811393efb27711e7d1b0b2eeda69304188b5",
+        "wrapped_sha256": "5d4e0af433e8248dc9e7d9d73f3630988bd94efdf17ef924fa0a1dda438c90ee",
+        "original_bytes": 70752,
+        "wrapped_bytes": 71424,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "exaone-gqa-tied-static-factors",
+        "prepared_identity": "6acb04047a4d375535f9d8e5acec39bdeedef098c072ad836d01214dab3e39b7",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "f701d7385381fadfb1053de459f876bdeb80f0b69da7cc6d3e962d9eaad59171",
+        "wrapped_sha256": "682511cd3052ccb6154b11218e85552569049f4ea4d7a17c709145e4691a64f9",
+        "original_bytes": 38092,
+        "wrapped_bytes": 38764,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "ARCEE": [
+      {
+        "label": "arcee-mha-separate-untied-default",
+        "prepared_identity": "a790617df34acd2594c3cdd01a6e932812c4a60499b100eeaea3a0e55c583c80",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "88e1c03d06335185fef354c553e9c1b2fcb7de5ad4e7199459b1a8d5583a2435",
+        "wrapped_sha256": "2349a587406497693a8cef951fd249761d68e13ef3ac9f0aae94fa4766dba955",
+        "original_bytes": 37472,
+        "wrapped_bytes": 38112,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "arcee-gqa-fused-tied-linear2",
+        "prepared_identity": "b21fe53cc2e793abf7792cb07a0ad16142214355c3ac5c275fa8eeff96fad123",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "84bdd6b622c89ee09e932ab8a062b92739cfc5ab2a804bddb62de07b35fdcdfe",
+        "wrapped_sha256": "b118696b23b9890e16e4ffafebba3d328245596f9ccb3db92e4130696463c5b9",
+        "original_bytes": 49600,
+        "wrapped_bytes": 50272,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "arcee-gqa-fused-separate-bias-nondivisible-hidden",
+        "prepared_identity": "6ecb27290680d88574f3b1c2fa6f3c14ac556207438b67d32b913ba8e10e36ff",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "5b1ff74202fc2ecc7982b47848d6453ec8bab31cfb0d3fb654e4da633a436c9f",
+        "wrapped_sha256": "079bfaa5bc5a061723b4e9d41cb317d5e43000843a0eb74eccf58df5389b386d",
+        "original_bytes": 34976,
+        "wrapped_bytes": 35648,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "arcee-gqa-explicit-headwidth-static-factors",
+        "prepared_identity": "35b12cbf8ab5948177a4be842fb05f6946d3eccef420c526e51aafd5cc351133",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "1ee36a957dcd403ca5a6e69ee552052b9bda5541eeecd1e8ae1e4a972ae1002e",
+        "wrapped_sha256": "6d6dffa8a3328388fe00a4568e1c8673689c7739af77093ebf6b87782820d9bb",
+        "original_bytes": 38512,
+        "wrapped_bytes": 39152,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "SCALED_DENSE": [
+      {
+        "label": "granite-default-sentinels",
+        "prepared_identity": "35cbc6fabdfaa83dfa7a74d566cb417d0e557cff5f9622d80bb9f7d03a6e9cf9",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "351ba675705448de91c53fa4cee16bcca1854bbbfe021be91143ac5a257c556e",
+        "wrapped_sha256": "1405c17810feafa9e0ff10e88e97c52e45640c113f41db149e924684433963bc",
+        "original_bytes": 40544,
+        "wrapped_bytes": 41216,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "granite-explicit-zero-sentinels",
+        "prepared_identity": "5b591e1fa783d43355cb57d5f124204ec98589f4f9c201bf46f369395ad5f153",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2ea1cd6bf12d9eaf6c7cecbd97515ad9f8d065517f4e7428365ae6c601171887",
+        "wrapped_sha256": "ef9b5369feedf1c550aa0496c6a7f5569c9c930b3b2c108eb9ae8c983cd1e799",
+        "original_bytes": 40640,
+        "wrapped_bytes": 41312,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "granite-signed-affine-branches",
+        "prepared_identity": "48973207f7db98ed60633f90e23b5216d581eab566916344f625f678b9a4e628",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "87dd64b0653aecf7fc0bea181616375d95e372baaab2ef8081419c3a7ac630c2",
+        "wrapped_sha256": "d8c5ed92ad90ac9b75ad16f2b56c8e8ee9a22d80403a965e65eea572a9eb360e",
+        "original_bytes": 72704,
+        "wrapped_bytes": 73376,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "minicpm-absent-legacy-defaults",
+        "prepared_identity": "a60247c72f3bd246567e9164e2bf668a3e3a9ad3f0209ab6a15fc3cacd6bd61d",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "a3ed55012efd77795518da29201eb2aa54501a0656babe7e086b38108e0961ce",
+        "wrapped_sha256": "f76e8ba04d3f1d8c7ea00a1325c758964465f6c9c9334f17d4a1fd2736b23e77",
+        "original_bytes": 39776,
+        "wrapped_bytes": 40448,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "minicpm-explicit-modern-divisor",
+        "prepared_identity": "2030004e8eba1023ef7dd95c1acaefdde3e6045b192cdd3ddad2536774621978",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "1e4df790eb1cedb5601700d8d35208ce344aa0830e67acb88bc1189578267db6",
+        "wrapped_sha256": "3b735d79fce2011037a7cf1e3f058ffde5fef313724ada443175d2777e61a8c3",
+        "original_bytes": 40384,
+        "wrapped_bytes": 41056,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "JAIS2": [
+      {
+        "label": "jais2-mha-separate-affine-defaults",
+        "prepared_identity": "4cc1e341a53e6da14bbcefd6b8fb2cce1f7b336325ddb84536c8d5a681b13076",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "9db7801b7cb3b05be8a6c8f6bcb3671bde0d513402ee106a7065aa787162233a",
+        "wrapped_sha256": "0d2e35a90a3c13f0325969c56fe81e4481a3da5734cbd5ef91a4daccc589e407",
+        "original_bytes": 40128,
+        "wrapped_bytes": 40800,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "jais2-gqa-fused-affine-linear2",
+        "prepared_identity": "94a6b80b1f3c2f9c4391f181bd92eece333b0822cac881fac716726acd1bd90b",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "3e5a6b09de6ca29d9178945601204c39030f3f34ea7011ec01e6d0d15a2fd13a",
+        "wrapped_sha256": "9452143eefe070b1c127bcff0603f9bd4af263c947eef1846aeb48392bc5e880",
+        "original_bytes": 53248,
+        "wrapped_bytes": 53920,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "jais2-gqa-separate-tied-no-qkv-bias",
+        "prepared_identity": "f5c73815afb4de9c19f5979db29147db0ed0315165527b616d58e7c85f91a779",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "8d3d106d87efac1dfa8b860ec3d5db060296345169e207dd52b55c40b36238c1",
+        "wrapped_sha256": "e06248d3527ad711240893e18f39005e1be9243a1b1bf89747eb9e80f784c2bc",
+        "original_bytes": 32544,
+        "wrapped_bytes": 33216,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "DECI": [
+      {
+        "label": "deci-heterogeneous-causal",
+        "prepared_identity": "3bf53667455d8186e273e2269234d2ed26e8b374e11fa547cb0a8cd83ba385e7",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "1559339e43521c67428b67f6e13b781d6b6d479ec078b0336cd03bcf7ed7febf",
+        "wrapped_sha256": "96b234b866718a7f4bb3fef64cfdd4e6a1ccdb8bbc09cb9a75e4a9b938571f66",
+        "original_bytes": 62176,
+        "wrapped_bytes": 62848,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "deci-mixed-sparse-cache",
+        "prepared_identity": "6508c098c6615f5ad092ac7cb49c1d9eb679337b5d78cd05bd62117640a7564e",
+        "cache_source_ordinals": [
+          0,
+          3
+        ],
+        "original_sha256": "3d988c5a051c219a1dba626970e1d3be381a7b310f9fe7676af6c25a046cab75",
+        "wrapped_sha256": "6599c7c8e2941623313cbe5128770cdf10b69929e47ce4583d7200a582352f86",
+        "original_bytes": 55664,
+        "wrapped_bytes": 56304,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "deci-dummy-projection-preserve",
+        "prepared_identity": "6e5b3def7fef06f5e6f6de63f2c3b685c92bb9812865dc133bb572b4488538a5",
+        "cache_source_ordinals": [
+          0
+        ],
+        "original_sha256": "4b192f3322c8170779fd73ef1d6c5fd21038c138c7245154024112837b6186b3",
+        "wrapped_sha256": "c117a9329c795b243bcc55972f49d549a5a0a13875e7455bfe5e3b861cedfc3e",
+        "original_bytes": 23104,
+        "wrapped_bytes": 23776,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ]
+  },
+  "actual_fresh_Engine_case_count": 51,
+  "generic_wrapper_source_scope": "The required optional-stage wrapper asserts all three cache dtypes and dynamic batch1/2 across TokenIds/InputsEmbeds and whole/cached partitions; discovery proves its single definition executed, these internal combinations are not counted as separate definitions. The additional DECI dynamic-batch half-cache observations use the RNE image of the same fixed F32 error interval around independently computed pre-cast values, not bitwise pre-cast identity; rounded scalar attention and F32 near/306 NumPy comparisons are unchanged.",
+  "scope": "Typed optional stages and original sparse cache ordinals; authored F32 original DECI full arrays/cache/InputsEmbeds; generic F32/F16/BF16 and dynamic batch tests. Fixed 0.00015 tolerance for DECI; other retained wrappers keep their existing tolerances. HF/custom sparse compatibility N/A0; no pretrained/quantized/GPU/performance claim. No historical references or 116-artifact ancestry rerun."
+}
