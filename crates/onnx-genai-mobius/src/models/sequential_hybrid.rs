@@ -232,7 +232,7 @@ impl Attention {
                 cache_dtype: DataType::Float32,
                 scale: None,
                 softcap: None,
-                window: None,
+                mask: dense::CausalAttentionMask::AppendOrder { window: None },
             },
         )?;
         if let Some(gate) = gate {

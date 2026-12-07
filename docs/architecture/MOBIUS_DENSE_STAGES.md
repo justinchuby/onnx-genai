@@ -40,7 +40,7 @@ let final_norm = NormalizationWeights::Affine {
 
 NN non-affine LayerNorm uses the standard `LayerNormalization` operator with one shared Inline unit scalar, cast to the actual computation dtype when required. The unit is an IR literal, not an original parameter, a source binding, or an H-sized host coefficient vector. Existing head-specific LayerNorm reuses this standardization and applies its original two-dimensional scale. Declared rank/type and known zero feature extent fail before unit emission. Symbolic feature extent remains valid; an actual runtime zero normalization width is rejected by the standard operator, while empty outer groups remain valid.
 
-`CausalAttentionDefinition.qkv_clip: Option<f32>` expresses a symmetric elementwise clip on all three complete Q/K/V affine results. The order is original projection plus bias, optional Clip, optional Q/K normalization, RoPE, then cache storage and attention. This consumes fused and separate coefficient layouts without repacking. `None` emits no Clip. Generic `Some(0)` means actual zero clipping; finite nonnegative limits are valid, while negative or nonfinite limits fail during resolution with layer/value context. Projection and absent stages have no QKV clip field.
+`CausalAttentionDefinition.qkv_clip: Option<f32>` expresses a symmetric elementwise clip on all three complete Q/K/V affine results. The order is original projection plus bias, optional Clip, optional Q/K normalization, optional rotary, then cache storage and attention. Learned position embeddings, when selected, are applied before the blocks. This consumes fused and separate coefficient layouts without repacking. `None` emits no Clip. Generic `Some(0)` means actual zero clipping; finite nonnegative limits are valid, while negative or nonfinite limits fail during resolution with layer/value context. Projection and absent stages have no QKV clip field.
 
 The original OLMo GGUF frontend uses non-affine LayerNorm for attention pre-norm, FFN pre-norm and final hidden, original gated SiLU FFN roles, canonical adjacent-pair full rotary and a full-vocabulary or genuinely tied original output table. A tied table remains active as the output head for InputsEmbeds. Source `olmo.attention.clamp_kqv` is a different cold contract from the generic Clip option: parse numeric metadata, convert to the actual F32 hparam, reject nonfinite/overflow, then enable clipping only when that converted value is positive. Source zero, finite negative and positive-F64-underflow-to-zero therefore map to None; they must not be mapped to generic Some(0). No original normalization tensors are fabricated.
 
@@ -109,3 +109,56 @@ raw-payload certification and all-suite NumPy selfchecks were completed before
 new Native observations. Tiny authored F32 evidence does not establish arbitrary
 coefficient conditioning, bitwise expression identity or actual HF/custom
 compatibility; HF comparison count is zero.
+
+## Position-order causality and shared integer history
+
+`CausalAttentionDefinition.mask` selects `CausalMaskPolicy::AppendOrder` or
+`PositionOrder`. Append order retains chronological causal masking and its
+optional window. Position order admits a key when its actual coordinate is no
+greater than the query coordinate. Its optional chronological local window is
+intersected with that position mask. It
+supplies that mask to Attention with `is_causal=0`, so an additional append-order
+triangle does not incorrectly remove equal-coordinate or nonmonotonic keys.
+Optional per-head slopes add `-slope*abs(query_position-key_position)` to scaled
+attention scores. Generic finite zero or signed slopes are coefficients;
+source-specific sentinel rules are resolved by the cold frontend.
+
+Position-order inputs and their single shared history have Int32 elements.
+Distance calculation widens both coordinates to Int64 before subtraction and
+absolute value, then converts the distance once to F32. This preserves nearby
+large coordinates without Float32 coordinate rounding or Int32 subtraction
+overflow. Declared Int32 Engine positions are checked before conversion or
+generation; out-of-range values are refused rather than silently narrowed.
+`PositionEncoding::None` omits position embeddings and rotary transformation.
+Learned absolute positions are applied to embeddings before the blocks; rotary
+encoding, when selected, follows Q/K normalization within each causal block.
+
+The task exposes `past_position_history` and `present_position_history` as one
+global `RecurrentBoundedReplace` state pair, bounded along its sequence axis.
+It is not a fake K/V port or a separate history per layer. Its actual length
+matches physical cached token count, which is independent of coordinate values
+and may lag selected logical tokens. History and K/V form complete atomic state
+for commit, cancellation rollback, snapshots, forks and reset. KV-only prefix
+restoration and partial rewind are refused because they cannot restore the history.
+A named session may retain its complete existing prefix together with the
+owned position history; this does not reconstruct state from K/V alone.
+The current Native CPU route uses bounded whole replacement; this does not claim
+an optimized inplace K/V path, a hard process RSS bound or GPU coverage.
+
+The original MPT cold frontend uses whole original QKV affines, optional original
+projection and centered LayerNorm biases, ungated tanh-GELU FFN, optional learned
+position embeddings and full or genuinely tied output tables. Source ALiBi
+maximum bias and QKV clamp are parsed as finite numeric metadata, converted to
+finite F32, and enabled only if that converted value is positive. Converted zero,
+finite negative values and positive underflow-to-zero disable them; generic
+explicit zero clip still means clipping to zero. Source geometry and head counts
+determine the per-head slopes, including the non-power-of-two head tail.
+Flattened affine Q/K norms and AWQ activation-scale extensions remain explicit
+initial refusals. [Validation](../validation/2026-12-07-mpt/) records 94 Mobius
+definitions, 357 same-source independent Native/NumPy arrays (306 F32 and 51 exact
+Int32 history arrays), 15 Engine definitions and one Session definition. Engine
+checks include complete snapshots, forks, named-session cancellation and healthy
+retry against an independent uncancelled session. Three prepared MPT and eight
+retained Dense cases cover whole/cache/reset/context refusal and retry. Authored
+original F32 sources do not establish pretrained checkpoint/tokenizer quality,
+quantized-family, GPU or performance acceptance.

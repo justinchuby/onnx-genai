@@ -4,9 +4,7 @@
 
 use super::resolved_io::{shapes_compatible, validate_position_shape};
 use super::state::DecodeState;
-use super::values::{
-    clone_value, empty_past_value, ensure_i64, is_gather_out_of_bounds, zero_state_value,
-};
+use super::values::{clone_value, empty_past_value, is_gather_out_of_bounds, zero_state_value};
 use super::*;
 
 pub(crate) fn run_decode_session_logits(
@@ -330,13 +328,18 @@ pub(super) fn build_position_step(
     legacy_positions: &[i64],
     extra_inputs: &[(String, Value)],
 ) -> anyhow::Result<PositionStep> {
-    ensure_i64(info)?;
+    anyhow::ensure!(
+        matches!(info.dtype, DataType::Int32 | DataType::Int64),
+        "position input '{}' must declare Int32 or Int64, got {:?}; correct the graph position port dtype",
+        info.name,
+        info.dtype
+    );
     let rank = match program {
         Some(program) => program.rank,
         None if info.shape.len() == 2 => 1,
         None => {
             anyhow::bail!(
-                "position input '{}' has shape {:?}; multi-axis position inputs require pipeline.positions metadata with an explicit rank",
+                "position input '{}' has shape {:?}; multi-axis position inputs require an explicit internal coordinate program with its actual coordinate rank; supply that program when constructing the decode adapter",
                 info.name,
                 info.shape
             )
@@ -345,20 +348,28 @@ pub(super) fn build_position_step(
     validate_position_shape(info, rank)?;
 
     if let Some((_, supplied)) = extra_inputs.iter().find(|(name, _)| name == &info.name) {
-        if supplied.dtype() != DataType::Int64 {
+        if !matches!(supplied.dtype(), DataType::Int32 | DataType::Int64) {
             anyhow::bail!(
-                "routed position input '{}' must be Int64, got {:?}",
+                "routed position input '{}' must be Int32 or Int64, got {:?}; route integer coordinates",
                 info.name,
                 supplied.dtype()
             );
         }
         validate_position_value_shape(info, supplied.shape(), rank, input_len)?;
-        let data = supplied
-            .to_vec_i64()
-            .with_context(|| format!("failed to read routed position tensor '{}'", info.name))?;
+        let data = match supplied.dtype() {
+            DataType::Int64 => supplied.to_vec_i64(),
+            DataType::Int32 => supplied.as_raw_bytes().map(|data| data.chunks_exact(4)
+                .map(|bytes| i64::from(i32::from_le_bytes(bytes.try_into().expect("four-byte chunk"))))
+                .collect::<Vec<_>>()),
+            _ => unreachable!("integer dtype checked above"),
+        }.with_context(|| format!("failed to read routed position tensor '{}' {:?} shape {:?}; supply readable integer Host coordinates", info.name, supplied.dtype(), supplied.shape()))?;
         return Ok(PositionStep {
             next: next_position_axes(&data, rank, input_len)?,
-            value: clone_value(supplied)?,
+            value: if supplied.dtype() == info.dtype {
+                clone_value(supplied)?
+            } else {
+                build_position_value(&data, supplied.shape(), info)?
+            },
         });
     }
 
@@ -367,7 +378,7 @@ pub(super) fn build_position_step(
         .unwrap_or("linear_increment");
     if continuation == "from_grid" && next_positions.is_none() {
         anyhow::bail!(
-            "pipeline.positions continuation 'from_grid' requires the prefill position tensor '{}' to be supplied by a pipeline dataflow edge; route the processor-derived coordinates to that decoder input",
+            "internal position program continuation 'from_grid' requires the prefill position tensor '{}' to be supplied by a pipeline dataflow edge; route the processor-derived coordinates to that decoder input",
             info.name
         );
     }
@@ -389,6 +400,18 @@ pub(super) fn build_position_step(
         );
     }
 
+    // Reject an unrepresentable endpoint before allocating the position payload.
+    for &start in &starts {
+        let end = start
+            .checked_add(i64::try_from(input_len.saturating_sub(1))?)
+            .with_context(|| {
+                format!(
+                    "position input '{}' range start {start}, length {input_len} overflows Int64",
+                    info.name
+                )
+            })?;
+        validate_position_range(info, start, end)?;
+    }
     let (mut data, shape) = position_ids_from_starts(&starts, input_len)?;
     if rank == 1 && continuation == "linear_increment" {
         data.copy_from_slice(legacy_positions);
@@ -402,10 +425,56 @@ pub(super) fn build_position_step(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(PositionStep {
-        value: Value::from_vec_i64(data, &shape)
-            .with_context(|| format!("failed to build position input '{}'", info.name))?,
+        value: build_position_value(&data, &shape, info)?,
         next,
     })
+}
+
+fn validate_position_range(info: &TensorInfo, start: i64, end: i64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        info.dtype != DataType::Int32
+            || (i32::try_from(start).is_ok() && i32::try_from(end).is_ok()),
+        "position input '{}' declared Int32 cannot represent range [{start}, {end}]; require coordinates within [{}, {}] or declare an Int64 graph port",
+        info.name,
+        i32::MIN,
+        i32::MAX
+    );
+    Ok(())
+}
+
+fn build_position_value(data: &[i64], shape: &[i64], info: &TensorInfo) -> anyhow::Result<Value> {
+    match info.dtype {
+        DataType::Int64 => Value::from_slice_i64(data, shape).with_context(|| {
+            format!(
+                "construct Int64 position input '{}' shape {shape:?}",
+                info.name
+            )
+        }),
+        DataType::Int32 => {
+            // Check every routed coordinate before allocating converted backing.
+            for &coordinate in data {
+                validate_position_range(info, coordinate, coordinate)?;
+            }
+            let bytes = data
+                .iter()
+                .flat_map(|&coordinate| {
+                    i32::try_from(coordinate)
+                        .expect("checked coordinate")
+                        .to_le_bytes()
+                })
+                .collect();
+            Value::from_raw_bytes(bytes, shape, DataType::Int32).with_context(|| {
+                format!(
+                    "construct Int32 position input '{}' shape {shape:?}",
+                    info.name
+                )
+            })
+        }
+        other => anyhow::bail!(
+            "position input '{}' requires Int32 or Int64, got {other:?}; correct the graph port",
+            info.name
+        ),
+    }
 }
 
 /// Build the flat `i64` position-id values and physical tensor shape for one
@@ -456,7 +525,7 @@ fn validate_position_value_shape(
     };
     if actual != expected {
         anyhow::bail!(
-            "routed position input '{}' has shape {:?}, expected {:?} from pipeline.positions rank {} and decode sequence length {}",
+            "routed position input '{}' has shape {:?}, expected {:?} from resolved coordinate rank {} and decode sequence length {}",
             info.name,
             actual,
             expected,
@@ -517,7 +586,7 @@ fn build_int_input(values: &[i64], shape: &[i64], info: &TensorInfo) -> anyhow::
 
 #[cfg(test)]
 mod position_helper_tests {
-    use super::position_ids_from_starts;
+    use super::*;
 
     #[test]
     fn rank_one_builds_linear_row() {
@@ -544,5 +613,83 @@ mod position_helper_tests {
         let (data, shape) = position_ids_from_starts(&[5, 5, 5], 2).unwrap();
         assert_eq!(shape, vec![3, 1, 2]);
         assert_eq!(data, vec![5, 6, 5, 6, 5, 6]);
+    }
+    #[test]
+    fn declared_int32_positions_generate_route_and_refuse_overflow_before_retry() {
+        let info = TensorInfo {
+            name: "actual_positions".into(),
+            dtype: DataType::Int32,
+            shape: vec![1, -1],
+        };
+        let max = i64::from(i32::MAX);
+        let step = build_position_step(
+            &info,
+            None,
+            None,
+            (max - 1) as usize,
+            2,
+            &[max - 1, max],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(step.value.dtype(), DataType::Int32);
+        assert_eq!(
+            step.value.as_raw_bytes().unwrap(),
+            [i32::MAX - 1, i32::MAX]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let error = build_position_step(&info, None, None, max as usize, 2, &[max, max + 1], &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("actual_positions")
+                && error.contains("Int32")
+                && error.contains("2147483648"),
+            "{error}"
+        );
+        let route = Value::from_slice_i64(&[i64::from(i32::MIN), max], &[1, 2]).unwrap();
+        let step = build_position_step(
+            &info,
+            None,
+            None,
+            0,
+            2,
+            &[0, 1],
+            &[(info.name.clone(), route)],
+        )
+        .unwrap();
+        assert_eq!(step.value.dtype(), DataType::Int32);
+        let bad = Value::from_slice_i64(&[max + 1], &[1, 1]).unwrap();
+        assert!(
+            build_position_step(&info, None, None, 0, 1, &[0], &[(info.name.clone(), bad)])
+                .is_err()
+        );
+        let bytes = [-7i32, 11].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let route = Value::from_raw_bytes(bytes, &[1, 2], DataType::Int32).unwrap();
+        let wide = TensorInfo {
+            dtype: DataType::Int64,
+            ..info.clone()
+        };
+        let step = build_position_step(
+            &wide,
+            None,
+            None,
+            0,
+            2,
+            &[0, 1],
+            &[(info.name.clone(), route)],
+        )
+        .unwrap();
+        assert_eq!(step.value.to_vec_i64().unwrap(), [-7, 11]);
+        assert_eq!(
+            build_position_step(&info, None, None, 0, 1, &[0], &[])
+                .unwrap()
+                .value
+                .dtype(),
+            DataType::Int32
+        );
     }
 }

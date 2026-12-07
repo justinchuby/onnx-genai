@@ -174,6 +174,17 @@ pub enum AttentionDefinition {
     },
     Absent,
 }
+/// Explicit causality/mask semantics, independent of positional transforms.
+#[derive(Clone, Debug)]
+pub enum CausalMaskPolicy {
+    AppendOrder {
+        window: Option<usize>,
+    },
+    PositionOrder {
+        slopes: Option<Vec<f32>>,
+        window: Option<usize>,
+    },
+}
 #[derive(Clone, Debug)]
 pub struct CausalAttentionDefinition {
     /// Complete Q/K/V affine results are clipped to [-limit, limit] before
@@ -184,7 +195,7 @@ pub struct CausalAttentionDefinition {
     pub query_key_norm: QueryKeyNorm,
     pub qkv: QkvWeights,
     pub output: LinearWeights,
-    pub attention_window: Option<usize>,
+    pub mask: CausalMaskPolicy,
     pub query_heads: usize,
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
@@ -243,6 +254,7 @@ impl RotaryFactors {
 }
 #[derive(Clone, Debug)]
 pub enum PositionEncoding {
+    None,
     Rotary {
         base: f64,
         scale: f32,
@@ -872,6 +884,17 @@ pub fn resolve(
                         )?;
                         Some(prefix)
                     }
+                    PositionEncoding::None => {
+                        require(
+                            "position encoding",
+                            attention.rotary_width.is_none(),
+                            &format!(
+                                "layer {ordinal}: no positional transform cannot consume rotary width {:?}; remove the incompatible rotary fact",
+                                attention.rotary_width
+                            ),
+                        )?;
+                        None
+                    }
                     PositionEncoding::LearnedAbsolute { .. } => {
                         require(
                             "learned position policy",
@@ -924,16 +947,40 @@ pub fn resolve(
                         &mut used,
                     )?;
                 }
+                let (window, slopes) = match &attention.mask {
+                    CausalMaskPolicy::AppendOrder { window } => (*window, None),
+                    CausalMaskPolicy::PositionOrder { window, slopes } => {
+                        (*window, slopes.as_ref())
+                    }
+                };
                 require(
-                    "attention window",
-                    attention
-                        .attention_window
-                        .is_none_or(|n| n > 0 && i64::try_from(n).is_ok()),
+                    "local attention window",
+                    window.is_none_or(|n| n > 0 && i64::try_from(n).is_ok()),
                     &format!(
-                        "layer {ordinal}: actual attention window {:?} must be positive and fit int64",
-                        attention.attention_window
+                        "layer {ordinal}: window {window:?} must be absent or positive and fit int64"
                     ),
                 )?;
+                if let Some(slopes) = slopes {
+                    require(
+                        "position bias head slopes",
+                        slopes.len() == qh,
+                        &format!(
+                            "layer {ordinal}: {} slopes differ from actual {qh} query heads",
+                            slopes.len()
+                        ),
+                    )?;
+                    if let Some((index, value)) =
+                        slopes.iter().enumerate().find(|(_, v)| !v.is_finite())
+                    {
+                        return Err(invalid(
+                            "position bias head slopes",
+                            format!(
+                                "layer {ordinal}: slope {index} of {} is {value}; supply finite actual coefficients",
+                                slopes.len()
+                            ),
+                        ));
+                    }
+                }
                 if let (PositionEncoding::Rotary { factors, .. }, Some(rotary_width)) =
                     (&def.position, rotary_width)
                 {
@@ -1226,7 +1273,19 @@ pub(crate) struct CausalAttentionOptions<'a> {
     pub cache_dtype: DataType,
     pub scale: Option<f32>,
     pub softcap: Option<f32>,
-    pub window: Option<&'a SlidingWindowMask>,
+    pub mask: CausalAttentionMask<'a>,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum CausalAttentionMask<'a> {
+    AppendOrder {
+        window: Option<&'a SlidingWindowMask>,
+    },
+    PositionOrder {
+        window: Option<&'a SlidingWindowMask>,
+        mask: &'a nn::PositionCausalMask,
+        positions: &'a Value,
+        history: &'a Value,
+    },
 }
 /// Format-independent causal Attention and cache storage boundary.
 pub(crate) fn causal_attention(
@@ -1243,7 +1302,7 @@ pub(crate) fn causal_attention(
         cache_dtype,
         scale,
         softcap,
-        window,
+        mask,
     } = options;
     let (mut past_key, mut past_value) = (cache.key, cache.value);
     if cache_dtype != DataType::Float32 {
@@ -1266,8 +1325,52 @@ pub(crate) fn causal_attention(
         Some(scale) if scale < 0. => (op.unary("Neg", &query)?, Some(-scale)),
         scale => (query, scale),
     };
+    let (window, is_causal) = match mask {
+        CausalAttentionMask::AppendOrder { window } => (
+            window
+                .map(|mask| {
+                    mask.forward(
+                        op,
+                        WindowInputs {
+                            query: query.clone(),
+                            past_key: past_key.clone(),
+                        },
+                    )
+                })
+                .transpose()?,
+            1,
+        ),
+        CausalAttentionMask::PositionOrder {
+            window,
+            mask,
+            positions,
+            history,
+        } => {
+            let position = mask.forward(
+                op,
+                nn::PositionBiasInputs {
+                    query_positions: positions.clone(),
+                    key_positions: history.clone(),
+                },
+            )?;
+            let position = match window {
+                Some(window) => {
+                    let keep = window.forward(
+                        op,
+                        WindowInputs {
+                            query: query.clone(),
+                            past_key: past_key.clone(),
+                        },
+                    )?;
+                    position.intersect(op, keep)?
+                }
+                None => position,
+            };
+            (Some(position.into_value()), 0)
+        }
+    };
     let mut attributes = vec![
-        ("is_causal", Attribute::Int(1)),
+        ("is_causal", Attribute::Int(is_causal)),
         ("q_num_heads", Attribute::Int(query_heads as i64)),
         ("kv_num_heads", Attribute::Int(kv_heads as i64)),
     ];
@@ -1277,17 +1380,6 @@ pub(crate) fn causal_attention(
     if let Some(cap) = softcap {
         attributes.push(("softcap", Attribute::Float(cap)));
     }
-    let window = window
-        .map(|mask| {
-            mask.forward(
-                op,
-                WindowInputs {
-                    query: query.clone(),
-                    past_key: past_key.clone(),
-                },
-            )
-        })
-        .transpose()?;
     let mut attended = op
         .onnx_multi(
             "Attention",
@@ -1407,20 +1499,90 @@ pub struct KvValues {
     pub key: Value,
     pub value: Value,
 }
+/// One real graph-owned position-history tensor, never reconstructed from length.
+#[derive(Clone)]
+pub struct PositionHistory {
+    value: Value,
+}
+impl PositionHistory {
+    pub fn new(op: &OpBuilder<'_>, value: Value) -> Result<Self> {
+        let info = op.type_info(&value)?;
+        if !info.is_some_and(|t| t.dtype == DataType::Int32 && t.rank() == 2) {
+            return Err(invalid(
+                "position history",
+                format!(
+                    "actual type {info:?}; require Int32 [batch,past_tokens] owned by this graph"
+                ),
+            ));
+        }
+        Ok(Self { value })
+    }
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+    fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[KvValues]) -> Result<()> {
+        let history = op
+            .type_info(&self.value)?
+            .ok_or_else(|| invalid("position history", "missing declared type"))?;
+        let current = op
+            .type_info(positions)?
+            .ok_or_else(|| invalid("position coordinates", "missing declared type"))?;
+        if current.dtype != DataType::Int32
+            || current.rank() != 2
+            || history.dtype != DataType::Int32
+            || history.rank() != 2
+            || current.shape[0] != history.shape[0]
+        {
+            return Err(invalid(
+                "position history",
+                format!(
+                    "current {:?} {:?}, history {:?} {:?}; require same actual Int32 batch extent/symbol and rank2",
+                    current.dtype, current.shape, history.dtype, history.shape
+                ),
+            ));
+        }
+        for (index, cache) in caches.iter().enumerate() {
+            for (role, value) in [("key", &cache.key), ("value", &cache.value)] {
+                let info = op.type_info(value)?.ok_or_else(|| {
+                    invalid(
+                        "position history",
+                        format!("cache {index} {role} has no declared type"),
+                    )
+                })?;
+                if info.rank() != 4
+                    || info.shape[0] != history.shape[0]
+                    || info.shape[2] != history.shape[1]
+                {
+                    return Err(invalid(
+                        "position history",
+                        format!(
+                            "actual cache {index} {role} {:?} and history {:?} must share exact batch/past extent or symbol; do not mask a mismatched history",
+                            info.shape, history.shape
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 pub struct DenseInputs {
     pub embeddings: Value,
     pub positions: Value,
     pub caches: Vec<KvValues>,
+    pub position_history: Option<PositionHistory>,
 }
 pub struct DenseOutputs {
     pub logits: Value,
     pub hidden: Value,
     pub caches: Vec<KvValues>,
+    pub position_history: Option<PositionHistory>,
 }
 struct BlockInputs {
     hidden: Value,
     positions: Value,
     cache: Option<KvValues>,
+    position_history: Option<Value>,
 }
 struct BlockOutputs {
     hidden: Value,
@@ -1474,9 +1636,19 @@ impl RotarySpec {
     }
 }
 #[derive(Clone)]
+enum ResolvedCausalMask {
+    AppendOrder {
+        window: Option<SlidingWindowMask>,
+    },
+    PositionOrder {
+        window: Option<SlidingWindowMask>,
+        mask: nn::PositionCausalMask,
+    },
+}
+#[derive(Clone)]
 struct CausalBlock {
     qkv_clip: Option<f32>,
-    window: Option<SlidingWindowMask>,
+    mask: ResolvedCausalMask,
     attention_norm: Option<NormalizationModule>,
     attention_post_norm: Option<NormalizationModule>,
     attention_softcap: Option<f32>,
@@ -1539,7 +1711,26 @@ impl CausalBlock {
                 cache_dtype: self.cache_dtype,
                 scale: self.attention_scale,
                 softcap: self.attention_softcap,
-                window: self.window.as_ref(),
+                mask: match &self.mask {
+                    ResolvedCausalMask::AppendOrder { window } => {
+                        CausalAttentionMask::AppendOrder {
+                            window: window.as_ref(),
+                        }
+                    }
+                    ResolvedCausalMask::PositionOrder { window, mask } => {
+                        CausalAttentionMask::PositionOrder {
+                            window: window.as_ref(),
+                            mask,
+                            positions: &input.positions,
+                            history: input.position_history.as_ref().ok_or_else(|| {
+                                invalid(
+                                    "position history",
+                                    "validated position-ordered block lost its actual history",
+                                )
+                            })?,
+                        }
+                    }
+                },
             },
         )?;
         let (key, value) = (cache.key, cache.value);
@@ -1704,6 +1895,7 @@ pub struct DenseDecoder {
     learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
     cache_layers: Vec<usize>,
+    position_history: bool,
     output_norm: NormalizationModule,
     output: Linear,
     final_softcap: Option<Softcap>,
@@ -1769,6 +1961,7 @@ impl DenseDecoder {
         };
         let mut blocks = Vec::new();
         let mut cache_layers = Vec::new();
+        let mut position_history = false;
         for (ordinal, layer) in c.layers.iter().enumerate() {
             let attention = match &layer.attention {
                 ResolvedAttention::Causal(causal) => {
@@ -1807,7 +2000,10 @@ impl DenseDecoder {
                                 factors,
                             })
                         }
-                        (PositionEncoding::LearnedAbsolute { .. }, None) => None,
+                        (
+                            PositionEncoding::LearnedAbsolute { .. } | PositionEncoding::None,
+                            None,
+                        ) => None,
                         _ => {
                             return Err(invalid(
                                 "position encoding",
@@ -1873,10 +2069,20 @@ impl DenseDecoder {
                     cache_layers.push(ordinal);
                     AttentionModule::Causal(Box::new(CausalBlock {
                         qkv_clip: weights.qkv_clip,
-                        window: weights
-                            .attention_window
-                            .map(SlidingWindowMask::new)
-                            .transpose()?,
+                        mask: match &weights.mask {
+                            CausalMaskPolicy::AppendOrder { window } => {
+                                ResolvedCausalMask::AppendOrder {
+                                    window: window.map(SlidingWindowMask::new).transpose()?,
+                                }
+                            }
+                            CausalMaskPolicy::PositionOrder { window, slopes } => {
+                                position_history = true;
+                                ResolvedCausalMask::PositionOrder {
+                                    window: window.map(SlidingWindowMask::new).transpose()?,
+                                    mask: nn::PositionCausalMask::new(slopes.clone())?,
+                                }
+                            }
+                        },
                         attention_norm: slot(&weights.norm)?,
                         attention_post_norm: slot(&weights.post_norm)?,
                         attention_softcap: c.attention_softcap,
@@ -1928,7 +2134,7 @@ impl DenseDecoder {
                 PositionEncoding::LearnedAbsolute { embedding } => {
                     Some(nn::LearnedAbsolutePosition::new(parameter(&c, embedding)?)?)
                 }
-                PositionEncoding::Rotary { .. } => None,
+                PositionEncoding::Rotary { .. } | PositionEncoding::None => None,
             },
             output_norm: normalization(&c, &c.weights.output_norm)?,
             output: affine(&c, &c.weights.output)?,
@@ -1942,6 +2148,7 @@ impl DenseDecoder {
             source_bindings: c.tensors.values().cloned().collect(),
             blocks,
             cache_layers,
+            position_history,
         })
     }
 }
@@ -1995,7 +2202,9 @@ impl Module for DenseForward<'_> {
             ));
         }
         op.type_info(&input.positions)?;
-        if let Some(position) = &decoder.learned_position {
+        if let Some(position) = &decoder.learned_position
+            && !decoder.position_history
+        {
             position.validate_ids(op, &input.positions)?;
         }
         for cache in &input.caches {
@@ -2011,6 +2220,51 @@ impl Module for DenseForward<'_> {
                 decoder.cache_layers
             ),
         )?;
+        match (decoder.position_history, &input.position_history) {
+            (true, Some(history)) => {
+                history.validate(op, &input.positions, &input.caches)?;
+                let embedding = op
+                    .type_info(&input.embeddings)?
+                    .expect("embedding type already checked");
+                let positions = op
+                    .type_info(&input.positions)?
+                    .expect("position type checked above");
+                if embedding.rank() != 3
+                    || embedding.shape[0] != positions.shape[0]
+                    || embedding.shape[1] != positions.shape[1]
+                {
+                    return Err(invalid(
+                        "position coordinates",
+                        format!(
+                            "embedding {:?} and positions {:?} must share actual batch/tokens extents or symbols",
+                            embedding.shape, positions.shape
+                        ),
+                    ));
+                }
+            }
+            (false, None) => {}
+            (required, actual) => {
+                return Err(invalid(
+                    "position history",
+                    format!(
+                        "resolved mask requires_history={required}, actual history present={}; supply exactly the declared history state, never auto-fill it",
+                        actual.is_some()
+                    ),
+                ));
+            }
+        }
+        let position_history = input
+            .position_history
+            .as_ref()
+            .map(|history| {
+                let value = op.onnx(
+                    "Concat",
+                    &[history.value().into(), (&input.positions).into()],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                PositionHistory::new(op, value)
+            })
+            .transpose()?;
         let mut hidden = if decoder.gain == 1. {
             input.embeddings
         } else {
@@ -2021,7 +2275,12 @@ impl Module for DenseForward<'_> {
             )?
         };
         if let Some(position) = &decoder.learned_position {
-            let positional = position.forward(op, input.positions.clone())?;
+            let ids = if decoder.position_history {
+                op.cast(&input.positions, DataType::Int64)?
+            } else {
+                input.positions.clone()
+            };
+            let positional = position.forward(op, ids)?;
             hidden = op.add(&hidden, &positional)?;
         }
         let mut caches = Vec::new();
@@ -2038,6 +2297,7 @@ impl Module for DenseForward<'_> {
                     hidden,
                     positions: input.positions.clone(),
                     cache,
+                    position_history: position_history.as_ref().map(|h| h.value.clone()),
                 },
                 rotary.as_ref(),
             )?;
@@ -2057,6 +2317,7 @@ impl Module for DenseForward<'_> {
             logits,
             hidden,
             caches,
+            position_history,
         })
     }
 }
@@ -2086,7 +2347,25 @@ impl CausalLMTask {
                 vec![batch, tokens, module.hidden.into()],
             )?,
         };
-        let positions = graph.input("position_ids", DataType::Int64, vec![batch, tokens])?;
+        let positions = graph.input(
+            "position_ids",
+            if module.position_history {
+                DataType::Int32
+            } else {
+                DataType::Int64
+            },
+            vec![batch, tokens],
+        )?;
+        let (position_history, history_group) = if module.position_history {
+            let (value, group) =
+                super::state_ports::position_history(&mut graph, batch, past, capacity.get())?;
+            (
+                Some(PositionHistory::new(&graph.ops(), value)?),
+                Some(group),
+            )
+        } else {
+            (None, None)
+        };
         let mut caches = Vec::new();
         let mut cache_bindings = Vec::new();
         for &i in &module.cache_layers {
@@ -2157,6 +2436,7 @@ impl CausalLMTask {
                 embeddings: input,
                 positions,
                 caches,
+                position_history,
             },
         )?;
         graph.output("logits", &result.logits)?;
@@ -2165,9 +2445,26 @@ impl CausalLMTask {
             graph.output(&format!("present.{i}.key"), &cache.key)?;
             graph.output(&format!("present.{i}.value"), &cache.value)?;
         }
+        let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
+        if let Some(group) = history_group {
+            let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
+            graph.output("present_position_history", history.value())?;
+            decoder.state_pairs = Some(vec![onnx_genai_metadata::LoopStatePair {
+                input: "past_position_history".into(),
+                output: "present_position_history".into(),
+            }]);
+            // A coordinate replacement must roll back/fork with the full state;
+            // KV-only prefix reuse cannot reconstruct its actual values.
+            for kv in &mut decoder.state_groups {
+                kv.reuse.prefix_reusable = false;
+                kv.reuse.evictable_prefix = false;
+                kv.capabilities.rollback_positions = None;
+            }
+            decoder.state_groups.push(group);
+        }
         Ok(BuiltModel {
             input_embedding: module.input_embedding.binding().clone(),
-            decoder: head_major_decoder_abi(self.options.sequence_source, &cache_bindings),
+            decoder,
             graph: graph.finish()?,
             source_bindings: module.source_bindings.clone(),
             input_vocab: module.input_vocab,
@@ -2261,7 +2558,7 @@ mod tests {
                     },
                     output: projection(&mut tensors, "mix heads", 16, 16),
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: 4,
                     kv_heads: 2,
                     rotary_width: None,
@@ -2394,7 +2691,8 @@ mod tests {
                     DenseInputs {
                         embeddings: embeddings.clone(),
                         positions,
-                        caches: vec![]
+                        caches: vec![],
+                        position_history: None,
                     }
                 )
                 .is_err()
@@ -2491,6 +2789,7 @@ mod tests {
                     embeddings: embeddings.clone(),
                     positions,
                     caches: vec![],
+                    position_history: None,
                 },
             )
             .err()
@@ -2642,4 +2941,5 @@ mod tests {
         );
         Ok(())
     }
+    include!("dense/position_history_tests.rs");
 }

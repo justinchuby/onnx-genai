@@ -1,0 +1,125 @@
+{
+  "status": "verified actual compact MPT evidence; manifest excludes itself",
+  "records": [
+    {
+      "path": "CONTRACT.json",
+      "bytes": 4917,
+      "sha256": "6bb95ce95c51d4a6127d8e60eae2e846bd3fcfba631fe167d21cf6630a5a9f44"
+    },
+    {
+      "path": "engine-test-correction.json",
+      "bytes": 871,
+      "sha256": "af0060163e47168ecf13f9ed42936737278b34d43bb2f3102a85cb03ed731d90"
+    },
+    {
+      "path": "mpt-engine.json",
+      "bytes": 23831,
+      "sha256": "8b2ed692f35af6b4f945940ba13e12ad84beb82521de312f07189963f9d44046"
+    },
+    {
+      "path": "mpt-gqa-learned-alibi-tied-zero-clip-native.json",
+      "bytes": 223354,
+      "sha256": "c01360314c6db2ce7e90439b2c43a969124245591342866a897083f4de47fa6a"
+    },
+    {
+      "path": "mpt-gqa-learned-alibi-tied-zero-clip-numpy.json",
+      "bytes": 75239,
+      "sha256": "bbbece2a149b11d89edca3f00b38008e2d39d665e365867fe5a345d4e9e44cdd"
+    },
+    {
+      "path": "mpt-gqa-learned-alibi-tied-zero-clip-source-selfcheck.json",
+      "bytes": 53438,
+      "sha256": "7bb0ef3bbe1ef4960d201022d6fc75ebd8abf86f03806d7d9bd6454310e37243"
+    },
+    {
+      "path": "mpt-gqa-learned-alibi-tied-zero-clip.gguf",
+      "bytes": 51584,
+      "sha256": "89b52da40f37fd8dda860a05fc409b353194bff99076f99f834f830c0877e0a1"
+    },
+    {
+      "path": "mpt-gqa-three-head-alibi-biased-clipped-native.json",
+      "bytes": 120017,
+      "sha256": "7bf29aec6dd015293c622aafa9383002d49202ef8958e28ef252904609acd986"
+    },
+    {
+      "path": "mpt-gqa-three-head-alibi-biased-clipped-numpy.json",
+      "bytes": 75198,
+      "sha256": "ccddd1540785370b19e7c57d745027fabfee89ff790f0f00713588d302986913"
+    },
+    {
+      "path": "mpt-gqa-three-head-alibi-biased-clipped-source-selfcheck.json",
+      "bytes": 53418,
+      "sha256": "70e2e6e3eebc3d742f396f71149907dd92851640f059e8b46fa611365997e6c1"
+    },
+    {
+      "path": "mpt-gqa-three-head-alibi-biased-clipped.gguf",
+      "bytes": 34272,
+      "sha256": "361ac5c866fa0b4125c5fd6051d60e855ed83e52f1b4c2fca19dddfcbcc46048"
+    },
+    {
+      "path": "mpt-mha-position-order-no-alibi-tied-native.json",
+      "bytes": 294427,
+      "sha256": "3e9ca42d2ca55e3fe68328ea279b8d695d2f63f3390a689d29220700cd8c15e5"
+    },
+    {
+      "path": "mpt-mha-position-order-no-alibi-tied-numpy.json",
+      "bytes": 74494,
+      "sha256": "53f95c11b32814ebde0c855586fb5692f21cd79e3511e6696ea7a008aefa064c"
+    },
+    {
+      "path": "mpt-mha-position-order-no-alibi-tied-source-selfcheck.json",
+      "bytes": 52688,
+      "sha256": "d87d7ceda3074b16a3d480bfc858b2dcfd7417d76f294715248f639a383b8e52"
+    },
+    {
+      "path": "mpt-mha-position-order-no-alibi-tied.gguf",
+      "bytes": 34944,
+      "sha256": "29cb590043cacb54906c558c05e526509bbb1b8ddfabab2bf31c540512e66f23"
+    },
+    {
+      "path": "reference/matrix.json",
+      "bytes": 5291,
+      "sha256": "c4affb8422b7c3633b19aa9514c9febbb137808d82f5c53ae8ee03d594fda708"
+    },
+    {
+      "path": "reference/mpt_reference.py",
+      "bytes": 11449,
+      "sha256": "2cdb910cd9fa300e281b05c54770e2dd67b3d7369b8fa40ae97db076c8fc35a8"
+    },
+    {
+      "path": "reference/mpt_reference_core.py",
+      "bytes": 9287,
+      "sha256": "9ac14dac31d86ff7eb40fe270328ce4de1141bf26b74c622a94bf9f5d86c9b60"
+    },
+    {
+      "path": "reference/mpt_reference_io.py",
+      "bytes": 1532,
+      "sha256": "5765690b2c7001919c80b355b1d38d729b7a940544c7eb926c2ee3a6a1b1ad66"
+    },
+    {
+      "path": "reference/sources.json",
+      "bytes": 7266,
+      "sha256": "5b7316651bd651a8201d60e718eb113594ef9949d46032967103d42ed8d261dd"
+    },
+    {
+      "path": "retained-dense-engine.json",
+      "bytes": 7212,
+      "sha256": "1080cc6de6bc8ddda9a560f9e026ce9da80a05727fcd9df2cbd076331a233d81"
+    },
+    {
+      "path": "source-proof.json",
+      "bytes": 1751,
+      "sha256": "952e2e5df48cc76655194bbb881b8b989af48ce11ad5805ed82c028020612c93"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 32324,
+      "sha256": "db1dbdd0f9f3b86d8b7fc7d9a7662a0c4604ed5ded096f5c0e7754299f865acd"
+    },
+    {
+      "path": "README.md",
+      "bytes": 5203,
+      "sha256": "b421d68f411cd8c9471defb944facfc160e3c3fb5d15fbbc3c2132a769092349"
+    }
+  ]
+}

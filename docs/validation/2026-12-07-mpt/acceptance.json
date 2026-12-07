@@ -1,0 +1,639 @@
+{
+  "status": "passed combined MPT evidence; R181 remains failed",
+  "original_stage": {
+    "main": "/private/tmp/nxrt-mpt-native-r181/receipt.json",
+    "main_sha256": "04fb92fa9253b393fec4356067f765690a0e5312c4e1a8b7b726d381f9419974",
+    "guard": "/private/tmp/nxrt-mpt-native-r181-watchdog/receipt.json",
+    "guard_sha256": "61e35f05868c6e99d92a55f7d086d07fdcacd9aede72a3fae4d976781f5676cd",
+    "status": "failed; only eight explicitly completed steps reused",
+    "guard_reason": "scratch disk below coarse guard",
+    "successful_steps": [
+      {
+        "name": "metadata",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "metadata",
+          "--locked",
+          "--offline",
+          "--no-deps",
+          "--format-version",
+          "1"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/metadata.log",
+        "sha256": "24a10b5aa61331068846d1851be5019a901a8ef8311b5461929aef1be2f3317d"
+      },
+      {
+        "name": "format",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "fmt",
+          "--all",
+          "--",
+          "--check"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/format.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "strict-four-packages-all-targets",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "clippy",
+          "--locked",
+          "--offline",
+          "--keep-going",
+          "--no-deps",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "-p",
+          "onnx-genai-engine",
+          "-p",
+          "onnx-runtime-session",
+          "-p",
+          "onnx-runtime-ep-cpu",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/strict-four-packages-all-targets.log",
+        "sha256": "bda8abcfbceac6324ca20b5cc3b555c2409aa27a20feef9b4a991dd3b78ee903"
+      },
+      {
+        "name": "mobius-discover",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "--no-fail-fast",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "--lib",
+          "--test",
+          "nn_modules_native",
+          "--test",
+          "shared_dense_safetensors_native",
+          "--test",
+          "starcoder_native",
+          "--test",
+          "gemma2_native",
+          "--test",
+          "deci_native",
+          "--test",
+          "mpt_native",
+          "--",
+          "--include-ignored",
+          "--list"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/mobius-discover.log",
+        "sha256": "8257a5cfaf9143b9315c4b804fe1233828db23673f80164aa16f02c4f98d5882"
+      },
+      {
+        "name": "mobius-execute",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "--no-fail-fast",
+          "-j1",
+          "-p",
+          "onnx-genai-mobius",
+          "--lib",
+          "--test",
+          "nn_modules_native",
+          "--test",
+          "shared_dense_safetensors_native",
+          "--test",
+          "starcoder_native",
+          "--test",
+          "gemma2_native",
+          "--test",
+          "deci_native",
+          "--test",
+          "mpt_native",
+          "--",
+          "--include-ignored",
+          "--test-threads=1",
+          "--nocapture"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/mobius-execute.log",
+        "sha256": "931f1b21f13ae9516890e67621fb04029ed3bbc9e6ab31363345af6dc9dcefa9"
+      },
+      {
+        "name": "reference-1",
+        "command": [
+          "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+          "/private/tmp/nxrt-mpt-reference-source-r1/mpt_reference.py",
+          "/private/tmp/nxrt-mpt-native-r181/reference-1",
+          "--gguf",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-mha-position-order-no-alibi-tied.gguf",
+          "--cohort",
+          "mpt-mha-position-order-no-alibi-tied",
+          "--native",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-mha-position-order-no-alibi-tied-native.json"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/reference-1.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "reference-2",
+        "command": [
+          "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+          "/private/tmp/nxrt-mpt-reference-source-r1/mpt_reference.py",
+          "/private/tmp/nxrt-mpt-native-r181/reference-2",
+          "--gguf",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-gqa-three-head-alibi-biased-clipped.gguf",
+          "--cohort",
+          "mpt-gqa-three-head-alibi-biased-clipped",
+          "--native",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-gqa-three-head-alibi-biased-clipped-native.json"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/reference-2.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "reference-3",
+        "command": [
+          "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+          "/private/tmp/nxrt-mpt-reference-source-r1/mpt_reference.py",
+          "/private/tmp/nxrt-mpt-native-r181/reference-3",
+          "--gguf",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-gqa-learned-alibi-tied-zero-clip.gguf",
+          "--cohort",
+          "mpt-gqa-learned-alibi-tied-zero-clip",
+          "--native",
+          "/private/tmp/nxrt-mpt-native-r181/mpt-native/mpt-gqa-learned-alibi-tied-zero-clip-native.json"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-native-r181/reference-3.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "Mobius_per_binary": {
+      "unittests src/lib.rs": 64,
+      "tests/deci_native.rs": 2,
+      "tests/gemma2_native.rs": 8,
+      "tests/mpt_native.rs": 3,
+      "tests/nn_modules_native.rs": 11,
+      "tests/shared_dense_safetensors_native.rs": 4,
+      "tests/starcoder_native.rs": 2
+    },
+    "actual_Mobius_tests": 94,
+    "actual_reference_arrays": 357,
+    "excluded": "unfinished engine-discover, no Engine or Session result inherited"
+  },
+  "fresh_stage": {
+    "main": "/private/tmp/nxrt-mpt-engine-session-r185/receipt.json",
+    "main_sha256": "8b2c4cb5119f7c24d5589c6a66363620a03ff864526d24ab72197062f4d9ff29",
+    "guard_sha256": "1e0e39917f922add1b7dd9639e7e02f61d306a154224dcf5cee884f6959dfce6",
+    "steps": [
+      {
+        "name": "format",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "fmt",
+          "--all",
+          "--",
+          "--check"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/format.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "strict-engine-all-targets",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "clippy",
+          "--locked",
+          "--offline",
+          "--no-deps",
+          "-j1",
+          "-p",
+          "onnx-genai-engine",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/strict-engine-all-targets.log",
+        "sha256": "d9dc8b12be8acf38c0d68fe2b9a846298dc7c0428fc7bb504ccd226910e49e17"
+      },
+      {
+        "name": "engine-discover",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-genai-engine",
+          "--lib",
+          "--",
+          "decode::resolved_io::position_dtype_tests::position_program_dtype_must_agree_with_graph_port",
+          "decode::step::position_helper_tests::declared_int32_positions_generate_route_and_refuse_overflow_before_retry",
+          "native_decode::tests::native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds",
+          "decode::step::position_helper_tests::rank_one_builds_linear_row",
+          "decode::step::position_helper_tests::rank_three_single_token_replicates_across_axes",
+          "decode::step::position_helper_tests::rank_three_multi_token_advances_each_axis",
+          "decode::tests::metadata_free_multiaxis_positions_are_rejected",
+          "native_decode::tests::declared_position_rank_maps_graph_shape",
+          "native_decode::tests::native_target_step_resolves_routed_component_output_by_declared_port",
+          "native_decode::tests::cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth",
+          "native_decode::tests::cpu_kv_snapshot_preflights_every_binding_before_writing",
+          "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+          "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+          "engine::prepared_import::tests::mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+          "--exact",
+          "--include-ignored",
+          "--list"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/engine-discover.log",
+        "sha256": "f38ed6fc807fb85a2fce5c015f52de6fdd41f4006a77ee7b8d8291442aea65b0"
+      },
+      {
+        "name": "engine-execute",
+        "command": [
+          "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_engine-ad7fb855153133fb",
+          "decode::resolved_io::position_dtype_tests::position_program_dtype_must_agree_with_graph_port",
+          "decode::step::position_helper_tests::declared_int32_positions_generate_route_and_refuse_overflow_before_retry",
+          "native_decode::tests::native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds",
+          "decode::step::position_helper_tests::rank_one_builds_linear_row",
+          "decode::step::position_helper_tests::rank_three_single_token_replicates_across_axes",
+          "decode::step::position_helper_tests::rank_three_multi_token_advances_each_axis",
+          "decode::tests::metadata_free_multiaxis_positions_are_rejected",
+          "native_decode::tests::declared_position_rank_maps_graph_shape",
+          "native_decode::tests::native_target_step_resolves_routed_component_output_by_declared_port",
+          "native_decode::tests::cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth",
+          "native_decode::tests::cpu_kv_snapshot_preflights_every_binding_before_writing",
+          "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+          "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+          "engine::prepared_import::tests::mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+          "--exact",
+          "--include-ignored",
+          "--test-threads=1",
+          "--nocapture"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/engine-execute.log",
+        "sha256": "bd6176c6984e5565518cb817bb02cbe3e6044c15fd9bd2fb4c8137c47547692f"
+      },
+      {
+        "name": "session-discover",
+        "command": [
+          "cargo",
+          "+1.98.0",
+          "--config",
+          "profile.test.package.onnx-genai-engine.opt-level=1",
+          "test",
+          "--locked",
+          "--offline",
+          "-j1",
+          "-p",
+          "onnx-runtime-session",
+          "--lib",
+          "--",
+          "tensor::checked_host_byte_tests::checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry",
+          "--exact",
+          "--include-ignored",
+          "--list"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/session-discover.log",
+        "sha256": "400457918a492aebc0f2b78b92b676fdd6eaa2de1f4c8b0a1e3d2409060e0523"
+      },
+      {
+        "name": "session-execute",
+        "command": [
+          "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_runtime_session-764593cb6392ad50",
+          "tensor::checked_host_byte_tests::checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry",
+          "--exact",
+          "--include-ignored",
+          "--test-threads=1",
+          "--nocapture"
+        ],
+        "exit": 0,
+        "log": "/private/tmp/nxrt-mpt-engine-session-r185/session-execute.log",
+        "sha256": "e9194b2979d8cca45c628f04a678c25db3a1688b71de5515c3094258defdce46"
+      }
+    ],
+    "outcomes": {
+      "engine": {
+        "discovered": [
+          "decode::resolved_io::position_dtype_tests::position_program_dtype_must_agree_with_graph_port",
+          "decode::step::position_helper_tests::declared_int32_positions_generate_route_and_refuse_overflow_before_retry",
+          "decode::step::position_helper_tests::rank_one_builds_linear_row",
+          "decode::step::position_helper_tests::rank_three_multi_token_advances_each_axis",
+          "decode::step::position_helper_tests::rank_three_single_token_replicates_across_axes",
+          "decode::tests::metadata_free_multiaxis_positions_are_rejected",
+          "engine::prepared_import::tests::mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+          "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+          "native_decode::tests::cpu_kv_snapshot_preflights_every_binding_before_writing",
+          "native_decode::tests::cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth",
+          "native_decode::tests::declared_position_rank_maps_graph_shape",
+          "native_decode::tests::native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds",
+          "native_decode::tests::native_target_step_resolves_routed_component_output_by_declared_port"
+        ],
+        "passed": [
+          "decode::resolved_io::position_dtype_tests::position_program_dtype_must_agree_with_graph_port",
+          "decode::step::position_helper_tests::declared_int32_positions_generate_route_and_refuse_overflow_before_retry",
+          "decode::step::position_helper_tests::rank_one_builds_linear_row",
+          "decode::step::position_helper_tests::rank_three_multi_token_advances_each_axis",
+          "decode::step::position_helper_tests::rank_three_single_token_replicates_across_axes",
+          "decode::tests::metadata_free_multiaxis_positions_are_rejected",
+          "engine::prepared_import::tests::mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+          "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+          "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+          "native_decode::tests::cpu_kv_snapshot_preflights_every_binding_before_writing",
+          "native_decode::tests::cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth",
+          "native_decode::tests::declared_position_rank_maps_graph_shape",
+          "native_decode::tests::native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds",
+          "native_decode::tests::native_target_step_resolves_routed_component_output_by_declared_port"
+        ],
+        "ignored": [],
+        "failed": []
+      },
+      "session": {
+        "discovered": [
+          "tensor::checked_host_byte_tests::checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry"
+        ],
+        "passed": [
+          "tensor::checked_host_byte_tests::checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry"
+        ],
+        "ignored": [],
+        "failed": []
+      }
+    },
+    "executables": {
+      "engine": {
+        "path": "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_genai_engine-ad7fb855153133fb",
+        "sha256": "263ecaf89ba31f0650bdbfa79e7bafdd4aae99cf669fafca5c69aa5bf2e7f568",
+        "scope": "verified actual discovered artifact before/after direct execution; ephemeral cache, not an archive input"
+      },
+      "session": {
+        "path": "/private/tmp/nxrt-capi-overlay-status-target/debug/deps/onnx_runtime_session-764593cb6392ad50",
+        "sha256": "1708c761cc7644a6e420a4da23b91fdba65a714e26018e20eebca0356ff0e7d4",
+        "scope": "verified actual discovered artifact before/after direct execution; ephemeral cache, not an archive input"
+      }
+    }
+  },
+  "test_only_correction": {
+    "path": "crates/onnx-genai-engine/src/engine/prepared_position_history_tests.rs",
+    "before_sha256": "7273642620745c11e3e509a1fb223ad5f8d7031cc382bae4acdb12a22daebfa5",
+    "after_sha256": "cc5ce3a53ff6393a7c226b82316501fa22e3ac69de2a0e091a85c5efd2734aed",
+    "previous_attempt_sha256": "74afa6814102905638d60a8144a614847ecc1c812ccfc0eb2bbc5ca5f7eade49",
+    "old_test_name": "original_position_history_native_post_forward_cancel_restores_all_state_and_disables_prefix_reuse",
+    "new_test_name": "original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+    "reason": "Exercise named-session atomic rollback with full carried-context capacity and independent uncancelled retry; complete owned prefix reuse is valid, KV-only partial restoration is not. Keep exact complete history bytes. No runtime/model/numerical changes."
+  },
+  "source_freshness": {
+    "scope": "R181 historical interval and bytes checked except one pinned Engine test-only named-session correction; exact continuation stats unchanged; no utime",
+    "paths": 9896,
+    "historical_start": 1796649489892366000,
+    "historical_end": 1796649491240544000,
+    "initial_stat_sha256": "0b90ee8fb0e20d112f1d5b9170923237c89f50d3f023dd688035899c27f7cc21",
+    "final_stat_sha256": "0b90ee8fb0e20d112f1d5b9170923237c89f50d3f023dd688035899c27f7cc21"
+  },
+  "main_sha256": "8b2c4cb5119f7c24d5589c6a66363620a03ff864526d24ab72197062f4d9ff29",
+  "guard_sha256": "1e0e39917f922add1b7dd9639e7e02f61d306a154224dcf5cee884f6959dfce6",
+  "gate_manifest_sha256": "0f1fcc75e71d30c5179ca81797ffa7a6cc72b91267f8c5079c5c5639030820af",
+  "source_paths": 50,
+  "runtime_source_files": 2945,
+  "logical_successful_steps": 14,
+  "fresh_stage_steps": 6,
+  "original_completed_steps": 8,
+  "useful_output_pins": 25,
+  "Mobius_positive_binaries": 7,
+  "actual_selected_definitions": 94,
+  "per_binary_passes": {
+    "unittests src/lib.rs": 64,
+    "tests/deci_native.rs": 2,
+    "tests/gemma2_native.rs": 8,
+    "tests/mpt_native.rs": 3,
+    "tests/nn_modules_native.rs": 11,
+    "tests/shared_dense_safetensors_native.rs": 4,
+    "tests/starcoder_native.rs": 2
+  },
+  "source_only_definition": "mpt_original_sources_roundtrip_roles_and_position_history_proof",
+  "actual_Native_numpy_arrays": 357,
+  "actual_Float32_arrays": 306,
+  "actual_exact_Int32_history_arrays": 51,
+  "actual_HF_arrays": 0,
+  "fixed_float_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "maximum_absolute_difference_by_cohort": {
+    "mpt-mha-position-order-no-alibi-tied": 8.344650268554688e-07,
+    "mpt-gqa-three-head-alibi-biased-clipped": 9.5367431640625e-07,
+    "mpt-gqa-learned-alibi-tied-zero-clip": 8.717179298400879e-07
+  },
+  "Engine_exact_definitions": [
+    "decode::resolved_io::position_dtype_tests::position_program_dtype_must_agree_with_graph_port",
+    "decode::step::position_helper_tests::declared_int32_positions_generate_route_and_refuse_overflow_before_retry",
+    "native_decode::tests::native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds",
+    "decode::step::position_helper_tests::rank_one_builds_linear_row",
+    "decode::step::position_helper_tests::rank_three_single_token_replicates_across_axes",
+    "decode::step::position_helper_tests::rank_three_multi_token_advances_each_axis",
+    "decode::tests::metadata_free_multiaxis_positions_are_rejected",
+    "native_decode::tests::declared_position_rank_maps_graph_shape",
+    "native_decode::tests::native_target_step_resolves_routed_component_output_by_declared_port",
+    "native_decode::tests::cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth",
+    "native_decode::tests::cpu_kv_snapshot_preflights_every_binding_before_writing",
+    "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+    "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+    "engine::prepared_import::tests::mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry"
+  ],
+  "Engine_family_cases": 11,
+  "Engine_MPT_cases": 3,
+  "Engine_retained_Dense_cases": 8,
+  "Engine_history_lifecycle_definitions": [
+    "engine::prepared_import::tests::original_position_history_native_full_snapshot_fork_foreign_authority_and_partial_rewind_refusal",
+    "engine::prepared_import::tests::original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history"
+  ],
+  "Session_exact_definitions": [
+    "tensor::checked_host_byte_tests::checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry"
+  ],
+  "pre_native_source_proof": {
+    "main_sha256": "41131037c0373da0fef25348867ab0c0d2b3d654f5460a36a87c81f9f794fc39",
+    "guard_sha256": "72c231424856051f2d1b2722ddc129c9ca76186251dda4381d0435b9299ad80a"
+  },
+  "pre_native_NP_reports": {
+    "mpt-mha-position-order-no-alibi-tied": {
+      "path": "/private/tmp/nxrt-mpt-source-only-np-r180-a/receipt.json",
+      "sha256": "d87d7ceda3074b16a3d480bfc858b2dcfd7417d76f294715248f639a383b8e52"
+    },
+    "mpt-gqa-three-head-alibi-biased-clipped": {
+      "path": "/private/tmp/nxrt-mpt-source-only-np-r180-b/receipt.json",
+      "sha256": "70e2e6e3eebc3d742f396f71149907dd92851640f059e8b46fa611365997e6c1"
+    },
+    "mpt-gqa-learned-alibi-tied-zero-clip": {
+      "path": "/private/tmp/nxrt-mpt-source-only-np-r180-c/receipt.json",
+      "sha256": "7bb0ef3bbe1ef4960d201022d6fc75ebd8abf86f03806d7d9bd6454310e37243"
+    }
+  },
+  "reference_primary_sources": {
+    "src/models/bloom.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/bloom.cpp",
+      "relative_path": "src/models/bloom.cpp",
+      "bytes": 5351,
+      "sha256": "5545f41f83f3ba8b5e1ec1a18d9a8decbb96658b91c1071f50af88d0f197224f",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/bloom.cpp"
+    },
+    "src/models/mpt.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/mpt.cpp",
+      "relative_path": "src/models/mpt.cpp",
+      "bytes": 6859,
+      "sha256": "ff0bc5bdd8a8f8b2c244f86475156c9938d7b47311ff2f0db0ab6d552848d8e2",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/mpt.cpp"
+    },
+    "src/models/baichuan.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/baichuan.cpp",
+      "relative_path": "src/models/baichuan.cpp",
+      "bytes": 4524,
+      "sha256": "5eb03b3cc936a11d447666dc547dc572bc69676f8e98a8245642caa1b43545e8",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/baichuan.cpp"
+    },
+    "src/llama-model.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-model.cpp",
+      "relative_path": "src/llama-model.cpp",
+      "bytes": 204949,
+      "sha256": "ce1c0d2e26052582f0a2ef0a2cdbe7f9e5a5397b46ff3ace5ae2da681ab56547",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-model.cpp"
+    },
+    "src/llama-graph.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp",
+      "relative_path": "src/llama-graph.cpp",
+      "bytes": 183604,
+      "sha256": "6ba334466877545bb99fa90a60205afbc4f32ad91e860f258f121258111e7ebd",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp"
+    },
+    "src/llama-hparams.h": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-hparams.h",
+      "relative_path": "src/llama-hparams.h",
+      "bytes": 23150,
+      "sha256": "d18e3a47a09e9ec3080a7f66508ba927b2451e7a8e07389d719c6403cd367419",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-hparams.h"
+    },
+    "src/llama-arch.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-arch.cpp",
+      "relative_path": "src/llama-arch.cpp",
+      "bytes": 121402,
+      "sha256": "2447b4d21c11e7f379d3d53c4042f105f9f066ab219fa9e89295e622682f347b",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-arch.cpp"
+    },
+    "ggml/src/ggml-cpu/ops.cpp": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/ops.cpp",
+      "relative_path": "ggml/src/ggml-cpu/ops.cpp",
+      "bytes": 442323,
+      "sha256": "7df8c8fe58afd7344a20c83a77e911afb9b81ffd1bcb028ba2f68d0867c30d03",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/ops.cpp"
+    },
+    "conversion/bloom.py": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/bloom.py",
+      "relative_path": "conversion/bloom.py",
+      "bytes": 2983,
+      "sha256": "cf17a9c8717c45121c843112dfce7a2fd2aeab060158fb6349f50397f4963c1d",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/bloom.py"
+    },
+    "conversion/mpt.py": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/mpt.py",
+      "relative_path": "conversion/mpt.py",
+      "bytes": 2098,
+      "sha256": "07513d08befc56233d5520714876bfcf43fdece0f8c8f934249db8dcfe2bae99",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/mpt.py"
+    },
+    "conversion/baichuan.py": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/baichuan.py",
+      "relative_path": "conversion/baichuan.py",
+      "bytes": 2550,
+      "sha256": "698f48eab3fffb30226ef8ccd69fd4544ca7cac070fb44e50e70e60d235aae1d",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/baichuan.py"
+    },
+    "gguf-py/gguf/constants.py": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py",
+      "relative_path": "gguf-py/gguf/constants.py",
+      "bytes": 318421,
+      "sha256": "88d87ef179f3a8e154a685b9d09e0f37d82f0bc9bd6e3ae8d71cc879c197cdb7",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/constants.py"
+    },
+    "gguf-py/gguf/tensor_mapping.py": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/tensor_mapping.py",
+      "relative_path": "gguf-py/gguf/tensor_mapping.py",
+      "bytes": 168052,
+      "sha256": "ba01f36ec29f8b07471794cd9965da9102a08e14f5674fedfcc87d99027ed500",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/gguf-py/gguf/tensor_mapping.py"
+    },
+    "include/llama.h": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/include/llama.h",
+      "relative_path": "include/llama.h",
+      "bytes": 91980,
+      "sha256": "c959c06ffe64453f92101420bcd152dae5874a7751232b84679bb637322580a0",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/include/llama.h"
+    },
+    "ggml/src/ggml-cpu/vec.h": {
+      "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/vec.h",
+      "relative_path": "ggml/src/ggml-cpu/vec.h",
+      "bytes": 75124,
+      "sha256": "438716d27a30d8229ce6107ee0bd25741ed146fb4b7fdb8cf9e29cac03b3212a",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/ggml/src/ggml-cpu/vec.h"
+    },
+    "gguf_reader": {
+      "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+      "bytes": 23295,
+      "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83",
+      "scope": "independent retained-FD original GGUF reader"
+    },
+    "producer_contract": {
+      "path": "/private/tmp/nxrt-mpt-source-r1/CONTRACT.json",
+      "sha256": "6bb95ce95c51d4a6127d8e60eae2e846bd3fcfba631fe167d21cf6630a5a9f44",
+      "bytes": 4917,
+      "scope": "frozen authored original GGUF/Native observation protocol; no numerical acceptance"
+    }
+  },
+  "scope": "Authored original F32 only; history exact I32. Source-only proof/selfchecks are prerequisites, not inherited Native acceptance. R181 remains failed; only completed eight stages are reused with exact preserved freshness and source identity, and six fresh format/strict/Engine/Session stages verify the pinned test-only correction. Actual HF/custom compatibility unverified (zero HF arrays); no pretrained checkpoint/tokenizer, quantized-family, GPU or performance acceptance. Original absolute reference paths describe retained local provenance, not portable archive dependencies."
+}

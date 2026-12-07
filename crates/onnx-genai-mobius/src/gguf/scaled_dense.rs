@@ -371,7 +371,7 @@ pub(super) fn resolve(
                     qkv: super::projection::qkv(&tensors, &stem, [qw, kw, kw])?,
                     output: projection(&tensors, &format!("{stem}.attn_output")),
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: heads,
                     kv_heads: kv,
                     rotary_width: Some(rotary),

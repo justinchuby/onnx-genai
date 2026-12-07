@@ -2151,6 +2151,40 @@ impl Tensor {
         &host_bytes(self.buffer())[..n]
     }
 
+    /// Borrow checked logical bytes from fixed-width Host tensor backing.
+    /// Mutable public dtype/shape metadata must not turn a routed input into an
+    /// out-of-bounds slice. Spare allocation capacity is not logical payload.
+    pub fn try_as_host_bytes(&self) -> Result<&[u8]> {
+        let buffer = self.storage.raw().ok_or_else(|| SessionError::Internal(format!(
+            "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} has string storage; use as_strings instead of raw bytes", self.dtype, self.shape)))?;
+        if self.dtype == DataType::String
+            || !self.device.is_host_accessible()
+            || !buffer.device().is_host_accessible()
+        {
+            return Err(SessionError::Internal(format!(
+                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?}, device {:?} cannot expose fixed-width Host bytes; use string access or explicitly transfer to Host",
+                self.dtype, self.shape, self.device
+            )));
+        }
+        if !self.layout.is_contiguous(&self.shape) {
+            return Err(SessionError::Internal(format!(
+                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?}, layout {:?} is not contiguous; gather into a contiguous Host tensor before borrowing logical bytes",
+                self.dtype, self.shape, self.layout
+            )));
+        }
+        let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| SessionError::Internal(format!(
+            "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} logical byte extent overflows; reduce the tensor geometry", self.dtype, self.shape)))?;
+        if expected > buffer.len() {
+            return Err(SessionError::Internal(format!(
+                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {}; supply complete backing or correct the tensor metadata",
+                self.dtype,
+                self.shape,
+                buffer.len()
+            )));
+        }
+        Ok(&host_bytes(buffer)[..expected])
+    }
+
     /// Replace this tensor's logical bytes without reallocating its backing
     /// buffer. Used by control-flow iteration inputs whose dtype/shape stay
     /// constant while their values change.
@@ -2569,3 +2603,58 @@ mod persistent_backing_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "tensor/mlx_input_backing_tests.rs"]
 mod mlx_input_backing_tests;
+
+#[cfg(test)]
+mod checked_host_byte_tests {
+    use super::*;
+    #[test]
+    fn checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry() {
+        let mut tensor = Tensor::from_i64(&[1], &[7]).unwrap();
+        assert_eq!(tensor.try_as_host_bytes().unwrap(), 7i64.to_le_bytes());
+        tensor.shape = vec![2];
+        let error = tensor.try_as_host_bytes().unwrap_err().to_string();
+        assert!(
+            error.contains("Int64") && error.contains("16") && error.contains("8"),
+            "{error}"
+        );
+        tensor.shape = vec![usize::MAX, 2];
+        assert!(
+            tensor
+                .try_as_host_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("overflows")
+        );
+        tensor.shape = vec![1];
+        tensor.dtype = DataType::String;
+        assert!(tensor.try_as_host_bytes().is_err());
+        tensor.dtype = DataType::Int64;
+        tensor.device = DeviceId::cuda(0);
+        assert!(
+            tensor
+                .try_as_host_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("Host")
+        );
+        tensor.device = DeviceId::cpu();
+        assert_eq!(tensor.try_as_host_bytes().unwrap(), 7i64.to_le_bytes());
+        let mut small = Tensor::from_raw(DataType::Int32, vec![1], &7i32.to_le_bytes()).unwrap();
+        small.dtype = DataType::Int64;
+        assert!(small.try_as_host_bytes().is_err());
+        let mut strided = Tensor::from_i64(&[2], &[3, 7]).unwrap();
+        strided.layout = TensorLayout::strided(vec![2]);
+        let error = strided.try_as_host_bytes().unwrap_err().to_string();
+        assert!(
+            error.contains("layout") && error.contains("contiguous"),
+            "{error}"
+        );
+        strided.layout = TensorLayout::contiguous();
+        assert_eq!(strided.try_as_host_bytes().unwrap().len(), 16);
+        let empty = Tensor::from_i64(&[0], &[]).unwrap();
+        assert!(empty.try_as_host_bytes().unwrap().is_empty());
+        let mut strings = Tensor::from_strings(vec![1], vec!["x".into()]).unwrap();
+        strings.dtype = DataType::Int32;
+        assert!(strings.try_as_host_bytes().is_err());
+    }
+}

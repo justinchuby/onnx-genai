@@ -1,0 +1,47 @@
+{
+  "status": "source generation and cold proof only; independent all-suite NumPy selfchecks required before Native",
+  "cohorts": [
+    {
+      "label": "mpt-mha-position-order-no-alibi-tied",
+      "source_sha256": "29cb590043cacb54906c558c05e526509bbb1b8ddfabab2bf31c540512e66f23",
+      "source_bytes": 34944,
+      "path": "mpt-mha-position-order-no-alibi-tied.gguf",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "history_input": "past_position_history",
+      "history_output": "present_position_history",
+      "history_dtype": 6,
+      "status": "source-only mapped original payload roundtrip and cold builds; no session/forward"
+    },
+    {
+      "label": "mpt-gqa-three-head-alibi-biased-clipped",
+      "source_sha256": "361ac5c866fa0b4125c5fd6051d60e855ed83e52f1b4c2fca19dddfcbcc46048",
+      "source_bytes": 34272,
+      "path": "mpt-gqa-three-head-alibi-biased-clipped.gguf",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "history_input": "past_position_history",
+      "history_output": "present_position_history",
+      "history_dtype": 6,
+      "status": "source-only mapped original payload roundtrip and cold builds; no session/forward"
+    },
+    {
+      "label": "mpt-gqa-learned-alibi-tied-zero-clip",
+      "source_sha256": "89b52da40f37fd8dda860a05fc409b353194bff99076f99f834f830c0877e0a1",
+      "source_bytes": 51584,
+      "path": "mpt-gqa-learned-alibi-tied-zero-clip.gguf",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "history_input": "past_position_history",
+      "history_output": "present_position_history",
+      "history_dtype": 6,
+      "status": "source-only mapped original payload roundtrip and cold builds; no session/forward"
+    }
+  ]
+}

@@ -269,7 +269,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     } else {
                         QueryKeyNorm::None
                     },
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: q,
                     kv_heads: kv,
                     rotary_width: Some(r),

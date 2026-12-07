@@ -129,13 +129,6 @@ fn fallible_zeroed<T: Clone>(
     Ok(data)
 }
 
-pub(super) fn ensure_i64(info: &TensorInfo) -> anyhow::Result<()> {
-    if info.dtype != DataType::Int64 {
-        anyhow::bail!("input '{}' must be Int64, got {:?}", info.name, info.dtype);
-    }
-    Ok(())
-}
-
 pub(super) fn empty_past_value(info: &TensorInfo) -> anyhow::Result<Value> {
     if !matches!(
         info.dtype,

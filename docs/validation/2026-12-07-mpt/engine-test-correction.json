@@ -1,0 +1,9 @@
+{
+  "path": "crates/onnx-genai-engine/src/engine/prepared_position_history_tests.rs",
+  "before_sha256": "7273642620745c11e3e509a1fb223ad5f8d7031cc382bae4acdb12a22daebfa5",
+  "after_sha256": "cc5ce3a53ff6393a7c226b82316501fa22e3ac69de2a0e091a85c5efd2734aed",
+  "previous_attempt_sha256": "74afa6814102905638d60a8144a614847ecc1c812ccfc0eb2bbc5ca5f7eade49",
+  "old_test_name": "original_position_history_native_post_forward_cancel_restores_all_state_and_disables_prefix_reuse",
+  "new_test_name": "original_position_history_native_post_forward_cancel_restores_all_state_and_preserves_complete_history",
+  "reason": "Exercise named-session atomic rollback with full carried-context capacity and independent uncancelled retry; complete owned prefix reuse is valid, KV-only partial restoration is not. Keep exact complete history bytes. No runtime/model/numerical changes."
+}

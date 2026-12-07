@@ -193,6 +193,7 @@ pub struct NativeDecodeSession {
     /// a rank-3 mrope decoder gets rank-3 coordinates while a rank-2 decoder is
     /// byte-identical to before.
     position_rank: usize,
+    position_dtype: DataType,
     /// Inc-1b PR-2 decode-inline plan state. Graph-property gated: the sibling
     /// is built (and single-token decode steps routed to it) automatically iff
     /// the model's decode graph has an inlineable single-trip (extent==1)
@@ -968,8 +969,16 @@ impl NativeDecodeSession {
                 vec![self.position_rank, batch, 1]
             };
             owned.push((
-                position,
-                tensor::i64_tensor_with(&allocator, shape, |_| pos)?,
+                position.clone(),
+                tensor::position_tensor_with(
+                    &allocator,
+                    shape,
+                    self.position_dtype,
+                    &position,
+                    pos,
+                    pos,
+                    |_| pos,
+                )?,
             ));
         }
         // Length-`past_len` batched past for every KV / recurrent-state input,
@@ -1889,10 +1898,96 @@ impl NativeDecodeSession {
         } else {
             vec![self.position_rank, 1, input_len]
         };
-        tensor::i64_tensor_with(
+        let name = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .unwrap_or("<position input>");
+        tensor::position_tensor_with(
             &tensor::host_tensors_for_session(&self.session)?,
             dims,
+            self.position_dtype,
+            name,
+            absolute_start,
+            absolute_start + last_offset,
             |index| absolute_start + (index % input_len) as i64,
+        )
+    }
+
+    /// Routed coordinates have the same shape contract as generated positions.
+    /// Preserve actual values; only a checked integer-width conversion is allowed.
+    fn build_routed_positions(&self, source: &Tensor, input_len: usize) -> anyhow::Result<Tensor> {
+        let name = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .unwrap_or("<position input>");
+        let expected = if self.position_rank == 1 {
+            vec![1, input_len]
+        } else {
+            vec![self.position_rank, 1, input_len]
+        };
+        anyhow::ensure!(
+            source.shape == expected
+                && source.device().is_host_accessible()
+                && source.layout.is_contiguous(&source.shape)
+                && matches!(source.dtype, DataType::Int32 | DataType::Int64),
+            "Native routed position input '{name}' has dtype {:?}, shape {:?}, device {:?}; require contiguous Host Int32/Int64 coordinates with shape {expected:?}",
+            source.dtype,
+            source.shape,
+            source.device()
+        );
+        let bytes = source.try_as_host_bytes().with_context(||
+            format!("read Native routed position input '{name}' {:?} shape {expected:?}; supply complete Host coordinate backing", source.dtype))?;
+        let required_bytes = onnx_runtime_ir::checked_expected_bytes(source.dtype, &expected)
+            .with_context(|| format!("Native routed position input '{name}' {:?} shape {expected:?} byte extent overflows", source.dtype))?;
+        anyhow::ensure!(
+            bytes.len() == required_bytes,
+            "Native routed position input '{name}' {:?} shape {expected:?} has {} payload bytes, required {required_bytes}; supply complete contiguous coordinate backing",
+            source.dtype,
+            bytes.len()
+        );
+        if source.dtype == self.position_dtype {
+            return tensor::copy_step_tensor(
+                &tensor::host_tensors_for_session(&self.session)?,
+                source,
+            );
+        }
+        let coordinate = |index: usize| -> i64 {
+            if source.dtype == DataType::Int32 {
+                i64::from(i32::from_le_bytes(
+                    bytes[index * 4..index * 4 + 4]
+                        .try_into()
+                        .expect("validated tensor element"),
+                ))
+            } else {
+                i64::from_le_bytes(
+                    bytes[index * 8..index * 8 + 8]
+                        .try_into()
+                        .expect("validated tensor element"),
+                )
+            }
+        };
+        let count = onnx_runtime_ir::checked_numel(&expected).with_context(|| {
+            format!(
+                "Native routed position input '{name}' shape {expected:?} element count overflows"
+            )
+        })?;
+        // Scan the original backing before allocating conversion storage.
+        let (mut lower, mut upper) = (0, 0);
+        if count > 0 {
+            lower = coordinate(0);
+            upper = lower;
+            for index in 1..count {
+                let value = coordinate(index);
+                lower = lower.min(value);
+                upper = upper.max(value);
+            }
+        }
+        tensor::position_tensor_with(
+            &tensor::host_tensors_for_session(&self.session)?,
+            expected,
+            self.position_dtype,
+            name,
+            lower,
+            upper,
+            coordinate,
         )
     }
 

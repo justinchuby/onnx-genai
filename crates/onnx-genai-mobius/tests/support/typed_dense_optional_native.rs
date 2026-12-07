@@ -110,7 +110,7 @@ fn causal(layer: usize, roles: &BTreeMap<String, String>) -> dense::AttentionDef
             value: projection(roles, &role("attn_v")),
         },
         output: projection(roles, &role("attn_output")),
-        attention_window: None,
+        mask: onnx_genai_mobius::models::dense::CausalMaskPolicy::AppendOrder { window: None },
         query_heads: 2,
         kv_heads: 1,
         rotary_width: Some(2),

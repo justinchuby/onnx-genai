@@ -41,6 +41,41 @@ pub(super) fn i64_tensor_with(
     })?)
 }
 
+/// Coordinates keep the graph's declared integer dtype. Validate the range
+/// before allocating backing, never narrow by wrapping or truncation.
+pub(super) fn position_tensor_with(
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+    shape: Vec<usize>,
+    dtype: DataType,
+    name: &str,
+    start: i64,
+    end: i64,
+    mut value: impl FnMut(usize) -> i64,
+) -> anyhow::Result<Tensor> {
+    anyhow::ensure!(
+        matches!(dtype, DataType::Int32 | DataType::Int64),
+        "Native position input '{name}' requires Int32 or Int64, got {dtype:?}; correct the graph dtype"
+    );
+    anyhow::ensure!(
+        dtype != DataType::Int32 || (i32::try_from(start).is_ok() && i32::try_from(end).is_ok()),
+        "Native position input '{name}' declared Int32 cannot represent range [{start}, {end}]; require coordinates within [{}, {}] or use an Int64 graph port",
+        i32::MIN,
+        i32::MAX
+    );
+    if dtype == DataType::Int64 {
+        return i64_tensor_with(allocator, shape, value);
+    }
+    Ok(allocator.fill(DataType::Int32, shape, |bytes| {
+        for (index, target) in bytes.chunks_exact_mut(4).enumerate() {
+            let coordinate = value(index);
+            let coordinate = i32::try_from(coordinate).with_context(||
+                format!("Native position input '{name}' coordinate {coordinate} exceeds Int32; supply checked coordinates"))?;
+            target.copy_from_slice(&coordinate.to_le_bytes());
+        }
+        Ok(())
+    })?)
+}
+
 fn owned_f32_values(
     tensor: PendingHostTensor,
     allocator: &onnx_runtime_session::HostTensorAllocator,

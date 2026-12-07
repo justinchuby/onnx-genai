@@ -146,7 +146,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     },
                     output: biased(&tensors, &format!("{stem}.attn_output"))?,
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: heads,
                     kv_heads,
                     rotary_width: None,

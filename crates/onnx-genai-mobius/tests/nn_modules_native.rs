@@ -1162,3 +1162,5 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     assert_eq!(output.shape, vec![0, 2]);
     assert!(output.to_vec_f32().is_empty());
 }
+
+include!("support/position_distance_native.rs");

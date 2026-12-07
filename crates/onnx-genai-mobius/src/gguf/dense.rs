@@ -372,7 +372,9 @@ pub(super) fn resolve_dense(
                             QueryKeyNorm::None
                         }
                     },
-                    attention_window,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder {
+                        window: attention_window,
+                    },
                     query_heads: qh,
                     kv_heads: kh,
                     rotary_width,

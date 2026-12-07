@@ -1,0 +1,1121 @@
+[
+  {
+    "label": "mpt-mha-position-order-no-alibi-tied",
+    "prepared_identity": "7f903c4dd3c98ae9cf64a3233b50407a64a4cf4e5964cdb84b1f0eb00d79829f",
+    "cache_source_ordinals": [
+      0,
+      1
+    ],
+    "original_sha256": "29cb590043cacb54906c558c05e526509bbb1b8ddfabab2bf31c540512e66f23",
+    "wrapped_sha256": "bb4de294a991b1c20c5fc234051d5e20323ca0afb5316296a2537dc83aa03bba",
+    "original_bytes": 34944,
+    "wrapped_bytes": 35616,
+    "source_context": 19,
+    "effective_context": 6,
+    "vocab": 7,
+    "whole_cached_reset_logits_compared": 168,
+    "fixed_tolerance": 0.0001500000071246177,
+    "request_refusal_before_forward": true,
+    "healthy_retry_forwards": 1,
+    "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+    "position_history_checkpoints": [
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 3,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            3
+          ],
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 5,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            5
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_cap_refusal",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_healthy_retry",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      }
+    ],
+    "position_history_dtype": 6
+  },
+  {
+    "label": "mpt-gqa-three-head-alibi-biased-clipped",
+    "prepared_identity": "890ad409970a14a93fc09868c1e514206a64881158f9e7eb275d3b5b1dd1b96e",
+    "cache_source_ordinals": [
+      0,
+      1
+    ],
+    "original_sha256": "361ac5c866fa0b4125c5fd6051d60e855ed83e52f1b4c2fca19dddfcbcc46048",
+    "wrapped_sha256": "27e457fc3e9de524e321836cff43b70452409bf4206e3fd0feb8e53af035dc62",
+    "original_bytes": 34272,
+    "wrapped_bytes": 34944,
+    "source_context": 19,
+    "effective_context": 6,
+    "vocab": 7,
+    "whole_cached_reset_logits_compared": 168,
+    "fixed_tolerance": 0.0001500000071246177,
+    "request_refusal_before_forward": true,
+    "healthy_retry_forwards": 1,
+    "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+    "position_history_checkpoints": [
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 3,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            3
+          ],
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 5,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            5
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_cap_refusal",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_healthy_retry",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      }
+    ],
+    "position_history_dtype": 6
+  },
+  {
+    "label": "mpt-gqa-learned-alibi-tied-zero-clip",
+    "prepared_identity": "6740e52507fab7a3b1cd5958b9af7e9242bb2c76b8bd7373b04af73bfb80ae9a",
+    "cache_source_ordinals": [
+      0,
+      1
+    ],
+    "original_sha256": "89b52da40f37fd8dda860a05fc409b353194bff99076f99f834f830c0877e0a1",
+    "wrapped_sha256": "532ad4671795d9d59660182b07dcd8bbe67a57ab6bb4d2fd355a828860f60aed",
+    "original_bytes": 51584,
+    "wrapped_bytes": 52224,
+    "source_context": 19,
+    "effective_context": 6,
+    "vocab": 7,
+    "whole_cached_reset_logits_compared": 168,
+    "fixed_tolerance": 0.0001500000071246177,
+    "request_refusal_before_forward": true,
+    "healthy_retry_forwards": 1,
+    "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim",
+    "position_history_checkpoints": [
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 3,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            3
+          ],
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 5,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            5
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_reset_decode",
+        "materialized_tokens": 6,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            6
+          ],
+          "values": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_cap_refusal",
+        "materialized_tokens": 0,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            0
+          ],
+          "values": [],
+          "bytes_le": []
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      },
+      {
+        "stage": "after_healthy_retry",
+        "materialized_tokens": 2,
+        "history": {
+          "dtype": 6,
+          "shape": [
+            1,
+            2
+          ],
+          "values": [
+            0,
+            1
+          ],
+          "bytes_le": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        "scope": "actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"
+      }
+    ],
+    "position_history_dtype": 6
+  }
+]
