@@ -741,11 +741,41 @@ fn paged_attention_resolves_context_and_physical_cache_shapes() {
 }
 
 #[test]
+fn block_fp4_matmul_preserves_prefix_and_checks_packed_k() {
+    let op = with_domain(node("MatMulBlockQuantizedFp4Weight", 4, 1), "com.microsoft");
+    let actual = run(
+        &op,
+        vec![
+            tin(DataType::BFloat16, vec![sym(99), c(2), c(6)]),
+            tin(DataType::Uint8, vec![c(5), c(3)]),
+            tin(DataType::Uint8, vec![c(5), c(1)]),
+            f32in(vec![]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&actual), vec![sym(99), c(2), c(5)]);
+    assert_eq!(out_dtype(&actual), DataType::BFloat16);
+    assert!(
+        try_run(
+            &op,
+            vec![
+                tin(DataType::Float16, vec![sym(99), c(5)]),
+                tin(DataType::Uint8, vec![c(2), c(3)]),
+                tin(DataType::Uint8, vec![c(2), c(1)]),
+                f32in(vec![]),
+            ],
+            25
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        262,
+        264,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -754,7 +784,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        327,
+        329,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1243,6 +1273,27 @@ fn linear_classifier_infers_exact_label_type_and_class_count() {
     assert_eq!(out_dtype(&output[1..]), DataType::Float32);
     assert_eq!(out_shape(&output), vec![sym(76)]);
     assert_eq!(out_shape(&output[1..]), vec![sym(76), c(3)]);
+}
+
+#[test]
+fn svm_regressor_infers_scalar_score_per_symbolic_batch_row() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("SVMRegressor", 1, 1), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0, 2.0]),
+        ),
+        "rho",
+        Attribute::Floats(vec![0.25]),
+    );
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(77), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(77), c(1)]);
+    assert_invalid(
+        try_run(&model, vec![f32in(vec![c(3)])], 18).unwrap_err(),
+        "SVMRegressor",
+        "requires 2 input",
+    );
 }
 
 #[test]
@@ -8478,6 +8529,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "LinearRegressor", 1),
     ("ai.onnx.ml", "Normalizer", 1),
     ("ai.onnx.ml", "OneHotEncoder", 1),
+    ("ai.onnx.ml", "SVMRegressor", 1),
     ("ai.onnx.ml", "Scaler", 1),
     ("com.microsoft", "Attention", 1),
     ("com.microsoft", "BiasGelu", 1),
@@ -8497,6 +8549,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "LinearAttention", 1),
     ("com.microsoft", "LinearAttentionGate", 1),
     ("com.microsoft", "MRotaryEmbedding", 1),
+    ("com.microsoft", "MatMulBlockQuantizedFp4Weight", 1),
     ("com.microsoft", "MatMulBlockQuantizedFp8Weight", 1),
     ("com.microsoft", "MatMulNBits", 1),
     ("com.microsoft", "MoE", 1),

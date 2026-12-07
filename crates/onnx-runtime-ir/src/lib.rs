@@ -98,6 +98,7 @@ pub mod scatter;
 pub mod space_depth;
 pub mod split;
 pub mod standard_math;
+pub mod svm_regressor;
 pub mod topk;
 pub mod trig;
 pub mod weight_layout;

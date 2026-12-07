@@ -6053,55 +6053,65 @@ nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
   }
 }
 
+static ml_drift::TensorHandle BindMlFeatures(
+    NxrtDriftGraph &graph, ml_drift::GpuModelBuilder &builder,
+    int32_t rows, int32_t features, int32_t storage) {
+  using namespace ml_drift;
+  if (features < 0 || storage < 0 || storage > 2) {
+    throw std::invalid_argument("ML Drift ONNX-ML model has invalid input storage or feature width");
+  }
+  const int32_t dims[] = {rows, features};
+  const int count = features ? Channels(dims, 2) : 0;
+  if (storage == 2 && count > (INT32_MAX - 3) / 4) {
+    throw std::invalid_argument("ML Drift ONNX-ML INT64 input exceeds GPU indexing capacity");
+  }
+  const DataType dtype = storage == 0 || !features ? DataType::kFloat32 : DataType::kInt32;
+  const BHWC matrix(1, 1, rows, features);
+  const BHWC input_shape = !features ? BHWC(1, 1, 1, 1)
+      : storage == 2 ? BHWC(1, 1, count, 2) : matrix;
+  const auto source = builder.AddTensor(input_shape, dtype);
+  graph.inputs = {source.id};
+  graph.input_ports = {{input_shape, dtype}};
+  if (features && storage == 2) return builder.Reshape(LowerI64ToF32(builder, source), matrix);
+  if (features && storage == 1) return builder.Cast(source, DataType::kFloat32);
+  return source;
+}
+
+static ml_drift::TensorHandle MlProjection(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
+    const ml_drift::TensorHandle &values, int32_t rows, int32_t features,
+    int32_t targets, const float *coefficients, const float *intercepts) {
+  using namespace ml_drift;
+  const int32_t y_dims[] = {rows, targets};
+  Channels(y_dims, 2);
+  if (!features) {
+    const std::vector<float> zeros(intercepts ? 0 : targets, 0.0f);
+    const auto bias = nxrt_drift::AddBufferConstant(
+        builder, info, BHWC(1, 1, 1, targets), intercepts ? intercepts : zeros.data());
+    return builder.Elementwise(builder.Tile(bias, BHWC(1, 1, rows, targets)),
+                               values, OperationType::kAdd);
+  }
+  if (!coefficients) {
+    throw std::invalid_argument("ML Drift ONNX-ML projection requires model coefficients");
+  }
+  const int32_t w_dims[] = {targets, features};
+  FullyConnectedAttributes projection;
+  projection.weights.shape = OHWI(targets, 1, 1, features);
+  projection.weights.data.assign(coefficients, coefficients + Channels(w_dims, 2));
+  if (intercepts) {
+    projection.bias.shape = Linear(targets);
+    projection.bias.data.assign(intercepts, intercepts + targets);
+  }
+  return builder.FullyConnected(values, projection);
+}
+
 static ml_drift::TensorHandle LowerMlLinear(
     NxrtDriftGraph &graph, ml_drift::GpuModelBuilder &builder, int32_t rows,
     int32_t features, int32_t targets, int32_t storage,
     const float *coefficients, const float *intercepts) {
-    using namespace ml_drift;
-    const int32_t y_dims[] = {rows, targets};
-    Channels(y_dims, 2);
-    if (features < 0 || (features && !coefficients) || storage < 0 ||
-        storage > 2) {
-      throw std::invalid_argument("ML Drift LinearRegressor has invalid feature weights, storage or transform");
-    }
-    const int32_t x_dims[] = {rows, features};
-    const int32_t w_dims[] = {targets, features};
-    const int input_count = features ? Channels(x_dims, 2) : 0;
-    const int weight_count = features ? Channels(w_dims, 2) : 0;
-    if (storage == 2 && input_count > (INT32_MAX - 3) / 4) {
-      throw std::invalid_argument("ML Drift LinearRegressor INT64 input exceeds GPU indexing capacity");
-    }
-    const auto &info = graph.backend->Info();
-    const DataType dtype = storage == 0 || !features ? DataType::kFloat32 : DataType::kInt32;
-    const BHWC matrix(1, 1, rows, features);
-    const BHWC input_shape = !features ? BHWC(1, 1, 1, 1)
-        : storage == 2 ? BHWC(1, 1, input_count, 2) : matrix;
-    const auto source = builder.AddTensor(input_shape, dtype);
-    TensorHandle result;
-    if (!features) {
-      // The host provides a zero word for a zero-width input. The model then
-      // emits just the intercept vector repeated for each example.
-      const std::vector<float> zeros(intercepts ? 0 : targets, 0.0f);
-      const auto bias = nxrt_drift::AddBufferConstant(
-          builder, info, BHWC(1, 1, 1, targets), intercepts ? intercepts : zeros.data());
-      const BHWC output_shape(1, 1, rows, targets);
-      result = builder.Elementwise(builder.Tile(bias, output_shape), source, OperationType::kAdd);
-    } else {
-      auto values = source;
-      if (storage == 2) values = builder.Reshape(LowerI64ToF32(builder, source), matrix);
-      if (storage == 1) values = builder.Cast(source, DataType::kFloat32);
-      FullyConnectedAttributes projection;
-      projection.weights.shape = OHWI(targets, 1, 1, features);
-      projection.weights.data.assign(coefficients, coefficients + weight_count);
-      if (intercepts) {
-        projection.bias.shape = Linear(targets);
-        projection.bias.data.assign(intercepts, intercepts + targets);
-      }
-      result = builder.FullyConnected(values, projection);
-    }
-    graph.inputs = {source.id};
-    graph.input_ports = {{input_shape, dtype}};
-    return result;
+  return MlProjection(builder, graph.backend->Info(),
+      BindMlFeatures(graph, builder, rows, features, storage),
+      rows, features, targets, coefficients, intercepts);
 }
 
 static ml_drift::TensorHandle ApplyMlLinearTransform(
@@ -6291,6 +6301,123 @@ nxrt_drift_compile_linear_classifier(int32_t rows, int32_t features, int32_t tar
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift LinearClassifier",
                        builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+static ml_drift::TensorHandle SvmSquaredDistances(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
+    const ml_drift::TensorHandle &input, int rows, int features, int supports,
+    const float *vectors) {
+  using namespace ml_drift;
+  const int32_t v_dims[] = {supports, features};
+  Channels(v_dims, 2);
+  const auto weights = nxrt_drift::AddBufferConstant(
+      builder, info, BHWC(1, 1, supports, features), vectors);
+  const auto output = builder.AddTensor(BHWC(1, 1, rows, supports), DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("input", input.tensor_desc);
+  op->AddSrcTensor("vectors", weights.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice_id = ucl::GetGlobalId<2>();
+  if (row >= args.dst.Width() || slice_id >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int prototype = 4 * slice_id + lane;
+    if (prototype >= args.dst.Channels()) continue;
+    float distance = 0.0f;
+    for (int channel = 0; channel < args.input.Channels(); ++channel) {
+      float4 input_part = args.input.Read(row, 0, channel / 4, 0);
+      float4 vector_part = args.vectors.Read(prototype, 0, channel / 4, 0);
+      float diff = input_part[channel % 4] - vector_part[channel % 4];
+      distance += diff * diff;
+    }
+    result[lane] = distance;
+  }
+  args.dst.Write(result, row, 0, slice_id, 0);
+}
+)";
+  builder.AddGpuOperation({input, weights}, output, std::move(op), "onnx_ml_svm_squared_distances");
+  return output;
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coefficients,
+                                 const float *vectors, const float *parameters,
+                                 float rho, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || !parameters) {
+      throw std::invalid_argument("ML Drift SVMRegressor requires geometry and kernel parameters");
+    }
+    const int rows = geometry[0], features = geometry[1], supports = geometry[2];
+    const int storage = geometry[3], transform = geometry[4], kind = geometry[5];
+    const bool one_class = geometry[6] != 0;
+    if (supports < 0 || kind < 0 || kind > 3 || transform < 0 || transform > 4 ||
+        (supports > 0 && (!coefficients || (features > 0 && !vectors)))) {
+      throw std::invalid_argument("ML Drift SVMRegressor has invalid support-vector or transform geometry");
+    }
+    const int32_t score_dims[] = {rows, std::max(supports, 1)};
+    Channels(score_dims, 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    const auto &info = graph->backend->Info();
+    GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto input = BindMlFeatures(*graph, builder, rows, features, storage);
+    const auto scalar = [&](float value) {
+      return nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 1), &value);
+    };
+    TensorHandle result;
+    if (supports == 0) {
+      result = MlProjection(builder, info, input, rows, features, 1, coefficients, &rho);
+    } else {
+      auto scores = kind == 2 && features > 0
+          ? SvmSquaredDistances(builder, info, input, rows, features, supports, vectors)
+          : MlProjection(builder, info, input, rows, features, supports, vectors, nullptr);
+      if (kind != 0) {
+        const auto gamma = scalar(kind == 2 ? -parameters[0] : parameters[0]);
+        scores = builder.Elementwise(scores, gamma, OperationType::kMul);
+        if (kind == 2) {
+          scores = builder.Elementwise(scores, OperationType::kExp);
+        } else {
+          const auto offset = scalar(parameters[1]);
+          scores = builder.Elementwise(scores, offset, OperationType::kAdd);
+          if (kind == 1) {
+            const auto degree = scalar(parameters[2]);
+            scores = FloatBinary(builder, scores, degree, FloatBinaryAction::kPow);
+          } else {
+            scores = builder.Elementwise(scores, OperationType::kTanh);
+          }
+        }
+      }
+      result = MlProjection(builder, info, scores, rows, supports, 1, coefficients, &rho);
+    }
+    if (one_class) {
+      ElementwiseDescriptor descriptor;
+      for (char lane : {'x', 'y', 'z', 'w'}) {
+        descriptor.code += std::string("out_value.") + lane + " = in_value." +
+            lane + " > 0.0f ? 1.0f : -1.0f;\n";
+      }
+      result = builder.Elementwise(result, std::move(descriptor), "onnx_ml_svm_one_class");
+    } else {
+      result = ApplyMlLinearTransform(builder, result, transform);
+    }
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(), DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift SVMRegressor",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
@@ -7166,6 +7293,137 @@ nxrt_drift_compile_block_fp8_matmul(const int32_t geometry[5], char *error,
     graph->output_ports = {{packed_output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift block FP8 MatMul",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
+                                   size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || geometry[0] <= 0 || geometry[1] < 0 || (geometry[1] & 1) != 0 ||
+        geometry[2] <= 0 || geometry[3] <= 0 || geometry[4] < 0 || geometry[4] > 3) {
+      throw std::invalid_argument("ML Drift block FP4 MatMul requires valid row, even K, and block geometry");
+    }
+    const int rows = geometry[0], k = geometry[1], n = geometry[2], block = geometry[3];
+    const bool bfloat = (geometry[4] & 1) != 0, has_bias = (geometry[4] & 2) != 0;
+    const int32_t y_dims[] = {rows, n};
+    const int y_count = Channels(y_dims, 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](int channels, DataType dtype) {
+      const BHWC shape(1, 1, 1, channels);
+      const auto input = builder.AddTensor(shape, dtype);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({shape, dtype});
+      return input;
+    };
+    const auto round_storage = [&](const TensorHandle &source, int count) {
+      return UnpackFloat16Words(builder, PackFloat16Words(builder, source, count, bfloat),
+                                count, bfloat);
+    };
+    TensorHandle output;
+    if (k != 0) {
+      const int32_t x_dims[] = {rows, k}, w_dims[] = {n, k};
+      const int x_count = Channels(x_dims, 2), w_count = Channels(w_dims, 2);
+      const int groups = 1 + (k - 1) / block;
+      const auto activation = bind((x_count + 1) / 2, DataType::kInt32);
+      const auto weights = bind((w_count + 7) / 8, DataType::kInt32);
+      const auto scales = bind((n * groups + 3) / 4, DataType::kInt32);
+      const auto global_scale = bind(1, DataType::kFloat32);
+      const auto decoded = builder.AddTensor(BHWC(1, 1, 1, w_count), DataType::kFloat32);
+      auto op = FlatOutputProgram(decoded);
+      op->AddSrcTensor("weights", weights.tensor_desc);
+      op->AddSrcTensor("scales", scales.tensor_desc);
+      op->AddSrcTensor("global_scale", global_scale.tensor_desc);
+      op->args_.AddInt("k", k);
+      op->args_.AddInt("block", block);
+      op->args_.AddInt("groups", groups);
+      op->args_.AddInt("nan_bits", 0x7fc00000);
+      op->code_ += R"(
+  int word = slice / 2;
+  uint weight_word = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
+  float global_scale = args.global_scale.Read(0, 0, 0).x;
+  float4 result = args.dst::zero_value;
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    uint shift = ucl::Convert<uint>(4 * (index % 8));
+    uint nibble = (weight_word >> shift) & 15u;
+    uint exponent = (nibble >> 1u) & 3u;
+    uint fraction = nibble & 1u;
+    uint sign = (nibble & 8u) << 28u;
+    uint magnitude = fraction == 0u ? 0u : 0x3f000000u;
+    if (exponent != 0u) {
+      magnitude = ((exponent + 126u) << 23u) | (fraction << 22u);
+    }
+    float decoded = ucl::Reinterpret<uint, float>(sign | magnitude);
+
+    // Each logical K element chooses its own block; a nibble pair may
+    // straddle a block boundary when the block size is odd.
+    int scale_index = (index / args.k) * args.groups + (index % args.k) / args.block;
+    int scale_word = scale_index / 4;
+    uint raw = ucl::Reinterpret<int, uint>(args.scales.Read(0, 0, scale_word / 4)[scale_word % 4]);
+    uint code = (raw >> ucl::Convert<uint>(8 * (scale_index % 4))) & 255u;
+    uint exp8 = (code >> 3u) & 15u;
+    uint mantissa = code & 7u;
+    float scale = ucl::Convert<float>(mantissa) * 0.001953125f;
+    if (exp8 != 0u) {
+      scale = ucl::Reinterpret<uint, float>(((exp8 + 120u) << 23u) | (mantissa << 20u));
+    }
+    if (exp8 == 15u && mantissa == 7u) {
+      scale = ucl::Reinterpret<int, float>(args.nan_bits);
+    }
+    scale = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(scale) | ((code & 128u) << 24u));
+    result[lane] = decoded * (scale * global_scale);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({weights, scales, global_scale}, decoded, std::move(op),
+                              "onnx_block_fp4_dequantize");
+      const auto weights_nk = builder.Reshape(round_storage(decoded, w_count), BHWC(1, 1, n, k));
+      const auto weights_kn = builder.Transpose(weights_nk, BHWC(0, 1, 3, 2));
+      const auto left = builder.Reshape(UnpackFloat16Words(builder, activation, x_count, bfloat),
+                                       BHWC(1, 1, rows, k));
+      const auto product = builder.BatchedMatMul(left, weights_kn);
+      nxrt_drift::Check("Lower ML Drift block FP4 MatMul projection", product.status());
+      output = builder.Reshape(*product, BHWC(1, 1, 1, y_count));
+    } else {
+      // Empty contraction gives zero before bias. Bind the global scale as
+      // a source because GLES does not support a source-free graph.
+      const auto global_scale = bind(1, DataType::kFloat32);
+      output = builder.AddTensor(BHWC(1, 1, 1, y_count), DataType::kFloat32);
+      auto fill = FlatOutputProgram(output);
+      fill->AddSrcTensor("global_scale", global_scale.tensor_desc);
+      fill->code_ += R"(
+  uint raw = ucl::Reinterpret<float, uint>(args.global_scale.Read(0, 0, 0).x);
+  float zero = ucl::Reinterpret<uint, float>(raw & 0u);
+  args.dst.Write(ucl::Init<float4>(zero), 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({global_scale}, output, std::move(fill), "onnx_block_fp4_empty_product");
+    }
+    if (has_bias) {
+      const auto bias = UnpackFloat16Words(builder, bind((n + 1) / 2, DataType::kInt32), n, bfloat);
+      const auto product = builder.Reshape(round_storage(output, y_count), BHWC(1, 1, rows, n));
+      output = builder.Reshape(builder.Add(product, bias), BHWC(1, 1, 1, y_count));
+    }
+    const auto packed_output = PackFloat16Words(builder, output, y_count, bfloat);
+    graph->outputs = {packed_output.id};
+    graph->output_ports = {{packed_output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift block FP4 MatMul",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

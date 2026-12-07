@@ -348,6 +348,12 @@ nxrt_drift_compile_linear_classifier(int32_t rows, int32_t features, int32_t tar
                                      const float *coefficients, const float *intercepts,
                                      const int64_t *labels, char *error, size_t error_size);
 
+// Geometry order: rows, features, supports, storage, transform, kernel, one_class.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coefficients,
+                                 const float *vectors, const float *parameters,
+                                 float rho, char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
                                      const int32_t *capacities, size_t count,
@@ -443,6 +449,10 @@ nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
 
 // Packed row-major FP32 matrices, or one zero INT32 word for order zero.
 // Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
+                                   size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
                               char *error, size_t error_size);

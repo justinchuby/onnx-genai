@@ -267,6 +267,10 @@ and INT32 codes. Packed codes are expanded to INT32 for backend transfer.
 QuantizeLinear supports FP32 inputs and scales with the same granularity,
 round-to-nearest-even, and saturating INT4, UINT4, INT8, UINT8, INT16 or
 UINT16 outputs. The host bridge packs the integer output lanes into ONNX storage.
+MatMulBlockQuantizedFp4Weight projects FP16 or BF16 activations against
+packed E2M1 weights with E4M3FN block scales and a scalar FP32 weight scale.
+The portable weight-only path supports optional bias and accepts the optional
+activation scale without changing activation precision.
 MatMulBlockQuantizedFp8Weight projects FP16 and BF16 activations against
 E4M3FN weights with FP32 block scales. The GPU handles weight dequantization,
 optional activation quantization with a scalar FP32 scale, and optional bias.
@@ -312,6 +316,10 @@ Numeric ONNX-ML LinearClassifier shares that projection. The GPU emits
 exact INT64 labels from raw-score decisions and FP32 scores using the MLX
 binary and multiclass conventions. Drift requires numeric labels and one
 intercept per computed score.
+ONNX-ML SVMRegressor accepts rank-one or rank-two FP32, INT32, or INT64
+inputs and returns FP32 predictions. The GPU uses resident direct weights or
+support vectors with LINEAR, POLY, RBF, or SIGMOID kernels, followed by
+the specified post-transform or one-class decision.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.

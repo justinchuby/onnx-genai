@@ -185,6 +185,32 @@ fn linear_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn svm_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "SVMRegressor".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::svm_regressor::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    if let Some(features) = shape.last().and_then(DimExpr::as_const)
+        && usize::try_from(features).ok() != Some(attrs.features)
+    {
+        return Err(invalid(format!(
+            "model requires {} input features",
+            attrs.features
+        )));
+    }
+    let rows = match shape {
+        [_] => DimExpr::constant(1),
+        [rows, _] => rows.clone(),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(1)]);
+    Ok(())
+}
+
 /// Infer a `LabelEncoder` (v2+) output dtype from its value/default
 /// attributes. The v2/v4 schemas use `values_*` (or tensors at v4).
 fn label_dtype(ctx: &InferenceContext) -> Option<DataType> {
@@ -335,6 +361,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "Normalizer", 1, float_output);
     reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
     reg.register(ML, "Scaler", 1, float_output);
+    reg.register(ML, "SVMRegressor", 1, svm_regressor);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.
     reg.register(DEFAULT, "StringNormalizer", 10, string_normalizer);

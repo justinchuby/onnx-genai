@@ -7,6 +7,7 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, Shape, linear_classifier as classifier, linear_regressor as regressor,
+    svm_regressor as svm,
 };
 
 use super::{
@@ -39,9 +40,22 @@ pub(super) type CompileClassifier = unsafe extern "C" fn(
     usize,
 ) -> *mut c_void;
 
+pub(super) type CompileSvm = unsafe extern "C" fn(
+    *const i32,
+    *const f32,
+    *const f32,
+    *const f32,
+    f32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == regressor::DOMAIN
-        && matches!(node.op_type.as_str(), regressor::OP | classifier::OP)
+        && matches!(
+            node.op_type.as_str(),
+            regressor::OP | classifier::OP | svm::OP
+        )
         && opset >= 1
 }
 
@@ -55,6 +69,7 @@ struct ModelAttributes<'a> {
     features: usize,
     targets: usize,
     labels: Option<&'a [i64]>,
+    svm: Option<svm::Attributes<'a>>,
     transform: regressor::Transform,
 }
 
@@ -81,7 +96,24 @@ impl<'a> ModelAttributes<'a> {
                 features,
                 targets: intercepts.len(),
                 labels: Some(labels),
+                svm: None,
                 transform: attrs.transform,
+            }
+        } else if node.op_type == svm::OP {
+            let attrs = svm::Attributes::parse(node).map_err(error)?;
+            if attrs.supports > LIMIT || attrs.support_vectors.len() > LIMIT {
+                return Err(error(
+                    "SVMRegressor support vectors exceed GPU indexing capacity",
+                ));
+            }
+            Self {
+                coefficients: attrs.coefficients,
+                intercepts: None,
+                features: attrs.features,
+                targets: 1,
+                labels: None,
+                transform: attrs.transform,
+                svm: Some(attrs),
             }
         } else {
             let attrs = regressor::Attributes::parse(node).map_err(error)?;
@@ -92,6 +124,7 @@ impl<'a> ModelAttributes<'a> {
                 targets: attrs.targets,
                 labels: None,
                 transform: attrs.transform,
+                svm: None,
             }
         };
         if model.targets > LIMIT
@@ -147,6 +180,9 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     if let Some(rows) = rows {
         validate_geometry(rows, attrs.features, attrs.width(), code)?;
         validate_labels(rows, attrs.labels.is_some())?;
+        if let Some(svm) = attrs.svm.as_ref() {
+            validate_geometry(rows, attrs.features, svm.supports, code)?;
+        }
     }
     Ok(())
 }
@@ -178,10 +214,27 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         features: attrs.features,
         targets: attrs.targets,
         labels: attrs.labels.map(<[i64]>::to_vec),
+        svm: attrs.svm.as_ref().map(|model| SvmModel {
+            supports: model.supports,
+            vectors: model.support_vectors.to_vec(),
+            kind: model.kind as i32,
+            parameters: model.parameters,
+            rho: model.rho,
+            one_class: model.one_class,
+        }),
         transform: attrs.transform as i32,
         backend,
         cache: Mutex::new(None),
     }))
+}
+
+struct SvmModel {
+    supports: usize,
+    vectors: Vec<f32>,
+    kind: i32,
+    parameters: [f32; 3],
+    rho: f32,
+    one_class: bool,
 }
 
 struct LinearModel {
@@ -190,6 +243,7 @@ struct LinearModel {
     features: usize,
     targets: usize,
     labels: Option<Vec<i64>>,
+    svm: Option<SvmModel>,
     transform: i32,
     backend: Arc<Backend>,
     cache: Mutex<Option<((i32, i32), DeviceGraph)>>,
@@ -234,6 +288,9 @@ impl Kernel for LinearModel {
         let count = input.validate()?;
         output.validate()?;
         validate_geometry(rows, features, width, code)?;
+        if let Some(svm) = self.svm.as_ref() {
+            validate_geometry(rows, features, svm.supports, code)?;
+        }
         validate_labels(rows, labels.is_some())?;
         if let Some(labels) = labels.as_ref() {
             if labels.shape != [rows]
@@ -273,7 +330,26 @@ impl Kernel for LinearModel {
                         .intercepts
                         .as_ref()
                         .map_or(std::ptr::null(), |values| values.as_ptr());
-                    if let Some(labels) = self.labels.as_ref() {
+                    if let Some(svm) = self.svm.as_ref() {
+                        let geometry = [
+                            key.0,
+                            self.features as i32,
+                            svm.supports as i32,
+                            key.1,
+                            self.transform,
+                            svm.kind,
+                            i32::from(svm.one_class),
+                        ];
+                        (self.backend.compile_svm_regressor)(
+                            geometry.as_ptr(),
+                            self.coefficients.as_ptr(),
+                            svm.vectors.as_ptr(),
+                            svm.parameters.as_ptr(),
+                            svm.rho,
+                            error_buffer.as_mut_ptr(),
+                            error_buffer.len(),
+                        )
+                    } else if let Some(labels) = self.labels.as_ref() {
                         (self.backend.compile_linear_classifier)(
                             key.0,
                             self.features as i32,

@@ -798,6 +798,36 @@ pub fn det(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 /// Register the linear-algebra family.
+/// NVFP4 is arranged as [N,K/2] raw bytes, two E2M1 weights per byte.
+pub fn block_fp4_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(activation), Some(weight), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "MatMulBlockQuantizedFp4Weight".into(),
+        detail,
+    };
+    let Some((k, prefix)) = activation.split_last() else {
+        return Err(invalid("activation must have rank at least one".into()));
+    };
+    let [n, pairs] = weight else {
+        return Err(invalid("packed weight must have shape [N,K/2]".into()));
+    };
+    if let (Some(k), Some(pairs)) = (k.as_const(), pairs.as_const())
+        && pairs.checked_mul(2) != Some(k)
+    {
+        return Err(invalid(format!(
+            "activation K={k} must equal twice the packed weight width {pairs}"
+        )));
+    }
+    let mut output = prefix.to_vec();
+    output.push(n.clone());
+    ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "MatMul", 1, matmul);
     reg.register("", "MatMulInteger", 10, matmul_integer);
@@ -815,6 +845,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         "MatMulBlockQuantizedFp8Weight",
         1,
         block_fp8_matmul,
+    );
+    reg.register(
+        "com.microsoft",
+        "MatMulBlockQuantizedFp4Weight",
+        1,
+        block_fp4_matmul,
     );
     reg.register("com.microsoft", "MatMulNBits", 1, quantized_matmul);
     // com.microsoft fused matmul honors transA/transB/transBatch attributes.

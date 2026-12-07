@@ -19,6 +19,7 @@ mod array_feature_extractor;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod block_fp4_matmul;
 mod block_fp_matmul;
 mod causal_conv;
 mod col2im;
@@ -139,6 +140,7 @@ struct Backend {
     compile_matmul: CompileMatMul,
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
+    compile_block_fp4_matmul: block_fp4_matmul::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_resident_gather_block_quantized: gather_block_quantized::Compile,
@@ -170,6 +172,7 @@ struct Backend {
     compile_tfidf: tfidf::Compile,
     compile_linear_regressor: ml_linear::Compile,
     compile_linear_classifier: ml_linear::CompileClassifier,
+    compile_svm_regressor: ml_linear::CompileSvm,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
@@ -256,6 +259,9 @@ impl Backend {
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
                     .map_err(symbol_error)?,
+                compile_block_fp4_matmul: *library
+                    .get(b"nxrt_drift_compile_block_fp4_matmul")
+                    .map_err(symbol_error)?,
                 compile_block_fp8_matmul: *library
                     .get(b"nxrt_drift_compile_block_fp8_matmul")
                     .map_err(symbol_error)?,
@@ -300,6 +306,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_label_encoder: *library
                     .get(b"nxrt_drift_compile_label_encoder")
+                    .map_err(symbol_error)?,
+                compile_svm_regressor: *library
+                    .get(b"nxrt_drift_compile_svm_regressor")
                     .map_err(symbol_error)?,
                 compile_linear_classifier: *library
                     .get(b"nxrt_drift_compile_linear_classifier")
@@ -1267,6 +1276,17 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if block_fp4_matmul::matches(node, opset) {
+            if let Err(error) = block_fp4_matmul::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
             };
         }
         if paged_attention::matches(node, opset) {
@@ -2239,6 +2259,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
+        }
+        if block_fp4_matmul::matches(node, opset) {
+            return block_fp4_matmul::prepare(node, Arc::clone(&self.backend));
         }
         if paged_attention::matches(node, opset) {
             return paged_attention::prepare(node, Arc::clone(&self.backend));

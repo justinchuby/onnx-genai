@@ -4466,6 +4466,203 @@ fn check_paged_attention_binding(
     Ok(())
 }
 
+fn check_block_fp4_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    if !cfg!(target_endian = "little") {
+        return Ok(());
+    }
+    let encode = |words: &[u16]| {
+        words
+            .iter()
+            .copied()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for (dtype, one, epsilon, three, bias, expected) in [
+        (
+            DataType::Float16,
+            0x3c00u16,
+            0x1000u16,
+            0x4200u16,
+            [0x3800u16, 0xb800, 0x3c00],
+            [0x4980u16, 0xbe00, 0x4100, 0xc000, 0xc100, 0x3c00],
+        ),
+        (
+            DataType::BFloat16,
+            0x3f80u16,
+            0x3b80u16,
+            0x4040u16,
+            [0x3f00u16, 0xbf00, 0x3f80],
+            [0x4130u16, 0xbfc0, 0x4020, 0xc000, 0xc020, 0x3f80],
+        ),
+    ] {
+        for with_input_scale in [false, true] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert("com.microsoft".into(), 1);
+            let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+            let mut input = |name, dtype, shape| {
+                let id = graph.create_named_value(name, dtype, shape);
+                graph.add_input(id);
+                Some(id)
+            };
+            let a = input("a", dtype, vec![Dim::Static(1), rows, Dim::Static(6)]);
+            let b = input("b", DataType::Uint8, static_shape([3, 3]));
+            let scales = input("scales", DataType::Uint8, static_shape([3, 2]));
+            let global = input("global", DataType::Float32, static_shape([]));
+            let scale = with_input_scale
+                .then(|| input("input_scale", DataType::Float32, static_shape([1])))
+                .flatten();
+            let bias_port = input("bias", dtype, static_shape([3]));
+            let y =
+                graph.create_named_value("y", dtype, vec![Dim::Static(1), rows, Dim::Static(3)]);
+            graph.add_output(y);
+            let mut node = Node::new(
+                NodeId(0),
+                "MatMulBlockQuantizedFp4Weight",
+                vec![a, b, scales, global, scale, bias_port],
+                vec![y],
+            );
+            node.domain = "com.microsoft".into();
+            node.attributes
+                .insert("block_size".into(), Attribute::Int(3));
+            graph.insert_node(node);
+
+            let mut session = build(graph)?;
+            let input_scale = Tensor::from_f32(&[1], &[9.0])?;
+            let negative_one = one | 0x8000;
+            let run = |session: &mut InferenceSession,
+                       rows,
+                       activation: &[u16],
+                       weights: &[u8],
+                       scales: &[u8],
+                       global,
+                       bias: &[u16],
+                       expected: &[u16]|
+             -> anyhow::Result<()> {
+                let a = Tensor::from_raw(dtype, vec![1, rows, 6], &encode(activation))?;
+                let b = Tensor::from_raw(DataType::Uint8, vec![3, 3], weights)?;
+                let scales = Tensor::from_raw(DataType::Uint8, vec![3, 2], scales)?;
+                let global = Tensor::from_f32(&[], &[global])?;
+                let bias = Tensor::from_raw(dtype, vec![3], &encode(bias))?;
+                let mut feeds = vec![
+                    ("a", &a),
+                    ("b", &b),
+                    ("scales", &scales),
+                    ("global", &global),
+                    ("bias", &bias),
+                ];
+                if with_input_scale {
+                    feeds.push(("input_scale", &input_scale));
+                }
+                let result = session.run(&feeds)?;
+                anyhow::ensure!(
+                    result[0].as_bytes() == encode(expected),
+                    "strict {dtype:?} FP4 input_scale={with_input_scale} expected {expected:x?}, got {:x?}",
+                    result[0].as_bytes(),
+                );
+                Ok(())
+            };
+            run(
+                &mut session,
+                2,
+                &[
+                    one,
+                    one,
+                    one,
+                    one,
+                    one,
+                    one,
+                    one,
+                    negative_one,
+                    one,
+                    negative_one,
+                    one,
+                    negative_one,
+                ],
+                &[0x21, 0x43, 0x65, 0xef, 0xcd, 0xab, 0x44, 0x44, 0x44],
+                &[0x38, 0x40, 0x30, 0xb8, 0x28, 0x28],
+                0.5,
+                &bias,
+                &expected,
+            )?;
+            let tie = if dtype == DataType::Float16 {
+                1.0 / 2048.0
+            } else {
+                1.0 / 256.0
+            };
+            run(
+                &mut session,
+                1,
+                &[three, 0, 0, 0, 0, 0],
+                &[0x22; 9],
+                &[0x38; 6],
+                1.0 + tie,
+                &[0; 3],
+                &[three; 3],
+            )?;
+            run(
+                &mut session,
+                1,
+                &[one, epsilon, 0, 0, 0, 0],
+                &[0x22; 9],
+                &[0x38; 6],
+                1.0,
+                &[negative_one; 3],
+                &[0; 3],
+            )?;
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let dtype = DataType::Float16;
+    let a = graph.create_named_value("a", dtype, static_shape([2, 0]));
+    let b = graph.create_named_value("b", DataType::Uint8, static_shape([3, 0]));
+    let scales = graph.create_named_value("scales", DataType::Uint8, static_shape([3, 0]));
+    let global = graph.create_named_value("global", DataType::Float32, static_shape([]));
+    let bias = graph.create_named_value("bias", dtype, static_shape([3]));
+    let y = graph.create_named_value("y", dtype, static_shape([2, 3]));
+    for id in [a, b, scales, global, bias] {
+        graph.add_input(id);
+    }
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "MatMulBlockQuantizedFp4Weight",
+        vec![
+            Some(a),
+            Some(b),
+            Some(scales),
+            Some(global),
+            None,
+            Some(bias),
+        ],
+        vec![y],
+    );
+    node.domain = "com.microsoft".into();
+    graph.insert_node(node);
+    let a = Tensor::from_raw(dtype, vec![2, 0], &[])?;
+    let b = Tensor::from_raw(DataType::Uint8, vec![3, 0], &[])?;
+    let scales = Tensor::from_raw(DataType::Uint8, vec![3, 0], &[])?;
+    let global = Tensor::from_f32(&[], &[f32::NAN])?;
+    let bias = Tensor::from_raw(dtype, vec![3], &encode(&[0x3c00, 0x4000, 0xc200]))?;
+    let result = build(graph)?.run(&[
+        ("a", &a),
+        ("b", &b),
+        ("scales", &scales),
+        ("global", &global),
+        ("bias", &bias),
+    ])?;
+    anyhow::ensure!(
+        result[0].as_bytes() == encode(&[0x3c00, 0x4000, 0xc200, 0x3c00, 0x4000, 0xc200])
+    );
+    println!(
+        "PASS: strict FP4 weight-only MatMul with FP16/BF16 rounding, per-block E4M3 scales, bias, no-op input scale and empty contraction"
+    );
+    Ok(())
+}
+
 fn check_packed_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8027,6 +8224,123 @@ fn check_linear_classifier(
         println!(
             "PASS: strict LinearClassifier {transform} {:?} input, exact INT64 labels and FP32 scores",
             x.dtype
+        );
+    }
+    Ok(())
+}
+
+fn check_svm_regressor(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let vectors = [1.0f32, -2.0];
+    let coefficients = [0.75f32, -0.25];
+    let params = [0.5f32, 0.25, 3.0];
+    let rho = -0.25f32;
+    let input = [-1.0f32, 0.0, 2.0];
+    for (kind, dtype, supports, one_class, post) in [
+        ("LINEAR", DataType::Float32, false, false, "NONE"),
+        ("LINEAR", DataType::Int32, true, false, "NONE"),
+        ("POLY", DataType::Float32, true, false, "NONE"),
+        ("RBF", DataType::Int64, true, false, "NONE"),
+        ("SIGMOID", DataType::Float32, true, false, "LOGISTIC"),
+        ("LINEAR", DataType::Float32, false, true, "LOGISTIC"),
+    ] {
+        let shape = vec![input.len(), 1];
+        let x = match dtype {
+            DataType::Float32 => Tensor::from_f32(&shape, &input)?,
+            DataType::Int32 => Tensor::from_raw(
+                dtype,
+                shape.clone(),
+                &input
+                    .iter()
+                    .flat_map(|&x| (x as i32).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?,
+            DataType::Int64 => Tensor::from_raw(
+                dtype,
+                shape.clone(),
+                &input
+                    .iter()
+                    .flat_map(|&x| (x as i64).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?,
+            _ => unreachable!(),
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        let value = graph.create_named_value("x", dtype, static_shape(shape.clone()));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape.clone()));
+        graph.add_input(value);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(value)], vec![y]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes
+            .insert("rho".into(), Attribute::Floats(vec![rho]));
+        node.attributes
+            .insert("kernel_type".into(), Attribute::String(kind.into()));
+        node.attributes
+            .insert("post_transform".into(), Attribute::String(post.into()));
+        node.attributes
+            .insert("one_class".into(), Attribute::Int(i64::from(one_class)));
+        node.attributes.insert(
+            "coefficients".into(),
+            Attribute::Floats(if supports {
+                coefficients.to_vec()
+            } else {
+                vec![0.25]
+            }),
+        );
+        if supports {
+            node.attributes
+                .insert("n_supports".into(), Attribute::Int(2));
+            node.attributes.insert(
+                "support_vectors".into(),
+                Attribute::Floats(vectors.to_vec()),
+            );
+            node.attributes
+                .insert("kernel_params".into(), Attribute::Floats(params.to_vec()));
+        }
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        let expected = input.map(|x| {
+            let score = if supports {
+                rho + vectors
+                    .iter()
+                    .zip(coefficients)
+                    .map(|(&v, coeff)| {
+                        let dot = x * v;
+                        let kernel = match kind {
+                            "POLY" => (params[0] * dot + params[1]).powi(3),
+                            "RBF" => (-params[0] * (x - v).powi(2)).exp(),
+                            "SIGMOID" => (params[0] * dot + params[1]).tanh(),
+                            _ => dot,
+                        };
+                        kernel * coeff
+                    })
+                    .sum::<f32>()
+            } else {
+                rho + x * 0.25
+            };
+            if one_class {
+                if score > 0.0 { 1.0 } else { -1.0 }
+            } else if post == "LOGISTIC" {
+                1.0 / (1.0 + (-score).exp())
+            } else {
+                score
+            }
+        });
+        assert_eq!(actual[0].shape, shape);
+        let actual = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| (a - b).abs() < 1e-5),
+            "SVMRegressor {kind} {dtype:?} produced {actual:?}, expected {expected:?}"
+        );
+        println!(
+            "PASS: strict SVMRegressor {kind} {dtype:?}, supports={supports}, one_class={one_class}, transform={post}"
         );
     }
     Ok(())
@@ -12019,6 +12333,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
     check_block_fp8_matmul(build)?;
+    check_block_fp4_matmul(build)?;
     check_rotary(build)?;
     check_mrotary(build)?;
     check_mrotary_packed(build)?;
@@ -12079,6 +12394,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_one_hot_encoder(build)?;
     check_linear_regressor(build)?;
     check_linear_classifier(build)?;
+    check_svm_regressor(build)?;
     check_control_flow(build)?;
     check_structural_values(build)?;
     check_classification_losses(build)?;

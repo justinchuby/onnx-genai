@@ -103,6 +103,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             "MultiHeadAttention"
                 | "PackedMultiHeadAttention"
                 | "PagedAttention"
+                | "MatMulBlockQuantizedFp4Weight"
                 | "MatMulBlockQuantizedFp8Weight"
                 | "MRotaryEmbedding"
                 | "GatedAdd"
@@ -127,6 +128,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "Normalizer"
                 | "OneHotEncoder"
                 | "Scaler"
+                | "SVMRegressor"
         )
     {
         return Some(&[]);
