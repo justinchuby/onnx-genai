@@ -29,11 +29,17 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            opencl: libnxrt_drift_opencl.so
+            backend: opencl
+            library: libnxrt_drift_opencl.so
             plugin: libonnx_runtime_ep_drift_plugin.so
           - os: windows-2025
-            opencl: nxrt_drift_opencl.dll
+            backend: opencl
+            library: nxrt_drift_opencl.dll
             plugin: onnx_runtime_ep_drift_plugin.dll
+          - os: macos-15
+            backend: metal
+            library: libnxrt_drift_metal.dylib
+            plugin: libonnx_runtime_ep_drift_plugin.dylib
 
     steps:
       - uses: actions/checkout@v7
@@ -58,14 +64,15 @@ jobs:
           if (Test-Path (Join-Path $llvm 'libclang.dll')) {
             "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           }
-      - name: Build OpenCL backend and Rust plugin
+      - name: Build backend and Rust plugin
         shell: bash
         env:
-          BACKEND_LIBRARY: ${{ matrix.opencl }}
+          BACKEND: ${{ matrix.backend }}
+          BACKEND_LIBRARY: ${{ matrix.library }}
           PLUGIN_LIBRARY: ${{ matrix.plugin }}
         run: |
           mkdir -p drift-artifacts
-          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opencl \
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$BACKEND" \
             "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
           cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
           cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
@@ -89,6 +96,14 @@ jobs:
             --test strict_session -- strict_session --exact --ignored --nocapture \
             | tee drift-artifacts/strict-session.log
           grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+      - name: Check macOS Metal and plugin exports
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
+          nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
+          grep -E ' _nxrt_drift_backend_name$' drift-backend-symbols.txt
+          grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
       - name: Check Windows DLL exports
         if: runner.os == 'Windows'
         shell: pwsh

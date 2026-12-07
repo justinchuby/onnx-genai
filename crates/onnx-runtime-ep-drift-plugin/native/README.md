@@ -133,7 +133,7 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 322 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, Metal | Physical M1 Max passed 324 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
 | macOS arm64, OpenCL | Physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
 | macOS arm64, OpenGL ES | ANGLE SwiftShader passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
