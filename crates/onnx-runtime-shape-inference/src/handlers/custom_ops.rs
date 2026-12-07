@@ -843,6 +843,7 @@ pub fn register(reg: &mut InferenceRegistry) {
         gather_block_quantized,
     );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
+    reg.register("com.microsoft", "MRotaryEmbedding", 1, rotary_embedding);
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::routed_moe::softmax_first::OP,

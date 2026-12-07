@@ -3793,9 +3793,8 @@ MAIN_FUNCTION($0) {
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
-                          size_t error_size) {
+static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal,
+                                    char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (!geometry) {
@@ -3806,16 +3805,28 @@ nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
     const int32_t flags = geometry[6];
     const bool heads_first = (flags & 1) != 0, interleaved = (flags & 2) != 0;
     const bool indexed = (flags & 4) != 0;
+    const int32_t layout = multimodal ? geometry[7] : 0;
+    const float scale = multimodal ? std::bit_cast<float>(geometry[11]) : 1.0f;
+    const char *op_name = multimodal ? "MRotaryEmbedding" : "RotaryEmbedding";
     if (batch <= 0 || sequence <= 0 || heads <= 0 || width <= 0 ||
         rotary <= 0 || rotary > width || rotary % 2 != 0 || cache_rows <= 0 ||
         flags < 0 || flags > 7) {
       throw std::invalid_argument("ML Drift RotaryEmbedding has invalid head or cache geometry");
+    }
+    const int32_t half = rotary / 2;
+    if (multimodal && (!indexed || (layout != 0 && layout != 1) ||
+        geometry[8] < 0 || geometry[9] < 0 || geometry[10] < 0 ||
+        int64_t{geometry[8]} + geometry[9] + geometry[10] != half ||
+        !std::isfinite(scale))) {
+      throw std::invalid_argument("ML Drift MRotaryEmbedding requires indexed caches, a valid layout, three sections summing to half the rotary dimension, and finite scale");
     }
     const int32_t dims[] = {batch, sequence, heads, width};
     Channels(dims, 4);
     const int32_t cache_dims[] = {1, 1, cache_rows, rotary / 2};
     Channels(cache_dims, 4);
     const int32_t tokens = batch * sequence;
+    const int32_t position_dims[] = {multimodal ? 3 : 1, tokens};
+    const int32_t position_count = Channels(position_dims, 2);
     if (!indexed && cache_rows != tokens) {
       throw std::invalid_argument("ML Drift RotaryEmbedding requires one cache row per input token");
     }
@@ -3836,7 +3847,18 @@ nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
     bind("src", input_shape, DataType::kFloat32);
     bind("cosine", cache_shape, DataType::kFloat32);
     bind("sine", cache_shape, DataType::kFloat32);
-    if (indexed) bind("position", BHWC(1, 1, 1, tokens), DataType::kInt32);
+    if (indexed) bind("position", BHWC(1, 1, 1, position_count), DataType::kInt32);
+    if (multimodal) {
+      op->args_.AddInt("tokens", tokens);
+      op->args_.AddFloat("rope_scale", scale);
+      if (layout == 0) {
+        op->args_.AddInt("section_t", geometry[8]);
+        op->args_.AddInt("section_th", geometry[8] + geometry[9]);
+      } else {
+        op->args_.AddInt("section_h", geometry[9]);
+        op->args_.AddInt("section_w", geometry[10]);
+      }
+    }
     const auto result = builder.AddTensor(input_shape, DataType::kFloat32);
     op->AddDstTensor("dst", result.tensor_desc);
     op->args_.AddInt("sequence", sequence);
@@ -3856,7 +3878,7 @@ MAIN_FUNCTION($0) {
     } else {
       op->code_ += "  int token = row / args.heads;\n";
     }
-    if (indexed) op->code_ += R"(
+    if (indexed && !multimodal) op->code_ += R"(
   args.position::type positions = args.position.Read(0, 0, token / 4, 0);
   token = positions[token % 4];
 )";
@@ -3876,22 +3898,60 @@ MAIN_FUNCTION($0) {
         high = (channel % 2) != 0;
         other = channel ^ 1;
       }
+      int cache_row = token;
+)";
+    if (multimodal) {
+      if (layout == 0) {
+        op->code_ += R"(
+      int stream = 2;
+      if (pair < args.section_t) {
+        stream = 0;
+      } else if (pair < args.section_th) {
+        stream = 1;
+      }
+)";
+      } else {
+        op->code_ += R"(
+      int stream = 0;
+      int candidate = pair % 3;
+      if ((candidate == 1 && pair / 3 < args.section_h) ||
+          (candidate == 2 && pair / 3 < args.section_w)) {
+        stream = candidate;
+      }
+)";
+      }
+      op->code_ += R"(
+      int position_index = stream * args.tokens + token;
+      int4 positions = args.position.Read(0, 0, position_index / 4, 0);
+      cache_row = positions[position_index % 4];
+)";
+    }
+    op->code_ += R"(
       float4 partner = args.src.Read(row, 0, other / 4, 0);
-      float4 cosine = args.cosine.Read(token, 0, pair / 4, 0);
-      float4 sine = args.sine.Read(token, 0, pair / 4, 0);
+      float4 cosine = args.cosine.Read(cache_row, 0, pair / 4, 0);
+      float4 sine = args.sine.Read(cache_row, 0, pair / 4, 0);
       float orthogonal = partner[other % 4];
       if (!high) { orthogonal = -orthogonal; }
-      rotated[lane] = current[lane] * cosine[pair % 4] + orthogonal * sine[pair % 4];
+      float c = cosine[pair % 4];
+      float s = sine[pair % 4];
+)";
+    if (multimodal && scale != 1.0f) op->code_ += R"(
+      c *= args.rope_scale;
+      s *= args.rope_scale;
+)";
+    op->code_ += R"(
+      rotated[lane] = current[lane] * c + orthogonal * s;
     }
   }
   args.dst.Write(rotated, row, 0, slice, 0);
 }
 )";
-    builder.AddGpuOperation(inputs, result, std::move(op), "onnx_rotary_embedding");
+    builder.AddGpuOperation(inputs, result, std::move(op), op_name);
     graph->outputs = {result.id};
     graph->output_ports = {{input_shape}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift RotaryEmbedding",
+    const auto action = std::string("Finalize ML Drift ") + op_name;
+    nxrt_drift::Check(action.c_str(),
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -3902,6 +3962,16 @@ MAIN_FUNCTION($0) {
     SetError(error, error_size, failure.what());
     return nullptr;
   }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_rotary(const int32_t geometry[8], char *error, size_t error_size) {
+  return CompileRotary(geometry, false, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_mrotary(const int32_t geometry[12], char *error, size_t error_size) {
+  return CompileRotary(geometry, true, error, error_size);
 }
 
 static ml_drift::TensorHandle AppendRaggedAttentionCache(

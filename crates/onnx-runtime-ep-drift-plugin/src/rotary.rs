@@ -1,32 +1,181 @@
 use std::{
     ffi::{c_char, c_void},
     ptr::NonNull,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, checked_dims, diagnostic};
 
 pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
+pub(super) fn is_multimodal(node: &Node, opset: u64) -> bool {
+    node.op_type == "MRotaryEmbedding" && node.domain == "com.microsoft" && opset == 1
+}
+
+struct RotaryAttributes {
+    heads: usize,
+    rotary: usize,
+    interleaved: bool,
+    layout: i32,
+    sections: Option<[i32; 3]>,
+    scale: f32,
+}
+
+impl RotaryAttributes {
+    fn parse(node: &Node, multimodal: bool) -> Option<Self> {
+        let mut attrs = Self {
+            heads: 0,
+            rotary: 0,
+            interleaved: false,
+            layout: 0,
+            sections: None,
+            scale: 1.0,
+        };
+        for (name, attr) in &node.attributes {
+            match name.as_str() {
+                "num_heads" => attrs.heads = usize::try_from(attr.as_int()?).ok()?,
+                "rotary_embedding_dim" => attrs.rotary = usize::try_from(attr.as_int()?).ok()?,
+                "interleaved" if matches!(attr.as_int(), Some(0 | 1)) => {
+                    attrs.interleaved = attr.as_int()? == 1
+                }
+                "mrope_layout" if multimodal && matches!(attr.as_int(), Some(0 | 1)) => {
+                    attrs.layout = attr.as_int()? as i32
+                }
+                "mrope_section" if multimodal => {
+                    let &[t, h, w] = attr.as_ints()? else {
+                        return None;
+                    };
+                    let [t, h, w] = [
+                        i32::try_from(t).ok()?,
+                        i32::try_from(h).ok()?,
+                        i32::try_from(w).ok()?,
+                    ];
+                    if t < 0 || h < 0 || w < 0 {
+                        return None;
+                    }
+                    attrs.sections = Some([t, h, w]);
+                }
+                "scale" if multimodal => attrs.scale = attr.as_float()?,
+                "is_packed_batching" if multimodal && attr.as_int() == Some(0) => {}
+                _ => return None,
+            }
+        }
+        if multimodal {
+            let sections = attrs.sections?;
+            let half = sections.into_iter().map(i64::from).sum::<i64>();
+            if half <= 0
+                || half > i64::from(i32::MAX) / 2
+                || !attrs.scale.is_finite()
+                || (attrs.rotary > 0 && (attrs.heads == 0 || attrs.rotary != 2 * half as usize))
+            {
+                return None;
+            }
+        }
+        Some(attrs)
+    }
+}
+
+pub(super) fn admit_multimodal(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+    let failure = || {
+        EpError::KernelFailed(
+        "ML Drift MRotaryEmbedding requires rank-3 or rank-4 FP32 activations, INT64 [3,B,S] positions, equal FP32 rank-2 caches, and three nonnegative sections covering an even rotary dimension".into(),
+    )
+    };
+    let (
+        [activation, positions, cos, sin],
+        [
+            DataType::Float32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float32,
+        ],
+    ) = (shapes, dtypes)
+    else {
+        return Err(failure());
+    };
+    let attrs = RotaryAttributes::parse(node, true).ok_or_else(failure)?;
+    if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || positions.len() != 3
+        || cos.len() != 2
+        || sin.len() != 2
+        || positions[0].as_static().is_some_and(|extent| extent != 3)
+        || !(activation.len() == 4 || (activation.len() == 3 && attrs.heads > 0))
+    {
+        return Err(failure());
+    }
+    if let Some(concrete) = shapes
+        .iter()
+        .map(|shape| super::as_static_shape(shape))
+        .collect::<Option<Vec<_>>>()
+    {
+        Rotary::parse(node, 1, &concrete).ok_or_else(failure)?;
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_multimodal(node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(MultimodalDispatch {
+        node: node.clone(),
+        backend,
+        compiled: Mutex::new(None),
+    })
+}
+
+struct MultimodalDispatch {
+    node: Node,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(Vec<Vec<usize>>, Box<dyn Kernel>)>>,
+}
+
+impl Kernel for MultimodalDispatch {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let shapes = inputs
+            .iter()
+            .map(|view| view.shape.to_vec())
+            .collect::<Vec<_>>();
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift MRotaryEmbedding graph cache lock was poisoned".into())
+        })?;
+        let kernel = match compiled.as_ref() {
+            Some((cached, kernel)) if cached == &shapes => kernel,
+            _ => {
+                let plan = Rotary::parse(&self.node, 1, &shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift MRotaryEmbedding input and cache dimensions do not agree with the position streams and rotary sections: {shapes:?}"
+                    ))
+                })?;
+                let kernel = plan.compile(Arc::clone(&self.backend))?;
+                &compiled.insert((shapes, kernel)).1
+            }
+        };
+        kernel.execute(inputs, outputs)
+    }
+}
+
 pub(super) struct Rotary<'a> {
     shapes: &'a [Vec<usize>],
-    geometry: [i32; 8],
+    geometry: [i32; 12],
     cos: usize,
     sin: usize,
     position: Option<usize>,
-    contrib: bool,
+    int32_positions: bool,
+    op_name: &'static str,
 }
 
 impl<'a> Rotary<'a> {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &'a [Vec<usize>]) -> Option<Self> {
-        if node.op_type != "RotaryEmbedding" || !matches!(node.outputs.as_slice(), [Some(_)]) {
+        let multimodal = is_multimodal(node, opset);
+        if (node.op_type != "RotaryEmbedding" && !multimodal)
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
             return None;
         }
         let contrib = node.domain == "com.microsoft" && opset == 1;
-        let (cos, sin, position) = if contrib {
+        let (cos, sin, position) = if contrib || multimodal {
             if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_)]) {
                 return None;
             }
@@ -40,18 +189,9 @@ impl<'a> Rotary<'a> {
         } else {
             return None;
         };
-        let mut configured_heads = 0;
-        let mut rotary = 0;
-        let mut interleaved = false;
-        for (name, attr) in &node.attributes {
-            let value = attr.as_int()?;
-            match name.as_str() {
-                "num_heads" => configured_heads = usize::try_from(value).ok()?,
-                "rotary_embedding_dim" => rotary = usize::try_from(value).ok()?,
-                "interleaved" if matches!(value, 0 | 1) => interleaved = value != 0,
-                _ => return None,
-            }
-        }
+        let attrs = RotaryAttributes::parse(node, multimodal)?;
+        let configured_heads = attrs.heads;
+        let mut rotary = attrs.rotary;
         let input = shapes.first()?;
         checked_dims(input)?;
         let (batch, sequence, heads, width, heads_first) = match input.as_slice() {
@@ -76,7 +216,12 @@ impl<'a> Rotary<'a> {
         if rotary == 0 {
             rotary = width;
         }
-        if rotary > width || rotary % 2 != 0 {
+        let sections = attrs.sections.unwrap_or_default();
+        if rotary > width
+            || rotary % 2 != 0
+            || (multimodal
+                && sections.into_iter().map(i64::from).sum::<i64>() != (rotary / 2) as i64)
+        {
             return None;
         }
         let cache = shapes.get(cos)?;
@@ -88,7 +233,10 @@ impl<'a> Rotary<'a> {
             let [rows, half] = cache.as_slice() else {
                 return None;
             };
-            if *half != rotary / 2 || shapes.get(index)? != &[batch, sequence] {
+            let expected = [3, batch, sequence];
+            let position_shape = &expected[usize::from(!multimodal)..];
+            checked_dims(position_shape)?;
+            if *half != rotary / 2 || shapes.get(index)? != position_shape {
                 return None;
             }
             *rows
@@ -99,7 +247,7 @@ impl<'a> Rotary<'a> {
             batch * sequence
         };
         let flags = i32::from(heads_first)
-            | (i32::from(interleaved) << 1)
+            | (i32::from(attrs.interleaved) << 1)
             | (i32::from(position.is_some()) << 2);
         Some(Self {
             shapes,
@@ -111,12 +259,21 @@ impl<'a> Rotary<'a> {
                 rotary as i32,
                 cache_rows as i32,
                 flags,
-                0,
+                attrs.layout,
+                sections[0],
+                sections[1],
+                sections[2],
+                attrs.scale.to_bits() as i32,
             ],
             cos,
             sin,
             position,
-            contrib,
+            int32_positions: contrib && !multimodal,
+            op_name: if multimodal {
+                "MRotaryEmbedding"
+            } else {
+                "RotaryEmbedding"
+            },
         })
     }
 
@@ -132,26 +289,30 @@ impl<'a> Rotary<'a> {
     }
 
     fn accepts_position(&self, dtype: DataType) -> bool {
-        dtype == DataType::Int64 || (self.contrib && dtype == DataType::Int32)
+        dtype == DataType::Int64 || (self.int32_positions && dtype == DataType::Int32)
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
         let mut error = [0; 1024];
-        // SAFETY: geometry is a live eight-element descriptor.
-        let handle = unsafe {
-            (backend.compile_rotary)(self.geometry.as_ptr(), error.as_mut_ptr(), error.len())
+        let compile = if self.op_name == "MRotaryEmbedding" {
+            backend.compile_mrotary
+        } else {
+            backend.compile_rotary
         };
+        // SAFETY: the live descriptor contains the required prefix for either compiler.
+        let handle = unsafe { compile(self.geometry.as_ptr(), error.as_mut_ptr(), error.len()) };
         Ok(Box::new(RotaryKernel {
             graph: DeviceGraph {
                 handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile RotaryEmbedding", &error))?,
+                    .ok_or_else(|| diagnostic(&format!("compile {}", self.op_name), &error))?,
                 backend,
             },
             shapes: self.shapes.to_vec(),
             cos: self.cos,
             sin: self.sin,
             position: self.position,
-            contrib: self.contrib,
+            int32_positions: self.int32_positions,
+            op_name: self.op_name,
             cache_rows: self.geometry[5],
         }))
     }
@@ -163,16 +324,18 @@ struct RotaryKernel {
     cos: usize,
     sin: usize,
     position: Option<usize>,
-    contrib: bool,
+    int32_positions: bool,
+    op_name: &'static str,
     cache_rows: i32,
 }
 
 impl Kernel for RotaryKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let invalid = || {
-            EpError::KernelFailed(
-            "ML Drift RotaryEmbedding requires dense host FP32 activation and caches with matching output and integer positions".into()
-        )
+            EpError::KernelFailed(format!(
+                "ML Drift {} requires dense host FP32 activation and caches with matching output and integer positions",
+                self.op_name
+            ))
         };
         let [output] = outputs else {
             return Err(invalid());
@@ -190,6 +353,7 @@ impl Kernel for RotaryKernel {
             let input = checked(index)
                 .filter(|input| input.dtype == DataType::Float32)
                 .ok_or_else(invalid)?;
+            input.validate()?;
             let pointer = input.data_ptr::<f32>();
             if pointer.is_null() || !pointer.is_aligned() {
                 return Err(invalid());
@@ -199,13 +363,14 @@ impl Kernel for RotaryKernel {
         let positions;
         if let Some(index) = self.position {
             let input = checked(index).ok_or_else(invalid)?;
+            input.validate()?;
             let bound = |id: i64| {
                 if (0..i64::from(self.cache_rows)).contains(&id) {
                     Ok(id as i32)
                 } else {
                     Err(EpError::KernelFailed(format!(
-                        "ML Drift RotaryEmbedding position {id} is outside cache rows 0..{}",
-                        self.cache_rows
+                        "ML Drift {} position {id} is outside cache rows 0..{}",
+                        self.op_name, self.cache_rows
                     )))
                 }
             };
@@ -222,7 +387,7 @@ impl Kernel for RotaryKernel {
                         .map(|&id| bound(id))
                         .collect::<Result<Vec<_>>>()?
                 }
-                DataType::Int32 if self.contrib => {
+                DataType::Int32 if self.int32_positions => {
                     let pointer = input.data_ptr::<i32>();
                     if pointer.is_null() || !pointer.is_aligned() {
                         return Err(invalid());
@@ -248,6 +413,7 @@ impl Kernel for RotaryKernel {
         {
             return Err(invalid());
         }
+        output.validate()?;
         let mut error = [0; 1024];
         // SAFETY: all live source and destination buffers match their compiled shapes and dtypes.
         let status = unsafe {
@@ -260,7 +426,7 @@ impl Kernel for RotaryKernel {
             )
         };
         if status != 0 {
-            return Err(diagnostic("execute RotaryEmbedding", &error));
+            return Err(diagnostic(&format!("execute {}", self.op_name), &error));
         }
         Ok(())
     }

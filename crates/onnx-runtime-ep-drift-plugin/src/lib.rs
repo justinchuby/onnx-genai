@@ -132,6 +132,7 @@ struct Backend {
     compile_quantized_conv: quantized_conv::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_rotary: rotary::Compile,
+    compile_mrotary: rotary::Compile,
     compile_attention: attention::Compile,
     compile_multi_head_attention: attention::Compile,
     compile_trilu: CompileTrilu,
@@ -219,6 +220,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_multi_head_attention: *library
                     .get(b"nxrt_drift_compile_multi_head_attention")
+                    .map_err(symbol_error)?,
+                compile_mrotary: *library
+                    .get(b"nxrt_drift_compile_mrotary")
                     .map_err(symbol_error)?,
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
@@ -1206,6 +1210,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if rotary::is_multimodal(node, opset) {
+            if let Err(error) = rotary::admit_multimodal(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 4]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if deform_conv::matches(node) {
             if let Err(error) = deform_conv::validate(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -2049,6 +2064,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
+        }
+        if rotary::is_multimodal(node, opset) {
+            return Ok(rotary::prepare_multimodal(node, Arc::clone(&self.backend)));
         }
         if let Some(spec) = rotary::Rotary::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

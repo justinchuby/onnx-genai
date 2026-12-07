@@ -3007,6 +3007,139 @@ fn check_matmul_nbits(
     Ok(())
 }
 
+fn check_mrotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    const BATCH: usize = 2;
+    const HEADS: usize = 2;
+    const WIDTH: usize = 11;
+    const HALF: usize = 5;
+    const ROWS: usize = 9;
+    let c: Vec<_> = (0..ROWS * HALF).map(|i| (i as f32 - 15.0) / 16.0).collect();
+    let s: Vec<_> = (0..ROWS * HALF).map(|i| (10.0 - i as f32) / 32.0).collect();
+    let cos = Tensor::from_f32(&[ROWS, HALF], &c)?;
+    let sin = Tensor::from_f32(&[ROWS, HALF], &s)?;
+    for heads_first in [false, true] {
+        for layout in [0, 1] {
+            for interleaved in [false, true] {
+                let mut graph = Graph::new();
+                graph.opset_imports.insert("com.microsoft".into(), 1);
+                let seq = Dim::Symbolic(graph.intern_symbol("sequence"));
+                let batch = Dim::Static(BATCH);
+                let metadata = if heads_first {
+                    vec![batch, Dim::Static(HEADS), seq, Dim::Static(WIDTH)]
+                } else {
+                    vec![batch, seq, Dim::Static(HEADS * WIDTH)]
+                };
+                let x = graph.create_named_value("x", DataType::Float32, metadata.clone());
+                let p = graph.create_named_value(
+                    "p",
+                    DataType::Int64,
+                    vec![Dim::Static(3), batch, seq],
+                );
+                let a =
+                    graph.create_named_value("cos", DataType::Float32, static_shape([ROWS, HALF]));
+                let b =
+                    graph.create_named_value("sin", DataType::Float32, static_shape([ROWS, HALF]));
+                let y = graph.create_named_value("y", DataType::Float32, metadata);
+                for id in [x, p, a, b] {
+                    graph.add_input(id);
+                }
+                graph.add_output(y);
+                let mut node = Node::new(
+                    NodeId(0),
+                    "MRotaryEmbedding",
+                    vec![Some(x), Some(p), Some(a), Some(b)],
+                    vec![y],
+                );
+                node.domain = "com.microsoft".into();
+                for (attr, value) in [
+                    ("num_heads", HEADS as i64),
+                    ("rotary_embedding_dim", (2 * HALF) as i64),
+                    ("mrope_layout", layout),
+                    ("interleaved", i64::from(interleaved)),
+                    ("is_packed_batching", 0),
+                ] {
+                    node.attributes.insert(attr.into(), Attribute::Int(value));
+                }
+                node.attributes
+                    .insert("mrope_section".into(), Attribute::Ints(vec![1, 2, 2]));
+                node.attributes
+                    .insert("scale".into(), Attribute::Float(0.5));
+                graph.insert_node(node);
+                let mut session = build(graph)?;
+                for sequence in [2, 1] {
+                    let dims = if heads_first {
+                        vec![BATCH, HEADS, sequence, WIDTH]
+                    } else {
+                        vec![BATCH, sequence, HEADS * WIDTH]
+                    };
+                    let inputs: Vec<_> = (0..BATCH * HEADS * sequence * WIDTH)
+                        .map(|i| (i as f32 - 31.0) / 8.0)
+                        .collect();
+                    let ids: Vec<_> = (0..3 * BATCH * sequence)
+                        .map(|i| ((i * 2 + i / (BATCH * sequence)) % ROWS) as i64)
+                        .collect();
+                    let x = Tensor::from_f32(&dims, &inputs)?;
+                    let p = Tensor::from_i64(&[3, BATCH, sequence], &ids)?;
+                    let result =
+                        session.run(&[("x", &x), ("p", &p), ("cos", &cos), ("sin", &sin)])?;
+                    let actual = result[0].to_vec_f32();
+                    let mut expected = inputs.clone();
+                    let streams = if layout == 0 {
+                        [0, 1, 1, 2, 2]
+                    } else {
+                        [0, 1, 2, 0, 1]
+                    };
+                    for (row, source) in inputs.chunks_exact(WIDTH).enumerate() {
+                        let token = if heads_first {
+                            (row / (HEADS * sequence)) * sequence + row % sequence
+                        } else {
+                            row / HEADS
+                        };
+                        for (pair, stream) in streams.into_iter().enumerate() {
+                            let (left, right) = if interleaved {
+                                (2 * pair, 2 * pair + 1)
+                            } else {
+                                (pair, pair + HALF)
+                            };
+                            let index =
+                                ids[stream * BATCH * sequence + token] as usize * HALF + pair;
+                            expected[row * WIDTH + left] =
+                                0.5 * (source[left] * c[index] - source[right] * s[index]);
+                            expected[row * WIDTH + right] =
+                                0.5 * (source[right] * c[index] + source[left] * s[index]);
+                        }
+                    }
+                    anyhow::ensure!(
+                        actual.len() == expected.len()
+                            && actual
+                                .iter()
+                                .zip(&expected)
+                                .all(|(a, b)| (a - b).abs() < 1e-6),
+                        "strict MRotaryEmbedding mismatch for heads_first={heads_first}, layout={layout}, interleaved={interleaved}, sequence={sequence}: {actual:?} vs {expected:?}"
+                    );
+                    if sequence == 1 {
+                        let mut invalid = ids.clone();
+                        invalid[2 * BATCH * sequence] = i64::MAX;
+                        let p = Tensor::from_i64(&[3, BATCH, sequence], &invalid)?;
+                        let err = session
+                            .run(&[("x", &x), ("p", &p), ("cos", &cos), ("sin", &sin)])
+                            .unwrap_err()
+                            .to_string();
+                        anyhow::ensure!(
+                            err.contains(&i64::MAX.to_string()),
+                            "invalid stream position lost in error: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "PASS: strict MRotaryEmbedding distinct temporal/height/width positions, both stream layouts and pairings, dynamic sequence and untouched head tail"
+    );
+    Ok(())
+}
+
 fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let (batch, sequence, heads, width, rotary) = (2, 3, 2, 7, 6);
     let positions = [4_i64, 0, 2, 3, 1, 4];
@@ -10033,6 +10166,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
     check_rotary(build)?;
+    check_mrotary(build)?;
     check_attention(build)?;
     check_multi_head_attention(build)?;
     check_external_attention(build)?;
