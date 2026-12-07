@@ -1581,7 +1581,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(stft::prepare(mode, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Einsum" {
-            return einsum::prepare(node, shapes, opset, Arc::clone(&self.backend));
+            return Ok(einsum::prepare(node, opset, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(

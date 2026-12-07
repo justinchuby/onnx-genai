@@ -4115,6 +4115,12 @@ fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         ("ii->i", vec![vec![3, 3]], vec![3]),
         ("ii->", vec![vec![3, 3]], vec![]),
         ("i,i,i->", vec![vec![9]; 3], vec![]),
+        (
+            "ij,ij,i,j,ij->ji",
+            vec![vec![3, 5], vec![3, 5], vec![3], vec![5], vec![3, 5]],
+            vec![5, 3],
+        ),
+        ("ji", vec![vec![3, 5]], vec![5, 3]),
         (",ij->ij", vec![vec![], vec![2, 3]], vec![2, 3]),
         (",->", vec![vec![], vec![]], vec![]),
         ("ik,kj->ij", vec![vec![3, 0], vec![0, 7]], vec![3, 7]),
@@ -4168,8 +4174,39 @@ fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
             );
         }
     }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 22);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let inner = Dim::Symbolic(graph.intern_symbol("inner"));
+    let columns = Dim::Symbolic(graph.intern_symbol("columns"));
+    let left = graph.create_named_value("left", DataType::Float32, vec![rows, inner]);
+    let right = graph.create_named_value("right", DataType::Float32, vec![inner, columns]);
+    let output = graph.create_named_value("result", DataType::Float32, vec![columns, rows]);
+    graph.add_input(left);
+    graph.add_input(right);
+    graph.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "Einsum",
+        vec![Some(left), Some(right)],
+        vec![output],
+    );
+    node.attributes
+        .insert("equation".into(), Attribute::String(b"ik,kj->ji".to_vec()));
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    for (rows, inner, columns) in [(2, 3, 5), (3, 4, 2), (2, 0, 3), (2, 3, 5)] {
+        let left = Tensor::from_f32(&[rows, inner], &vec![2.0; rows * inner])?;
+        let right = Tensor::from_f32(&[inner, columns], &vec![3.0; inner * columns])?;
+        let actual = session.run(&[("left", &left), ("right", &right)])?;
+        assert_eq!(actual[0].shape, [columns, rows]);
+        assert_eq!(
+            actual[0].to_vec_f32(),
+            vec![6.0 * inner as f32; rows * columns]
+        );
+    }
     println!(
-        "PASS: strict FP32 Einsum GEMM, ellipsis, diagonal, scalar, multi-operand and empty extents"
+        "PASS: strict FP32 Einsum GEMM, ellipsis, diagonal, scalar, multi-operand and changing extents"
     );
     Ok(())
 }

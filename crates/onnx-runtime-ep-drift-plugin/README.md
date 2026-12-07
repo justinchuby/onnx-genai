@@ -95,7 +95,8 @@ the scaled pivot product directly to FP16. Both types return one for each
 empty square matrix.
 FP32 Einsum uses the shared ONNX equation planner. Compatible contractions run
 through batched GPU MatMul. A GPU product-and-sum kernel covers other equations,
-including repeated labels, ellipsis broadcasting and variadic inputs.
+including repeated labels, ellipsis broadcasting and variadic inputs. Sessions
+with symbolic shapes specialize the GPU graph from the current input extents.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects

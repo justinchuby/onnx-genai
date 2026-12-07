@@ -314,28 +314,37 @@ impl Geometry {
     }
 }
 
-pub(super) fn prepare(
-    node: &Node,
-    shapes: &[Vec<usize>],
-    opset: u64,
-    backend: Arc<Backend>,
-) -> Result<Box<dyn Kernel>> {
-    let plan = plan(node, shapes, opset)?;
-    Ok(Box::new(EinsumKernel {
-        equation: plan.equation().to_owned(),
-        shapes: shapes.to_vec(),
-        geometry: Geometry::new(&plan, shapes)?,
+pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(EinsumKernel {
+        node: node.clone(),
+        opset,
         backend,
         compiled: Mutex::new(None),
-    }))
+    })
+}
+
+struct Specialization {
+    shapes: Vec<Vec<usize>>,
+    geometry: Geometry,
+    graph: Option<DeviceGraph>,
+}
+
+impl Specialization {
+    fn new(node: &Node, shapes: Vec<Vec<usize>>, opset: u64) -> Result<Self> {
+        let plan = plan(node, &shapes, opset)?;
+        Ok(Self {
+            geometry: Geometry::new(&plan, &shapes)?,
+            shapes,
+            graph: None,
+        })
+    }
 }
 
 struct EinsumKernel {
-    equation: String,
-    shapes: Vec<Vec<usize>>,
-    geometry: Geometry,
+    node: Node,
+    opset: u64,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<DeviceGraph>>,
+    compiled: Mutex<Option<Specialization>>,
 }
 
 impl Kernel for EinsumKernel {
@@ -343,31 +352,53 @@ impl Kernel for EinsumKernel {
         let [output] = outputs else {
             return Err(failure("requires one output"));
         };
-        let geometry = &self.geometry;
-        if inputs.len() != self.shapes.len()
-            || output.shape != geometry.output_shape
+        if inputs.len() != self.node.inputs.len() {
+            return Err(failure(format_args!(
+                "expected {} operands, got {}",
+                self.node.inputs.len(),
+                inputs.len()
+            )));
+        }
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| failure("compiled graph lock is poisoned"))?;
+        if compiled.as_ref().is_none_or(|cached| {
+            cached
+                .shapes
+                .iter()
+                .zip(inputs)
+                .any(|(shape, input)| shape != input.shape)
+        }) {
+            let shapes = inputs.iter().map(|input| input.shape.to_vec()).collect();
+            compiled.replace(Specialization::new(&self.node, shapes, self.opset)?);
+        }
+        let specialization = compiled
+            .as_mut()
+            .expect("runtime shape specialization was prepared");
+        let geometry = &specialization.geometry;
+        if output.shape != geometry.output_shape
             || output.is_absent()
             || output.dtype != DataType::Float32
             || !output.is_contiguous()
             || !output.device.is_host_accessible()
         {
             return Err(failure(format_args!(
-                "equation {} requires a dense host FP32 output with shape {:?}",
-                self.equation, geometry.output_shape
+                "requires a dense host FP32 output with shape {:?}, got {:?}",
+                geometry.output_shape, output.shape
             )));
         }
         output.validate()?;
         let mut sources = Vec::with_capacity(inputs.len());
-        for (index, (input, shape)) in inputs.iter().zip(&self.shapes).enumerate() {
+        for (index, input) in inputs.iter().enumerate() {
             if input.is_absent()
                 || input.dtype != DataType::Float32
-                || input.shape != shape.as_slice()
                 || !input.is_contiguous()
                 || !input.device.is_host_accessible()
             {
                 return Err(failure(format_args!(
-                    "equation {} requires operand {index} to be dense host FP32 with shape {shape:?}",
-                    self.equation
+                    "operand {index} must be dense host FP32, got {:?} with shape {:?}",
+                    input.dtype, input.shape
                 )));
             }
             input.validate()?;
@@ -392,12 +423,8 @@ impl Kernel for EinsumKernel {
         if !destination.is_aligned() {
             return Err(failure("output is not naturally aligned"));
         }
-        let mut compiled = self
-            .compiled
-            .lock()
-            .map_err(|_| failure("compiled graph lock is poisoned"))?;
         let mut error = [0; 1024];
-        let graph = match compiled.as_ref() {
+        let graph = match specialization.graph.as_ref() {
             Some(graph) => graph,
             None => {
                 let gemm = geometry.gemm.as_ref().map(MatMul::descriptor);
@@ -416,7 +443,7 @@ impl Kernel for EinsumKernel {
                 let handle = unsafe {
                     (self.backend.compile_einsum)(&descriptor, error.as_mut_ptr(), error.len())
                 };
-                compiled.insert(DeviceGraph {
+                specialization.graph.insert(DeviceGraph {
                     handle: NonNull::new(handle)
                         .ok_or_else(|| diagnostic("compile Einsum", &error))?,
                     backend: Arc::clone(&self.backend),
