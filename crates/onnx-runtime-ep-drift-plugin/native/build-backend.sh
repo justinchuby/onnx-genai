@@ -51,8 +51,8 @@ if [[ $platform == Darwin ]]; then bazel_flags+=(--config=macos); fi
 case "$platform" in
   MINGW*|MSYS*|CYGWIN*)
     bazel_flags+=(--cxxopt=/std:c++20)
-    # Git Bash otherwise treats the MSVC option value as a POSIX path.
-    export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}--cxxopt=/"
+    # Preserve the MSVC option and Bazel package labels in Git Bash.
+    export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}--cxxopt=/;//"
     ;;
   *) bazel_flags+=(--cxxopt=-std=c++20) ;;
 esac
