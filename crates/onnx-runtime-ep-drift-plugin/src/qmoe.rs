@@ -174,8 +174,8 @@ impl Spec {
                 }
             })
         };
-        let groups1 = if block == 0 { 1 } else { hidden / block };
-        let groups2 = if block == 0 { 1 } else { inter / block };
+        let groups1 = hidden.checked_div(block).unwrap_or(1);
+        let groups2 = inter.checked_div(block).unwrap_or(1);
         if shapes.len() < node.inputs.len()
             || !scale_shape(3, fc1, groups1)
             || !scale_shape(6, fc2, groups2)
@@ -234,11 +234,13 @@ impl Spec {
     }
 }
 
+type SpecializedGraph = ([i32; 13], DeviceGraph);
+
 struct QMoe {
     node: Node,
     backend: Arc<Backend>,
     constants: [bool; 4],
-    graphs: Mutex<[Option<([i32; 13], DeviceGraph)>; 3]>,
+    graphs: Mutex<[Option<SpecializedGraph>; 3]>,
 }
 
 impl Kernel for QMoe {

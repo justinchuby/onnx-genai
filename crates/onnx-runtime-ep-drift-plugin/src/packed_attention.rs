@@ -116,7 +116,7 @@ impl Attributes {
             let [v_tokens, v_hidden] = *shapes[2] else {
                 return Err(failure("separate value must have shape [tokens,v_hidden]"));
             };
-            if query != &shapes[1]
+            if query != shapes[1]
                 || tokens != v_tokens
                 || hidden == 0
                 || v_hidden == 0

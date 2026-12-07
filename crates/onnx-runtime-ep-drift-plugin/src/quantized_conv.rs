@@ -210,15 +210,14 @@ impl QuantizedConv {
         } else {
             1
         };
-        if let Mode::Linear { bias } = mode {
-            if shapes[1] != shapes[xz]
+        if let Mode::Linear { bias } = mode
+            && (shapes[1] != shapes[xz]
                 || shapes[4] != shapes[wz]
                 || shapes[6] != shapes[7]
                 || !scalar(&shapes[6])
-                || (bias && shapes[8] != [filters])
-            {
-                return None;
-            }
+                || (bias && shapes[8] != [filters]))
+        {
+            return None;
         }
         Some(Self {
             geometry: Geometry::parse(node, x, w, weight_parameters)?,

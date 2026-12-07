@@ -1,3 +1,6 @@
+// The integration fixture inspects errors returned by the public Session API.
+#![allow(clippy::result_large_err)]
+
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context as _;
@@ -597,7 +600,9 @@ fn check_log_cum_sum_exp(
         verify(&mut strided, &[2, 0, 3], 1, &[])?;
 
         let mut special = build(graph(dtype, 2, Some(-1)))?;
-        use std::f32::{INFINITY as INF, NAN, NEG_INFINITY as NINF};
+        const INF: f32 = f32::INFINITY;
+        const NINF: f32 = f32::NEG_INFINITY;
+        const NAN: f32 = f32::NAN;
         verify(
             &mut special,
             &[5, 4],
@@ -2992,6 +2997,7 @@ fn check_packed_rms_normalization(
 ) -> anyhow::Result<()> {
     const EPSILON: f32 = 0.0625;
 
+    #[allow(clippy::too_many_arguments)]
     fn graph(
         name: &str,
         domain: &str,
@@ -4216,7 +4222,7 @@ fn check_quantized_conv(
                         let mut total = 0i32;
                         for kh in 0..2 {
                             for kw in 0..2 {
-                                let ih = oh as i32 + 2 * kh as i32 - 1;
+                                let ih = oh + 2 * kh as i32 - 1;
                                 let iw = 2 * ow + kw;
                                 if (0..3).contains(&ih) && iw < 4 {
                                     let x_i = ((n * 2 + channel / 2) * 3 + ih as usize) * 4 + iw;
@@ -10502,9 +10508,9 @@ fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
             .collect();
         let x = Tensor::from_f32(&shape, &data)?;
         for &(axis, length) in runs {
+            let length: i32 = length;
             let axis_tensor = Tensor::from_i64(&[], &[axis])?;
-            let length_tensor =
-                Tensor::from_raw(DataType::Int32, vec![], &(length as i32).to_le_bytes())?;
+            let length_tensor = Tensor::from_raw(DataType::Int32, vec![], &length.to_le_bytes())?;
             let mut feeds = vec![("x", &x), ("length", &length_tensor)];
             if opset >= 20 {
                 feeds.push(("axis", &axis_tensor));
@@ -10579,7 +10585,7 @@ fn check_gated_recurrence(
             "LSTM",
             "input_forget",
             1,
-            [-0.037_205_04, -0.046_828_8, 0.064_125_65, -0.084_711_976],
+            [-0.037_205_04, -0.046_828_8, 0.064_125_65, -0.084_711_98],
             [0.114_233_54, -0.082_407_29],
         ),
     ];
@@ -10795,8 +10801,7 @@ fn check_gpu_sampling(
     let invalid = Tensor::from_f32(&[1, 4], &[0., 0.5, f32::NAN, 1.])?;
     let error = build(graph_for("Bernoulli", DataType::Float32, None))?
         .run(&[("distribution", &invalid)])
-        .err()
-        .expect("NaN probability");
+        .expect_err("NaN probability");
     assert!(
         error.to_string().contains("probability at flat index 2"),
         "{error}"
@@ -10862,8 +10867,7 @@ fn check_gpu_sampling(
         let invalid = Tensor::from_f32(&[1, 4], &[f32::NEG_INFINITY; 4])?;
         let error = build(graph_for("Multinomial", dtype, Some(71)))?
             .run(&[("distribution", &invalid)])
-            .err()
-            .expect("empty support");
+            .expect_err("empty support");
         assert!(error.to_string().contains("no finite value"), "{error}");
         let next = read(&session.run(&[("distribution", &scores)])?[0]);
         assert_ne!(draws, next);

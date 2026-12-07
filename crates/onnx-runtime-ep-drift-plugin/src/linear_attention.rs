@@ -290,7 +290,7 @@ impl Spec {
         };
         let cap = (i32::MAX - 3) as usize;
         let padded = |n: usize| n.checked_add(3).map(|p| p / 4 * 4).unwrap_or(usize::MAX);
-        let state_batches = batch.checked_mul(self.window.max(1)).unwrap_or(usize::MAX);
+        let state_batches = batch.saturating_mul(self.window.max(1));
         let products = [
             [batch, seq, heads.query, padded(dk)],
             [batch, seq, packed_keys, padded(dk)],

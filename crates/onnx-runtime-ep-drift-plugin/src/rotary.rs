@@ -133,10 +133,12 @@ pub(super) fn prepare_multimodal(node: &Node, backend: Arc<Backend>) -> Box<dyn 
     })
 }
 
+type CompiledRotary = (Vec<Vec<usize>>, DataType, Box<dyn Kernel>);
+
 struct MultimodalDispatch {
     node: Node,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<(Vec<Vec<usize>>, DataType, Box<dyn Kernel>)>>,
+    compiled: Mutex<Option<CompiledRotary>>,
 }
 
 impl Kernel for MultimodalDispatch {

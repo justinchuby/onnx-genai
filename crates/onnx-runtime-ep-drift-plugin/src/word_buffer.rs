@@ -10,7 +10,10 @@ pub(super) struct WordInput<'a> {
 impl<'a> WordInput<'a> {
     pub(super) fn new(bytes: &'a [u8]) -> Self {
         let mut staging = Vec::new();
-        if bytes.is_empty() || bytes.len() % 4 != 0 || !bytes.as_ptr().cast::<u32>().is_aligned() {
+        if bytes.is_empty()
+            || !bytes.len().is_multiple_of(4)
+            || !bytes.as_ptr().cast::<u32>().is_aligned()
+        {
             staging.resize(bytes.len().div_ceil(4).max(1), 0);
             // SAFETY: staging holds every input byte and any required padding.
             unsafe {
@@ -62,7 +65,7 @@ pub(super) unsafe fn with_word_output(
 ) -> Result<()> {
     let output_words = output_bytes.div_ceil(4);
     let mut staged_output = Vec::<u32>::new();
-    let destination = if output_bytes % 4 != 0 || !output.cast::<u32>().is_aligned() {
+    let destination = if !output_bytes.is_multiple_of(4) || !output.cast::<u32>().is_aligned() {
         staged_output.resize(output_words, 0);
         staged_output.as_mut_ptr()
     } else {

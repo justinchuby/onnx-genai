@@ -168,11 +168,11 @@ impl NonMaxSuppression {
             if status != 0 {
                 return Err(diagnostic("execute NonMaxSuppression overlap tile", &error));
             }
-            for index in start..end {
+            for (index, &candidate) in candidates.iter().enumerate().take(end).skip(start) {
                 if is_suppressed(&suppressed, index) {
                     continue;
                 }
-                kept.push(candidates[index]);
+                kept.push(candidate);
                 if kept.len() == limit {
                     return Ok(kept);
                 }

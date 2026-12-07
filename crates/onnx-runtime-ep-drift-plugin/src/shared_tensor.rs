@@ -144,22 +144,6 @@ impl SharedTensor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_backend_library_names_the_configured_path() {
-        let directory = std::env::temp_dir();
-        let path = directory.join("nxrt-nonexistent-drift-shared-backend");
-        // SAFETY: the test supplies a nonexistent path without loading native code.
-        let Err(error) = (unsafe { SharedBackend::load(&path) }) else {
-            panic!("unexpected Drift library at {}", path.display());
-        };
-        assert!(error.to_string().contains(&path.display().to_string()));
-    }
-}
-
 fn ffi_status(
     error: *mut c_char,
     capacity: usize,
@@ -266,4 +250,20 @@ unsafe extern "C" fn release_allocator(owner: *mut c_void) {
         // SAFETY: the caller releases the unique allocator context exactly once.
         unsafe { drop(Box::from_raw(owner.cast::<Arc<SharedBackend>>())) };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_backend_library_names_the_configured_path() {
+        let directory = std::env::temp_dir();
+        let path = directory.join("nxrt-nonexistent-drift-shared-backend");
+        // SAFETY: the test supplies a nonexistent path without loading native code.
+        let Err(error) = (unsafe { SharedBackend::load(&path) }) else {
+            panic!("unexpected Drift library at {}", path.display());
+        };
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
 }
