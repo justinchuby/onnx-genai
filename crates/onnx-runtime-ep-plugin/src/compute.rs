@@ -155,6 +155,8 @@ pub enum ShapeInference {
     WindowPool(onnx_runtime_ir::pooling::Window2d),
     /// Global pooling preserves N and C and reduces every spatial axis.
     GlobalPool,
+    /// DynamicQuantizeLinear returns codes and two scalar parameters.
+    DynamicQuantizeLinear,
     /// TopK returns two tensors whose selected axis is the runtime K.
     TopK { axis: i64 },
     /// Reduction ops with keepdims / axes.
@@ -787,6 +789,7 @@ impl ShapeInference {
             "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
+            "DynamicQuantizeLinear" => Self::DynamicQuantizeLinear,
             "TopK" if opset >= 10 => Self::TopK {
                 axis: int_attr("axis").unwrap_or(-1),
             },
@@ -6114,6 +6117,13 @@ fn infer_shapes(
             let mut output = input.shape.to_vec();
             output[2..].fill(1);
             Ok(vec![output])
+        }
+
+        ShapeInference::DynamicQuantizeLinear => {
+            let [input] = inputs else {
+                return Err("DynamicQuantizeLinear: expected one input".into());
+            };
+            Ok(vec![input.shape.to_vec(), vec![], vec![]])
         }
 
         ShapeInference::TopK { axis } => {

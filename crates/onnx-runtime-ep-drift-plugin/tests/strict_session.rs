@@ -763,6 +763,68 @@ fn check_quantize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     Ok(())
 }
 
+fn check_dynamic_quantize(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let y = graph.create_named_value("y", DataType::Uint8, static_shape([2, 3]));
+    let scale = graph.create_named_value("scale", DataType::Float32, static_shape([]));
+    let zero = graph.create_named_value("zero", DataType::Uint8, static_shape([]));
+    graph.add_input(input);
+    for output in [y, scale, zero] {
+        graph.add_output(output);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "DynamicQuantizeLinear",
+        vec![Some(input)],
+        vec![y, scale, zero],
+    ));
+    let mut session = build(graph)?;
+    for (input, expected, scale, zero) in [
+        (
+            [-128., 127., -0.5, 0.5, 1.5, -1.5],
+            [0, 255, 128, 128, 130, 126],
+            1.,
+            128,
+        ),
+        ([0., 510., 1., 3., 5., 7.], [0, 255, 0, 2, 2, 4], 2., 0),
+        (
+            [-255., -32., -0.5, -1.5, -3., -1.],
+            [0, 223, 255, 253, 252, 254],
+            1.,
+            255,
+        ),
+        (
+            [-128., 127., f32::NAN, 0.5, 1.5, -1.5],
+            [0, 255, 0, 128, 130, 126],
+            1.,
+            128,
+        ),
+        ([0.; 6], [0; 6], 1., 0),
+    ] {
+        let x = Tensor::from_f32(&[2, 3], &input)?;
+        let actual = session.run(&[("x", &x)])?;
+        anyhow::ensure!(
+            actual[0].as_bytes() == expected
+                && actual[1].shape.is_empty()
+                && actual[1].to_vec_f32() == [scale]
+                && actual[2].shape.is_empty()
+                && actual[2].as_bytes() == [zero],
+            "strict DynamicQuantizeLinear for {input:?}: got {:?}, {:?}, {:?}",
+            actual[0].as_bytes(),
+            actual[1].to_vec_f32(),
+            actual[2].as_bytes()
+        );
+    }
+    println!(
+        "PASS: strict DynamicQuantizeLinear recomputes integer codes, scale and zero point on the GPU"
+    );
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2406,6 +2468,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_lrn(build)?;
     check_dequantize(build)?;
     check_quantize(build)?;
+    check_dynamic_quantize(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

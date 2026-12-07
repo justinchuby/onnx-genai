@@ -9,7 +9,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
-#include <optional>
+#include <set>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -1840,6 +1840,156 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
   }
 }
 
+// The quotient must be bounded before conversion to integer, including infinities.
+static std::string QuantizedCode(const std::string &lower,
+                                 const std::string &upper,
+                                 const std::string &offset,
+                                 const std::string &output,
+                                 bool nan_code_zero = false) {
+  const auto nan_quotient = nan_code_zero ? "ucl::Convert<float>(-" + offset + ")" : "0.0f";
+  return std::string(R"(
+      uint magnitude = ucl::Reinterpret<float, uint>(quotient) & 0x7fffffffu;
+)") + "      if (magnitude > 0x7f800000u) { quotient = " + nan_quotient + "; }\n" +
+      "      float bounded = clamp(quotient, ucl::Convert<float>(" +
+      lower + " - " + offset + "), ucl::Convert<float>(" + upper + " - " + offset +
+      "));\n" + R"(
+      float integral = floor(bounded);
+      float fraction = bounded - integral;
+      bool odd = (ucl::Convert<int>(integral) & 1) != 0;
+      if (fraction > 0.5f || (fraction == 0.5f && odd)) { integral += 1.0f; }
+)" + "      " + output + " = ucl::Convert<int>(integral) + " + offset + ";\n";
+}
+
+static ml_drift::TensorHandle AffineTransform(
+    ml_drift::GpuModelBuilder &builder,
+    const std::vector<ml_drift::TensorHandle> &sources, int32_t axis,
+    int32_t block, int32_t lower, int32_t upper, bool nan_code_zero = false) {
+  using namespace ml_drift;
+  const bool quantize = lower < upper;
+  const bool zero = sources.size() == 3;
+  const auto &code = sources[0];
+  const auto &scale_tensor = sources[1];
+  const auto output_type = quantize ? DataType::kInt32 : DataType::kFloat32;
+  const auto result = builder.AddTensor(code.tensor_desc.GetBHWCShape(), output_type);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("code", code.tensor_desc);
+  op->AddSrcTensor("scale", scale_tensor.tensor_desc);
+  if (zero) op->AddSrcTensor("zero", sources[2].tensor_desc);
+  op->AddDstTensor("dst", result.tensor_desc);
+  op->args_.AddInt("axis", axis);
+  op->args_.AddInt("block", block);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+int linear = ucl::GetGlobalId<0>();
+int b = linear % args.dst.Batch();
+int x = linear / args.dst.Batch();
+int y = ucl::GetGlobalId<1>();
+int s = ucl::GetGlobalId<2>();
+if (x >= args.dst.Width() || y >= args.dst.Height() ||
+    s >= args.dst.Slices()) return;
+int sb = b;
+int sx = x;
+int sy = y;
+if (args.axis == 0) { sb = sb / args.block; }
+if (args.axis == 1) { sy = sy / args.block; }
+if (args.axis == 2) { sx = sx / args.block; }
+if (args.scale.Batch() == 1) { sb = 0; }
+if (args.scale.Height() == 1) { sy = 0; }
+if (args.scale.Width() == 1) { sx = 0; }
+args.code::type codes = args.code.Read(x, y, s, b);
+args.dst::type result = args.dst::zero_value;
+for (int lane = 0; lane < 4; ++lane) {
+  int channel = s * 4 + lane;
+  if (channel < args.dst.Channels()) {
+    int sc = channel;
+    if (args.axis == 3) { sc = sc / args.block; }
+    if (args.scale.Channels() == 1) { sc = 0; }
+    float4 scales = args.scale.Read(sx, sy, sc / 4, sb);
+    int offset = 0;
+)";
+  if (zero) {
+    op->code_ += R"(
+    args.zero::type zero = args.zero.Read(sx, sy, sc / 4, sb);
+    offset = zero[sc % 4];
+)";
+  }
+  if (quantize) {
+    op->args_.AddInt("lower", lower);
+    op->args_.AddInt("upper", upper);
+    op->code_ += R"(
+    float quotient = codes[lane] / scales[sc % 4];
+)";
+    op->code_ += QuantizedCode("args.lower", "args.upper", "offset", "result[lane]", nan_code_zero);
+  } else {
+    op->code_ += R"(
+    result[lane] = ucl::Convert<float>(codes[lane] - offset) * scales[sc % 4];
+)";
+  }
+  op->code_ += R"(
+  }
+}
+args.dst.Write(result, x, y, s, b);
+}
+)";
+  builder.AddGpuOperation(sources, result, std::move(op), quantize ? "onnx_quantize_linear" : "onnx_dequantize_linear");
+  return result;
+}
+
+static std::array<ml_drift::TensorHandle, 3> DynamicQuantize(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input) {
+  using namespace ml_drift;
+  ElementwiseDescriptor finite_range;
+  for (char lane : {'x', 'y', 'z', 'w'}) {
+    const std::string component(1, lane);
+    const std::string value = "in_value." + component;
+    finite_range.code += "out_value." + component +
+        " = (ucl::Reinterpret<float, uint>(" + value +
+        ") & 0x7fffffffu) > 0x7f800000u ? 0.0f : " + value + ";\n";
+  }
+  const auto clean = builder.Elementwise(input, std::move(finite_range), "onnx_nan_to_zero");
+  const std::set<Axis> axes = {Axis::kBatch, Axis::kHeight,
+                                        Axis::kWidth, Axis::kChannels};
+  const auto minimum = builder.Reduce(clean, Reduce::Type::kMinimum, axes);
+  const auto maximum = builder.Reduce(clean, Reduce::Type::kMaximum, axes);
+  const BHWC scalar(1, 1, 1, 1);
+  const auto scale = builder.AddTensor(scalar, DataType::kFloat32);
+  const auto zero = builder.AddTensor(scalar, DataType::kInt32);
+  auto parameters = std::make_unique<FixedGridOperation>(int3(1, 1, 1));
+  parameters->AddSrcTensor("minimum", minimum.tensor_desc);
+  parameters->AddSrcTensor("maximum", maximum.tensor_desc);
+  parameters->AddDstTensor("scale", scale.tensor_desc);
+  parameters->AddDstTensor("zero", zero.tensor_desc);
+  parameters->code_ = R"(
+MAIN_FUNCTION($0) {
+  if (ucl::GetGlobalId<0>() != 0 || ucl::GetGlobalId<1>() != 0 ||
+      ucl::GetGlobalId<2>() != 0) return;
+  float4 minima = args.minimum.Read(0, 0, 0, 0);
+  float4 maxima = args.maximum.Read(0, 0, 0, 0);
+  float low = min(minima.x, 0.0f);
+  float high = max(maxima.x, 0.0f);
+  float step = (high - low) / 255.0f;
+  if (step == 0.0f) { step = 1.0f; }
+  float quotient = -low / step;
+  int offset = 0;
+)";
+  parameters->code_ += QuantizedCode("0", "255", "0", "offset");
+  parameters->code_ += R"(
+  float4 scales = args.scale::zero_value;
+  args.zero::type zeros = args.zero::zero_value;
+  scales.x = step;
+  zeros.x = offset;
+  args.scale.Write(scales, 0, 0, 0, 0);
+  args.zero.Write(zeros, 0, 0, 0, 0);
+}
+)";
+  builder.AddGpuOperation({minimum, maximum}, std::vector<TensorHandle>{scale, zero},
+                          std::move(parameters), "onnx_dynamic_quantization_parameters");
+  const auto values = AffineTransform(builder, {input, scale, zero}, 0, 1, 0, 255,
+                                      /*nan_code_zero=*/true);
+  return {values, scale, zero};
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
@@ -1859,7 +2009,7 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     const BHWC shape(input[0], input[1], input[2], input[3]);
     const auto value = builder.AddTensor(shape, DataType::kFloat32);
     auto result = value;
-    std::optional<TensorHandle> index_output;
+    std::vector<TensorHandle> extra_outputs;
     switch (op) {
       case NXRT_DRIFT_TRANSPOSE:
         result = builder.Transpose(value, BHWC(permutation[0], permutation[1],
@@ -1868,6 +2018,12 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_SOFTMAX_LAST:
         result = builder.Softmax(value);
         break;
+      case NXRT_DRIFT_DYNAMIC_QUANTIZE: {
+        const auto quantized = DynamicQuantize(builder, value);
+        result = quantized[0];
+        extra_outputs = {quantized[1], quantized[2]};
+        break;
+      }
       case NXRT_DRIFT_TOP_K: {
         if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
             permutation[1] <= 0 || permutation[1] > input[permutation[0]] ||
@@ -1877,7 +2033,7 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         const auto selected = SelectTopK(builder, value, permutation[0],
                                          permutation[1], permutation[2] != 0);
         result = selected[0];
-        index_output = selected[1];
+        extra_outputs.push_back(selected[1]);
         break;
       }
       case NXRT_DRIFT_ARG_REDUCTION:
@@ -2076,12 +2232,11 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     graph->outputs = {result.id};
     graph->input_ports = {{shape}};
     graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
-                            op == NXRT_DRIFT_ARG_REDUCTION ? DataType::kInt32
-                                                         : DataType::kFloat32}};
-    if (index_output) {
-      graph->outputs.push_back(index_output->id);
+                            result.tensor_desc.GetDataType()}};
+    for (const auto &extra : extra_outputs) {
+      graph->outputs.push_back(extra.id);
       graph->output_ports.push_back(
-          {index_output->tensor_desc.GetBHWCShape(), DataType::kInt32});
+          {extra.tensor_desc.GetBHWCShape(), extra.tensor_desc.GetDataType()});
     }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift layout graph",
@@ -2396,84 +2551,13 @@ nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t sca
     const auto output_type = quantize ? DataType::kInt32 : DataType::kFloat32;
     const auto code = builder.AddTensor(shape, input_type);
     const auto scale_tensor = builder.AddTensor(scale_shape, DataType::kFloat32);
-    const auto result = builder.AddTensor(shape, output_type);
     graph->input_ports = {{shape, input_type}, {scale_shape, DataType::kFloat32}};
     std::vector<TensorHandle> sources{code, scale_tensor};
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("code", code.tensor_desc);
-    op->AddSrcTensor("scale", scale_tensor.tensor_desc);
     if (zero) {
-      const auto zero_tensor = builder.AddTensor(scale_shape, DataType::kInt32);
+      sources.push_back(builder.AddTensor(scale_shape, DataType::kInt32));
       graph->input_ports.push_back({scale_shape, DataType::kInt32});
-      sources.push_back(zero_tensor);
-      op->AddSrcTensor("zero", zero_tensor.tensor_desc);
     }
-    op->AddDstTensor("dst", result.tensor_desc);
-    op->args_.AddInt("axis", axis);
-    op->args_.AddInt("block", block);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int linear = ucl::GetGlobalId<0>();
-  int b = linear % args.dst.Batch();
-  int x = linear / args.dst.Batch();
-  int y = ucl::GetGlobalId<1>();
-  int s = ucl::GetGlobalId<2>();
-  if (x >= args.dst.Width() || y >= args.dst.Height() ||
-      s >= args.dst.Slices()) return;
-  int sb = b;
-  int sx = x;
-  int sy = y;
-  if (args.axis == 0) { sb = sb / args.block; }
-  if (args.axis == 1) { sy = sy / args.block; }
-  if (args.axis == 2) { sx = sx / args.block; }
-  if (args.scale.Batch() == 1) { sb = 0; }
-  if (args.scale.Height() == 1) { sy = 0; }
-  if (args.scale.Width() == 1) { sx = 0; }
-  args.code::type codes = args.code.Read(x, y, s, b);
-  args.dst::type result = args.dst::zero_value;
-  for (int lane = 0; lane < 4; ++lane) {
-    int channel = s * 4 + lane;
-    if (channel < args.dst.Channels()) {
-      int sc = channel;
-      if (args.axis == 3) { sc = sc / args.block; }
-      if (args.scale.Channels() == 1) { sc = 0; }
-      float4 scales = args.scale.Read(sx, sy, sc / 4, sb);
-      int offset = 0;
-)";
-    if (zero) {
-      op->code_ += R"(
-      args.zero::type zero = args.zero.Read(sx, sy, sc / 4, sb);
-      offset = zero[sc % 4];
-)";
-    }
-    if (quantize) {
-      op->args_.AddInt("lower", lower);
-      op->args_.AddInt("upper", upper);
-      op->code_ += R"(
-      float quotient = codes[lane] / scales[sc % 4];
-      uint magnitude = ucl::Reinterpret<float, uint>(quotient) & 0x7fffffffu;
-      if (magnitude > 0x7f800000u) { quotient = 0.0f; }
-      float bounded = clamp(quotient, ucl::Convert<float>(args.lower - offset),
-                                     ucl::Convert<float>(args.upper - offset));
-      float integral = floor(bounded);
-      float fraction = bounded - integral;
-      bool odd = (ucl::Convert<int>(integral) & 1) != 0;
-      if (fraction > 0.5f || (fraction == 0.5f && odd)) { integral += 1.0f; }
-      result[lane] = ucl::Convert<int>(integral) + offset;
-)";
-    } else {
-      op->code_ += R"(
-      result[lane] = ucl::Convert<float>(codes[lane] - offset) * scales[sc % 4];
-)";
-    }
-    op->code_ += R"(
-    }
-  }
-  args.dst.Write(result, x, y, s, b);
-}
-)";
-    builder.AddGpuOperation(sources, result, std::move(op), quantize ? "onnx_quantize_linear" : "onnx_dequantize_linear");
+    const auto result = AffineTransform(builder, sources, axis, block, lower, upper);
     for (const auto &source : sources) graph->inputs.push_back(source.id);
     graph->outputs = {result.id};
     graph->output_ports = {{shape, output_type}};

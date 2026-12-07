@@ -897,6 +897,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if node.op_type == "DynamicQuantizeLinear" {
+                return dtypes == [DataType::Float32]
+                    && affine_quantization::DynamicQuantize::parse(node, opset, shapes).is_some();
+            }
             if matches!(node.op_type.as_str(), "DequantizeLinear" | "QuantizeLinear") {
                 return affine_quantization::AffineQuantization::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -1127,6 +1131,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(spec) = affine_quantization::DynamicQuantize::parse(node, opset, shapes) {
+            return spec.compile(Arc::clone(&self.backend));
         }
         if let Some(spec) = affine_quantization::AffineQuantization::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

@@ -412,3 +412,126 @@ unsafe fn write_codes(output: *mut u8, dtype: DataType, codes: &[i32]) {
         }
     }
 }
+
+pub(super) struct DynamicQuantize {
+    input: Vec<usize>,
+    wire: [i32; 4],
+}
+
+impl DynamicQuantize {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "DynamicQuantizeLinear"
+            || !node.is_default_domain()
+            || opset < 11
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+        {
+            return None;
+        }
+        let [input] = shapes else { return None };
+        Some(Self {
+            wire: bhwc(input)?,
+            input: input.clone(),
+        })
+    }
+
+    pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        const DYNAMIC_QUANTIZE: u32 = 25;
+        let mut error = [0; 1024];
+        // SAFETY: the shape descriptor has four live entries. This layout has no parameters.
+        let handle = unsafe {
+            (backend.compile_layout)(
+                DYNAMIC_QUANTIZE,
+                self.wire.as_ptr(),
+                std::ptr::null(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(DynamicQuantizeKernel {
+            input: self.input,
+            graph: DeviceGraph {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile DynamicQuantizeLinear", &error))?,
+                backend,
+            },
+        }))
+    }
+}
+
+struct DynamicQuantizeKernel {
+    input: Vec<usize>,
+    graph: DeviceGraph,
+}
+
+impl Kernel for DynamicQuantizeKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let invalid = || {
+            EpError::KernelFailed(
+            "ML Drift DynamicQuantizeLinear requires dense host FP32 input, UINT8 codes, scalar FP32 scale and scalar UINT8 zero point".into()
+        )
+        };
+        let ([input], [codes, scale, zero]) = (inputs, outputs) else {
+            return Err(invalid());
+        };
+        let dense = |output: &TensorMut, shape: &[usize], dtype| {
+            output.shape == shape
+                && output.dtype == dtype
+                && output.device.is_host_accessible()
+                && output.is_contiguous()
+                && !output.is_absent()
+        };
+        if input.dtype != DataType::Float32
+            || input.shape != self.input
+            || !input.device.is_host_accessible()
+            || !input.is_contiguous()
+            || input.is_absent()
+            || !dense(codes, &self.input, DataType::Uint8)
+            || !dense(scale, &[], DataType::Float32)
+            || !dense(zero, &[], DataType::Uint8)
+        {
+            return Err(invalid());
+        }
+        let source = input.data_ptr::<f32>();
+        let code_ptr = codes.data_ptr_mut::<u8>();
+        let scale_ptr = scale.data_ptr_mut::<f32>();
+        let zero_ptr = zero.data_ptr_mut::<u8>();
+        if source.is_null()
+            || !source.is_aligned()
+            || code_ptr.is_null()
+            || scale_ptr.is_null()
+            || !scale_ptr.is_aligned()
+            || zero_ptr.is_null()
+        {
+            return Err(invalid());
+        }
+        let mut wire_codes = vec![0i32; self.input.iter().product()];
+        let mut wire_zero = 0i32;
+        let mut error = [0; 1024];
+        // SAFETY: the live buffers match the compiled input and three output ports.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                [
+                    wire_codes.as_mut_ptr().cast(),
+                    scale_ptr.cast(),
+                    (&raw mut wire_zero).cast(),
+                ]
+                .as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute DynamicQuantizeLinear", &error));
+        }
+        // SAFETY: both validated UINT8 outputs have the required writable storage.
+        unsafe {
+            write_codes(code_ptr, DataType::Uint8, &wire_codes);
+            zero_ptr.write(wire_zero as u8);
+        }
+        Ok(())
+    }
+}
