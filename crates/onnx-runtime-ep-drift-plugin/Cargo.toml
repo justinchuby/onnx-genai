@@ -17,10 +17,10 @@ onnx-runtime-ep-api.workspace = true
 onnx-runtime-ep-cpu.workspace = true
 onnx-runtime-ir.workspace = true
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin" }
+onnx-runtime-session.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-onnx-runtime-session.workspace = true
 
 [lints]
 workspace = true

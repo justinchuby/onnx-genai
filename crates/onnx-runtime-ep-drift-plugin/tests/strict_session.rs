@@ -1,7 +1,9 @@
 use std::{path::PathBuf, sync::Arc};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{
+    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(channels: usize, second_op: &str) -> Graph {
@@ -5567,6 +5569,330 @@ fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     Ok(())
 }
 
+fn check_control_flow(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let value = |graph: &mut Graph, name, dtype, shape: &[usize]| {
+        graph.create_named_value(name, dtype, static_shape(shape.iter().copied()))
+    };
+
+    // An intermediate condition selects a branch with alternate result
+    // geometry. Both branches use runtime captures, and Add also uses an
+    // immutable lexical capture from the enclosing graph.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let lhs = value(&mut graph, "lhs", DataType::Float32, &[]);
+    let rhs = value(&mut graph, "rhs", DataType::Float32, &[]);
+    let data = value(&mut graph, "data", DataType::Float32, &[2]);
+    let factor = value(&mut graph, "factor", DataType::Float32, &[2]);
+    let sequence_index = value(&mut graph, "sequence_index", DataType::Int64, &[]);
+    for input in [lhs, rhs, data, factor, sequence_index] {
+        graph.add_input(input);
+    }
+    let offset = value(&mut graph, "offset", DataType::Float32, &[2]);
+    graph.set_initializer(
+        offset,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [1.0f32, 2.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ))),
+    );
+    let condition = value(&mut graph, "condition", DataType::Bool, &[]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Less",
+        vec![Some(lhs), Some(rhs)],
+        vec![condition],
+    ));
+    let output_dim = Dim::Symbolic(graph.intern_symbol("branch_output_length"));
+    let output = graph.create_named_value("output", DataType::Float32, vec![output_dim]);
+    graph.add_output(output);
+    let branch = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for is_then in [true, false] {
+        let mut body = Graph::new();
+        let data = value(&mut body, "data", DataType::Float32, &[2]);
+        let result = if is_then {
+            let factor = value(&mut body, "factor", DataType::Float32, &[2]);
+            let offset = value(&mut body, "offset", DataType::Float32, &[2]);
+            let sum = value(&mut body, "sum", DataType::Float32, &[2]);
+            let result = value(&mut body, "result", DataType::Float32, &[2]);
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(data), Some(offset)],
+                vec![sum],
+            ));
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Mul",
+                vec![Some(sum), Some(factor)],
+                vec![result],
+            ));
+            result
+        } else {
+            // The nested body must resolve "factor" to this initializer,
+            // rather than the runtime input with the same name one scope up.
+            let factor = value(&mut body, "factor", DataType::Float32, &[2]);
+            body.set_initializer(
+                factor,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2],
+                    [9.0f32, 10.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                ))),
+            );
+            let condition = value(&mut body, "condition", DataType::Bool, &[]);
+            let result = value(&mut body, "result", DataType::Float32, &[4]);
+            let inner = body.insert_node(Node::new(
+                NodeId(0),
+                "If",
+                vec![Some(condition)],
+                vec![result],
+            ));
+            for name in ["then_branch", "else_branch"] {
+                let mut leaf = Graph::new();
+                let data = value(&mut leaf, "data", DataType::Float32, &[2]);
+                let factor = value(&mut leaf, "factor", DataType::Float32, &[2]);
+                let sequence = leaf.create_value(DataType::Undefined, vec![]);
+                let index = value(&mut leaf, "sequence_index", DataType::Int64, &[]);
+                leaf.insert_node(Node::new(
+                    NodeId(0),
+                    "SequenceConstruct",
+                    vec![Some(data), Some(factor)],
+                    vec![sequence],
+                ));
+                let selected = value(&mut leaf, "selected", DataType::Float32, &[2]);
+                leaf.insert_node(Node::new(
+                    NodeId(0),
+                    "SequenceAt",
+                    vec![Some(sequence), Some(index)],
+                    vec![selected],
+                ));
+                let output = value(&mut leaf, "output", DataType::Float32, &[4]);
+                let mut concat = Node::new(
+                    NodeId(0),
+                    "Concat",
+                    vec![Some(data), Some(selected)],
+                    vec![output],
+                );
+                concat.attributes.insert("axis".into(), Attribute::Int(0));
+                leaf.insert_node(concat);
+                leaf.add_output(output);
+                body.subgraphs.insert((inner, name.into()), leaf);
+            }
+            result
+        };
+        body.add_output(result);
+        graph.subgraphs.insert(
+            (
+                branch,
+                if is_then {
+                    "then_branch"
+                } else {
+                    "else_branch"
+                }
+                .into(),
+            ),
+            body,
+        );
+    }
+    let mut session = build(graph).map_err(|e| anyhow::anyhow!("build strict Drift If: {e:#}"))?;
+    let rhs = Tensor::from_f32(&[], &[0.0])?;
+    let data = Tensor::from_f32(&[2], &[-3.0, 4.0])?;
+    let factor = Tensor::from_f32(&[2], &[2.0, 3.0])?;
+    for (lhs, sequence_index, expected) in [
+        (-1.0, 1, vec![-4.0, 18.0]),
+        (1.0, 1, vec![-3.0, 4.0, 9.0, 10.0]),
+        (1.0, 0, vec![-3.0, 4.0, -3.0, 4.0]),
+        (-1.0, 1, vec![-4.0, 18.0]),
+    ] {
+        let lhs = Tensor::from_f32(&[], &[lhs])?;
+        let sequence_index = Tensor::from_i64(&[], &[sequence_index])?;
+        let got = session.run(&[
+            ("lhs", &lhs),
+            ("rhs", &rhs),
+            ("data", &data),
+            ("factor", &factor),
+            ("sequence_index", &sequence_index),
+        ])?;
+        assert_eq!(got[0].shape, [expected.len()]);
+        assert_eq!(got[0].to_vec_f32(), expected);
+    }
+
+    // Loop state and scan outputs reflect the actual number of body calls:
+    // runtime trip count bounds execution while a GPU comparison stops early.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let trip = value(&mut graph, "trip", DataType::Int64, &[]);
+    let condition = value(&mut graph, "condition", DataType::Bool, &[]);
+    let initial = value(&mut graph, "initial", DataType::Float32, &[]);
+    let threshold = value(&mut graph, "threshold", DataType::Float32, &[]);
+    let one = value(&mut graph, "one", DataType::Float32, &[]);
+    graph.set_initializer(
+        one,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            1.0f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    for input in [trip, condition, initial, threshold] {
+        graph.add_input(input);
+    }
+    let final_state = value(&mut graph, "final_state", DataType::Float32, &[]);
+    let length = Dim::Symbolic(graph.intern_symbol("iterations"));
+    let scan_result = graph.create_named_value("scan_result", DataType::Float32, vec![length]);
+    graph.add_output(final_state);
+    graph.add_output(scan_result);
+    let owner = graph.insert_node(Node::new(
+        NodeId(0),
+        "Loop",
+        vec![Some(trip), Some(condition), Some(initial)],
+        vec![final_state, scan_result],
+    ));
+    let mut body = Graph::new();
+    let iteration = value(&mut body, "iteration", DataType::Int64, &[]);
+    let incoming_condition = value(&mut body, "incoming_condition", DataType::Bool, &[]);
+    let previous = value(&mut body, "previous", DataType::Float32, &[]);
+    for input in [iteration, incoming_condition, previous] {
+        body.add_input(input);
+    }
+    let threshold = value(&mut body, "threshold", DataType::Float32, &[]);
+    let one = value(&mut body, "one", DataType::Float32, &[]);
+    let current = value(&mut body, "current", DataType::Float32, &[]);
+    let continue_loop = value(&mut body, "continue_loop", DataType::Bool, &[]);
+    let scan = value(&mut body, "scan", DataType::Float32, &[]);
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(previous), Some(one)],
+        vec![current],
+    ));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Less",
+        vec![Some(current), Some(threshold)],
+        vec![continue_loop],
+    ));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(current), Some(current)],
+        vec![scan],
+    ));
+    for result in [continue_loop, current, scan] {
+        body.add_output(result);
+    }
+    graph.subgraphs.insert((owner, "body".into()), body);
+    let mut session =
+        build(graph).map_err(|e| anyhow::anyhow!("build strict Drift Loop: {e:#}"))?;
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1])?;
+    let initial = Tensor::from_f32(&[], &[0.0])?;
+    let threshold = Tensor::from_f32(&[], &[3.0])?;
+    for (trip, expected_state, expected_scan) in [
+        (10, 3.0, vec![1.0, 4.0, 9.0]),
+        (2, 2.0, vec![1.0, 4.0]),
+        (0, 0.0, vec![]),
+    ] {
+        let trip = Tensor::from_i64(&[], &[trip])?;
+        let got = session.run(&[
+            ("trip", &trip),
+            ("condition", &condition),
+            ("initial", &initial),
+            ("threshold", &threshold),
+        ])?;
+        assert_eq!(got[0].to_vec_f32(), [expected_state]);
+        assert_eq!(got[1].shape, [expected_scan.len()]);
+        assert_eq!(got[1].to_vec_f32(), expected_scan);
+    }
+
+    // Scan advances along a nonleading axis in reverse; output direction is
+    // independent of input direction, and a zero-axis input returns no steps.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let state = value(&mut graph, "state", DataType::Float32, &[2]);
+    let length = Dim::Symbolic(graph.intern_symbol("scan_length"));
+    let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Static(2), length]);
+    graph.add_input(state);
+    graph.add_input(input);
+    let final_state = value(&mut graph, "final_state", DataType::Float32, &[2]);
+    let trace = graph.create_named_value("trace", DataType::Float32, vec![Dim::Static(2), length]);
+    graph.add_output(final_state);
+    graph.add_output(trace);
+    let mut scan = Node::new(
+        NodeId(0),
+        "Scan",
+        vec![Some(state), Some(input)],
+        vec![final_state, trace],
+    );
+    scan.attributes
+        .insert("num_scan_inputs".into(), Attribute::Int(1));
+    for name in [
+        "scan_input_axes",
+        "scan_input_directions",
+        "scan_output_axes",
+        "scan_output_directions",
+    ] {
+        scan.attributes
+            .insert(name.into(), Attribute::Ints(vec![1]));
+    }
+    let owner = graph.insert_node(scan);
+    let mut body = Graph::new();
+    let previous = value(&mut body, "previous", DataType::Float32, &[2]);
+    let item = value(&mut body, "item", DataType::Float32, &[2]);
+    body.add_input(previous);
+    body.add_input(item);
+    let current = value(&mut body, "current", DataType::Float32, &[2]);
+    let snapshot = value(&mut body, "snapshot", DataType::Float32, &[2]);
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(previous), Some(item)],
+        vec![current],
+    ));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(current)],
+        vec![snapshot],
+    ));
+    body.add_output(current);
+    body.add_output(snapshot);
+    graph.subgraphs.insert((owner, "body".into()), body);
+    let mut session =
+        build(graph).map_err(|e| anyhow::anyhow!("build strict Drift Scan: {e:#}"))?;
+    let state = Tensor::from_f32(&[2], &[0.0, 0.0])?;
+    for (count, samples, expected_state, expected_scan) in [
+        (
+            3,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            [6.0, 15.0],
+            vec![6.0, 5.0, 3.0, 15.0, 11.0, 6.0],
+        ),
+        (0, vec![], [0.0, 0.0], vec![]),
+    ] {
+        let input = Tensor::from_f32(&[2, count], &samples)?;
+        let got = session.run(&[("state", &state), ("input", &input)])?;
+        assert_eq!(got[0].to_vec_f32(), expected_state);
+        assert_eq!(got[1].shape, [2, count]);
+        assert_eq!(got[1].to_vec_f32(), expected_scan);
+    }
+    println!("PASS: strict Drift If, Loop and Scan with native control flow and GPU tensor bodies");
+    Ok(())
+}
+
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
     use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
@@ -8532,6 +8858,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_det_fp16(build)?;
     check_einsum(build)?;
     check_tfidf(build)?;
+    check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;
     check_rnn(build)?;

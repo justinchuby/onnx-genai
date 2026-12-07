@@ -69,7 +69,7 @@ impl Executor {
                 let mut items = Vec::with_capacity(inputs.len());
                 for slot in &inputs {
                     let vid = slot.ok_or_else(|| self.seq_missing_input(&op))?;
-                    items.push(self.read_seq_element(vid, resolved)?);
+                    items.push(self.read_seq_element(vid, resolved, external)?);
                 }
                 let seq = SequenceValue::construct(items).map_err(seq_err)?;
                 self.sequences.insert(outputs[0], seq);
@@ -82,9 +82,9 @@ impl Executor {
                     .copied()
                     .flatten()
                     .ok_or_else(|| self.seq_missing_input(&op))?;
-                let tensor = self.read_seq_element(tvid, resolved)?;
+                let tensor = self.read_seq_element(tvid, resolved, external)?;
                 let position = match inputs.get(2).copied().flatten() {
-                    Some(pvid) => Some(self.read_scalar_i64(pvid, resolved, &op)?),
+                    Some(pvid) => Some(self.read_scalar_i64(pvid, resolved, &op, external)?),
                     None => None,
                 };
                 let out = seq.insert(tensor, position).map_err(seq_err)?;
@@ -94,7 +94,7 @@ impl Executor {
             "SequenceErase" => {
                 let seq = self.get_sequence(inputs.first().copied().flatten(), &op)?;
                 let position = match inputs.get(1).copied().flatten() {
-                    Some(pvid) => Some(self.read_scalar_i64(pvid, resolved, &op)?),
+                    Some(pvid) => Some(self.read_scalar_i64(pvid, resolved, &op, external)?),
                     None => None,
                 };
                 let out = seq.erase(position).map_err(seq_err)?;
@@ -114,7 +114,7 @@ impl Executor {
                                  index tensor of the element to read"
                                 .to_string(),
                         })?;
-                let pos = self.read_scalar_i64(pvid, resolved, &op)?;
+                let pos = self.read_scalar_i64(pvid, resolved, &op, external)?;
                 let elem = seq.at(pos).map_err(seq_err)?;
                 self.store_seq_element_output(outputs[0], elem, resolved, external)
             }
@@ -136,7 +136,7 @@ impl Executor {
                 )
             }
             "SplitToSequence" => {
-                self.exec_split_to_sequence(node_id, &op, &inputs, &outputs, resolved)
+                self.exec_split_to_sequence(node_id, &op, &inputs, &outputs, resolved, external)
             }
             "ConcatFromSequence" => {
                 self.exec_concat_from_sequence(node_id, &op, &inputs, &outputs, resolved, external)
@@ -156,6 +156,7 @@ impl Executor {
         inputs: &[Option<ValueId>],
         outputs: &[ValueId],
         resolved: &mut HashMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let (axis_attr, keepdims) = {
             let node = self.graph.node(node_id);
@@ -170,7 +171,7 @@ impl Executor {
             .copied()
             .flatten()
             .ok_or_else(|| self.seq_missing_input(op))?;
-        let input = self.read_seq_element(ivid, resolved)?;
+        let input = self.read_seq_element(ivid, resolved, external)?;
 
         let split_input = match inputs.get(1).copied().flatten() {
             None => None,
@@ -179,7 +180,7 @@ impl Executor {
                     .get(&svid)
                     .cloned()
                     .ok_or_else(|| self.seq_unresolved(op, svid))?;
-                let values = self.read_i64_vec(svid, &split_shape, op)?;
+                let values = self.read_i64_vec(svid, &split_shape, op, resolved, external)?;
                 Some((split_shape, values))
             }
         };
@@ -277,6 +278,7 @@ impl Executor {
         &mut self,
         vid: ValueId,
         resolved: &HashMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
     ) -> Result<SeqTensor> {
         if self.sequence_values.contains(&vid) {
             return Err(SessionError::SequenceOp {
@@ -312,6 +314,45 @@ impl Executor {
             ),
             None => (vid, TensorLayout::contiguous(), 0),
         };
+        if let Some(binding) = external
+            .inputs
+            .get(&root)
+            .or_else(|| external.outputs.get(&root))
+        {
+            // A child may receive a lexical capture as a run-scoped binding
+            // instead of a local buffer. A sequence must retain immutable
+            // ownership after that binding expires.
+            if binding.device.is_host_accessible() && self.ep.device_id().is_host_accessible() {
+                return SeqTensor::new(self.value_tensor(vid, resolved, external)?)
+                    .map_err(seq_err);
+            }
+
+            let layout = if root == vid {
+                binding
+                    .strides
+                    .clone()
+                    .map_or(layout, TensorLayout::strided)
+            } else {
+                layout
+            };
+            let source = binding.readable_buffer()?;
+            let len = source.len();
+            let mut owned = self.ep.allocate(len.max(1), source.alignment())?;
+            if len != 0
+                && let Err(error) = self.ep.copy(&source, &mut owned, len)
+            {
+                self.ep.deallocate(owned)?;
+                return Err(error.into());
+            }
+            return SeqTensor::from_shared(
+                TensorBackingOwner::new(Arc::clone(&self.ep), owned),
+                dtype,
+                shape,
+                layout,
+                byte_offset,
+            )
+            .map_err(seq_err);
+        }
         if !self.shared_buffers.contains_key(&root) {
             // A borrowed buffer aliases the caller's input tensor and is only
             // valid for the current run (`prepare_run_buffers`). Sequence
@@ -424,6 +465,7 @@ impl Executor {
         vid: ValueId,
         resolved: &HashMap<ValueId, Vec<usize>>,
         op: &str,
+        external: &ExternalBindings<'_>,
     ) -> Result<i64> {
         let shape = resolved.get(&vid).cloned().unwrap_or_default();
         if !shape.is_empty() {
@@ -437,7 +479,7 @@ impl Executor {
         }
         let dtype = self.value_dtypes[&vid];
         let vals = self
-            .input_i64(vid, &shape, dtype)
+            .sequence_integers(vid, &shape, dtype, resolved, external)?
             .ok_or_else(|| SessionError::SequenceOp {
                 op: op.to_string(),
                 reason: format!(
@@ -459,9 +501,16 @@ impl Executor {
 
     /// Read an `i64` vector from an integer tensor input (SplitToSequence's
     /// `split`).
-    pub(super) fn read_i64_vec(&self, vid: ValueId, shape: &[usize], op: &str) -> Result<Vec<i64>> {
+    pub(super) fn read_i64_vec(
+        &self,
+        vid: ValueId,
+        shape: &[usize],
+        op: &str,
+        resolved: &HashMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<Vec<i64>> {
         let dtype = self.value_dtypes[&vid];
-        self.input_i64(vid, shape, dtype)
+        self.sequence_integers(vid, shape, dtype, resolved, external)?
             .ok_or_else(|| SessionError::SequenceOp {
                 op: op.to_string(),
                 reason: format!(
@@ -469,6 +518,25 @@ impl Executor {
                  provide integer split sizes"
                 ),
             })
+    }
+
+    fn sequence_integers(
+        &self,
+        vid: ValueId,
+        shape: &[usize],
+        dtype: DataType,
+        resolved: &HashMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<Option<Vec<i64>>> {
+        if !matches!(dtype, DataType::Int32 | DataType::Int64) {
+            return Ok(None);
+        }
+        let root = self.root_of(vid);
+        if external.inputs.contains_key(&root) || external.outputs.contains_key(&root) {
+            let tensor = self.value_tensor(vid, resolved, external)?;
+            return Ok(bytes_as_i64(tensor.as_bytes(), dtype));
+        }
+        Ok(self.input_i64(vid, shape, dtype))
     }
 
     /// Back a tensor *output* value with a shared sequence element (SequenceAt).

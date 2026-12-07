@@ -256,7 +256,7 @@ impl Executor {
             .map(OptionalPayload::Tensor)
             .map_err(seq_err);
         }
-        self.read_seq_element(vid, resolved)
+        self.read_seq_element(vid, resolved, external)
             .map(OptionalPayload::Tensor)
             .map_err(|source| {
                 error(

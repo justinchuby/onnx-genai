@@ -6,8 +6,8 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
-    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch, Result,
-    TensorMut, TensorView, WorkspacePlanning,
+    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelCompiler, Kernel,
+    KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
 };
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
@@ -1050,7 +1050,26 @@ impl GatherShape {
 /// internal tensors are owned by the selected ML Drift library.
 struct DriftProvider {
     backend: Arc<Backend>,
-    host: CpuExecutionProvider,
+    host: Arc<CpuExecutionProvider>,
+    graph_compiler: Option<onnx_runtime_session::NativeGraphCompiler>,
+}
+
+fn is_control_flow(node: &Node) -> bool {
+    node.is_default_domain() && matches!(node.op_type.as_str(), "If" | "Loop" | "Scan")
+}
+
+impl DriftProvider {
+    fn control_flow_leaf(&self) -> Self {
+        // The nested executor owns native control flow and delegates its tensor
+        // work to this same Drift backend. Turning off graph compilation in
+        // that executor prevents the enclosing control-flow node re-claiming
+        // itself while its graph kernel is still being built.
+        Self {
+            backend: Arc::clone(&self.backend),
+            host: Arc::clone(&self.host),
+            graph_compiler: None,
+        }
+    }
 }
 
 impl ExecutionProvider for DriftProvider {
@@ -1075,7 +1094,7 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
-        Ok(graph
+        let mut claims: Vec<_> = graph
             .nodes
             .values()
             .filter(|node| {
@@ -1084,7 +1103,11 @@ impl ExecutionProvider for DriftProvider {
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
             })
             .map(|node| node.id)
-            .collect())
+            .collect();
+        if let Some(compiler) = &self.graph_compiler {
+            claims.extend(compiler.claim_graph(graph, &self.control_flow_leaf())?);
+        }
+        Ok(claims)
     }
 
     fn get_graph_kernel(
@@ -1093,6 +1116,15 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if is_control_flow(request.node) {
+            let compiler = self.graph_compiler.as_ref().ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift {} requires the enclosing native graph compiler",
+                    request.node.op_type
+                ))
+            })?;
+            return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
         if nonzero::claims(request.node, request.graph, opset) {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
         }
@@ -4023,7 +4055,8 @@ pub unsafe extern "C" fn CreateEpFactories(
             let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
             Ok(DriftProvider {
                 backend: Arc::new(backend),
-                host,
+                host: Arc::new(host),
+                graph_compiler: Some(onnx_runtime_session::NativeGraphCompiler::default()),
             })
         });
         match provider {
