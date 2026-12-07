@@ -91,9 +91,11 @@ NXRT_ML_DRIFT_TEST_DECODER=/absolute/path/model-inferred.onnx \
   cargo test -p onnx-genai-engine --lib drift_native_decoder_runs_prefill_and_cached_decode -- --ignored --nocapture
 ```
 
-Set `NXRT_ML_DRIFT_TEST_TOKENIZER` to the matching SmolLM2 tokenizer JSON
-along with `NXRT_ML_DRIFT_TEST_SHARED_KV=1` to also run the standard Engine
-entry point. The test authors a temporary package workflow from the ONNX port
+For the fixed-shape decoder check on another backend, select `opencl`,
+`opengl_es`, or `webgpu` and use the matching backend library. On Metal, set
+`NXRT_ML_DRIFT_TEST_TOKENIZER` to the matching SmolLM2 tokenizer JSON along
+with `NXRT_ML_DRIFT_TEST_SHARED_KV=1` to also run the standard Engine entry
+point. The test authors a temporary package workflow from the ONNX port
 contracts, enables shared KV at package load, and compares the emitted tokens
 against the native CPU decoder from the same test run. Use the tokenizer from
 the [pinned ONNX export revision](https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/blob/b8a5c0f183b78c55955a5364f610c36668b5e681/tokenizer.json).
@@ -112,13 +114,18 @@ weight store. Report profile compilation separately from GPU execution timing.
 
 ## Platform evidence
 
+The shared libraries used below were built with `build-backend.sh`. The
+Session checks disable CPU fallback. The SmolLM2 test requires one Drift
+partition in each phase and compares greedy tokens and logits against the
+native CPU reference for prefill and two cached decode steps.
+
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
-| macOS arm64, OpenCL | Physical M1 Max strict Session and native GenAI SmolLM2 prefill plus two cached steps |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader strict Session and multi-output probe, including clean worker teardown. SmolLM2 native GenAI prefill and two cached decode steps matched CPU greedy tokens after the FP32 trigonometry fix. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical Apple M1 Max GPU passed strict Session and native GenAI SmolLM2 prefill plus two cached steps. |
-| iOS arm64 | Cross-built the Metal backend, Rust plugin and strict Session executable for iOS 17. The iPhone 17 simulator passed 273 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | Physical M1 Max passed 273 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, OpenCL | Physical M1 Max passed 272 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 272 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 272 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 273 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. Signed physical-device execution remains pending. |
 | Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
 | Browser | The current Session uses the native dynamic-library loader and a Unix/Windows tracer clock. A WASM Session build additionally stops on the memory governor's 64-bit allocation hash, getrandom configuration, and the missing target C sysroot. Browser execution needs a WASM Session host, an externally created WebGPU device and suspendable readback through ML Drift's Emscripten path. |
 
