@@ -80,6 +80,10 @@ scalar, shared row or column vectors, or one such vector per operand batch.
 QLinearMatMul shares that integer kernel and requantizes inside the same GPU
 dispatch. It accepts FP32 scales with matching scalar or row/column input zero
 points, scalar output parameters, and INT8 or UINT8 output.
+MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
+and scales. The GPU unpacks coefficients inside the dot product and supports
+optional packed zero points, group indices and bias. All supported
+accuracy levels use FP32 arithmetic.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

@@ -1012,6 +1012,111 @@ fn check_qlinear_matmul(
     Ok(())
 }
 
+fn check_matmul_nbits(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (bits, extra) in [(2_usize, false), (4, true), (8, false)] {
+        let (rows, k, n, block) = (2, 17, 5, 16);
+        let groups = 2;
+        let blob = block * bits / 8;
+        let zp_bytes = (groups * bits).div_ceil(8);
+        let default = 1 << (bits - 1);
+        let initial = if extra { 5 } else { default + 1 };
+        let repeated = |code: usize| {
+            ((0..8 / bits)
+                .map(|lane| code << (lane * bits))
+                .sum::<usize>()) as u8
+        };
+        let mut weights = vec![repeated(initial); n * groups * blob];
+        for feature in 0..n {
+            weights[(feature * groups + 1) * blob..(feature * groups + 2) * blob]
+                .fill(repeated((initial + 1).min((1 << bits) - 1)));
+        }
+        let scales = [1., 0.5].repeat(n);
+        let bias = (0..n).map(|feature| feature as f32).collect::<Vec<_>>();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let mut feeds = vec![
+            (
+                "a",
+                Tensor::from_f32(
+                    &[rows, k],
+                    &[1.; 17].into_iter().chain([2.; 17]).collect::<Vec<_>>(),
+                )?,
+            ),
+            (
+                "b",
+                Tensor::from_raw(DataType::Uint8, vec![n, groups, blob], &weights)?,
+            ),
+            ("scales", Tensor::from_f32(&[n, groups], &scales)?),
+        ];
+        if extra {
+            let mut ids = [1_i32; 17];
+            ids[16] = 0;
+            let group_bytes = ids
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>();
+            feeds.push((
+                "zero",
+                Tensor::from_raw(DataType::Uint8, vec![n, zp_bytes], &[0x43; 5])?,
+            ));
+            feeds.push((
+                "groups",
+                Tensor::from_raw(DataType::Int32, vec![k], &group_bytes)?,
+            ));
+            feeds.push(("bias", Tensor::from_f32(&[n], &bias)?));
+        }
+        let inputs = feeds
+            .iter()
+            .map(|(name, tensor)| {
+                let value = graph.create_named_value(
+                    *name,
+                    tensor.dtype,
+                    static_shape(tensor.shape.clone()),
+                );
+                graph.add_input(value);
+                Some(value)
+            })
+            .collect();
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([rows, n]));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
+        node.domain = "com.microsoft".into();
+        if extra {
+            node.attributes
+                .insert("accuracy_level".into(), Attribute::Int(4));
+        }
+        for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
+            node.attributes
+                .insert(name.into(), Attribute::Int(value as i64));
+        }
+        graph.insert_node(node);
+        let feeds = feeds
+            .iter()
+            .map(|(name, tensor)| (*name, tensor))
+            .collect::<Vec<_>>();
+        let output = build(graph)?.run(&feeds)?;
+        let expected = if extra {
+            bias.iter()
+                .map(|b| 11. + b)
+                .chain(bias.iter().map(|b| 22. + b))
+                .collect()
+        } else if bits == 2 {
+            [[16.5; 5], [33.; 5]].concat()
+        } else {
+            [[17.; 5], [34.; 5]].concat()
+        };
+        anyhow::ensure!(
+            output[0].to_vec_f32() == expected,
+            "strict MatMulNBits {bits}-bit: got {:?}, expected {expected:?}",
+            output[0].to_vec_f32()
+        );
+        println!("PASS: strict {bits}-bit MatMulNBits with incomplete final block");
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2658,6 +2763,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
     check_qlinear_matmul(build)?;
+    check_matmul_nbits(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

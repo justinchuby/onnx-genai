@@ -2735,6 +2735,129 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
+                               size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) {
+      throw std::invalid_argument("ML Drift MatMulNBits requires a geometry descriptor");
+    }
+    const int32_t rows = geometry[0], k = geometry[1], n = geometry[2];
+    const int32_t block = geometry[3], bits = geometry[4], flags = geometry[5];
+    constexpr int32_t kZeroPoint = 1, kGroupIndex = 2, kBias = 4;
+    if (rows <= 0 || k <= 0 || n <= 0 || block < 16 ||
+        (block & (block - 1)) != 0 || (bits != 2 && bits != 4 && bits != 8) ||
+        flags < 0 || flags > 7) {
+      throw std::invalid_argument("ML Drift MatMulNBits has unsupported packed geometry");
+    }
+    const int32_t groups = 1 + (k - 1) / block;
+    const int64_t words64 = int64_t(groups) * (block / 16) * (bits / 2);
+    if (words64 <= 0 || words64 > INT32_MAX) {
+      throw std::invalid_argument("ML Drift MatMulNBits packed row exceeds backend capacity");
+    }
+    const int32_t words = static_cast<int32_t>(words64);
+    const int32_t zero_words = 1 + (groups - 1) / (32 / bits);
+    const int32_t x_dims[] = {1, 1, rows, k};
+    const int32_t w_dims[] = {1, 1, n, words};
+    const int32_t scale_dims[] = {1, 1, n, groups};
+    const int32_t y_dims[] = {1, 1, rows, n};
+    Channels(x_dims, 4);
+    Channels(w_dims, 4);
+    Channels(scale_dims, 4);
+    Channels(y_dims, 4);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    auto operation = std::make_unique<GPUOperation>();
+    std::vector<TensorHandle> sources;
+    const auto bind = [&](const char *name, BHWC shape, DataType dtype) {
+      const auto tensor = builder.AddTensor(shape, dtype);
+      operation->AddSrcTensor(name, tensor.tensor_desc);
+      sources.push_back(tensor);
+      graph->inputs.push_back(tensor.id);
+      graph->input_ports.push_back({shape, dtype});
+    };
+    bind("x", BHWC(1, 1, rows, k), DataType::kFloat32);
+    bind("weights", BHWC(1, 1, n, words), DataType::kInt32);
+    bind("scale", BHWC(1, 1, n, groups), DataType::kFloat32);
+    if (flags & kZeroPoint) bind("zero", BHWC(1, 1, n, zero_words), DataType::kInt32);
+    if (flags & kGroupIndex) bind("groups", BHWC(1, 1, 1, k), DataType::kInt32);
+    if (flags & kBias) bind("bias", BHWC(1, 1, 1, n), DataType::kFloat32);
+
+    const BHWC output_shape(1, 1, rows, n);
+    const auto result = builder.AddTensor(output_shape, DataType::kFloat32);
+    operation->AddDstTensor("dst", result.tensor_desc);
+    operation->args_.AddInt("block", block);
+    operation->args_.AddInt("bits", bits);
+    operation->args_.AddInt("values_per_word", 32 / bits);
+    operation->args_.AddInt("default_zero", 1 << (bits - 1));
+    operation->args_.AddInt("mask", (1 << bits) - 1);
+    operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    operation->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.dst.Width() || slice >= args.dst.Slices()) return;
+  float4 sums = args.dst::zero_value;
+  for (int depth = 0; depth < args.x.Channels(); ++depth) {
+    int group = depth / args.block;
+)";
+    if (flags & kGroupIndex) operation->code_ += R"(
+    args.groups::type packed_groups = args.groups.Read(0, 0, depth / 4, 0);
+    group = packed_groups[depth % 4];
+)";
+    operation->code_ += R"(
+    float4 activation = args.x.Read(row, 0, depth / 4, 0);
+    int word = depth / args.values_per_word;
+    int shift = (depth % args.values_per_word) * args.bits;
+    for (int lane = 0; lane < 4; ++lane) {
+      int feature = slice * 4 + lane;
+      if (feature < args.dst.Channels()) {
+        args.weights::type words = args.weights.Read(feature, 0, word / 4, 0);
+        uint packed = ucl::Reinterpret<int, uint>(words[word % 4]);
+        int code = ucl::Convert<int>((packed >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+        float4 scales = args.scale.Read(feature, 0, group / 4, 0);
+        int zero = args.default_zero;
+)";
+    if (flags & kZeroPoint) operation->code_ += R"(
+        int zero_word = group / args.values_per_word;
+        int zero_shift = (group % args.values_per_word) * args.bits;
+        args.zero::type packed_zeros = args.zero.Read(feature, 0, zero_word / 4, 0);
+        uint zero_bits = ucl::Reinterpret<int, uint>(packed_zeros[zero_word % 4]);
+        zero = ucl::Convert<int>((zero_bits >> ucl::Convert<uint>(zero_shift)) & ucl::Convert<uint>(args.mask));
+)";
+    operation->code_ += R"(
+        float coefficient = ucl::Convert<float>(code - zero) * scales[group % 4];
+        sums[lane] += activation[depth % 4] * coefficient;
+      }
+    }
+  }
+)";
+    if (flags & kBias) operation->code_ += R"(
+  sums += args.bias.Read(0, 0, slice, 0);
+)";
+    operation->code_ += R"(
+  args.dst.Write(sums, row, 0, slice, 0);
+}
+)";
+    builder.AddGpuOperation(sources, result, std::move(operation), "matmul_nbits");
+    graph->outputs = {result.id};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MatMulNBits",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size) {
   try {

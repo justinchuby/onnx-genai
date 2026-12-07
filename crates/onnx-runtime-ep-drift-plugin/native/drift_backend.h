@@ -216,6 +216,12 @@ nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
                                  const int32_t *batch_map, int32_t lower, int32_t upper,
                                  char *error, size_t error_size);
 
+// MatMulNBits consumes packed little-endian words, FP32 scales, and optional
+// packed zero points, INT32 group indices and FP32 bias in that order.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
+                               size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
