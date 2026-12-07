@@ -386,13 +386,15 @@ outputs, projection and attention bias, and padding masks.
 `com.microsoft::PackedMultiHeadAttention` supports FP32, FP16, and BF16 inputs,
 separate or packed QKV, projection and attention biases, and ragged batch
 segments driven by cumulative sequence lengths.
-For `com.microsoft::PagedAttention` with FP16 or BF16 separate Q/K/V and
-unquantized separate caches, bind both cache input/output pairs with
-`Session::allocate_device_binding` and use `run_with_device_bindings`.
-Drift validates both writable aliases before running and commits the staged
-cache updates together after the device finishes. Optional slot mapping is
-supported. Cache quantization, fused rotary, and latent layouts are outside
-this kernel's admission.
+For FP16 or BF16 `com.microsoft::PagedAttention`, bind each unquantized cache
+input/output pair with `Session::allocate_device_binding` and use
+`run_with_device_bindings`. SEPARATE uses distinct key and value caches.
+LATENT uses one cache, with keys read from the entire head and values read
+from its leading `v_head_size` channels. An asymmetric LATENT configuration
+requires an explicit scale. Drift validates writable aliases before running
+and commits staged cache updates after device completion. Optional slot
+mapping is supported. Cache quantization and fused rotary are outside this
+kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.

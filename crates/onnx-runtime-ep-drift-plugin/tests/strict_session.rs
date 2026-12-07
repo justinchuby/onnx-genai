@@ -4466,6 +4466,209 @@ fn check_paged_attention_binding(
     Ok(())
 }
 
+fn check_paged_latent_attention_binding(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    if !cfg!(target_endian = "little") {
+        return Ok(());
+    }
+    let cache_shape = vec![3, 16, 1, 3];
+    let i32_tensor = |shape: Vec<usize>, values: &[i32]| {
+        Tensor::from_raw(
+            DataType::Int32,
+            shape,
+            &values
+                .iter()
+                .copied()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let pack = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&value| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(value).to_bits().to_le_bytes()
+                    } else {
+                        half::bf16::from_f32(value).to_bits().to_le_bytes()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let unpack = |values: &[u8]| {
+            values
+                .chunks_exact(2)
+                .map(|pair| {
+                    let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                    if dtype == DataType::Float16 {
+                        half::f16::from_bits(bits).to_f32()
+                    } else {
+                        half::bf16::from_bits(bits).to_f32()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let token = Dim::Symbolic(graph.intern_symbol("tokens"));
+        let mut input = |name, dtype, shape| {
+            let id = graph.create_named_value(name, dtype, shape);
+            graph.add_input(id);
+            Some(id)
+        };
+        let q = input("q", dtype, vec![token, Dim::Static(6)]);
+        let k = input("k", dtype, vec![token, Dim::Static(3)]);
+        let k_cache = input("k_cache", dtype, static_shape(cache_shape.iter().copied()));
+        let cumulative = input("cumulative", DataType::Int32, static_shape([3]));
+        let past = input("past", DataType::Int32, static_shape([2]));
+        let blocks = input("blocks", DataType::Int32, static_shape([2, 2]));
+        let slots = input("slots", DataType::Int32, vec![token]);
+        let y = graph.create_named_value("y", dtype, vec![token, Dim::Static(4)]);
+        let next_k =
+            graph.create_named_value("next_k", dtype, static_shape(cache_shape.iter().copied()));
+        graph.add_output(y);
+        graph.add_output(next_k);
+        let mut node = Node::new(
+            NodeId(0),
+            "PagedAttention",
+            vec![
+                q, k, None, k_cache, None, cumulative, past, blocks, None, None, slots,
+            ],
+            vec![y, next_k],
+        );
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("kv_cache_layout".into(), Attribute::String("LATENT".into()));
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(2));
+        node.attributes
+            .insert("kv_num_heads".into(), Attribute::Int(1));
+        node.attributes
+            .insert("v_head_size".into(), Attribute::Int(2));
+        node.attributes
+            .insert("scale".into(), Attribute::Float(0.5));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let mut bindings = [session.allocate_device_binding(
+            "k_cache",
+            Some("next_k"),
+            dtype,
+            cache_shape.clone(),
+            cache_shape.clone(),
+        )?];
+
+        let mut expected_cache = [[0.0f32; 3]; 48];
+        expected_cache[32] = [4.0, 0.0, 1.0];
+        expected_cache[35] = [8.0, 1.0, -1.0];
+        let mut bytes = pack(expected_cache.as_flattened());
+        // Keep an unused page's unusual raw payload intact across all writes.
+        let unused = if dtype == DataType::Float16 {
+            0x7c01u16
+        } else {
+            0x7f81
+        };
+        bytes[..2].copy_from_slice(&unused.to_le_bytes());
+        bindings[0].write_bytes(0, &bytes)?;
+        let block_table = [2, 0, 1, 0];
+        let blocks = i32_tensor(vec![2, 2], &block_table)?;
+        for (step, cumulative_rows, history, keys, physical) in [
+            (
+                "prefill",
+                [0, 2, 3],
+                [1, 0],
+                vec![[8.0, -1.0, -2.0], [12.0, 2.0, 3.0], [2.0, -2.0, 1.0]],
+                vec![33, 34, 16],
+            ),
+            (
+                "decode",
+                [0, 1, 2],
+                [3, 1],
+                vec![[99.0, 99.0, 99.0], [6.0, 1.0, 2.0]],
+                vec![-1, 17],
+            ),
+        ] {
+            let tokens = keys.len();
+            let query = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0];
+            let q = Tensor::from_raw(dtype, vec![tokens, 6], &pack(&query.repeat(tokens)))?;
+            let k = Tensor::from_raw(dtype, vec![tokens, 3], &pack(keys.as_flattened()))?;
+            let cumulative = i32_tensor(vec![3], &cumulative_rows)?;
+            let past = i32_tensor(vec![2], &history)?;
+            let slots = i32_tensor(vec![tokens], &physical)?;
+            let feeds = [
+                ("q", &q),
+                ("k", &k),
+                ("cumulative", &cumulative),
+                ("past", &past),
+                ("blocks", &blocks),
+                ("slots", &slots),
+            ];
+            for (&slot, key) in physical.iter().zip(&keys) {
+                if slot >= 0 {
+                    expected_cache[slot as usize] = *key;
+                }
+            }
+            let mut expected = Vec::new();
+            for (sequence, range) in cumulative_rows.windows(2).enumerate() {
+                let positions = history[sequence] as usize;
+                for token in 0..(range[1] - range[0]) as usize {
+                    for head in 0..2 {
+                        let mut numerator = [0.0f32; 2];
+                        let mut denominator = 0.0f32;
+                        for logical in 0..=positions + token {
+                            let block = block_table[sequence * 2 + logical / 16] as usize;
+                            let row = expected_cache[block * 16 + logical % 16];
+                            let weight = (0.5 * query[head * 3 + 2] * row[2]).exp();
+                            denominator += weight;
+                            for (sum, value) in numerator.iter_mut().zip(row) {
+                                *sum += weight * value;
+                            }
+                        }
+                        expected.extend(numerator.map(|sum| sum / denominator));
+                    }
+                }
+            }
+            let outputs = session.run_with_device_bindings(&feeds, &mut bindings)?;
+            let context = outputs[0]
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing latent context"))?;
+            assert_eq!(context.shape, [tokens, 4]);
+            let actual = unpack(context.as_bytes());
+            let expected = unpack(&pack(&expected));
+            let tolerance = if dtype == DataType::Float16 {
+                0.004
+            } else {
+                0.032
+            };
+            anyhow::ensure!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, e)| (*a - *e).abs() <= tolerance),
+                "{dtype:?} LATENT PagedAttention {step}: expected {expected:?}; got {actual:?}"
+            );
+            bytes = pack(expected_cache.as_flattened());
+            bytes[..2].copy_from_slice(&unused.to_le_bytes());
+            assert_eq!(bindings[0].read_bytes()?, bytes);
+            if step == "decode" {
+                let invalid_slots = i32_tensor(vec![tokens], &[35, 99])?;
+                let mut invalid = feeds;
+                invalid[5].1 = &invalid_slots;
+                let error = session
+                    .run_with_device_bindings(&invalid, &mut bindings)
+                    .unwrap_err();
+                anyhow::ensure!(error.to_string().contains("slot_mapping[1]"));
+                assert_eq!(bindings[0].read_bytes()?, bytes);
+            }
+        }
+    }
+    println!(
+        "PASS: strict LATENT PagedAttention uses one writable cache, scores full keys, reads value prefixes, preserves skipped writes, and validates updates atomically"
+    );
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -12878,6 +13081,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_multi_head_attention(build)?;
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
+    check_paged_latent_attention_binding(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_gated_operations(build)?;

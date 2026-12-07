@@ -5212,7 +5212,7 @@ MAIN_FUNCTION($0) {
 } // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
                                         const int32_t *sequence_lengths,
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size) {
@@ -5225,9 +5225,11 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
     const int kv_heads = geometry[3], depth = geometry[4], value_depth = geometry[5];
     const int blocks = geometry[6], block_size = geometry[7], storage = geometry[8];
     const float scale = std::bit_cast<float>(geometry[9]);
+    const int latent = geometry[10];
     if (tokens <= 0 || sequences <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
         depth <= 0 || value_depth <= 0 || blocks <= 0 || block_size <= 0 ||
-        (storage != 1 && storage != 2) || scale <= 0.0f || !std::isfinite(scale)) {
+        (storage != 1 && storage != 2) || scale <= 0.0f || !std::isfinite(scale) ||
+        (latent != 0 && latent != 1) || (latent && (kv_heads != 1 || value_depth > depth))) {
       throw std::invalid_argument("ML Drift PagedAttention matrix, cache or storage geometry is invalid");
     }
     const bool bfloat = storage == 2;
@@ -5265,15 +5267,17 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
     };
     const auto q_port = bind((row_elements(tokens, heads, depth) + 1) / 2);
     const auto k_port = bind((row_elements(tokens, kv_heads, depth) + 1) / 2);
-    const auto v_port = bind((row_elements(tokens, kv_heads, value_depth) + 1) / 2);
+    const auto v_port = latent ? std::nullopt : std::optional(
+        bind((row_elements(tokens, kv_heads, value_depth) + 1) / 2));
     const auto k_cache = bind((row_elements(slots, kv_heads, depth) + 1) / 2);
-    const auto v_cache = bind((row_elements(slots, kv_heads, value_depth) + 1) / 2);
+    const auto v_cache = latent ? std::nullopt : std::optional(
+        bind((row_elements(slots, kv_heads, value_depth) + 1) / 2));
     const auto write = bind(slots);
     const auto read = bind(static_cast<int>(active_total));
     const auto next_k = CopyPagedCacheRows(builder, k_cache, write, kv_heads * depth,
                                           slots, slots, 0, &k_port, tokens);
-    const auto next_v = CopyPagedCacheRows(builder, v_cache, write, kv_heads * value_depth,
-                                          slots, slots, 0, &v_port, tokens);
+    const auto next_v = latent ? std::nullopt : std::optional(CopyPagedCacheRows(
+        builder, *v_cache, write, kv_heads * value_depth, slots, slots, 0, &*v_port, tokens));
 
     const auto unpack_rows = [&](const TensorHandle &packed, int rows, int count_heads, int head_size) {
       const auto flat = UnpackFloat16Words(builder, packed, row_elements(rows, count_heads, head_size), bfloat);
@@ -5308,7 +5312,13 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
                            0, total, kv_heads, head_size);
       };
       const auto kr = collect_cache(next_k, depth);
-      const auto vr = collect_cache(next_v, value_depth);
+      const auto vr = [&]() {
+        if (next_v) return collect_cache(*next_v, value_depth);
+        if (value_depth == depth) return kr;
+        const int32_t begins[] = {0, 0, 0, 0};
+        const int32_t counts[] = {1, kv_heads, total, value_depth};
+        return LowerSlice(builder, kr, begins, strides, counts);
+      }();
       const auto scores = AttentionScores(builder, qr, kr, nullptr, nullptr,
                                           heads, nullptr, false, true, past, scale,
                                           0.0f, false, -1, nullptr, false, bfloat);
@@ -5322,10 +5332,13 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
     const int result_count = row_elements(tokens, heads, value_depth);
     const auto y = PackFloat16Words(builder, builder.Reshape(rows, BHWC(1, 1, 1, result_count)),
                                     result_count, bfloat);
-    for (const auto &output : {y, next_k, next_v}) {
+    const auto add_output = [&](const TensorHandle &output) {
       graph->outputs.push_back(output.id);
       graph->output_ports.push_back({output.tensor_desc.GetBHWCShape(), DataType::kInt32});
-    }
+    };
+    add_output(y);
+    add_output(next_k);
+    if (next_v) add_output(*next_v);
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift PagedAttention cache stage",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));

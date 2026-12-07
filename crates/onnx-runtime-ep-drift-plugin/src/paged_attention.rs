@@ -21,23 +21,58 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift PagedAttention: {reason}"))
 }
 
+const CORE_SLOTS: [usize; 6] = [0, 1, 3, 5, 6, 7];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Separate,
+    Latent,
+}
+
 struct Attributes {
+    layout: Layout,
     heads: usize,
     kv_heads: usize,
     value_head: usize,
-    scale: f32,
+    scale: Option<f32>,
     slot_mapping: bool,
 }
 
 impl Attributes {
     fn parse(node: &Node) -> Result<Self> {
+        let layout = match node.attr("kv_cache_layout") {
+            None => Layout::Separate,
+            Some(value) => match value.as_str() {
+                Some("SEPARATE") => Layout::Separate,
+                Some("LATENT") => Layout::Latent,
+                _ => return Err(failure("kv_cache_layout must be SEPARATE or LATENT")),
+            },
+        };
         if !(8..=17).contains(&node.inputs.len())
-            || node.inputs[..8].iter().any(Option::is_none)
-            || !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+            || CORE_SLOTS.iter().any(|&slot| node.inputs[slot].is_none())
         {
             return Err(failure(
-                "SEPARATE cache requires Q/K/V, both caches, position metadata, and all three outputs",
+                "query, key, key cache and three position inputs are required",
             ));
+        }
+        let separate = layout == Layout::Separate;
+        if [2, 4]
+            .iter()
+            .any(|&slot| node.inputs[slot].is_some() != separate)
+            || if separate {
+                !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+            } else {
+                !matches!(
+                    node.outputs.as_slice(),
+                    [Some(_), Some(_)] | [Some(_), Some(_), None]
+                )
+            }
+        {
+            return Err(failure(if separate {
+                "SEPARATE requires value, value_cache, and both writable cache outputs"
+            } else {
+                "LATENT requires a writable key cache output and absent value, value_cache, and value_cache_out"
+            }));
         }
         if node
             .inputs
@@ -53,7 +88,7 @@ impl Attributes {
         let mut heads = 0;
         let mut kv_heads = 0;
         let mut value_head = 0;
-        let mut scale = 0.0;
+        let mut scale = None;
         for (name, attribute) in &node.attributes {
             let valid_size = || attribute.as_int().and_then(|v| usize::try_from(v).ok());
             match name.as_str() {
@@ -64,12 +99,14 @@ impl Attributes {
                         valid_size().ok_or_else(|| failure("v_head_size must be nonnegative"))?
                 }
                 "scale" => {
-                    scale = attribute
-                        .as_float()
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .ok_or_else(|| failure("scale must be finite and nonnegative"))?
+                    scale = Some(
+                        attribute
+                            .as_float()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .ok_or_else(|| failure("scale must be finite and nonnegative"))?,
+                    );
                 }
-                "kv_cache_layout" if attribute.as_str() == Some("SEPARATE") => {}
+                "kv_cache_layout" => {}
                 "do_rotary" | "rotary_interleaved" | "rotary_offset"
                     if attribute.as_int() == Some(0) => {}
                 "local_window_size" if attribute.as_int() == Some(-1) => {}
@@ -88,13 +125,21 @@ impl Attributes {
                 "num_heads must be a positive multiple of kv_num_heads",
             ));
         }
+        if layout == Layout::Latent && kv_heads != 1 {
+            return Err(failure("LATENT requires kv_num_heads=1"));
+        }
         Ok(Self {
+            layout,
             heads,
             kv_heads,
             value_head,
             scale,
             slot_mapping: node.inputs.get(10).is_some_and(Option::is_some),
         })
+    }
+
+    fn data_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..5).filter(|&slot| self.layout == Layout::Separate || !matches!(slot, 2 | 4))
     }
 
     fn storage(&self, types: &[DataType]) -> Result<i32> {
@@ -106,9 +151,9 @@ impl Attributes {
             Some(DataType::BFloat16) => 2,
             _ => return Err(failure("activations and caches must share FP16 or BF16")),
         };
-        if types
-            .get(..5)
-            .is_none_or(|values| values.iter().any(|v| v != &types[0]))
+        if self
+            .data_slots()
+            .any(|slot| types.get(slot) != types.first())
             || types.get(5..8) != Some(&[DataType::Int32; 3])
             || (self.slot_mapping && types.get(10) != Some(&DataType::Int32))
         {
@@ -139,16 +184,38 @@ impl Attributes {
         let Some(kv_width) = kv_heads.checked_mul(depth) else {
             return Err(failure("cache width overflows"));
         };
+        let value_depth = if self.value_head == 0 {
+            depth
+        } else {
+            self.value_head
+        };
         if kv_heads != self.kv_heads
             || self.heads.checked_mul(depth) != Some(hidden)
-            || (self.value_head != 0 && self.value_head != depth)
             || shapes[1] != [tokens, kv_width]
-            || shapes[2] != [tokens, kv_width]
-            || shapes[4] != shapes[3]
         {
             return Err(failure(
-                "incompatible head dimensions; SEPARATE cache requires equal key and value widths",
+                "query, key, and key cache head dimensions disagree",
             ));
+        }
+        match self.layout {
+            Layout::Separate => {
+                if value_depth != depth || shapes[2] != [tokens, kv_width] || shapes[4] != shapes[3]
+                {
+                    return Err(failure(
+                        "SEPARATE cache requires equal key and value widths",
+                    ));
+                }
+            }
+            Layout::Latent => {
+                if value_depth > depth {
+                    return Err(failure("LATENT v_head_size must not exceed head_size"));
+                }
+                if value_depth != depth && self.scale.is_none_or(|scale| scale <= 0.0) {
+                    return Err(failure(
+                        "LATENT with a narrower value head requires explicit positive scale",
+                    ));
+                }
+            }
         }
         if block_size < 16
             || !block_size.is_power_of_two()
@@ -172,11 +239,10 @@ impl Attributes {
                 "packing metadata and activation shapes do not match the batch",
             ));
         }
-        let scale = if self.scale == 0.0 {
-            1.0 / (depth as f32).sqrt()
-        } else {
-            self.scale
-        };
+        let scale = self
+            .scale
+            .filter(|&scale| scale != 0.0)
+            .unwrap_or_else(|| 1.0 / (depth as f32).sqrt());
         Ok(Geometry {
             descriptor: [
                 tokens as i32,
@@ -184,21 +250,22 @@ impl Attributes {
                 self.heads as i32,
                 kv_heads as i32,
                 depth as i32,
-                depth as i32,
+                value_depth as i32,
                 blocks as i32,
                 block_size as i32,
                 storage,
                 scale.to_bits() as i32,
+                i32::from(self.layout == Layout::Latent),
             ],
             table_width,
-            output_shape: [tokens, hidden],
+            output_shape: [tokens, self.heads * value_depth],
         })
     }
 }
 
 #[derive(PartialEq, Eq)]
 struct Geometry {
-    descriptor: [i32; 10],
+    descriptor: [i32; 11],
     table_width: usize,
     output_shape: [usize; 2],
 }
@@ -207,10 +274,13 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let attrs = Attributes::parse(node)?;
     let storage = attrs.storage(dtypes)?;
     if shapes.len() < 8
-        || shapes[..8]
-            .iter()
-            .map(Vec::len)
-            .ne([2, 2, 2, 4, 4, 1, 1, 2])
+        || [2, 2, 2, 4, 4, 1, 1, 2]
+            .into_iter()
+            .enumerate()
+            .any(|(slot, rank)| {
+                (attrs.layout == Layout::Separate || !matches!(slot, 2 | 4))
+                    && shapes[slot].len() != rank
+            })
         || (attrs.slot_mapping && shapes.get(10).is_none_or(|s| s.len() != 1))
     {
         return Err(failure(
@@ -265,7 +335,7 @@ struct Schedule {
 
 impl Schedule {
     fn plan(attrs: &Attributes, geometry: &Geometry, views: &[TensorView<'_>]) -> Result<Self> {
-        let [tokens, batch, _, _, _, _, blocks, block_size, _, _] = geometry.descriptor;
+        let [tokens, batch, _, _, _, _, blocks, block_size, ..] = geometry.descriptor;
         let slots = blocks * block_size;
         let cumulative = metadata(&views[5])?;
         let history = metadata(&views[6])?;
@@ -386,8 +456,13 @@ impl Schedule {
 
 impl Kernel for PagedAttention {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let [context, next_k, next_v] = outputs else {
-            return Err(failure("context and both cache outputs are required"));
+        let (context, next_k, next_v) = match (self.attrs.layout, outputs) {
+            (Layout::Separate, [context, next_k, next_v]) => (context, next_k, Some(next_v)),
+            (Layout::Latent, [context, next_k]) => (context, next_k, None),
+            (Layout::Latent, [context, next_k, absent]) if absent.is_absent() => {
+                (context, next_k, None)
+            }
+            _ => return Err(failure("output bindings do not match the cache layout")),
         };
         let types = inputs.iter().map(|view| view.dtype).collect::<Vec<_>>();
         let storage = self.attrs.storage(&types)?;
@@ -396,7 +471,12 @@ impl Kernel for PagedAttention {
             .map(|view| view.shape.to_vec())
             .collect::<Vec<_>>();
         let geometry = self.attrs.geometry(&shapes, storage)?;
-        for slot in (0..8).chain(self.attrs.slot_mapping.then_some(10)) {
+        for slot in self
+            .attrs
+            .data_slots()
+            .chain(5..8)
+            .chain(self.attrs.slot_mapping.then_some(10))
+        {
             let input = &inputs[slot];
             if input.is_absent() || !input.is_contiguous() || !input.device.is_host_accessible() {
                 return Err(failure(format_args!(
@@ -406,11 +486,14 @@ impl Kernel for PagedAttention {
             input.validate()?;
         }
         let dtype = types[0];
-        for (output, expected) in [
-            (&mut *context, geometry.output_shape.as_slice()),
-            (&mut *next_k, shapes[3].as_slice()),
-            (&mut *next_v, shapes[4].as_slice()),
-        ] {
+        let mut destinations = Vec::with_capacity(3);
+        for (index, output, expected) in [
+            (0, &mut *context, geometry.output_shape.as_slice()),
+            (3, &mut *next_k, shapes[3].as_slice()),
+        ]
+        .into_iter()
+        .chain(next_v.map(|view| (4, view, shapes[4].as_slice())))
+        {
             if output.is_absent()
                 || !output.is_contiguous()
                 || !output.device.is_host_accessible()
@@ -422,15 +505,14 @@ impl Kernel for PagedAttention {
                 )));
             }
             output.validate()?;
-        }
-        let k_dst = next_k.data_ptr_mut::<u8>();
-        let v_dst = next_v.data_ptr_mut::<u8>();
-        if !std::ptr::eq(k_dst.cast_const(), inputs[3].data_ptr::<u8>())
-            || !std::ptr::eq(v_dst.cast_const(), inputs[4].data_ptr::<u8>())
-        {
-            return Err(failure(
-                "key_cache_out and value_cache_out must alias their respective inputs; allocate both cache bindings with Session::allocate_device_binding and execute with run_with_device_bindings",
-            ));
+            let destination = output.data_ptr_mut::<u8>();
+            if index != 0 && !std::ptr::eq(destination.cast_const(), inputs[index].data_ptr::<u8>())
+            {
+                return Err(failure(format_args!(
+                    "cache output for input {index} must alias that input; allocate each cache binding with Session::allocate_device_binding and execute with run_with_device_bindings"
+                )));
+            }
+            destinations.push((destination, output.byte_size()));
         }
         let check_range = |ptr: *const u8, len: usize| -> Result<std::ops::Range<usize>> {
             let begin = ptr.addr();
@@ -442,12 +524,10 @@ impl Kernel for PagedAttention {
         let overlaps = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| {
             a.start < b.end && b.start < a.end
         };
-        let y_dst = context.data_ptr_mut::<u8>();
-        let output_ranges = [
-            check_range(y_dst, context.byte_size())?,
-            check_range(k_dst, next_k.byte_size())?,
-            check_range(v_dst, next_v.byte_size())?,
-        ];
+        let output_ranges = destinations
+            .iter()
+            .map(|&(ptr, bytes)| check_range(ptr, bytes))
+            .collect::<Result<Vec<_>>>()?;
         for (slot, output) in output_ranges.iter().enumerate() {
             if output_ranges[..slot]
                 .iter()
@@ -475,18 +555,22 @@ impl Kernel for PagedAttention {
         // Download all outputs to private memory: a failed backend transfer
         // can leave a prefix of its destinations written. Publish none until
         // every staged result is complete.
-        let bytes = [context.byte_size(), next_k.byte_size(), next_v.byte_size()];
-        let mut staged = [Vec::<u32>::new(), Vec::new(), Vec::new()];
-        for (buffer, count) in staged.iter_mut().zip(bytes) {
-            let count = count.div_ceil(4);
+        let mut staged = Vec::with_capacity(destinations.len());
+        for &(_, bytes) in &destinations {
+            let mut buffer = Vec::<u32>::new();
+            let count = bytes.div_ceil(4);
             buffer.try_reserve_exact(count).map_err(|error| {
                 failure(format_args!(
                     "cannot allocate transactional cache output: {error}"
                 ))
             })?;
             buffer.resize(count, 0);
+            staged.push(buffer);
         }
-        let native_outputs = staged.each_mut().map(|buffer| buffer.as_mut_ptr().cast());
+        let native_outputs = staged
+            .iter_mut()
+            .map(|buffer| buffer.as_mut_ptr().cast())
+            .collect::<Vec<_>>();
         let mut error = [0; 1024];
         let mut compiled = self
             .compiled
@@ -523,9 +607,11 @@ impl Kernel for PagedAttention {
                     .3
             }
         };
-        let input_storage = inputs[..5]
-            .iter()
-            .map(|input| {
+        let input_storage = self
+            .attrs
+            .data_slots()
+            .map(|slot| {
+                let input = &inputs[slot];
                 // SAFETY: the checked views are nonempty dense host buffers.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size())
@@ -553,9 +639,7 @@ impl Kernel for PagedAttention {
             return Err(diagnostic("execute PagedAttention cache stage", &error));
         }
         drop(input_storage);
-        for ((destination, source), bytes) in
-            [y_dst, k_dst, v_dst].into_iter().zip(staged).zip(bytes)
-        {
+        for ((destination, bytes), source) in destinations.into_iter().zip(staged) {
             // SAFETY: each range was preflighted, and private staged outputs
             // cannot alias any public destination. All fallible work is done.
             unsafe {
