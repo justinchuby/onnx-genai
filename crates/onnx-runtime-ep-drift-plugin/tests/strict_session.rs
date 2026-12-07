@@ -4546,6 +4546,53 @@ fn strict_session() -> anyhow::Result<()> {
         println!("PASS: {channels} channels, 3 strict nxrt Session runs");
     }
 
+    {
+        // Distinct batches, pixels and channel slices expose a wrong packed stride
+        // even when a one-row initializer happens to have contiguous storage.
+        let shape = [2, 2, 3, 5];
+        let mut model = Graph::new();
+        model.opset_imports.insert(String::new(), 18);
+        let input = model.create_named_value("input", DataType::Float32, static_shape(shape));
+        let constant = model.create_named_value("constant", DataType::Float32, static_shape(shape));
+        let sum = model.create_named_value("sum", DataType::Float32, static_shape(shape));
+        let output = model.create_named_value("output", DataType::Float32, static_shape(shape));
+        model.add_input(input);
+        model.add_output(output);
+        let data = (0..shape.iter().product::<usize>())
+            .map(|index| index as f32)
+            .collect::<Vec<_>>();
+        model.set_initializer(
+            constant,
+            onnx_runtime_ir::WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    shape.to_vec(),
+                    data.iter().flat_map(|value| value.to_le_bytes()).collect(),
+                )
+                .into(),
+            ),
+        );
+        model.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(input), Some(constant)],
+            vec![sum],
+        ));
+        model.insert_node(Node::new(NodeId(1), "Neg", vec![Some(sum)], vec![output]));
+        let input = Tensor::from_f32(&shape, &vec![1.0; data.len()])?;
+        let before = unsafe { weights() };
+        let actual = build(model)?.run(&[("input", &input)])?;
+        let expected = data
+            .into_iter()
+            .map(|value| -(value + 1.0))
+            .collect::<Vec<_>>();
+        assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_eq!(unsafe { weights() }, before + 1);
+        println!(
+            "PASS: packed FP32 initializer preserves batches, spatial rows, and channel tails"
+        );
+    }
+
     let mut matmul = Graph::new();
     matmul.opset_imports.insert(String::new(), 18);
     let left = matmul.create_named_value("left", DataType::Float32, static_shape([2, 2, 3]));

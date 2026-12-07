@@ -45,6 +45,47 @@ ml_drift::TensorFloat32 InputTensor(const ml_drift::BHWC &shape,
   return tensor;
 }
 
+// Pack dense FP32 once into the buffer descriptor's DSHWBC4 order.
+static ml_drift::TensorHandle AddBufferConstant(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
+    const ml_drift::BHWC &shape, const float *source) {
+  using namespace ml_drift;
+  TensorDescriptor descriptor(
+      DataType::kFloat32, TensorStorageType::kBuffer,
+      shape.b == 1 ? Layout::kHWC : Layout::kBHWC,
+      TensorDescriptor::PhysicalLayout1D::kDCHWBC4);
+  descriptor.SetBHWCShape(shape);
+  if (!descriptor.CanCreateTensorWithShape(info, descriptor.GetBHWDCShape()).ok()) {
+    return builder.AddConstantTensor(InputTensor(shape, source),
+                                     DataType::kFloat32);
+  }
+
+  constexpr size_t lanes = 4;
+  const size_t spatial = size_t(shape.h) * shape.w;
+  const size_t batches = shape.b;
+  const size_t channels = shape.c;
+  const size_t slices = (channels + lanes - 1) / lanes;
+  std::vector<uint8_t> packed(descriptor.GetMemorySizeInBytes());
+  if (spatial == 1 && batches == 1) {
+    std::memcpy(packed.data(), source, channels * sizeof(float));
+  } else {
+    auto *destination = packed.data();
+    for (size_t slice = 0; slice < slices; ++slice) {
+      const size_t channel = slice * lanes;
+      const size_t bytes = std::min(lanes, channels - channel) * sizeof(float);
+      for (size_t pixel = 0; pixel < spatial; ++pixel) {
+        for (size_t batch = 0; batch < batches; ++batch) {
+          const size_t offset = (batch * spatial + pixel) * channels + channel;
+          std::memcpy(destination, source + offset, bytes);
+          destination += lanes * sizeof(float);
+        }
+      }
+    }
+  }
+  descriptor.SetData(std::move(packed));
+  return builder.AddConstantTensor(std::move(descriptor));
+}
+
 ml_drift::TensorInt32 IndexTensor(const ml_drift::BHWC &shape,
                                  const void *input) {
   ml_drift::TensorInt32 tensor;
@@ -1693,9 +1734,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           values.emplace_back();
           continue;
         }
-        values.push_back(builder.AddConstantTensor(
-            nxrt_drift::InputTensor(shape, constant_data[i]),
-            DataType::kFloat32));
+        values.push_back(nxrt_drift::AddBufferConstant(
+            builder, graph->backend->Info(), shape, constant_data[i]));
         continue;
       }
       values.push_back(builder.AddTensor(shape, DataType::kFloat32));
@@ -2674,9 +2714,8 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
     const BHWC index_shape(1, 1, 1, count);
     const auto data =
         immutable_data
-            ? builder.AddConstantTensor(
-                  nxrt_drift::InputTensor(data_shape, immutable_data),
-                  DataType::kFloat32)
+            ? nxrt_drift::AddBufferConstant(builder, graph->backend->Info(),
+                                             data_shape, immutable_data)
             : builder.AddTensor(data_shape, DataType::kFloat32);
     const auto indices = builder.AddTensor(index_shape, DataType::kInt32);
     const auto output = builder.Gather(data, indices, Axis::kWidth);

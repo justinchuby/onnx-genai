@@ -327,3 +327,35 @@ request's median prefill time was 21.836 ms and its median combined time
 for two decode forwards was 53.022 ms. The tested MLX build did not admit
 the dynamic Engine graph under strict placement, so the fixed-shape
 MLX numbers above use a different timing boundary.
+
+### Direct FP32 initializer packing
+
+A 5 ms process sample of the first Release Engine request on the M1 Max
+found repetitive layout conversion in `GpuModelBuilder::AddConstantTensor`.
+It accounted for 652 of the 1,249 stack samples under the standard generation
+workflow in that capture. Profile construction in the Session builder also
+remained visible. Native Metal dispatch timing for the three large regions
+was about 13.4, 9.2 and 12.3 ms on the sampled cold request.
+
+Drift now writes constant FP32 bytes directly in the buffer descriptor's
+slice-major layout, including zero-filled tail channels. It uses the
+generic Drift packer when the backend cannot use the requested buffer
+descriptor. The same code prepares constants for fused regions and row Gather.
+
+With the same Release Engine binary, package, machine, and eight-token
+prompt as above, changing only the native backend library produced:
+
+| Backend run, in order | First request | Second request, resident profiles |
+| --- | ---: | ---: |
+| Direct packing, first run | 3.526 s | 57.789 ms |
+| Previous packing | 8.004 s | 74.619 ms |
+| Direct packing, second run | 3.514 s | 68.031 ms |
+
+All six requests matched the CPU tokens. The first-request reduction was
+about 56% on this workload. The short resident-profile timings overlap
+the earlier observed range.
+
+The packing regression uses a two-batch tensor with multiple spatial rows and
+a partial last slice. The full strict Session test passed 262 checks on
+macOS Metal and the iPhone 17 simulator, and 261 each on OpenCL, Dawn WebGPU,
+and ANGLE SwiftShader OpenGL ES.
