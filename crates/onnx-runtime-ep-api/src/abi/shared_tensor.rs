@@ -34,7 +34,7 @@ fn failure(operation: &str, code: i32, error: &[c_char]) -> EpError {
     let bytes: Vec<_> = error
         .iter()
         .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte as u8)
+        .map(|&byte| byte.to_ne_bytes()[0])
         .collect();
     EpError::KernelFailed(format!(
         "shared tensor {operation} returned status {code}: {}",
