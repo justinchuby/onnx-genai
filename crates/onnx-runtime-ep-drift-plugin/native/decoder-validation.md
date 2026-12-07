@@ -359,3 +359,14 @@ The packing regression uses a two-batch tensor with multiple spatial rows and
 a partial last slice. The full strict Session test passed 262 checks on
 macOS Metal and the iPhone 17 simulator, and 261 each on OpenCL, Dawn WebGPU,
 and ANGLE SwiftShader OpenGL ES.
+
+An immutable matrix consumed only by the fused projection no longer gets a
+second packed buffer in the region. The fully connected kernel still prepares
+its own layout. The strict regression also exercises a matrix read by both a
+projection and a separate elementwise operation.
+
+On the same eight-token Release Engine workload, removing the duplicate
+packing gave first-request samples of 3.193 s and 2.889 s, with a 3.452 s
+control run between them using direct packing alone. All requests matched the
+same CPU tokens. Warm timings varied from 65.851 to 101.026 ms across the
+three runs.

@@ -4668,7 +4668,7 @@ fn strict_session() -> anyhow::Result<()> {
     ));
     // SAFETY: diagnostic symbols remain backed by the live library.
     let before = unsafe { (regions(), weights()) };
-    let mut session = build(projection)?;
+    let mut session = build(projection.clone())?;
     for value in [2.0, 5.0] {
         let feed = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
         let outputs = session.run(&[("x", &feed)])?;
@@ -4680,6 +4680,25 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict MatMul region reuses one resident weight with changing inputs");
     println!("PASS: strict batched MatMul with shared right matrix");
+
+    // A projection initializer used by a separate tensor operation still needs
+    // its ordinary buffer, even when the MatMul packs its own copy.
+    let shared = projection.create_named_value("shared", DataType::Float32, static_shape([2, 2]));
+    projection.add_output(shared);
+    projection.insert_node(Node::new(
+        NodeId(2),
+        "Add",
+        vec![Some(product), Some(w)],
+        vec![shared],
+    ));
+    let mut session = build(projection)?;
+    for value in [2.0, 5.0] {
+        let input = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
+        let output = session.run(&[("x", &input)])?;
+        assert_eq!(output[0].to_vec_f32(), [-value, -6.0]);
+        assert_eq!(output[1].to_vec_f32(), [value + 1.0, 6.0, value, 8.0]);
+    }
+    println!("PASS: projection initializer retained when another node reads it");
 
     let mut gather = Graph::new();
     gather.opset_imports.insert(String::new(), 18);

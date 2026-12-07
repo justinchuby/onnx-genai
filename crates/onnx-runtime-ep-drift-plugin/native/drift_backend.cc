@@ -1704,6 +1704,14 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       node = {NXRT_DRIFT_REGION_SMALL_ATTENTION, scores->node.left, node.right};
     }
 
+    // A shared immutable projection is packed by FullyConnected itself.
+    const auto projection_weight = [&](const NxrtDriftRegionNode &instruction) {
+      const auto &node = instruction.node;
+      return node.op == NXRT_DRIFT_REGION_MATMUL && instruction.geometry[1] == 1 &&
+                     node.right < input_count
+                 ? constant_data[node.right]
+                 : nullptr;
+    };
     std::vector<bool> live(input_count + node_count);
     for (size_t i = 0; i < output_count; ++i) {
       if (outputs[i] < input_count || outputs[i] >= live.size()) {
@@ -1717,7 +1725,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         continue;
       const auto &node = program[i].node;
       live[node.left] = true;
-      if (has_right(node.op))
+      if (has_right(node.op) && !projection_weight(program[i]))
         live[node.right] = true;
       if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
           node.op == NXRT_DRIFT_REGION_COMPARE_SELECT) {
@@ -2056,18 +2064,17 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         }
         const auto expected_left = shape_of(left_dims);
         const auto expected_right = shape_of(right_dims);
+        const auto *weights = projection_weight(instruction);
         const auto &right = values[node.right];
-        if (right.tensor_desc.GetBHWCShape().DimensionsProduct() !=
-            expected_right.DimensionsProduct()) {
+        const auto right_shape = weights ? shape_of(dims_of(node.right))
+                                         : right.tensor_desc.GetBHWCShape();
+        if (right_shape.DimensionsProduct() != expected_right.DimensionsProduct()) {
           throw std::invalid_argument("ML Drift region MatMul weight geometry "
                                       "disagrees with the input");
         }
-        // ONNX stores this immutable matrix as [input, output]. Pass an OHWI
-        // projection to Drift so its kernel-specific packing happens at compile
-        // time. Dynamic and per-batch matrices still use the batched operation.
-        if (right_batch == 1 && node.right < input_count &&
-            constant_data[node.right]) {
-          const auto *weights = constant_data[node.right];
+        // ONNX stores an immutable projection as [input, output]. Drift's
+        // FullyConnected lowerer packs its OHWI weights for the chosen kernel.
+        if (weights) {
           FullyConnectedAttributes projection;
           projection.weights.shape = OHWI(columns, 1, 1, inner);
           projection.weights.data.resize(size_t(inner) * columns);
