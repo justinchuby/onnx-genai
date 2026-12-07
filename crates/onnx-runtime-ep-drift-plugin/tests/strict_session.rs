@@ -3868,6 +3868,62 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_one_hot(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (axis, dtype) in [
+        (0, DataType::Float32),
+        (1, DataType::Int64),
+        (-1, DataType::Float32),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 11);
+        let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 3]));
+        let depth = graph.create_named_value("depth", DataType::Int64, vec![]);
+        let values = graph.create_named_value("values", dtype, static_shape([2]));
+        let mut output_shape = static_shape([2, 3]);
+        let extent = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("depth_extent"));
+        output_shape.insert(if axis < 0 { 2 } else { axis as usize }, extent);
+        let output = graph.create_named_value("output", dtype, output_shape);
+        for input in [indices, depth, values] {
+            graph.add_input(input);
+        }
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "OneHot",
+            vec![Some(indices), Some(depth), Some(values)],
+            vec![output],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        let indices = Tensor::from_i64(&[2, 3], &[0, -1, 4, -3, i64::MAX, i64::MIN])?;
+        for (extent, payload) in [(3, 0x7fc00003), (5, 0xffc00001), (5, 0x7fc00004)] {
+            let depth = Tensor::from_i64(&[], &[extent])?;
+            let values = if dtype == DataType::Float32 {
+                Tensor::from_f32(&[2], &[-0.0, f32::from_bits(payload)])?
+            } else {
+                Tensor::from_i64(&[2], &[i64::MIN + i64::from(payload), i64::MAX])?
+            };
+            let inputs = [
+                ("indices", &indices),
+                ("depth", &depth),
+                ("values", &values),
+            ];
+            let expected = reference.run(&inputs)?;
+            let actual = session.run(&inputs)?;
+            assert_eq!(actual[0].shape, expected[0].shape, "OneHot axis {axis}");
+            assert_eq!(
+                actual[0].as_bytes(),
+                expected[0].as_bytes(),
+                "OneHot axis {axis}, {dtype:?}, depth {extent}"
+            );
+        }
+        println!("PASS: strict OneHot axis {axis}, {dtype:?}, runtime depth and exact payloads");
+    }
+    Ok(())
+}
+
 fn check_trigonometry(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5417,6 +5473,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_space_depth(build)?;
     check_range(build)?;
     check_float_range(build)?;
+    check_one_hot(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;

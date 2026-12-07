@@ -68,6 +68,9 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
+OneHot runs with runtime INT32 or INT64 indices and positive scalar depth,
+arbitrary insertion axes, and exact 32- or 64-bit numeric output values.
+Negative in-range indices wrap and invalid indices yield the off value.
 Range supports runtime FP32, INT32 and INT64 scalars. The Session resolves
 the length using the CPU kernel's arithmetic. The GPU generates exact integer
 words and rounds the FP32 product before adding the start value.

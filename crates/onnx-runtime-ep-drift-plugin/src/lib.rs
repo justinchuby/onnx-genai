@@ -23,6 +23,7 @@ mod eye_like;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
+mod one_hot;
 mod range;
 mod reduction;
 mod region;
@@ -107,6 +108,7 @@ struct Backend {
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
+    compile_one_hot: one_hot::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
     compile_indexed_copy: compress::Compile,
@@ -191,6 +193,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_one_hot: *library
+                    .get(b"nxrt_drift_compile_one_hot")
                     .map_err(symbol_error)?,
                 compile_eye_like: *library
                     .get(b"nxrt_drift_compile_eye_like")
@@ -1049,6 +1054,9 @@ impl ExecutionProvider for DriftProvider {
             if range::matches(node, opset, shapes) {
                 return range::supports(dtypes);
             }
+            if one_hot::OneHot::parse(node, opset, shapes).is_some() {
+                return one_hot::OneHot::supports(dtypes);
+            }
             if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
                 return eye.supports(dtypes);
             }
@@ -1280,6 +1288,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(one_hot) = one_hot::OneHot::parse(node, opset, shapes) {
+            return Ok(one_hot.prepare(Arc::clone(&self.backend)));
         }
         if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
             return Ok(eye.prepare(Arc::clone(&self.backend)));

@@ -4638,6 +4638,78 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_one_hot(const int32_t geometry[4], char *error,
+                          size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) {
+      throw std::invalid_argument("ML Drift OneHot geometry is missing");
+    }
+    const auto [indices, depth, inner, width] = std::array<int32_t, 4>{
+        geometry[0], geometry[1], geometry[2], geometry[3]};
+    if (inner <= 0 || indices <= 0 || depth <= 0 || indices % inner != 0 ||
+        (width != 1 && width != 2)) {
+      throw std::invalid_argument("ML Drift OneHot geometry is invalid");
+    }
+    const int32_t factors[] = {indices, depth, width};
+    const BHWC output_shape(1, 1, 1, Channels(factors, 3));
+    const BHWC index_shape(1, 1, 1, indices);
+    const BHWC value_shape(1, 1, 1, 2 * width);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto selection = builder.AddTensor(index_shape, DataType::kInt32);
+    const auto values = builder.AddTensor(value_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("indices", selection.tensor_desc);
+    op->AddSrcTensor("values", values.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("depth", depth);
+    op->args_.AddInt("inner", inner);
+    op->args_.AddInt("width", width);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.dst.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  int4 values = args.values.Read(0, 0, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = s * 4 + lane;
+    if (word < args.dst.Channels()) {
+      int element = word / args.width;
+      int group = element / args.inner;
+      int index = group / args.depth * args.inner + element % args.inner;
+      int4 choices = args.indices.Read(0, 0, index / 4);
+      int offset = word % args.width;
+      if (choices[index % 4] == group % args.depth) offset += args.width;
+      result[lane] = values[offset];
+    }
+  }
+  args.dst.Write(result, 0, 0, s);
+}
+)";
+    builder.AddGpuOperation({selection, values}, output, std::move(op), "onnx_one_hot");
+    graph->inputs = {selection.id, values.id};
+    graph->input_ports = {{index_shape, DataType::kInt32}, {value_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift OneHot",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
                             uint32_t one_high, char *error, size_t error_size) {
   try {
