@@ -4804,18 +4804,30 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_max_unpool(int32_t input_words, int32_t output_words,
-                              int32_t elements, int32_t bytes_per_element,
-                              char *error, size_t error_size) {
+nxrt_drift_compile_word_gather(const int32_t shape[3], int32_t selected_rows,
+                               int32_t bytes_per_element, char *error,
+                               size_t error_size) {
   try {
     using namespace ml_drift;
-    if ((bytes_per_element != 2 && bytes_per_element != 4 && bytes_per_element != 8) ||
-        (int64_t{elements} * bytes_per_element + 3) / 4 != output_words) {
-      throw std::invalid_argument("ML Drift MaxUnpool has invalid word geometry");
+    if (!shape || shape[1] < 0 ||
+        (bytes_per_element != 1 && bytes_per_element != 2 &&
+         bytes_per_element != 4 && bytes_per_element != 8)) {
+      throw std::invalid_argument("ML Drift word gather has invalid geometry");
     }
-    const BHWC input_shape(1, 1, 1, Channels(&input_words, 1));
-    const BHWC output_shape(1, 1, 1, Channels(&output_words, 1));
-    const BHWC lookup_shape(1, 1, 1, Channels(&elements, 1));
+    const int32_t out_extents[] = {shape[0], selected_rows, shape[2]};
+    const int elements = Channels(out_extents, 3);
+    const int input_elements = shape[1] == 0 ? 0 : Channels(shape, 3);
+    const auto words = [&](int elements) {
+      const int64_t count = (int64_t{elements} * bytes_per_element + 3) / 4;
+      if (count > INT32_MAX - 3) {
+        throw std::invalid_argument("ML Drift word gather exceeds GPU word index limits");
+      }
+      return static_cast<int>(count);
+    };
+    const int output_words = words(elements);
+    const BHWC input_shape(1, 1, 1, std::max(1, words(input_elements)));
+    const BHWC output_shape(1, 1, 1, output_words);
+    const BHWC lookup_shape(1, 1, 1, selected_rows);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
@@ -4832,6 +4844,9 @@ nxrt_drift_compile_max_unpool(int32_t input_words, int32_t output_words,
     op->AddSrcTensor("lookup", lookup.tensor_desc);
     op->AddDstTensor("dst", output.tensor_desc);
     op->args_.AddInt("bytes_per_element", bytes_per_element);
+    op->args_.AddInt("elements", elements);
+    op->args_.AddInt("rows", shape[1]);
+    op->args_.AddInt("inner", shape[2]);
     op->args_.AddInt("grid_x", grid_x);
     op->args_.AddInt("grid_y", grid_y);
     op->code_ = R"(
@@ -4845,25 +4860,37 @@ MAIN_FUNCTION($0) {
   for (int lane = 0; lane < 4; ++lane) {
     int word = slice * 4 + lane;
     if (word >= args.dst.Channels()) continue;
-    if (args.bytes_per_element == 2) {
+    int width = args.bytes_per_element;
+    if (width < 4) {
       uint packed = 0u;
-      for (int part = 0; part < 2; ++part) {
-        int element = word * 2 + part;
-        if (element >= args.lookup.Channels()) continue;
-        int source = args.lookup.Read(0, 0, element / 4)[element % 4];
-        if (source < 0) continue;
-        int source_word = source / 2;
+      int per_word = 4 / width;
+      uint bits_per_element = ucl::Convert<uint>(8 * width);
+      uint mask = (1u << bits_per_element) - 1u;
+      for (int part = 0; part < per_word; ++part) {
+        int element = word * per_word + part;
+        if (element >= args.elements) continue;
+        int flat_row = element / args.inner;
+        int row = flat_row % args.lookup.Channels();
+        int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
+        if (selected < 0) continue;
+        int batch = flat_row / args.lookup.Channels();
+        int source = (batch * args.rows + selected) * args.inner + element % args.inner;
+        int source_word = source / per_word;
         int bits = args.input.Read(0, 0, source_word / 4)[source_word % 4];
-        uint shift = ucl::Convert<uint>(16 * (source % 2));
-        uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & 65535u;
-        packed |= value << ucl::Convert<uint>(16 * part);
+        uint shift = ucl::Convert<uint>(source % per_word) * bits_per_element;
+        uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & mask;
+        packed |= value << (ucl::Convert<uint>(part) * bits_per_element);
       }
       result[lane] = ucl::Reinterpret<uint, int>(packed);
     } else {
-      int words_per_element = args.bytes_per_element / 4;
+      int words_per_element = width / 4;
       int element = word / words_per_element;
-      int source = args.lookup.Read(0, 0, element / 4)[element % 4];
-      if (source < 0) continue;
+      int flat_row = element / args.inner;
+      int row = flat_row % args.lookup.Channels();
+      int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
+      if (selected < 0) continue;
+      int batch = flat_row / args.lookup.Channels();
+      int source = (batch * args.rows + selected) * args.inner + element % args.inner;
       int source_word = source * words_per_element + word % words_per_element;
       result[lane] = args.input.Read(0, 0, source_word / 4)[source_word % 4];
     }
@@ -4871,13 +4898,13 @@ MAIN_FUNCTION($0) {
   args.dst.Write(result, 0, 0, slice);
 }
 )";
-    builder.AddGpuOperation({input, lookup}, output, std::move(op), "onnx_max_unpool");
+    builder.AddGpuOperation({input, lookup}, output, std::move(op), "onnx_word_gather");
     graph->inputs = {input.id, lookup.id};
     graph->input_ports = {{input_shape, DataType::kInt32}, {lookup_shape, DataType::kInt32}};
     graph->outputs = {output.id};
     graph->output_ports = {{output_shape, DataType::kInt32}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift MaxUnpool",
+    nxrt_drift::Check("Finalize ML Drift word gather",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

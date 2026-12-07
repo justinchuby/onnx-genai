@@ -44,7 +44,9 @@ mod semantic_state;
 mod slice;
 mod top_k;
 mod transpose;
+mod unique;
 mod window;
+mod word_gather;
 
 pub mod shared_tensor;
 
@@ -126,7 +128,7 @@ struct Backend {
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
     compile_roi_pool: roi_align::Compile,
-    compile_max_unpool: max_unpool::Compile,
+    compile_word_gather: word_gather::Compile,
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
@@ -221,8 +223,8 @@ impl Backend {
                 compile_nonzero: *library
                     .get(b"nxrt_drift_compile_nonzero")
                     .map_err(symbol_error)?,
-                compile_max_unpool: *library
-                    .get(b"nxrt_drift_compile_max_unpool")
+                compile_word_gather: *library
+                    .get(b"nxrt_drift_compile_word_gather")
                     .map_err(symbol_error)?,
                 compile_roi_pool: *library
                     .get(b"nxrt_drift_compile_roi_pool")
@@ -1090,6 +1092,19 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "Unique" {
+            if !unique::supports(node, opset, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift Unique requires a supported fixed-width numeric or boolean input and valid attributes",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "NonMaxSuppression" {
             let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
             if non_max_suppression::parse(node, opset).is_none()
@@ -1462,6 +1477,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "Unique" {
+            return unique::prepare(node, opset, Arc::clone(&self.backend));
         }
         if let Some(center) = non_max_suppression::parse(node, opset) {
             return Ok(non_max_suppression::prepare(

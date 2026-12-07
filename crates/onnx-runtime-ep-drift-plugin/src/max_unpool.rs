@@ -1,18 +1,11 @@
 //! Deterministic, bit-preserving MaxUnpool.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Node, max_unpool as rules};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, word_gather::WordGather};
 
 pub(super) fn prepare(
     node: &Node,
@@ -23,16 +16,14 @@ pub(super) fn prepare(
     Ok(Box::new(MaxUnpool {
         geometry: rules::Geometry::from_node(node, rank).map_err(EpError::KernelFailed)?,
         opset,
-        backend,
-        graph: Mutex::new(None),
+        gather: WordGather::new(backend),
     }))
 }
 
 struct MaxUnpool {
     geometry: rules::Geometry,
     opset: u64,
-    backend: Arc<Backend>,
-    graph: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    gather: WordGather,
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -99,16 +90,9 @@ impl Kernel for MaxUnpool {
             rules::checked_bytes("output", &expected, width).map_err(EpError::KernelFailed)?;
         let inputs_count = bytes_in / width;
         let outputs_count = bytes_out / width;
-        let source_words = bytes_in.div_ceil(4).max(1);
-        let destination_words = bytes_out.div_ceil(4);
         let bound = (i32::MAX - 3) as usize;
-        if [inputs_count, outputs_count, source_words, destination_words]
-            .iter()
-            .any(|&n| n > bound)
-        {
-            return Err(failure(
-                "element or storage word count exceeds the GPU index range",
-            ));
+        if inputs_count > bound || outputs_count > bound {
+            return Err(failure("element count exceeds the GPU index range"));
         }
         if outputs_count == 0 && inputs_count == 0 {
             return Ok(());
@@ -128,91 +112,15 @@ impl Kernel for MaxUnpool {
             lookup[target] = source as i32;
         }
 
-        let key = [
-            source_words as i32,
-            destination_words as i32,
-            outputs_count as i32,
-            width as i32,
-        ];
-        let mut lock = self
-            .graph
-            .lock()
-            .map_err(|_| failure("compiled graph lock is poisoned"))?;
-        let mut error = [0; 1024];
-        let graph = match lock.as_ref() {
-            Some((cached, graph)) if *cached == key => graph,
-            _ => {
-                // SAFETY: storage words, logical elements and width were checked above.
-                let handle = unsafe {
-                    (self.backend.compile_max_unpool)(
-                        key[0],
-                        key[1],
-                        key[2],
-                        key[3],
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
-                &lock
-                    .insert((
-                        key,
-                        DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile MaxUnpool", &error))?,
-                            backend: Arc::clone(&self.backend),
-                        },
-                    ))
-                    .1
-            }
-        };
-        let mut staged_input = Vec::<u32>::new();
-        let source = if bytes_in == 0 || bytes_in % 4 != 0 || !data.data_ptr::<u32>().is_aligned() {
-            staged_input.resize(source_words, 0);
-            if bytes_in != 0 {
-                // SAFETY: the staging allocation contains the complete logical byte range.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.data_ptr::<u8>(),
-                        staged_input.as_mut_ptr().cast(),
-                        bytes_in,
-                    );
-                }
-            }
-            staged_input.as_ptr()
+        // SAFETY: the dense tensor views were validated before resolving storage lengths.
+        let input = if bytes_in == 0 {
+            &[]
         } else {
-            data.data_ptr::<u32>()
+            unsafe { std::slice::from_raw_parts(data.data_ptr::<u8>(), bytes_in) }
         };
-        let output_ptr = output.data_ptr_mut::<u32>();
-        let mut staged_output = Vec::<u32>::new();
-        let destination = if bytes_out % 4 != 0 || !output_ptr.is_aligned() {
-            staged_output.resize(destination_words, 0);
-            staged_output.as_mut_ptr()
-        } else {
-            output_ptr
-        };
-        // SAFETY: both storage buffers and the index table span the compiled ports.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), lookup.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute MaxUnpool", &error));
-        }
-        if !staged_output.is_empty() {
-            // SAFETY: copy only logical bytes; the final half word may be padding.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staged_output.as_ptr().cast::<u8>(),
-                    output_ptr.cast(),
-                    bytes_out,
-                );
-            }
-        }
-        Ok(())
+        let output_bytes =
+            unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), bytes_out) };
+        self.gather
+            .run(input, output_bytes, [1, inputs_count, 1], &lookup, width)
     }
 }

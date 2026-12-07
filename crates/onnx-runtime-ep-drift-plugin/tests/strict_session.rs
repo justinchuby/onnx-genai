@@ -3868,6 +3868,159 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
+    use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
+    for (dtype, shape, axis, sorted, omit_indices, data) in [
+        (
+            DataType::Float32,
+            vec![7],
+            None,
+            true,
+            false,
+            [
+                0x40000000u32,
+                0x7fc01234,
+                0x80000000,
+                0,
+                0x7fc01235,
+                0x3f800000,
+                0x40000000,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+        ),
+        (
+            DataType::Float16,
+            vec![5],
+            None,
+            false,
+            true,
+            [0x3c00u16, 0x7e09, 0x8000, 0, 0x3c00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        (
+            DataType::Uint8,
+            vec![2, 2, 3],
+            Some(-1),
+            false,
+            true,
+            vec![2, 2, 1, 4, 4, 3, 6, 6, 5, 8, 8, 7],
+        ),
+        (
+            DataType::Int64,
+            vec![2, 2, 3],
+            Some(1),
+            true,
+            false,
+            [9i64, 6, i64::MIN, 2, 3, 4, 9, 6, i64::MIN, 2, 3, 4]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        ),
+        (
+            DataType::Uint8,
+            vec![2, 3, 0],
+            Some(1),
+            true,
+            true,
+            Vec::new(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 11);
+        let n = Dim::Symbolic(graph.intern_symbol("unique_groups"));
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        graph.add_input(x);
+        let mut value_shape = static_shape(shape.iter().copied());
+        let normalized_axis = axis.map(|axis| {
+            if axis < 0 {
+                axis + shape.len() as i64
+            } else {
+                axis
+            }
+        });
+        if let Some(axis) = normalized_axis {
+            value_shape[axis as usize] = n;
+        } else {
+            value_shape = vec![n];
+        }
+        let inverse_extent =
+            normalized_axis.map_or_else(|| shape.iter().product(), |axis| shape[axis as usize]);
+        let mut outputs = Vec::new();
+        for (name, dtype, dims) in [
+            ("values", dtype, value_shape),
+            ("indices", DataType::Int64, vec![n]),
+            (
+                "inverse",
+                DataType::Int64,
+                vec![Dim::Static(inverse_extent)],
+            ),
+            ("counts", DataType::Int64, vec![n]),
+        ] {
+            if name == "indices" && omit_indices {
+                outputs.push(None);
+            } else {
+                let port = graph.create_named_value(name, dtype, dims);
+                graph.add_output(port);
+                outputs.push(Some(port));
+            }
+        }
+        let mut node = Node::new_with_output_slots(NodeId(0), "Unique", vec![Some(x)], outputs);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        node.attributes
+            .insert("sorted".into(), Attribute::Int(i64::from(sorted)));
+        let reference = UniqueFactory.parse(&node, 11)?;
+        graph.insert_node(node);
+        let mut session = build(graph).map_err(|error| {
+            anyhow::anyhow!("build Drift Unique {dtype:?} axis={axis:?}: {error:#}")
+        })?;
+        let tensor = Tensor::from_raw(dtype, shape.clone(), &data)?;
+        let zero_bytes = vec![0; data.len()];
+        let zeros = Tensor::from_raw(dtype, shape.clone(), &zero_bytes)?;
+        for input in [&tensor, &zeros, &tensor] {
+            let strides = onnx_runtime_ir::compute_contiguous_strides(&shape)?;
+            let view = TensorView::new(
+                DevicePtr(input.as_bytes().as_ptr().cast()),
+                dtype,
+                &shape,
+                &strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let expected: Vec<_> = reference
+                .execute_kernel_sized(
+                    &[view],
+                    &[true, !omit_indices, true, true],
+                    KernelExecutionContext::new(None, None),
+                )?
+                .into_iter()
+                .flatten()
+                .collect();
+            let actual = session.run(&[("x", input)]).map_err(|error| {
+                anyhow::anyhow!("run Drift Unique {dtype:?} axis={axis:?}: {error:#}")
+            })?;
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert_eq!(actual.shape, expected.shape, "{dtype:?} axis={axis:?}");
+                assert_eq!(
+                    actual.as_bytes(),
+                    expected.bytes.as_ref(),
+                    "{dtype:?} axis={axis:?}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict Unique flattened and axis grouping, optional INT64 metadata, packed words and runtime group counts"
+    );
+    Ok(())
+}
+
 fn check_non_max_suppression(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -6610,6 +6763,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;
     check_max_unpool(build)?;
