@@ -8802,6 +8802,105 @@ nxrt_drift_compile_grouped_matmul(const int32_t g[8], char *error, size_t error_
   }
 }
 
+extern "C" NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
+    const NxrtDriftLayerNormalization *g, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!g || g->rows <= 0 || g->columns <= 0 || g->flags < 0 || g->flags > 7 ||
+        g->storage < 0 || g->storage > 2) {
+      throw std::invalid_argument("ML Drift LayerNormalization has invalid geometry");
+    }
+    const float epsilon = std::bit_cast<float>(g->epsilon_bits);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f) {
+      throw std::invalid_argument("ML Drift LayerNormalization requires finite nonnegative epsilon");
+    }
+    const int count = Channels(g->input, 4);
+    if (int64_t(g->rows) * g->columns != count) {
+      throw std::invalid_argument("ML Drift LayerNormalization axis geometry disagrees with X");
+    }
+    const bool packed = g->storage != 0;
+    const bool bfloat = g->storage == 2;
+    const auto port_type = packed ? DataType::kInt32 : DataType::kFloat32;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    const auto &gpu = graph->backend->Info();
+    GpuModelBuilder builder(gpu, ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto shape_of = [](const int32_t *dims) {
+      return BHWC(dims[0], dims[1], dims[2], dims[3]);
+    };
+    const auto reshape = [&](const TensorHandle &value, const BHWC &shape) {
+      return value.tensor_desc.GetBHWCShape() == shape ? value : builder.Reshape(value, shape);
+    };
+    const auto bind = [&](const int32_t *dims) {
+      const int elements = Channels(dims, 4);
+      const BHWC port_shape(1, 1, 1, packed ? (elements + 1) / 2 : elements);
+      auto port = builder.AddTensor(port_shape, port_type);
+      graph->inputs.push_back(port.id);
+      graph->input_ports.push_back({port_shape, port_type});
+      return packed ? UnpackFloat16Words(builder, port, elements, bfloat) : port;
+    };
+    const auto affine = [&](const int32_t *dims) {
+      for (int i = 0; i < 4; ++i) {
+        if (dims[i] != 1 && dims[i] != g->input[i]) {
+          throw std::invalid_argument("ML Drift LayerNormalization affine shape cannot broadcast to X");
+        }
+      }
+      return reshape(bind(dims), shape_of(dims));
+    };
+    const BHWC matrix(1, 1, g->rows, g->columns);
+    const BHWC scalar(1, 1, 1, 1);
+    const BHWC output_shape = shape_of(g->input);
+    const BHWC flat(1, 1, 1, count);
+    const auto x = reshape(bind(g->input), matrix);
+    const auto scale = affine(g->scale);
+    const auto mean = builder.Reduce(x, Reduce::Type::kMean, {Axis::kChannels});
+    const auto centered = LowerBinary(builder, x, mean, NXRT_DRIFT_SUB);
+    const auto squared = LowerBinary(builder, centered, centered, NXRT_DRIFT_MUL);
+    const auto variance = builder.Reduce(squared, Reduce::Type::kMean, {Axis::kChannels});
+    const auto eps = builder.AddConstantTensor(nxrt_drift::InputTensor(scalar, &epsilon),
+                                               DataType::kFloat32);
+    const auto stable = LowerBinary(builder, variance, eps, NXRT_DRIFT_ADD);
+    const auto stddev = LowerUnary(builder, stable, NXRT_DRIFT_SQRT, gpu);
+    const auto inverse = LowerUnary(builder, stddev, NXRT_DRIFT_RECIPROCAL, gpu);
+    const auto normalized = LowerBinary(builder, centered, inverse, NXRT_DRIFT_MUL);
+    const auto round_storage = [&](const TensorHandle &value) {
+      if (!packed) return value;
+      const auto words = PackFloat16Words(builder, reshape(value, flat), count, bfloat);
+      return reshape(UnpackFloat16Words(builder, words, count, bfloat), output_shape);
+    };
+    // ONNX casts Normalized to T before Scale and stores Mul in T before B.
+    auto y = LowerBinary(builder, round_storage(reshape(normalized, output_shape)),
+                         scale, NXRT_DRIFT_MUL);
+    if (g->flags & 1) {
+      const auto bias = affine(g->bias);
+      y = LowerBinary(builder, round_storage(y), bias, NXRT_DRIFT_ADD);
+    }
+    y = reshape(y, flat);
+    if (packed) y = PackFloat16Words(builder, y, count, bfloat);
+    graph->outputs = {y.id};
+    graph->output_ports = {{y.tensor_desc.GetBHWCShape(), port_type}};
+    const auto add_statistic = [&](const TensorHandle &value) {
+      const BHWC shape(1, 1, 1, g->rows);
+      const auto handle = reshape(value, shape);
+      graph->outputs.push_back(handle.id);
+      graph->output_ports.push_back({shape, DataType::kFloat32});
+    };
+    if (g->flags & 2) add_statistic(mean);
+    if (g->flags & 4) add_statistic(inverse);
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift LayerNormalization",
+                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
                                  int32_t storage, char *error, size_t error_size) {

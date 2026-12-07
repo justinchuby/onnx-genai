@@ -2582,6 +2582,170 @@ fn check_skip_normalization(
     Ok(())
 }
 
+fn check_packed_layer_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    fn graph(
+        dtype: DataType,
+        shape: &[usize],
+        scale_shape: &[usize],
+        bias_shape: Option<&[usize]>,
+        axis: i64,
+        stats: &[bool],
+    ) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let scale =
+            graph.create_named_value("scale", dtype, static_shape(scale_shape.iter().copied()));
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        graph.add_input(x);
+        graph.add_input(scale);
+        graph.add_output(y);
+        let mut inputs = vec![Some(x), Some(scale), None];
+        if let Some(shape) = bias_shape {
+            let bias = graph.create_named_value("bias", dtype, static_shape(shape.iter().copied()));
+            graph.add_input(bias);
+            inputs[2] = Some(bias);
+        }
+        let mut outputs = vec![y];
+        let axis_index = (axis + shape.len() as i64) as usize % shape.len();
+        let mut reduced = shape.to_vec();
+        reduced[axis_index..].fill(1);
+        let mut slots = vec![Some(y)];
+        for (name, &present) in ["mean", "inv_std"].into_iter().zip(stats) {
+            let output = present.then(|| {
+                let id = graph.create_named_value(
+                    name,
+                    DataType::Float32,
+                    static_shape(reduced.iter().copied()),
+                );
+                outputs.push(id);
+                id
+            });
+            slots.push(output);
+        }
+        for id in outputs.into_iter().skip(1) {
+            graph.add_output(id);
+        }
+        let mut node = Node::new(NodeId(0), "LayerNormalization", inputs, vec![y]);
+        node.outputs = slots;
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.0));
+        node.attributes
+            .insert("stash_type".into(), Attribute::Int(1));
+        graph.insert_node(node);
+        graph
+    }
+
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let round = |x| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(x).to_f32()
+            } else {
+                half::bf16::from_f32(x).to_f32()
+            }
+        };
+        let encode = |data: &[f32]| {
+            data.iter()
+                .flat_map(|&value| {
+                    let bits = if dtype == DataType::Float16 {
+                        half::f16::from_f32(value).to_bits()
+                    } else {
+                        half::bf16::from_f32(value).to_bits()
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        };
+        let data = [0.25, -1.5, 2.5, 0.75, -2., 3., 1., 4., -2., 2., 2.5, -1.].map(round);
+        let scale_values = [1.234, 0.859, -0.71].map(round);
+        let bias_values = [0.11, -0.3].map(round);
+        let x = Tensor::from_raw(dtype, vec![2, 2, 3], &encode(&data))?;
+        let scale = Tensor::from_raw(dtype, vec![3], &encode(&scale_values))?;
+        let b = Tensor::from_raw(dtype, vec![2, 1], &encode(&bias_values))?;
+        let mut mean = Vec::new();
+        let mut inverse = Vec::new();
+        let mut want = Vec::new();
+        let mut one_round_only = Vec::new();
+        for row in data.chunks_exact(6) {
+            let average = row.iter().sum::<f32>() / 6.0;
+            let variance = row.iter().map(|&x| (x - average).powi(2)).sum::<f32>() / 6.0;
+            let factor = variance.sqrt().recip();
+            mean.push(average);
+            inverse.push(factor);
+            for (i, &value) in row.iter().enumerate() {
+                let norm = (value - average) * factor;
+                let gamma = scale_values[i % 3];
+                let beta = bias_values[i / 3];
+                want.push(round(round(round(norm) * gamma) + beta));
+                one_round_only.push(round(norm * gamma + beta));
+            }
+        }
+        assert_ne!(
+            want, one_round_only,
+            "fixture must detect affinity-stage rounding"
+        );
+        for stats in [
+            &[][..],
+            &[false][..],
+            &[true][..],
+            &[false, false][..],
+            &[false, true][..],
+            &[true, false][..],
+            &[true, true][..],
+        ] {
+            let mut session = build(graph(dtype, &[2, 2, 3], &[3], Some(&[2, 1]), -2, stats))?;
+            let outputs = session.run(&[("x", &x), ("scale", &scale), ("bias", &b)])?;
+            assert_eq!(outputs[0].shape, [2, 2, 3]);
+            assert_eq!(outputs[0].as_bytes(), encode(&want), "{dtype:?} {stats:?}");
+            assert_eq!(
+                outputs.len(),
+                1 + stats.iter().filter(|&&present| present).count()
+            );
+            for (out, expected) in outputs[1..].iter().zip(
+                stats
+                    .iter()
+                    .zip([&mean, &inverse])
+                    .filter_map(|(&present, expected)| present.then_some(expected)),
+            ) {
+                assert_eq!(out.dtype, DataType::Float32);
+                assert_eq!(out.shape, [2, 1, 1]);
+                for (a, b) in out.to_vec_f32().into_iter().zip(expected) {
+                    assert!((a - b).abs() <= 2e-6, "{dtype:?} {stats:?} {a} != {b}");
+                }
+            }
+        }
+        for (shape, stats_len) in [([2, 0, 3], 2), ([0, 2, 3], 0)] {
+            let x = Tensor::from_raw(dtype, shape.to_vec(), &[])?;
+            let mut session = build(graph(dtype, &shape, &[3], None, 1, &[true, true]))?;
+            let result = session.run(&[("x", &x), ("scale", &scale)])?;
+            assert_eq!(result[0].shape, shape);
+            assert!(result[0].as_bytes().is_empty());
+            for statistic in &result[1..] {
+                assert_eq!(statistic.shape, [stats_len, 1, 1]);
+                assert!(statistic.to_vec_f32().iter().all(|value| value.is_nan()));
+            }
+        }
+        let x = Tensor::from_raw(dtype, vec![3], &encode(&[-1., 0., 1.]))?;
+        let scale = Tensor::from_raw(dtype, vec![], &encode(&[1.]))?;
+        let mut session = build(graph(dtype, &[3], &[], None, -1, &[false, true]))?;
+        let result = session.run(&[("x", &x), ("scale", &scale)])?;
+        let scale_factor = (2.0f32 / 3.0).sqrt().recip();
+        assert_eq!(
+            result[0].as_bytes(),
+            encode(&[-scale_factor, 0., scale_factor])
+        );
+        assert_eq!(result[1].shape, [1]);
+        assert!((result[1].to_vec_f32()[0] - scale_factor).abs() <= 2e-6);
+    }
+    println!(
+        "PASS: FP16/BF16 LayerNormalization staged affine rounding, suffix axes and optional FP32 statistics"
+    );
+    Ok(())
+}
+
 fn check_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -16215,6 +16379,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_fused_matmul(build)?;
     check_variadic(build)?;
     check_normalization(build)?;
+    check_packed_layer_normalization(build)?;
     check_skip_normalization(build)?;
     check_lp_normalization(build)?;
     check_mean_variance_normalization(build)?;

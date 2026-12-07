@@ -41,6 +41,7 @@ mod group_query_attention;
 mod grouped_matmul;
 mod image_decoder;
 mod label_encoder;
+mod layer_normalization;
 mod linear_attention;
 mod log_cum_sum_exp;
 mod loss;
@@ -195,6 +196,7 @@ struct Backend {
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
     compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
+    compile_layer_normalization: layer_normalization::Compile,
     compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
     compile_sum_to_shape: sum_to_shape::Compile,
     compile_det: det::Compile,
@@ -363,6 +365,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
+                    .map_err(symbol_error)?,
+                compile_layer_normalization: *library
+                    .get(b"nxrt_drift_compile_layer_normalization")
                     .map_err(symbol_error)?,
                 compile_log_cum_sum_exp: *library
                     .get(b"nxrt_drift_compile_log_cum_sum_exp")
@@ -1569,6 +1574,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if layer_normalization::matches(node) && opset >= 17 {
+            if let Err(error) = layer_normalization::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if log_cum_sum_exp::matches(node) {
             if let Err(error) =
                 log_cum_sum_exp::validate(node, opset, shapes.first().map_or(0, Vec::len), dtypes)
@@ -2232,6 +2248,14 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
+        }
+        if layer_normalization::matches(node) && opset >= 17 {
+            return layer_normalization::prepare(
+                node,
+                opset,
+                shapes.first().map_or(0, Vec::len),
+                Arc::clone(&self.backend),
+            );
         }
         if log_cum_sum_exp::matches(node) {
             return log_cum_sum_exp::prepare(

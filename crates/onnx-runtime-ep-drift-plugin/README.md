@@ -390,6 +390,11 @@ bank for FLOAT, FLOAT16 and BFLOAT16. It supports both weight layouts,
 INT32 or INT64 routes and optional grouped bias. The provider validates
 routes before dispatch and rounds packed MatMul intermediates before bias.
 
+Standard LayerNormalization (opset 17+, rank 1–4) supports FLOAT, FLOAT16
+and BFLOAT16 with FLOAT stash precision and any subset of its optional
+FLOAT mean and inverse standard deviation outputs. Packed inputs retain
+normalized and affine intermediate rounding on the GPU.
+
 Opset-29 LogCumSumExp runs inclusive GPU prefixes along any valid
 axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates
 and rounds packed outputs after all stages. NaN takes precedence over
