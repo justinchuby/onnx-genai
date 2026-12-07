@@ -40,7 +40,8 @@ impl ExpertCostEstimate {
     }
 }
 
-/// Bounded complete-expert program retention and miss placement per routed operator.
+/// Bounded complete-expert retention and miss placement per compiled routed
+/// operator specialization. Different input shapes may retain separate caches.
 /// The byte limit
 /// counts original encoded expert operands, not total process/device memory;
 /// backend allocations remain governed by their existing resource scopes.

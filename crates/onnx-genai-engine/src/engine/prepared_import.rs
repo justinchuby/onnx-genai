@@ -287,7 +287,10 @@ impl PreparedModel {
                         && config.native_device.as_ref().is_none_or(
                             |requested| requested == &self.imported.as_ref().unwrap().device
                         ),
-                    "prepared GGUF capability requires its original Native CPU placement; leave the device unset or select CPU instead of changing backend/device after preparation"
+                    "prepared GGUF capability requires its admitted Native placement {:?}, received backend {:?} and device {:?}; leave the device unset to inherit it, or prepare a fresh capability for a different target/cache configuration",
+                    imported.device,
+                    config.decode_backend,
+                    config.native_device
                 );
                 let imported = self.imported.as_ref().unwrap();
                 let effective_context =
@@ -520,8 +523,11 @@ impl PreparedImport {
         let device = resolve_native_decode_device(config.native_device.clone(), session_options)
             .context("resolve Native device before admitting the bare GGUF source")?;
         ensure!(
-            device == crate::NativeDecodeDevice::Cpu,
-            "bare GGUF graph import has Native CPU execution capability, but the requested or automatically resolved device is {device:?}; select --device cpu or use a package supporting that device; no CPU fallback was performed"
+            matches!(
+                device,
+                crate::NativeDecodeDevice::Cpu | crate::NativeDecodeDevice::HybridExperts { .. }
+            ),
+            "bare GGUF graph import requires a CPU primary executor, but the requested or automatically resolved device is {device:?}; select Native CPU or HybridExperts, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),

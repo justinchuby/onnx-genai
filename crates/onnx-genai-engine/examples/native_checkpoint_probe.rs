@@ -2,18 +2,81 @@
 //! No reference math or model-specific architecture decisions live here.
 //! --plan-only loads and compiles original weights, but returns before decoder forward.
 use anyhow::{Context, ensure};
-use onnx_genai_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use onnx_genai_engine::{
+    Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostArenaCapacities,
+};
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
-    let plan_only = args.first().is_some_and(|arg| arg == "--plan-only");
-    if plan_only {
-        args.remove(0);
+    let mut plan_only = false;
+    let mut benchmark = None;
+    let mut device = NativeDecodeDevice::Cpu;
+    loop {
+        match args.first().map(String::as_str) {
+            Some("--plan-only") => {
+                plan_only = true;
+                args.remove(0);
+            }
+            Some("--benchmark") => {
+                ensure!(
+                    args.len() >= 4,
+                    "--benchmark requires WARMUPS RUNS DECODE_STEPS"
+                );
+                let values = args[1..4]
+                    .iter()
+                    .map(|s| s.parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                ensure!(
+                    values.iter().all(|&v| v > 0),
+                    "benchmark warmups, runs and steps must be positive"
+                );
+                benchmark = Some((values[0], values[1], values[2]));
+                args.drain(..4);
+            }
+            Some("--hybrid-experts") => {
+                ensure!(
+                    args.len() >= 10,
+                    "--hybrid-experts requires LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
+                );
+                device = NativeDecodeDevice::HybridExperts {
+                    library: args[1].clone().into(),
+                    registration_name: None,
+                    provider_name: args[2].clone(),
+                    device_label: args[3].clone(),
+                    cache: onnx_runtime_ep_api::ExpertCachePolicy::new(
+                        args[4]
+                            .parse()
+                            .context("parse per-operation encoded expert cache bytes")?,
+                        args[5].parse().context("parse CPU expert miss share")?,
+                        args[6]
+                            .parse()
+                            .context("parse cached expert maximum batch rows")?,
+                    )?,
+                    host_arenas: NativePluginHostArenaCapacities {
+                        weights: args[7]
+                            .parse()
+                            .context("parse plugin Host weights arena bytes")?,
+                        session_workspace: args[8]
+                            .parse()
+                            .context("parse plugin Host session arena bytes")?,
+                        step_workspace: args[9]
+                            .parse()
+                            .context("parse plugin Host step arena bytes")?,
+                    },
+                };
+                args.drain(..10);
+            }
+            _ => break,
+        }
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+    );
+    ensure!(
+        !plan_only || benchmark.is_none(),
+        "--plan-only and --benchmark are mutually exclusive"
     );
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
@@ -33,19 +96,34 @@ fn main() -> anyhow::Result<()> {
         prompt.len() < context.get(),
         "prompt must leave one cached-decode position under context ceiling {context}"
     );
+    if let Some((warmups, runs, steps)) = benchmark {
+        ensure!(
+            warmups.checked_add(runs).is_some(),
+            "benchmark run count overflows"
+        );
+        ensure!(
+            prompt
+                .len()
+                .checked_add(steps)
+                .is_some_and(|v| v <= context.get()),
+            "benchmark prompt and decode steps exceed context ceiling {context}"
+        );
+    }
     let teacher = *prompt
         .last()
         .context("teacher-forced prompt must contain a token")?;
     let mut config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
-        native_device: Some(NativeDecodeDevice::Cpu),
+        native_device: Some(device.clone()),
         context_limit: Some(context),
         ..Default::default()
     };
     config.limits.host_ram_limit = onnx_genai_scheduler::ResourceLimit::Bytes(host_bytes);
+    let load_begin = std::time::Instant::now();
     let mut engine = Engine::from_dir(std::path::Path::new(&args[0]), config).context(
-        "load original checkpoint with explicit Native CPU placement and load context ceiling",
+        "load original checkpoint with explicit Native placement and load context ceiling",
     )?;
+    let load_wall_s = load_begin.elapsed().as_secs_f64();
     let provider = engine.execution_provider_status();
     let native = engine
         .native_decode_session_mut()
@@ -103,7 +181,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -111,6 +189,13 @@ fn main() -> anyhow::Result<()> {
             serde_json::json!({"scope":"actual_compiled_native_graph_without_forward","plan":plan_path,"provider":provider})
         );
         return Ok(());
+    }
+    if let Some((warmups, runs, steps)) = benchmark {
+        println!(
+            "{}",
+            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "warmups":warmups,"runs":runs,"decode_steps":steps,"prompt_ids":prompt})
+        );
+        return benchmark_forward(native, &prefix, &prompt, warmups, runs, steps);
     }
     let mut next = prompt.clone();
     let mut past = 0;
@@ -173,7 +258,112 @@ fn main() -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"scope":"native_cpu_actual_checkpoint_forward","prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
+        serde_json::json!({"scope":if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":format!("{device:?}"),"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn process_cpu_seconds() -> Option<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes this correctly sized output on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage succeeded and initialized usage.
+    let usage = unsafe { usage.assume_init() };
+    Some(
+        usage.ru_utime.tv_sec as f64
+            + usage.ru_stime.tv_sec as f64
+            + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1e6,
+    )
+}
+#[cfg(not(unix))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
+fn benchmark_forward(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prefix: &std::path::Path,
+    prompt: &[u32],
+    warmups: usize,
+    runs: usize,
+    steps: usize,
+) -> anyhow::Result<()> {
+    let teacher = *prompt.last().context("benchmark requires a prompt token")?;
+    let mut reference: Vec<Vec<f32>> = Vec::new();
+    for run in 0..warmups + runs {
+        native.reset()?;
+        let mut past = 0;
+        for step in 0..=steps {
+            let tokens = if step == 0 {
+                prompt
+            } else {
+                std::slice::from_ref(&teacher)
+            };
+            let cpu = process_cpu_seconds();
+            let begin = std::time::Instant::now();
+            // Stops at synchronous Host logits, before validation and file I/O.
+            let logits = native
+                .decode(tokens, past)
+                .with_context(|| format!("benchmark run {run} forward {step}"))?;
+            let wall_s = begin.elapsed().as_secs_f64();
+            let cpu_s = cpu.zip(process_cpu_seconds()).map(|(a, b)| b - a);
+            past += tokens.len();
+            ensure!(
+                native.current_len() == past,
+                "benchmark cache length differs from consumed prefix at run {run} step {step}"
+            );
+            let row = logits
+                .iter()
+                .next_back()
+                .context("benchmark returned no logits")?;
+            ensure!(
+                !row.is_empty() && row.iter().all(|x| x.is_finite()),
+                "benchmark returned empty/nonfinite logits at run {run} step {step}"
+            );
+            if run == 0 {
+                reference.push(row.to_vec());
+            }
+            let expected = &reference[step];
+            ensure!(
+                row.len() == expected.len(),
+                "benchmark vocabulary width changed"
+            );
+            let mut max_error = 0.0f32;
+            for (a, b) in row.iter().zip(expected) {
+                max_error = max_error.max((a - b).abs());
+                ensure!(
+                    (a - b).abs() <= 0.0002 * (1.0 + b.abs()),
+                    "benchmark repeated logits differ at run {run} step {step}: {a} vs {b}"
+                );
+            }
+            let greedy = row
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .context("empty logits")?
+                .0;
+            let output = PathBuf::from(format!("{}.run{run}.step{step}.f32", prefix.display()));
+            let mut file = std::io::BufWriter::new(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&output)
+                    .with_context(|| {
+                        format!("write fresh benchmark logits {}", output.display())
+                    })?,
+            );
+            for value in row.iter() {
+                file.write_all(&value.to_le_bytes())?;
+            }
+            file.flush()?;
+            println!(
+                "{}",
+                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":cpu_s,"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+            );
+        }
+    }
     Ok(())
 }

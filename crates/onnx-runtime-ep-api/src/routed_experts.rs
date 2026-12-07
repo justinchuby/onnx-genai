@@ -161,14 +161,13 @@ impl<'a> ExpertRoutes<'a> {
         }
         let experts = counts.len();
         if experts == 0
-            || fanout.get() > experts
             || !decisions.len().is_multiple_of(fanout.get())
             || order.len() != decisions.len()
             || experts.checked_add(1) != Some(starts.len())
             || active_experts.len() != experts
         {
             return Err(error(format!(
-                "grouping requires E>0, 0<k<=E, complete k-wide rows and scratch lengths [routes,E,E+1,E]; got routes={}, k={}, order={}, counts={}, starts={}, active={}; admit buffers for the current routing geometry",
+                "grouping requires E>0, positive fanout, complete fanout-wide rows and scratch lengths [routes,E,E+1,E]; got routes={}, k={}, order={}, counts={}, starts={}, active={}; admit buffers for the current routing geometry",
                 decisions.len(),
                 fanout,
                 order.len(),
@@ -769,6 +768,47 @@ mod tests {
             .to_string();
             assert!(message.contains(reason), "{message}");
         }
+    }
+
+    #[test]
+    fn repeated_routes_allow_fanout_larger_than_expert_count() {
+        let decisions = [
+            RouteDecision {
+                expert: 0,
+                weight: 1.0,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: 2.0,
+            },
+            RouteDecision {
+                expert: 0,
+                weight: 3.0,
+            },
+        ];
+        let mut order = [MaybeUninit::uninit(); 3];
+        let mut counts = [0; 2];
+        let mut starts = [0; 3];
+        let mut active = [0; 2];
+        let routes = ExpertRoutes::group(
+            &decisions,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut active,
+            NonZeroUsize::new(3).unwrap(),
+        )
+        .unwrap();
+        let groups = routes
+            .groups()
+            .map(|g| {
+                (
+                    g.expert(),
+                    g.iter().map(|t| (t.row, t.slot)).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(groups, [(0, vec![(0, 0), (0, 2)]), (1, vec![(0, 1)])]);
     }
 
     #[test]

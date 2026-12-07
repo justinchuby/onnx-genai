@@ -48,8 +48,28 @@ pub struct CpuExecutionProvider {
 
 struct ExpertBodyTarget {
     provider: std::sync::Arc<dyn ExecutionProvider>,
-    eligible_experts: Vec<usize>,
+    eligible_experts: ExpertEligibility,
     placement: onnx_runtime_ep_api::ExpertPlacementPolicy,
+}
+
+#[derive(Debug)]
+enum ExpertEligibility {
+    All,
+    Ids(Vec<usize>),
+}
+impl ExpertEligibility {
+    fn last(&self) -> Option<&usize> {
+        match self {
+            Self::All => None,
+            Self::Ids(ids) => ids.last(),
+        }
+    }
+    fn resolve(&self, count: usize) -> Vec<usize> {
+        match self {
+            Self::All => (0..count).collect(),
+            Self::Ids(ids) => ids.clone(),
+        }
+    }
 }
 
 /// One immutable resource family shared by the facade and every native leaf.
@@ -228,6 +248,32 @@ impl CpuExecutionProvider {
         if eligible_experts.is_empty() || eligible_experts.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(EpError::KernelFailed("eligible expert placement requires a nonempty set of distinct global expert IDs; supply each target expert once".into()));
+        }
+        self.fork_expert_target(
+            provider,
+            ExpertEligibility::Ids(eligible_experts),
+            placement,
+        )
+    }
+
+    /// Select every expert independently for each exporting operator's actual bank.
+    /// Unlike an explicit ID list, this supports different expert counts per node.
+    pub fn fork_with_all_expert_body_provider(
+        &self,
+        provider: std::sync::Arc<dyn ExecutionProvider>,
+        placement: onnx_runtime_ep_api::ExpertPlacementPolicy,
+    ) -> Result<std::sync::Arc<Self>> {
+        self.fork_expert_target(provider, ExpertEligibility::All, placement)
+    }
+
+    fn fork_expert_target(
+        &self,
+        provider: std::sync::Arc<dyn ExecutionProvider>,
+        eligible_experts: ExpertEligibility,
+        placement: onnx_runtime_ep_api::ExpertPlacementPolicy,
+    ) -> Result<std::sync::Arc<Self>> {
+        if !self.initialized {
+            return Err(EpError::KernelFailed("initialize the CPU provider before forking expert placement; retain the original memory/workspace authorities".into()));
         }
         Ok(std::sync::Arc::new(Self {
             standalone: self.standalone,
@@ -695,10 +741,11 @@ impl ExecutionProvider for CpuExecutionProvider {
                         inputs: &graph.inputs,
                         outputs: &graph.outputs,
                     })?;
+            let eligible = target.eligible_experts.resolve(builder.experts());
             return builder.finish(
                 body,
                 target.provider.clone(),
-                &target.eligible_experts,
+                &eligible,
                 target.placement,
                 onnx_runtime_ep_api::ExpertProgramContext {
                     scope: request.scope,

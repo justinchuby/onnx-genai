@@ -193,7 +193,7 @@ impl GatedDelta {
         let value_width = h.checked_mul(v)?;
         let qk = packed.checked_sub(value_width)?;
         let heads = qk.checked_div(k * 2)?;
-        if heads == 0 || qk % (k * 2) != 0 || h % heads != 0 {
+        if heads == 0 || !qk.is_multiple_of(k * 2) || !h.is_multiple_of(heads) {
             return None;
         }
         let capsule = h

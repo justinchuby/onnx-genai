@@ -100,7 +100,7 @@ impl<'a> Matcher<'a> {
         self.int("Gather", &[shape, index], "axis", 0)
     }
 
-    fn to_heads(&mut self, x: &'a str, heads: i64) -> Option<&'a str> {
+    fn reshape_heads(&mut self, x: &'a str, heads: i64) -> Option<&'a str> {
         if self.config.rank == 4 {
             return Some(x);
         }
@@ -280,9 +280,9 @@ impl<'a> Matcher<'a> {
                 &attrs,
             )?;
         }
-        let q4 = self.to_heads(q, hq)?;
-        let k4 = self.to_heads(k, hk)?;
-        let v4 = self.to_heads(v, hk)?;
+        let q4 = self.reshape_heads(q, hq)?;
+        let k4 = self.reshape_heads(k, hk)?;
+        let v4 = self.reshape_heads(v, hk)?;
         let q5 = self.group(q4)?;
         let k5 = self.lift_kv(k4)?;
         let v5 = self.lift_kv(v4)?;
@@ -331,7 +331,7 @@ impl<'a> Matcher<'a> {
         let probability = self.plain("Where", &[empty, zero, probability])?;
         let p = self.int("Cast", &[probability], "to", 1)?;
         let p5 = self.group(p)?;
-        let g4 = self.to_heads(g, hq)?;
+        let g4 = self.reshape_heads(g, hq)?;
         let g5 = self.group(g4)?;
         let mut result = [None; 3];
         if self.config.outputs.contains(&2) {

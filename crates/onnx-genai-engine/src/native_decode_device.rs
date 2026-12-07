@@ -31,6 +31,20 @@ pub enum NativeDecodeDevice {
     Cuda {
         index: Option<u32>,
     },
+    /// Keep the graph, routing and mutable state on CPU while placing eligible
+    /// exported expert programs on a strict tensor-body plugin. The cache byte
+    /// limit applies to each exporting operation, not the entire model or VRAM.
+    HybridExperts {
+        library: std::path::PathBuf,
+        registration_name: Option<String>,
+        provider_name: String,
+        /// The device label understood by the selected plugin.
+        device_label: String,
+        /// Actual retained Host arenas are required for certified mapped source
+        /// imports and bounded plugin scratch under this Engine's Host domain.
+        host_arenas: NativePluginHostArenaCapacities,
+        cache: onnx_runtime_ep_api::ExpertCachePolicy,
+    },
     Plugin {
         library: std::path::PathBuf,
         registration_name: Option<String>,
@@ -57,9 +71,77 @@ impl NativeDecodeDevice {
     pub fn cuda_index(&self) -> Option<u32> {
         match self {
             NativeDecodeDevice::Cuda { index } => Some(index.unwrap_or(0)),
-            NativeDecodeDevice::Cpu | NativeDecodeDevice::Plugin { .. } => None,
+            NativeDecodeDevice::Cpu
+            | NativeDecodeDevice::HybridExperts { .. }
+            | NativeDecodeDevice::Plugin { .. } => None,
         }
     }
+}
+
+/// Compile expert bodies against the same CPU Host owner used by the enclosing
+/// graph. The returned provider remains CPU; only exported complete expert
+/// programs may use the target. Target refusal never retries on CPU.
+#[cfg(feature = "native-backend")]
+pub(crate) fn hybrid_expert_execution_provider(
+    device: &NativeDecodeDevice,
+    cpu: std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+) -> anyhow::Result<(
+    std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+    std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+)> {
+    use anyhow::Context;
+    let NativeDecodeDevice::HybridExperts {
+        library,
+        registration_name,
+        provider_name,
+        device_label,
+        host_arenas,
+        cache,
+    } = device
+    else {
+        anyhow::bail!(
+            "hybrid expert preparation requires NativeDecodeDevice::HybridExperts; retain the selected explicit device"
+        );
+    };
+    validate_hybrid_expert_configuration(device)?;
+    let resources = prepare_plugin_host_arenas(cpu.as_ref(), library, Some(*host_arenas))?
+        .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
+    let target = onnx_runtime_session::PluginExecutionProvider::new(
+        library.clone(), registration_name.clone(), provider_name.clone(), device_label.clone(), cpu.clone(),
+    ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?
+        .without_cpu_fallback();
+    let provider = cpu
+        .fork_with_all_expert_body_provider(
+            std::sync::Arc::new(target),
+            onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(*cache),
+        )
+        .context("install target expert cache on the original CPU execution provider")?;
+    Ok((provider, std::sync::Arc::new(resources)))
+}
+
+#[cfg(any(feature = "native-backend", test))]
+pub(crate) fn validate_hybrid_expert_configuration(
+    device: &NativeDecodeDevice,
+) -> anyhow::Result<()> {
+    let NativeDecodeDevice::HybridExperts {
+        library,
+        provider_name,
+        device_label,
+        ..
+    } = device
+    else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !library.as_os_str().is_empty() && library.is_file(),
+        "hybrid expert target plugin library '{}' is missing; configure a loadable tensor-body plugin before loading the model",
+        library.display()
+    );
+    anyhow::ensure!(
+        !provider_name.trim().is_empty() && !device_label.trim().is_empty(),
+        "hybrid expert provider_name {provider_name:?} and device_label {device_label:?} must be nonempty; specify the selected plugin's actual provider and device"
+    );
+    Ok(())
 }
 
 /// Construct the Session bridge with the same placement policy for decoder

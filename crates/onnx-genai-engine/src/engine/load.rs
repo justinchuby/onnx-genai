@@ -654,7 +654,7 @@ impl Engine {
         programmatic: bool,
         provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        let config = admit_startup_lora_backend(config)?;
+        let config = admit_startup_lora_backend(admit_hybrid_expert_backend(config)?)?;
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -833,6 +833,7 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        let config = admit_hybrid_expert_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
         let (config, shared_kv) = {
@@ -1549,6 +1550,7 @@ impl Engine {
         } else if matches!(
             native_device,
             crate::native_decode::NativeDecodeDevice::Cpu
+                | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
                 | crate::native_decode::NativeDecodeDevice::Plugin {
                     host_arenas: Some(_),
                     ..
@@ -2957,7 +2959,10 @@ fn native_device_domain(
     device: &crate::native_decode::NativeDecodeDevice,
 ) -> DeviceCompatibilityDomain {
     match device {
-        crate::native_decode::NativeDecodeDevice::Cpu => DeviceCompatibilityDomain::Host,
+        crate::native_decode::NativeDecodeDevice::Cpu
+        | crate::native_decode::NativeDecodeDevice::HybridExperts { .. } => {
+            DeviceCompatibilityDomain::Host
+        }
         crate::native_decode::NativeDecodeDevice::Cuda { index } => {
             DeviceCompatibilityDomain::Cuda(index.unwrap_or(0))
         }

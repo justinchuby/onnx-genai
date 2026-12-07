@@ -1,16 +1,20 @@
 //! Bounded target programs over retained immutable original expert operands.
 //! Hits are pinned for the current route snapshot. Capacity pressure sends
 //! additional misses to CPU rather than evicting a live hit or over-allocating.
-use super::*;
 use onnx_runtime_ep_api::{
-    ExecutionProvider, ExpertCachePolicy, ExpertProgramContext, TensorBodyOutputStorage,
-    TensorBodyRequest, routed_experts::ExpertRoutes, sources::SourceLease,
+    EpError, ExecutionProvider, ExpertCachePolicy, ExpertProgramContext, Kernel, Result,
+    TensorBodyOutputStorage, TensorBodyRequest, TensorView, routed_experts::ExpertRoutes,
+    sources::SourceLease,
 };
 use onnx_runtime_ir::{
     Graph, TensorByteStorage, TensorBytes, TensorData, WeightRef,
-    routed_moe::expert_body::SelectedExpertBody,
+    routed_moe::expert_body::ExpertTensorProgram,
 };
 use std::{collections::VecDeque, sync::Arc};
+
+fn fail(message: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("expert cache: {message}"))
+}
 
 #[derive(Clone)]
 enum BankOwner {
@@ -53,7 +57,7 @@ struct Entry {
     expert: usize,
     kernel: Box<dyn Kernel>,
 }
-pub(super) struct ExpertCache {
+pub(crate) struct ExpertCache {
     policy: ExpertCachePolicy,
     capacity: usize,
     carry: u32,
@@ -64,14 +68,14 @@ pub(super) struct ExpertCache {
     entries: VecDeque<Entry>,
 }
 impl ExpertCache {
-    pub(super) fn new(
+    pub(crate) fn new(
         policy: ExpertCachePolicy,
-        source: &SelectedExpertBody,
+        source: &ExpertTensorProgram,
         cold_sources: Vec<Option<TensorBytes>>,
     ) -> Result<Self> {
         let bytes = source.operands().iter().try_fold(0u64, |total, operand| {
             total.checked_add(operand.expert_bytes() as u64)
-        }).filter(|&bytes| bytes > 0).ok_or_else(|| error("complete expert cache operand extent is zero or overflows u64; use an addressable complete source bank"))?;
+        }).filter(|&bytes| bytes > 0).ok_or_else(|| fail("complete expert cache operand extent is zero or overflows u64; use an addressable complete source bank"))?;
         let capacity = (policy.bytes() / bytes).min(source.experts() as u64) as usize;
         Ok(Self {
             policy,
@@ -84,9 +88,9 @@ impl ExpertCache {
             entries: VecDeque::new(),
         })
     }
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &mut self,
-        source: &SelectedExpertBody,
+        source: &ExpertTensorProgram,
         inputs: &[TensorView],
         context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         rows: usize,
@@ -122,9 +126,9 @@ impl ExpertCache {
             let expected = operand
                 .expert_bytes()
                 .checked_mul(source.experts())
-                .ok_or_else(|| error("expert cache source byte extent overflow"))?;
+                .ok_or_else(|| fail("expert cache source byte extent overflow"))?;
             if owner.bytes().len() != expected {
-                return Err(error(format!(
+                return Err(fail(format!(
                     "expert cache source input {} owns {} bytes, expected {expected}; preserve complete expert-major source extents",
                     operand.source().get(),
                     owner.bytes().len()
@@ -133,7 +137,7 @@ impl ExpertCache {
             banks.push(owner);
         }
         if banks.len() != self.cold_sources.len() {
-            return Err(error(
+            return Err(fail(
                 "expert cache has incomplete source operands; rebuild its source program",
             ));
         }
@@ -150,14 +154,14 @@ impl ExpertCache {
         self.ready = true;
         Ok(true)
     }
-    pub(super) fn select(
+    pub(crate) fn select(
         &mut self,
         eligible: &[bool],
         routes: &ExpertRoutes<'_>,
         targets: &mut [bool],
     ) -> Result<()> {
         if eligible.len() != self.protected.len() || targets.len() != eligible.len() {
-            return Err(error(
+            return Err(fail(
                 "cached placement workspace does not cover the complete expert bank; reprepare the routed operation",
             ));
         }
@@ -196,15 +200,15 @@ impl ExpertCache {
         }
         Ok(())
     }
-    pub(super) fn program(
+    pub(crate) fn program(
         &mut self,
-        source: &SelectedExpertBody,
+        source: &ExpertTensorProgram,
         expert: usize,
         target: &dyn ExecutionProvider,
         context: &ExpertProgramContext,
     ) -> Result<&dyn Kernel> {
         if !self.ready || !self.protected.get(expert).copied().unwrap_or(false) {
-            return Err(error(format!(
+            return Err(fail(format!(
                 "expert {expert} has no complete cached-target placement in this route snapshot; retain its prepared source selection"
             )));
         }
@@ -213,11 +217,11 @@ impl ExpertCache {
             self.entries.push_back(entry);
         } else {
             if self.entries.len() == self.capacity {
-                let index = self.entries.iter().position(|entry| !self.protected[entry.expert]).ok_or_else(|| error("expert cache cannot evict a currently selected target program; prepare a capacity-bounded complete route plan"))?;
+                let index = self.entries.iter().position(|entry| !self.protected[entry.expert]).ok_or_else(|| fail("expert cache cannot evict a currently selected target program; prepare a capacity-bounded complete route plan"))?;
                 self.entries.remove(index);
             }
             let graph = self.graph(source, expert)?;
-            let nodes = graph.topological_order().map_err(error)?;
+            let nodes = graph.topological_order().map_err(fail)?;
             let kernel = target
                 .get_tensor_body_kernel(TensorBodyRequest {
                     initializer_resolver: None,
@@ -230,7 +234,7 @@ impl ExpertCache {
                     outputs: &graph.outputs,
                 })
                 .map_err(|source| {
-                    error(format!(
+                    fail(format!(
                         "compile cached complete expert {expert} on '{}': {source}",
                         target.name()
                     ))
@@ -244,7 +248,7 @@ impl ExpertCache {
             .kernel
             .as_ref())
     }
-    fn graph(&self, source: &SelectedExpertBody, expert: usize) -> Result<Graph> {
+    fn graph(&self, source: &ExpertTensorProgram, expert: usize) -> Result<Graph> {
         let mut graph = source.graph().clone();
         graph.set_inputs(vec![source.activation()]);
         for (operand, owner) in source.operands().iter().zip(&self.banks) {
@@ -257,7 +261,7 @@ impl ExpertCache {
                         .is_some_and(|end| end <= owner.bytes().len())
                 })
                 .ok_or_else(|| {
-                    error("cached expert slice is outside its retained original source")
+                    fail("cached expert slice is outside its retained original source")
                 })?;
             let tensor = TensorData {
                 name: None,
