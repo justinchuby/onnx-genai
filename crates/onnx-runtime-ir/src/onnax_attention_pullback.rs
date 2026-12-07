@@ -2,13 +2,15 @@ use std::collections::HashSet;
 
 use crate::{
     attention_vjp::AttentionVjp,
+    onnax::ExportedAttentionOptions,
     onnx::{AttributeProto, FunctionProto, TensorProto, attribute_proto, tensor_proto},
 };
 
 struct Matcher<'a> {
     nodes: std::slice::Iter<'a, crate::onnx::NodeProto>,
     names: HashSet<&'a str>,
-    config: AttentionVjp,
+    config: &'a AttentionVjp,
+    options: ExportedAttentionOptions,
 }
 
 impl<'a> Matcher<'a> {
@@ -206,6 +208,32 @@ impl<'a> Matcher<'a> {
         self.int("Cast", &[conserved], "to", 1)
     }
 
+    fn mask_bias(&mut self, mask: &str, keys: &str, rank: u8) -> Option<&'a str> {
+        let width = self.dim(mask, -1)?;
+        let one = self.ints(&[1])?;
+        let broadcast = self.plain("Equal", &[width, one])?;
+        let zero = self.ints(&[0])?;
+        let keys = self.dim(keys, 2)?;
+        let pad = self.plain("Sub", &[keys, width])?;
+        let pad = self.plain("Where", &[broadcast, zero, pad])?;
+        let front = self.ints(&[0; 7][..2 * usize::from(rank) - 1])?;
+        let pads = self.int("Concat", &[front, pad], "axis", 0)?;
+        if self.config.mask == 1 {
+            let fill = self.constant(TensorProto {
+                data_type: tensor_proto::DataType::Bool as i32,
+                int32_data: vec![0],
+                ..Default::default()
+            })?;
+            let padded = self.plain("Pad", &[mask, pads, fill])?;
+            let zero = self.float(0.0)?;
+            let infinity = self.float(f32::NEG_INFINITY)?;
+            self.plain("Where", &[padded, zero, infinity])
+        } else {
+            let infinity = self.float(f32::NEG_INFINITY)?;
+            self.plain("Pad", &[mask, pads, infinity])
+        }
+    }
+
     fn positions(&mut self, value: &str) -> Option<&'a str> {
         let tokens = self.dim(value, 2)?;
         let axis = self.ints(&[0])?;
@@ -217,19 +245,22 @@ impl<'a> Matcher<'a> {
         self.plain("Unsqueeze", &[positions, axis])
     }
 
-    // Match the body emitted by onnax 2795b70 with explicit FP32 scale,
-    // no external mask or window, and any requested Q/K/V cotangents.
+    // Match the opset-25 FP32 body emitted by onnax 2795b70, with no local
+    // window or softcap and any requested Q/K/V cotangents.
     fn pullback(
         &mut self,
         q: &'a str,
         k: &'a str,
         v: &'a str,
         g: &'a str,
+        mask: &'a str,
     ) -> Option<[Option<&'a str>; 3]> {
         let hq = self.config.query_heads as i64;
         let hk = self.config.key_heads as i64;
         let scale = f32::from_bits(self.config.scale_bits);
         if self.config.recompute {
+            // The exported recompute node writes the nominal scale even
+            // when the derivative independently derives scale from Q width.
             let mut attrs = vec![
                 integer("is_causal", i64::from(self.config.causal)),
                 AttributeProto {
@@ -242,7 +273,12 @@ impl<'a> Matcher<'a> {
             if self.config.rank == 3 {
                 attrs.extend([integer("q_num_heads", hq), integer("kv_num_heads", hk)]);
             }
-            self.node("Attention", &[q, k, v], &attrs)?;
+            let inputs = [q, k, v, mask];
+            self.node(
+                "Attention",
+                &inputs[..3 + usize::from(self.options.mask_rank.is_some())],
+                &attrs,
+            )?;
         }
         let q4 = self.to_heads(q, hq)?;
         let k4 = self.to_heads(k, hk)?;
@@ -250,7 +286,14 @@ impl<'a> Matcher<'a> {
         let q5 = self.group(q4)?;
         let k5 = self.lift_kv(k4)?;
         let v5 = self.lift_kv(v4)?;
-        let scale = self.float(scale)?;
+        let scale = if self.options.implicit_scale {
+            let width = self.dim(q4, 3)?;
+            let width = self.int("Cast", &[width], "to", 1)?;
+            let sqrt = self.plain("Sqrt", &[width])?;
+            self.plain("Reciprocal", &[sqrt])?
+        } else {
+            self.float(scale)?
+        };
         let root = self.plain("Sqrt", &[scale])?;
         let sq = self.plain("Mul", &[q5, root])?;
         let sk = self.plain("Mul", &[k5, root])?;
@@ -258,6 +301,12 @@ impl<'a> Matcher<'a> {
         let raw = self.plain("MatMul", &[sq, sk_t])?;
         let keys = self.dim(k4, 2)?;
         let scores = self.flatten_heads(raw, q4, keys)?;
+        let scores = if let Some(rank) = self.options.mask_rank {
+            let bias = self.mask_bias(mask, k4, rank)?;
+            self.plain("Add", &[scores, bias])?
+        } else {
+            scores
+        };
         let scores = if self.config.causal {
             let q = self.positions(q4)?;
             let k = self.positions(k4)?;
@@ -317,13 +366,14 @@ impl<'a> Matcher<'a> {
     }
 }
 
-pub(crate) fn verified_attention_pullback(function: &FunctionProto) -> Option<AttentionVjp> {
+pub(crate) fn verified_attention_pullback(
+    function: &FunctionProto,
+) -> Option<(AttentionVjp, ExportedAttentionOptions)> {
     let config = AttentionVjp::parse(&function.name)?;
     if function.domain != "pkg.onnax"
         || !function.overload.is_empty()
         || !function.attribute.is_empty()
         || !function.attribute_proto.is_empty()
-        || config.mask != 0
         || function.output.len() != config.outputs.len()
         || !matches!(function.opset_import.as_slice(), [opset]
             if crate::normalize_domain(&opset.domain).is_empty() && opset.version == 25)
@@ -339,22 +389,43 @@ pub(crate) fn verified_attention_pullback(function: &FunctionProto) -> Option<At
     if names.len() != function.input.len() || names.contains("") {
         return None;
     }
-    let (q, k, v, g) = match (config.recompute, function.input.as_slice()) {
-        (false, [q, k, v, _, g, _mask]) | (true, [q, k, v, g, _mask]) => (q, k, v, g),
+    let (q, k, v, g, mask) = match (config.recompute, function.input.as_slice()) {
+        (false, [q, k, v, _, g, mask]) | (true, [q, k, v, g, mask]) => (q, k, v, g, mask),
         _ => return None,
     };
-    let mut matcher = Matcher {
-        nodes: function.node.iter(),
-        names,
-        config,
+    let nominal = ((config.head_width as f64).sqrt().recip() as f32).to_bits();
+    let mask_ranks: &[Option<u8>] = if config.mask == 0 {
+        &[None]
+    } else {
+        &[Some(1), Some(2), Some(3), Some(4)]
     };
-    (matcher.pullback(q, k, v, g).is_some_and(|outputs| {
-        outputs
-            .into_iter()
-            .flatten()
-            .eq(function.output.iter().map(String::as_str))
-    }) && matcher.nodes.next().is_none())
-    .then_some(matcher.config)
+    for &mask_rank in mask_ranks {
+        for implicit_scale in [false, true] {
+            if implicit_scale && config.scale_bits != nominal {
+                continue;
+            }
+            let options = ExportedAttentionOptions {
+                implicit_scale,
+                mask_rank,
+            };
+            let mut matcher = Matcher {
+                nodes: function.node.iter(),
+                names: names.clone(),
+                config: &config,
+                options,
+            };
+            let matched = matcher.pullback(q, k, v, g, mask).is_some_and(|outputs| {
+                outputs
+                    .into_iter()
+                    .flatten()
+                    .eq(function.output.iter().map(String::as_str))
+            }) && matcher.nodes.next().is_none();
+            if matched {
+                return Some((config, options));
+            }
+        }
+    }
+    None
 }
 
 fn tensor_attribute(value: TensorProto) -> AttributeProto {
@@ -392,6 +463,14 @@ fn equivalent_attribute(expected: &AttributeProto, actual: &AttributeProto) -> b
         {
             tensor.raw_data.clear();
             tensor.int64_data.clone_from(&expected.int64_data);
+        }
+        if expected.data_type == tensor_proto::DataType::Bool as i32
+            && expected.int32_data == [0]
+            && tensor.int32_data.is_empty()
+            && tensor.raw_data == [0]
+        {
+            tensor.raw_data.clear();
+            tensor.int32_data.push(0);
         }
         if !expected.float_data.is_empty() {
             let [value] = expected.float_data.as_slice() else {

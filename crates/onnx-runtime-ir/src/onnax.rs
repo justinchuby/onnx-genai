@@ -177,6 +177,43 @@ pub const VERIFIED_DV_UNMASKED: u8 = 3;
 /// Plugin classifier tag for an exporter Q or K centered softmax pullback.
 pub const VERIFIED_CENTERED_PULLBACK: u8 = 4;
 
+/// Exact arithmetic and shape contract embedded in a verified exported body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportedAttentionOptions {
+    pub implicit_scale: bool,
+    pub mask_rank: Option<u8>,
+}
+
+impl ExportedAttentionOptions {
+    /// Decode a provider-local tag obtained through verified model-function reflection.
+    pub fn from_plugin_tag(tag: u8) -> Option<Self> {
+        let (implicit_scale, mask_rank) = match tag {
+            VERIFIED_DV_CAUSAL_BIAS | VERIFIED_DV_UNMASKED | VERIFIED_CENTERED_PULLBACK => {
+                (false, None)
+            }
+            5 => (true, None),
+            6..=9 => (false, Some(tag - 5)),
+            10..=13 => (true, Some(tag - 9)),
+            _ => return None,
+        };
+        Some(Self {
+            implicit_scale,
+            mask_rank,
+        })
+    }
+
+    fn plugin_tag(self, config: &crate::attention_vjp::AttentionVjp) -> u8 {
+        match (self.implicit_scale, self.mask_rank) {
+            (true, Some(rank)) => 9 + rank,
+            (false, Some(rank)) => 5 + rank,
+            (true, None) => 5,
+            (false, None) if config.outputs != [2] => VERIFIED_CENTERED_PULLBACK,
+            (false, None) if config.causal => VERIFIED_DV_CAUSAL_BIAS,
+            (false, None) => VERIFIED_DV_UNMASKED,
+        }
+    }
+}
+
 /// Inspect serialized declarations from an optional plugin loader callback.
 /// Large or unrecognized declarations stay on their ordinary ONNX path.
 pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
@@ -189,12 +226,8 @@ pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
     if is_sum_to_shape_function(&function) {
         return 1;
     }
-    match crate::onnax_attention_pullback::verified_attention_pullback(&function) {
-        Some(config) if config.outputs != [2] => VERIFIED_CENTERED_PULLBACK,
-        Some(config) if config.causal => VERIFIED_DV_CAUSAL_BIAS,
-        Some(_) => VERIFIED_DV_UNMASKED,
-        None => 0,
-    }
+    crate::onnax_attention_pullback::verified_attention_pullback(&function)
+        .map_or(0, |(config, options)| options.plugin_tag(&config))
 }
 
 #[cfg(test)]

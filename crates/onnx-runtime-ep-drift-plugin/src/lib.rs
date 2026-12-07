@@ -1707,7 +1707,7 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if let Some(config) = attention_vjp::config(node, opset) {
-            if let Err(error) = attention_vjp::admit(&config, shapes, dtypes) {
+            if let Err(error) = attention_vjp::admit(&config, node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {

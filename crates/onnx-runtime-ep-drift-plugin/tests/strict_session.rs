@@ -6604,6 +6604,8 @@ fn check_verified_onnax_attention_model_bytes(
     device: &str,
 ) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::ExecutionProvider as _;
+    use onnx_runtime_ir::onnx;
+    use prost::Message as _;
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
@@ -6621,6 +6623,19 @@ fn check_verified_onnax_attention_model_bytes(
     // causality, B=1, Hq=2, Hkv=1, Sq=2, Sk=3, and head width D=32.
     let dv = include_bytes!("fixtures/onnax-attention-dv-op25.onnx");
     let dqdk = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    let mut altered = onnx::ModelProto::decode(dqdk.as_slice())?;
+    let scatter = altered.functions[0]
+        .node
+        .iter_mut()
+        .find(|node| node.op_type == "ScatterND")
+        .expect("pinned exported centered pullback has ScatterND");
+    scatter.attribute.push(onnx::AttributeProto {
+        name: "reduction".to_owned(),
+        s: b"add".to_vec(),
+        r#type: onnx::attribute_proto::AttributeType::String as i32,
+        ..Default::default()
+    });
+    let altered = altered.encode_to_vec();
     let rank3 = include_bytes!("fixtures/onnax-attention-dv-rank3-op25.onnx");
     let recompute = include_bytes!("fixtures/onnax-attention-dv-recompute-op25.onnx");
     let rank3_recompute = include_bytes!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx");
@@ -6629,7 +6644,8 @@ fn check_verified_onnax_attention_model_bytes(
         (rank3.as_slice(), true),
         (recompute.as_slice(), true),
         (rank3_recompute.as_slice(), true),
-        (dqdk.as_slice(), false),
+        (dqdk.as_slice(), true),
+        (altered.as_slice(), false),
     ] {
         let predicate_called = std::cell::Cell::new(false);
         let (graph, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
@@ -6651,8 +6667,8 @@ fn check_verified_onnax_attention_model_bytes(
             should_retain
         );
         if !should_retain {
-            // The exporter uses a centered pivot plus ScatterND row
-            // conservation. The distinct saved-Y GPU route must not replace it.
+            // Preserve a local function even if an altered ScatterND uses
+            // the same name as a supported centered pullback.
             assert!(
                 graph
                     .nodes
@@ -6750,7 +6766,7 @@ fn check_verified_onnax_attention_model_bytes(
         [0.0; 96],
         "the exported function zeroes all-negative-infinity Softmax rows"
     );
-    println!("PASS: genuine onnax model bytes retain verified dV and preserve exporter dQ/dK body");
+    println!("PASS: genuine onnax model bytes retain approved gradients and expand altered bodies");
     Ok(())
 }
 
@@ -6891,6 +6907,7 @@ fn check_verified_onnax_centered_pullback(
     );
     let saved = include_bytes!("fixtures/onnax-attention-dqdk-explicit-op25.onnx");
     let causal = include_bytes!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx");
+    let implicit = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
     let build = |model: Vec<u8>| {
         InferenceSession::builder()
             .model_bytes(model)
@@ -6898,7 +6915,11 @@ fn check_verified_onnax_centered_pullback(
             .build()
     };
 
-    for (bytes, packed) in [(saved.as_slice(), false), (causal.as_slice(), true)] {
+    for (bytes, packed, scale) in [
+        (saved.as_slice(), false, 0.5),
+        (causal.as_slice(), true, 0.5),
+        (implicit.as_slice(), false, 32.0_f64.sqrt().recip()),
+    ] {
         let mut proto = onnx::ModelProto::decode(bytes)?;
         if !packed {
             // The declared exporter function does not read saved Y. An
@@ -6937,15 +6958,15 @@ fn check_verified_onnax_centered_pullback(
             let count = if packed { row / 2 + 1 } else { 3 };
             let weights: Vec<_> = keys[..count]
                 .iter()
-                .map(|&key| (0.5 * x * key).exp())
+                .map(|&key| (scale * x * key).exp())
                 .collect();
             let total = weights.iter().sum::<f64>();
             let mean = weights.iter().zip(values).map(|(w, v)| w * v).sum::<f64>() / total;
             for j in 0..count {
                 let probability = weights[j] / total;
                 let ds = probability * (values[j] - mean);
-                dq[row * 32] += 0.5 * ds * keys[j];
-                dk[j * 32] += 0.5 * ds * x;
+                dq[row * 32] += scale * ds * keys[j];
+                dk[j * 32] += scale * ds * x;
                 dv[j * 32] += probability;
             }
         }
@@ -6987,6 +7008,178 @@ fn check_verified_onnax_centered_pullback(
         }
     }
     println!("PASS: exporter-centered dQ/dK ignores saved Y and conserves rows with large shifts");
+    Ok(())
+}
+
+fn check_verified_onnax_masked_implicit(
+    path: &std::path::Path,
+    device: &str,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ir::onnx;
+    use prost::Message as _;
+
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?
+        .without_cpu_fallback(),
+    );
+    let build = |model: &[u8]| {
+        InferenceSession::builder()
+            .model_bytes(model.to_vec())
+            .execution_provider(provider.clone())
+            .build()
+    };
+    // onnax 2795b70, opset 25. The mask fixtures expose the pullback
+    // with symbolic mask width, so each width reaches the same EP.
+    let boolean = include_bytes!("fixtures/onnax-attention-dv-bool-dynamic-op25.onnx");
+    let additive = include_bytes!("fixtures/onnax-attention-dv-bias-causal-op25.onnx");
+    let implicit = include_bytes!("fixtures/onnax-attention-dv-implicit96-op25.onnx");
+    let qs = [1, 2, 2, 32];
+    let ks = [1, 1, 3, 32];
+    let q = Tensor::from_f32(&qs, &[0.0; 128])?;
+    let k = Tensor::from_f32(&ks, &[0.0; 96])?;
+    let v = Tensor::from_f32(&ks, &[0.0; 96])?;
+    let mut seed = [0.0f32; 128];
+    for lane in (0..128).step_by(32) {
+        seed[lane] = 1.0;
+    }
+    let g = Tensor::from_f32(&qs, &seed)?;
+    let checked = |actual: &Tensor, key_weights: [f32; 3]| -> anyhow::Result<()> {
+        assert_eq!(actual.shape, ks);
+        for (i, value) in actual.to_vec_f32().into_iter().enumerate() {
+            let expected = if i % 32 == 0 {
+                key_weights[i / 32]
+            } else {
+                0.0
+            };
+            anyhow::ensure!(
+                (value - expected).abs() < 1e-6,
+                "dV at {i}, got {value}, expected {expected}"
+            );
+        }
+        Ok(())
+    };
+    let mut session = build(boolean)?;
+    for (mask_bits, expected) in [
+        (&[][..], [0.0, 0.0, 0.0]),
+        (&[1, 0][..], [2.0 / 3.0; 3]),
+        (&[1, 0, 0, 1][..], [2.0, 2.0, 0.0]),
+        (&[1, 0, 0, 1, 0, 0, 1, 1][..], [2.0, 0.0, 2.0]),
+    ] {
+        let mask = Tensor::from_raw(DataType::Bool, vec![2, mask_bits.len() / 2], mask_bits)?;
+        let result = session.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("g", &g),
+            ("y", &q),
+            ("mask", &mask),
+        ])?;
+        checked(&result[0], expected)?;
+    }
+    let empty = Tensor::from_raw(DataType::Bool, vec![2, 0], &[])?;
+    let mut infinite_seed = seed;
+    infinite_seed[0] = f32::INFINITY;
+    let infinite_g = Tensor::from_f32(&qs, &infinite_seed)?;
+    let result = session.run(&[
+        ("q", &q),
+        ("k", &k),
+        ("v", &v),
+        ("g", &infinite_g),
+        ("y", &q),
+        ("mask", &empty),
+    ])?;
+    assert!(
+        result[0]
+            .to_vec_f32()
+            .into_iter()
+            .step_by(32)
+            .all(f32::is_nan)
+    );
+
+    let mut poisoned = [0.0; 96];
+    poisoned[64] = f32::NAN;
+    let poisoned = Tensor::from_f32(&ks, &poisoned)?;
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 2], &[1, 0, 0, 1])?;
+    let result = session.run(&[
+        ("q", &q),
+        ("k", &poisoned),
+        ("v", &v),
+        ("g", &g),
+        ("y", &q),
+        ("mask", &mask),
+    ])?;
+    assert!(result[0].to_vec_f32().into_iter().all(f32::is_nan));
+
+    let mut session = build(additive)?;
+    let bias = Tensor::from_f32(&[2, 3], &[0.0, 0.0, 0.0, 0.0, 3.0_f32.ln(), 0.0])?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &bias)])?;
+    checked(&result[0], [2.5, 1.5, 0.0])?;
+    let bias = Tensor::from_f32(&[2, 3], &[0.0, 0.0, f32::INFINITY, 0.0, 0.0, f32::INFINITY])?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &bias)])?;
+    assert!(result[0].to_vec_f32().into_iter().all(f32::is_nan));
+
+    // A recompute body also contains forward Attention, whose external
+    // mask does not admit widths greater than the key sequence.
+    let wide = Tensor::from_f32(&[2, 4], &[0.0; 8])?;
+    assert!(
+        session
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &wide)])
+            .is_err()
+    );
+
+    // The Pad body fixes the mask rank, even when one or more dimensions
+    // are symbolic. A differently ranked mask must decline this specialization.
+    let mut edited = onnx::ModelProto::decode(boolean.as_slice())?;
+    let graph = edited.graph.as_mut().expect("pinned fixture graph");
+    let input = graph
+        .input
+        .iter_mut()
+        .find(|v| v.name == "mask")
+        .expect("pinned mask input");
+    input.r#type = Some(onnx::TypeProto {
+        value: Some(onnx::type_proto::Value::TensorType(
+            onnx::type_proto::Tensor {
+                elem_type: DataType::Bool.to_onnx(),
+                shape: Some(onnx::TensorShapeProto {
+                    dim: vec![onnx::tensor_shape_proto::Dimension::default(); 3],
+                }),
+            },
+        )),
+        ..Default::default()
+    });
+    assert!(build(&edited.encode_to_vec()).is_err());
+
+    // For D=96 the nominal name scale differs from the exported FP32
+    // Reciprocal(Sqrt(Cast(width))) by one ULP. Both leading scores
+    // overflow at the nominal scale, while the exported scale keeps them
+    // finite and ranks the first key strictly ahead of the second.
+    let mut session = build(implicit)?;
+    let qs = [1, 2, 2, 96];
+    let ks = [1, 1, 3, 96];
+    let mut q = [0.0; 384];
+    let mut g = [0.0; 384];
+    let mut k = [0.0; 288];
+    for lane in (0..384).step_by(96) {
+        q[lane] = 5.7741425e19_f32;
+        g[lane] = 1.0;
+    }
+    k[0] = q[0].next_up();
+    k[96] = q[0];
+    let q = Tensor::from_f32(&qs, &q)?;
+    let k = Tensor::from_f32(&ks, &k)?;
+    let v = Tensor::from_f32(&ks, &[0.0; 288])?;
+    let g = Tensor::from_f32(&qs, &g)?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+    let mut expected = [0.0; 288];
+    expected[0] = 4.0;
+    assert_eq!(result[1].to_vec_f32(), expected);
+    println!("PASS: exported attention verifies mask padding and implicit FP32 split scale");
     Ok(())
 }
 
@@ -15850,6 +16043,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_verified_onnax_attention_model_bytes(&path, &device)?;
     check_verified_onnax_causal_dv(&path, &device)?;
     check_verified_onnax_centered_pullback(&path, &device)?;
+    check_verified_onnax_masked_implicit(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;

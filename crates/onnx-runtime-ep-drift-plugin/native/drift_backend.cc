@@ -4320,7 +4320,7 @@ static ml_drift::TensorHandle AttentionScores(
     const int32_t *mask_shape, bool scalar_mask, bool causal, int32_t causal_offset,
     float scale, float softcap, bool split_scale, int32_t local_window,
     const AttentionPadding *padding = nullptr, bool finite_causal_fill = false,
-    bool bfloat = false, bool additive_causal_bias = false) {
+    bool bfloat = false, bool exporter_bias = false, bool empty_external_bias = false) {
   using namespace ml_drift;
   const auto qs = query.tensor_desc.GetBHWCShape();
   const auto ks = key.tensor_desc.GetBHWCShape();
@@ -4391,7 +4391,7 @@ MAIN_FUNCTION($0) {
         blocked = qpos + causal_frontier - kpos >= args.window;
       }
 )";
-  if (additive_causal_bias) {
+  if (exporter_bias && causal) {
     op->code_ += "      {\n";
   } else {
     op->code_ += R"(
@@ -4468,15 +4468,22 @@ MAIN_FUNCTION($0) {
         if (args.mask.Width() == 1) { mq = 0; }
         if (args.scalar_mask != 0) { mk = 0; }
         if (mk >= args.mask.Channels()) {
-          score = negative_infinity;
+)";
+  if (mask) {
+    op->code_ += exporter_bias
+        ? "          score += negative_infinity;\n"
+        : "          score = negative_infinity;\n";
+    op->code_ += R"(
         } else {
           float4 bias = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
           score += bias[mk % 4];
         }
 )";
-  if (additive_causal_bias) {
-    // The exported graph adds the causal bias after the dot product. A
-    // blocked NaN or positive infinity propagates through that addition.
+  }
+  if (empty_external_bias) op->code_ += "        score += negative_infinity;\n";
+  if (exporter_bias && causal) {
+    // The exported graph adds the causal bias after external mask bias.
+    // Nonfinite blocked logits still participate in both additions.
     op->code_ += "        score += blocked ? negative_infinity : 0.0f;\n";
   }
   if (padding) op->code_ += R"(
@@ -9449,7 +9456,6 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
         qheads % kheads != 0 || depth < 8 || depth % 8 != 0 || depth > 256 ||
         !(scale > 0.0f) || !std::isfinite(scale) || (rank != 3 && rank != 4) ||
         (recompute != 0 && recompute != 1) || mode < 0 || mode > 3 ||
-        (exporter_pullback && mask_type != 0) ||
         mask_type < 0 || mask_type > 2 || outputs < 1 || outputs > 7 ||
         (recompute && depth < 32)) {
       throw std::invalid_argument("ML Drift AttentionVJP has invalid rank, head, scale, or output configuration");
@@ -9460,11 +9466,13 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     elements({batch, qheads, sq, sk});
     elements({batch, qheads, sq, depth});
     elements({batch, kheads, sk, depth});
+    const bool empty_mask = mask_type != 0 && mask_dims[3] == 0;
     if (mask_type &&
         ((mask_dims[0] != 1 && mask_dims[0] != batch) ||
          (mask_dims[1] != 1 && mask_dims[1] != qheads) ||
          (mask_dims[2] != 1 && mask_dims[2] != sq) ||
-         mask_dims[3] < 1 || mask_dims[3] > sk)) {
+         mask_dims[3] < 0 || (!exporter_pullback && empty_mask) ||
+         ((!exporter_pullback || recompute) && mask_dims[3] != 1 && mask_dims[3] > sk))) {
       throw std::invalid_argument("ML Drift AttentionVJP mask does not broadcast to the attention scores");
     }
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
@@ -9489,7 +9497,7 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     auto y = recompute ? std::nullopt : std::optional(bind_heads(qheads, sq));
     const auto g = bind_heads(qheads, sq);
     std::optional<TensorHandle> mask;
-    if (mask_type) {
+    if (mask_type && !empty_mask) {
       const int count = Channels(mask_dims, 4);
       const BHWC mask_shape(1, mask_dims[0] * mask_dims[1], mask_dims[2], mask_dims[3]);
       if (mask_type == 2) {
@@ -9519,7 +9527,7 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     const auto raw = AttentionScores(builder, q, k, mask ? &*mask : nullptr, nullptr,
                                       qheads, mask_dims, mask_dims[3] == 1,
                                       causal, 0, scale, 0.0f, true, -1,
-                                      nullptr, false, false, causal && exporter_pullback);
+                                      nullptr, false, false, exporter_pullback, empty_mask);
     const auto p = AttentionSoftmax(builder, raw, nullptr, exporter_pullback);
     std::optional<TensorHandle> ds;
     if (exporter_pullback && (outputs & 3)) {
