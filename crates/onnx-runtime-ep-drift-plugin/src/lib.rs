@@ -66,7 +66,7 @@ type CompileConcat =
 type CompileGather =
     unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
 type CompileGatherElements =
-    unsafe extern "C" fn(i32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+    unsafe extern "C" fn(i32, i32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
     *const *const c_void,
@@ -1146,10 +1146,8 @@ impl ExecutionProvider for DriftProvider {
                 return float_inputs && space_depth_shape(node, opset, shapes).is_some();
             }
             if node.op_type == "GatherElements" {
-                return matches!(
-                    dtypes,
-                    [DataType::Float32, DataType::Int32 | DataType::Int64]
-                ) && GatherElements::new(node, opset, shapes).is_some();
+                return GatherElements::new(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
             }
             if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool" | "LpPool") {
                 return float_inputs && region::WindowPool::new(node, opset, shapes).is_some();
@@ -2823,6 +2821,18 @@ impl Drop for DriftKernel {
     }
 }
 
+fn words_per_element(dtype: DataType) -> Option<i32> {
+    if matches!(dtype, DataType::Undefined | DataType::String) {
+        return None;
+    }
+    match dtype.bit_size() {
+        32 => Some(1),
+        64 => Some(2),
+        128 => Some(4),
+        _ => None,
+    }
+}
+
 struct GatherElements {
     data: [i32; 4],
     indices: [i32; 4],
@@ -2864,34 +2874,36 @@ impl GatherElements {
         })
     }
 
+    fn words(&self, dtype: DataType) -> Option<i32> {
+        let words = words_per_element(dtype)?;
+        [self.data, self.indices]
+            .iter()
+            .all(|shape| {
+                shape.iter().map(|&d| i64::from(d)).product::<i64>() * i64::from(words)
+                    <= i64::from(i32::MAX - 3)
+            })
+            .then_some(words)
+    }
+
+    fn supports(&self, dtypes: &[DataType]) -> bool {
+        matches!(dtypes, [data, DataType::Int32 | DataType::Int64] if self.words(*data).is_some())
+    }
+
     fn compile(self, backend: &Arc<Backend>, shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let mut error = [0; 1024];
-        // SAFETY: each descriptor holds a validated four-dimensional shape.
-        let handle = unsafe {
-            (backend.compile_gather_elements)(
-                self.axis as i32,
-                self.data.as_ptr(),
-                self.indices.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
         Ok(Box::new(GatherElementsKernel {
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile GatherElements", &error))?,
-                backend: Arc::clone(backend),
-            },
+            backend: Arc::clone(backend),
+            compiled: Mutex::new(None),
+            spec: self,
             shapes: shapes.to_vec(),
-            bound: self.data[self.axis],
         }))
     }
 }
 
 struct GatherElementsKernel {
-    graph: DeviceGraph,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(i32, DeviceGraph)>>,
+    spec: GatherElements,
     shapes: Vec<Vec<usize>>,
-    bound: i32,
 }
 
 impl Kernel for GatherElementsKernel {
@@ -2911,17 +2923,23 @@ impl Kernel for GatherElementsKernel {
             || data.shape != self.shapes[0]
             || indices.shape != self.shapes[1]
             || !matches!(indices.dtype, DataType::Int32 | DataType::Int64)
-            || data.dtype != DataType::Float32
+            || !self.spec.supports(&[data.dtype, indices.dtype])
             || output.shape != self.shapes[1]
-            || output.dtype != DataType::Float32
+            || output.dtype != data.dtype
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
-            return Err(EpError::KernelFailed("ML Drift GatherElements requires the compiled host buffer shapes and FP32 data and output".into()));
+            return Err(EpError::KernelFailed("ML Drift GatherElements requires the compiled host buffer shapes and matching whole-word data and output types".into()));
         }
-        let data = data.data_ptr::<f32>();
-        let destination = output.data_ptr_mut::<f32>();
+        let word_width = self.spec.words(data.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift GatherElements exceeds backend word capacity".into())
+        })?;
+        data.validate()?;
+        indices.validate()?;
+        output.validate()?;
+        let data = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
         if data.is_null()
             || !data.is_aligned()
             || destination.is_null()
@@ -2931,15 +2949,45 @@ impl Kernel for GatherElementsKernel {
                 "ML Drift GatherElements data or output is null or unaligned".into(),
             ));
         }
-        let indices = normalize_indices(indices, self.bound).map_err(|error| {
-            EpError::KernelFailed(format!("ML Drift GatherElements indices: {error}"))
-        })?;
+        let indices =
+            normalize_indices(indices, self.spec.data[self.spec.axis]).map_err(|error| {
+                EpError::KernelFailed(format!("ML Drift GatherElements indices: {error}"))
+            })?;
         let sources = [data.cast(), indices.as_ptr().cast()];
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift GatherElements graph cache lock is poisoned".into())
+        })?;
         let mut error = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some((cached, graph)) if *cached == word_width => graph,
+            _ => {
+                // SAFETY: both descriptors and the word width were validated against backend limits.
+                let handle = unsafe {
+                    (self.backend.compile_gather_elements)(
+                        self.spec.axis as i32,
+                        word_width,
+                        self.spec.data.as_ptr(),
+                        self.spec.indices.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &compiled
+                    .insert((
+                        word_width,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile GatherElements", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
         // SAFETY: validated dense tensors and the normalized indices remain live through the call.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
                 sources.as_ptr(),
                 [destination.cast()].as_ptr(),
                 error.as_mut_ptr(),
@@ -3010,15 +3058,7 @@ impl GatherNd {
     }
 
     fn columns_in_words(&self, dtype: DataType) -> Option<i32> {
-        if matches!(dtype, DataType::Undefined | DataType::String) {
-            return None;
-        }
-        let width = match dtype.bit_size() {
-            32 => 1,
-            64 => 2,
-            128 => 4,
-            _ => return None,
-        };
+        let width = words_per_element(dtype)?;
         let columns = self.columns.checked_mul(width)?;
         let rows = i64::from(self.rows).max(self.tuples as i64);
         (rows * i64::from(columns) <= i64::from(i32::MAX - 3)).then_some(columns)

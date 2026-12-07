@@ -199,7 +199,7 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
 
 // GatherElements indices are normalized INT32 values in the given BHWC shape.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
+nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *data,
                                   const int32_t *indices, char *error,
                                   size_t error_size);
 

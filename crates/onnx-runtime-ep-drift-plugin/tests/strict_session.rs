@@ -3561,6 +3561,40 @@ fn check_gather_elements(
         );
         println!("PASS: strict FP32 GatherElements with {dtype:?} indices along axis {axis}");
     }
+    let values = [i64::MIN, 9_007_199_254_740_993, -3, i64::MAX, -5, 6];
+    let data = Tensor::from_i64(&[2, 3], &values)?;
+    for (axis, shape, indices, order) in [
+        (-1, [2, 3], [2, -3, 2, -1, 0, 1], [2, 0, 2, 5, 3, 4]),
+        (0, [2, 3], [-1, 0, -1, 0, 1, 0], [3, 1, 5, 0, 4, 2]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Int64, static_shape([2, 3]));
+        let ids = graph.create_named_value("ids", DataType::Int64, static_shape(shape));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape(shape));
+        graph.add_input(x);
+        graph.add_input(ids);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "GatherElements",
+            vec![Some(x), Some(ids)],
+            vec![y],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        graph.insert_node(node);
+        let indices = Tensor::from_i64(&shape, &indices)?;
+        let result = build(graph)?.run(&[("x", &data), ("ids", &indices)])?;
+        let expected = order.map(|i| values[i].to_le_bytes()).concat();
+        anyhow::ensure!(
+            result[0].shape == shape
+                && result[0].dtype == DataType::Int64
+                && result[0].as_bytes() == expected,
+            "strict GatherElements changed INT64 words along axis {axis}"
+        );
+        println!("PASS: strict INT64 GatherElements preserves two-word elements along axis {axis}");
+    }
+
     Ok(())
 }
 

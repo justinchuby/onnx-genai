@@ -61,6 +61,8 @@ index tuples and INT32 tuples from opset 29.
 GatherND uses the same word-preserving indexed GPU copy as Compress for
 32-, 64-, and 128-bit elements. It accepts INT64 indices and opset 29 INT32
 indices, including batched and repeated tuples.
+GatherElements also preserves 32-, 64-, and 128-bit elements with INT32 or
+INT64 indices along any of its supported axes.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

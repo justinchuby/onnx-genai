@@ -2600,16 +2600,18 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
+nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *data,
                                   const int32_t *indices, char *error,
                                   size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!data || !indices || axis < 0 || axis >= 4) {
+    if (!data || !indices || axis < 0 || axis >= 4 || (words != 1 && words != 2 && words != 4)) {
       throw std::invalid_argument("ML Drift GatherElements requires two BHWC shapes and a valid axis");
     }
-    Channels(data, 4);
-    Channels(indices, 4);
+    if (int64_t(Channels(data, 4)) * words > INT32_MAX - 3 ||
+        int64_t(Channels(indices, 4)) * words > INT32_MAX - 3) {
+      throw std::invalid_argument("ML Drift GatherElements exceeds backend word capacity");
+    }
     for (int dimension = 0; dimension < 4; ++dimension) {
       if (dimension != axis && indices[dimension] > data[dimension])
         throw std::invalid_argument("ML Drift GatherElements indices exceed an unselected input dimension");
@@ -2617,16 +2619,18 @@ nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const BHWC data_shape(data[0], data[1], data[2], data[3]);
+    const BHWC data_shape(data[0], data[1], data[2], data[3] * words);
     const BHWC index_shape(indices[0], indices[1], indices[2], indices[3]);
-    const auto source = builder.AddTensor(data_shape, DataType::kFloat32);
+    const BHWC output_shape(indices[0], indices[1], indices[2], indices[3] * words);
+    const auto source = builder.AddTensor(data_shape, DataType::kInt32);
     const auto index = builder.AddTensor(index_shape, DataType::kInt32);
-    const auto result = builder.AddTensor(index_shape, DataType::kFloat32);
+    const auto result = builder.AddTensor(output_shape, DataType::kInt32);
     auto operation = std::make_unique<GPUOperation>();
     operation->AddSrcTensor("data", source.tensor_desc);
     operation->AddSrcTensor("indices", index.tensor_desc);
     operation->AddDstTensor("output", result.tensor_desc);
     operation->args_.AddInt("axis", axis);
+    operation->args_.AddInt("words", words);
     operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
     operation->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -2637,16 +2641,17 @@ MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (x >= args.output.Width() || y >= args.output.Height() ||
       slice >= args.output.Slices()) return;
-  int4 selected = args.indices.Read(x, y, slice, batch);
-  float4 result_values = ucl::Init<float4>(0.0f);
+  int4 selected = args.indices.Read(x, y, slice / args.words, batch);
+  int4 result_values = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {
     int channel = slice * 4 + lane;
     if (channel < args.output.Channels()) {
-      int source_batch = args.axis == 0 ? selected[lane] : batch;
-      int source_y = args.axis == 1 ? selected[lane] : y;
-      int source_x = args.axis == 2 ? selected[lane] : x;
-      int source_channel = args.axis == 3 ? selected[lane] : channel;
-      float4 packed = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
+      int selected_index = selected[(channel / args.words) % 4];
+      int source_batch = args.axis == 0 ? selected_index : batch;
+      int source_y = args.axis == 1 ? selected_index : y;
+      int source_x = args.axis == 2 ? selected_index : x;
+      int source_channel = args.axis == 3 ? selected_index * args.words + channel % args.words : channel;
+      int4 packed = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
       result_values[lane] = packed[source_channel % 4];
     }
   }
@@ -2657,8 +2662,8 @@ MAIN_FUNCTION($0) {
                             "onnx_gather_elements");
     graph->inputs = {source.id, index.id};
     graph->outputs = {result.id};
-    graph->input_ports = {{data_shape}, {index_shape, DataType::kInt32}};
-    graph->output_ports = {{index_shape}};
+    graph->input_ports = {{data_shape, DataType::kInt32}, {index_shape, DataType::kInt32}};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift GatherElements",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
