@@ -5163,7 +5163,7 @@ MAIN_FUNCTION($0) {
   for (int lane = 0; lane < 4; ++lane) {
     int word = slice * 4 + lane;
     if (word >= args.dst.Channels()) continue;
-    uint packed = 0u;
+    uint cache_word = 0u;
     for (int part = 0; part < 2; ++part) {
       int index = word * 2 + part;
       if (index >= args.elements) continue;
@@ -5196,9 +5196,9 @@ MAIN_FUNCTION($0) {
 )";
   }
   op->code_ += R"(
-      packed |= (bits & 0xffffu) << ucl::Convert<uint>(16 * part);
+      cache_word |= (bits & 0xffffu) << ucl::Convert<uint>(16 * part);
     }
-    result[lane] = ucl::Reinterpret<uint, int>(packed);
+    result[lane] = ucl::Reinterpret<uint, int>(cache_word);
   }
   args.dst.Write(result, 0, 0, slice, 0);
 }
