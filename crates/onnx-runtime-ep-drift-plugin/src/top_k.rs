@@ -17,6 +17,7 @@ pub(super) struct TopK {
     axis: usize,
     largest: bool,
     k: KSource,
+    elements: usize,
 }
 
 impl TopK {
@@ -62,14 +63,28 @@ impl TopK {
         } else {
             KSource::Input
         };
-        Some(Self { axis, largest, k })
+        let elements = if data.contains(&0) {
+            0
+        } else {
+            data.iter().product()
+        };
+        Some(Self {
+            axis,
+            largest,
+            k,
+            elements,
+        })
     }
 
     pub(super) fn supports(&self, node: &Node, opset: u64, dtypes: &[DataType]) -> bool {
         let Some((&data, trailing)) = dtypes.split_first() else {
             return false;
         };
-        Self::supports_values(data)
+        Self::storage(data).is_some_and(|storage| storage < 3 || opset >= 11)
+            && self
+                .elements
+                .checked_mul(data.byte_size())
+                .is_some_and(|bytes| bytes.div_ceil(4) <= (i32::MAX - 3) as usize)
             && onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, data).is_ok()
             && match self.k {
                 KSource::Input => trailing == [DataType::Int64],
@@ -77,11 +92,21 @@ impl TopK {
             }
     }
 
-    fn supports_values(dtype: DataType) -> bool {
-        matches!(
-            dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        )
+    fn storage(dtype: DataType) -> Option<i32> {
+        Some(match dtype {
+            DataType::Float32 => 0,
+            DataType::Float16 => 1,
+            DataType::BFloat16 => 2,
+            DataType::Int32 => 3,
+            DataType::Uint32 => 4,
+            DataType::Int64 => 5,
+            DataType::Uint64 => 6,
+            DataType::Int16 => 7,
+            DataType::Uint16 => 8,
+            DataType::Int8 => 9,
+            DataType::Uint8 => 10,
+            _ => return None,
+        })
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>, shape: &[usize]) -> Box<dyn Kernel> {
@@ -105,7 +130,7 @@ impl Kernel for TopKKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let malformed = || {
             EpError::KernelFailed(
-                "ML Drift TopK needs matching dense host FP32, FP16 or BF16 data and values, INT64 indices, and a one-element INT64 K for opset 10 or newer".into()
+                "ML Drift TopK needs matching dense host floating-point or integer data and values, INT64 indices, and a one-element INT64 K for opset 10 or newer".into()
             )
         };
         let [values, indices] = outputs else {
@@ -126,7 +151,8 @@ impl Kernel for TopKKernel {
             }
             _ => return Err(malformed()),
         };
-        if input.shape != self.input || !TopK::supports_values(input.dtype) || !dense(input) {
+        let storage = TopK::storage(input.dtype).ok_or_else(malformed)?;
+        if input.shape != self.input || !dense(input) {
             return Err(malformed());
         }
         let extent = self.input[self.spec.axis];
@@ -162,12 +188,6 @@ impl Kernel for TopKKernel {
             return Ok(());
         }
 
-        let storage = match input.dtype {
-            DataType::Float32 => 0,
-            DataType::Float16 => 1,
-            DataType::BFloat16 => 2,
-            _ => return Err(malformed()),
-        };
         let key = (k, storage);
         let mut compiled = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift TopK compiled graph lock is poisoned".into())

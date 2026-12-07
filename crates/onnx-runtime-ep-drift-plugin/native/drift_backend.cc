@@ -1097,14 +1097,15 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-// Expand/compact the raw 16-bit payloads around the common row selection.
+// Expand/compact raw 8- or 16-bit payloads around the common row selection.
 // The row and axis permutations operate on opaque integer records, so even
 // signaling NaNs and subnormals survive without floating-point conversions.
 static ml_drift::TensorHandle TopKPayloads(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input,
-    int elements, bool expand) {
+    int elements, int width, bool expand) {
   using namespace ml_drift;
-  const int lanes = expand ? elements : (elements + 1) / 2;
+  const int per_word = 4 / width;
+  const int lanes = expand ? elements : (elements + per_word - 1) / per_word;
   const auto output = builder.AddTensor(BHWC(1, 1, 1, lanes), DataType::kInt32);
   const int slices = (lanes + 3) / 4;
   const int grid_x = std::min(slices, 1024);
@@ -1117,6 +1118,8 @@ static ml_drift::TensorHandle TopKPayloads(
   op->args_.AddInt("grid_x", grid_x);
   op->args_.AddInt("grid_y", grid_y);
   op->args_.AddInt("elements", elements);
+  op->args_.AddInt("per_word", per_word);
+  op->args_.AddInt("value_bits", width * 8);
   op->code_ = R"(
 MAIN_FUNCTION($0) {
   int gx = ucl::GetGlobalId<0>();
@@ -1131,18 +1134,20 @@ MAIN_FUNCTION($0) {
 )";
   if (expand) {
     op->code_ += R"(
-    int word = index / 2;
+    int word = index / args.per_word;
     uint bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    result[lane] = ucl::Convert<int>((bits >> ucl::Convert<uint>(16 * (index % 2))) & 65535u);
+    uint mask = (1u << ucl::Convert<uint>(args.value_bits)) - 1u;
+    uint shift = ucl::Convert<uint>(args.value_bits * (index % args.per_word));
+    result[lane] = ucl::Convert<int>((bits >> shift) & mask);
 )";
   } else {
     op->code_ += R"(
     uint bits = 0u;
-    for (int part = 0; part < 2; ++part) {
-      int element = index * 2 + part;
+    for (int part = 0; part < args.per_word; ++part) {
+      int element = index * args.per_word + part;
       if (element < args.elements) {
         int payload = args.src.Read(0, 0, element / 4)[element % 4];
-        bits |= ucl::Convert<uint>(payload) << ucl::Convert<uint>(16 * part);
+        bits |= ucl::Convert<uint>(payload) << ucl::Convert<uint>(args.value_bits * part);
       }
     }
     result[lane] = ucl::Reinterpret<uint, int>(bits);
@@ -1158,14 +1163,48 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-static std::array<ml_drift::TensorHandle, 2> SelectTopK(
+struct TopKStorage {
+  int bytes;
+  int infinity_payload;
+  bool signed_integer;
+  bool fp32;
+};
+
+static TopKStorage ParseTopKStorage(int mode) {
+  switch (mode) {
+    case 0: return {4, 0, false, true};
+    case 1: return {2, 0x7c00, false, false};
+    case 2: return {2, 0x7f80, false, false};
+    case 3: return {4, 0, true, false};
+    case 4: return {4, 0, false, false};
+    case 5: return {8, 0, true, false};
+    case 6: return {8, 0, false, false};
+    case 7: return {2, 0, true, false};
+    case 8: return {2, 0, false, false};
+    case 9: return {1, 0, true, false};
+    case 10: return {1, 0, false, false};
+    default: throw std::invalid_argument("ML Drift TopK has an unsupported storage mode");
+  }
+}
+
+struct TopKSelection {
+  ml_drift::TensorHandle values;
+  ml_drift::TensorHandle indices;
+  std::optional<ml_drift::TensorHandle> upper;
+};
+
+static TopKSelection SelectTopK(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input,
-    int axis, int k, bool largest, int storage) {
+    const std::optional<ml_drift::TensorHandle> &input_upper,
+    int axis, int k, bool largest, TopKStorage storage) {
   using namespace ml_drift;
   int perm[] = {0, 1, 2, 3};
   std::swap(perm[axis], perm[3]);
   const BHWC permutation(perm[0], perm[1], perm[2], perm[3]);
-  const auto source = axis == 3 ? input : builder.Transpose(input, permutation);
+  const auto transpose = [&](const TensorHandle &value) {
+    return axis == 3 ? value : builder.Transpose(value, permutation);
+  };
+  const auto source = transpose(input);
   const auto shape = source.tensor_desc.GetBHWCShape();
   const BHWC result_shape(shape.b, shape.h, shape.w, k);
   const auto data_type = source.tensor_desc.GetDataType();
@@ -1176,8 +1215,23 @@ static std::array<ml_drift::TensorHandle, 2> SelectTopK(
   op->AddSrcTensor("src", source.tensor_desc);
   op->AddDstTensor("values", values.tensor_desc);
   op->AddDstTensor("indices", indices.tensor_desc);
+  std::vector<TensorHandle> sources{source}, outputs{values, indices};
+  std::optional<TensorHandle> upper;
+  if (input_upper) {
+    const auto src_upper = transpose(*input_upper);
+    upper = builder.AddTensor(result_shape, DataType::kInt32);
+    op->AddSrcTensor("src_upper", src_upper.tensor_desc);
+    op->AddDstTensor("upper", upper->tensor_desc);
+    sources.push_back(src_upper);
+    outputs.push_back(*upper);
+  }
   op->args_.AddInt("largest", largest);
-  if (storage) op->args_.AddInt("infinity_payload", storage == 1 ? 0x7c00 : 0x7f80);
+  if (storage.infinity_payload) {
+    op->args_.AddInt("infinity_payload", storage.infinity_payload);
+  } else if (storage.signed_integer) {
+    const unsigned sign_bit = std::min(storage.bytes, 4) * 8 - 1;
+    op->args_.AddInt("sign_mask", std::bit_cast<int32_t>(uint32_t{1} << sign_bit));
+  }
   op->code_ = R"(
 MAIN_FUNCTION($0) {
   int linear = ucl::GetGlobalId<0>();
@@ -1186,77 +1240,109 @@ MAIN_FUNCTION($0) {
   int y = ucl::GetGlobalId<1>();
   if (x >= args.src.Width() || y >= args.src.Height()) return;
   uint previous_key = 0u;
+  uint previous_low = 0u;
   int previous_index = -1;
   for (int out_slice = 0; out_slice < args.values.Slices(); ++out_slice) {
     args.values::type values = args.values::zero_value;
     args.indices::type indices;
+)";
+  if (upper) op->code_ += "    int4 upper_values = args.upper::zero_value;\n";
+  op->code_ += R"(
     for (int lane = 0; lane < 4; ++lane) {
       indices[lane] = 0;
       if (out_slice * 4 + lane < args.values.Channels()) {
         uint best_key = 0u;
+        uint best_low = 0u;
         int best_index = -1;
         uint best_payload = 0u;
+)";
+  if (upper) op->code_ += "        uint best_upper_payload = 0u;\n";
+  op->code_ += R"(
         for (int in_slice = 0; in_slice < args.src.Slices(); ++in_slice) {
           args.src::type source_lanes = args.src.Read(x, y, in_slice, b);
+)";
+  if (upper) op->code_ += "          int4 source_upper = args.src_upper.Read(x, y, in_slice, b);\n";
+  op->code_ += R"(
           for (int in_lane = 0; in_lane < 4; ++in_lane) {
             int index = in_slice * 4 + in_lane;
             if (index < args.src.Channels()) {
 )";
-  if (data_type == DataType::kInt32) {
-    // Align the IEEE sign bit to reuse the total-order key transform.
-    op->code_ += "              uint bits = ucl::Convert<uint>(source_lanes[in_lane]) << 16u;\n";
+  if (storage.fp32) {
+    op->code_ += "              uint payload = ucl::Reinterpret<float, uint>(source_lanes[in_lane]);\n";
   } else {
-    op->code_ += "              uint bits = ucl::Reinterpret<float, uint>(source_lanes[in_lane]);\n";
+    op->code_ += "              uint payload = ucl::Reinterpret<int, uint>(source_lanes[in_lane]);\n";
   }
-  if (storage) {
+  if (upper) {
+    // Lexicographic comparison of high and low words is exact for UINT64
+    // and for INT64 after flipping the sign bit of the high word.
     op->code_ += R"(
-              uint magnitude = (bits >> 16u) & 32767u;
-              uint order_bits = magnitude == 0u ? 0u : bits;
+              uint upper_payload = ucl::Reinterpret<int, uint>(source_upper[in_lane]);
+              uint key = upper_payload;
+              uint low = payload;
+              if (args.largest == 0) low = ~low;
 )";
   } else {
-    op->code_ += "              uint order_bits = bits;\n";
+    op->code_ += "              uint key = payload;\n              uint low = 0u;\n";
   }
-  op->code_ += R"(
-              uint key = order_bits ^ 0x80000000u;
-              if ((order_bits & 0x80000000u) != 0u) key = ~order_bits;
-              if (args.largest == 0) key = ~key;
+  if (storage.infinity_payload) {
+    op->code_ += R"(
+              uint magnitude = payload & 32767u;
+              uint order_bits = magnitude == 0u ? 0u : payload << 16u;
 )";
-  if (storage) {
-    // The float16 and bfloat16 comparison policy ties signed zeros and
-    // puts all NaNs last in both directions without touching their payloads.
+  } else if (storage.fp32) {
+    op->code_ += "              uint order_bits = payload;\n";
+  }
+  if (storage.infinity_payload || storage.fp32) {
+    op->code_ += R"(
+              key = order_bits ^ 0x80000000u;
+              if ((order_bits & 0x80000000u) != 0u) key = ~order_bits;
+)";
+  } else if (storage.signed_integer) {
+    op->code_ += "              key ^= ucl::Reinterpret<int, uint>(args.sign_mask);\n";
+  }
+  op->code_ += "              if (args.largest == 0) key = ~key;\n";
+  if (storage.infinity_payload) {
+    // NaNs come after ordered values in both selection directions.
     op->code_ += "              if (magnitude > ucl::Convert<uint>(args.infinity_payload)) key = 0u;\n";
   }
   op->code_ += R"(
               bool after_previous = previous_index < 0 || key < previous_key ||
-                  (key == previous_key && index > previous_index);
-              if (after_previous && (best_index < 0 || key > best_key)) {
+                  (key == previous_key && (low < previous_low ||
+                      (low == previous_low && index > previous_index)));
+              bool beats_best = best_index < 0 || key > best_key ||
+                  (key == best_key && low > best_low);
+              if (after_previous && beats_best) {
                 best_key = key;
+                best_low = low;
                 best_index = index;
-                best_payload = bits;
+                best_payload = payload;
+)";
+  if (upper) op->code_ += "                best_upper_payload = upper_payload;\n";
+  op->code_ += R"(
               }
             }
           }
         }
         previous_key = best_key;
+        previous_low = best_low;
         previous_index = best_index;
 )";
-  op->code_ += data_type == DataType::kInt32
-      ? "        values[lane] = ucl::Convert<int>(best_payload >> 16u);\n"
-      : "        values[lane] = ucl::Reinterpret<uint, float>(best_payload);\n";
+  op->code_ += storage.fp32
+      ? "        values[lane] = ucl::Reinterpret<uint, float>(best_payload);\n"
+      : "        values[lane] = ucl::Reinterpret<uint, int>(best_payload);\n";
+  if (upper) op->code_ += "        upper_values[lane] = ucl::Reinterpret<uint, int>(best_upper_payload);\n";
   op->code_ += R"(
         indices[lane] = best_index;
       }
     }
     args.values.Write(values, x, y, out_slice, b);
     args.indices.Write(indices, x, y, out_slice, b);
-  }
-}
 )";
-  builder.AddGpuOperation({source}, std::vector<TensorHandle>{values, indices},
-                          std::move(op), "onnx_top_k");
-  if (axis == 3) return {values, indices};
-  return {builder.Transpose(values, permutation),
-          builder.Transpose(indices, permutation)};
+  if (upper) op->code_ += "    args.upper.Write(upper_values, x, y, out_slice, b);\n";
+  op->code_ += "  }\n}\n";
+  builder.AddGpuOperation(sources, outputs, std::move(op), "onnx_top_k");
+  return {transpose(values), transpose(indices),
+          upper ? std::optional(transpose(*upper)) : std::nullopt};
 }
 
 static ml_drift::TensorHandle SelectAxisIndex(
@@ -2518,14 +2604,32 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     const BHWC shape(input[0], input[1], input[2], input[3]);
-    const int top_k_storage = op == NXRT_DRIFT_TOP_K && permutation ? permutation[3] : 0;
-    const bool packed_top_k = top_k_storage == 1 || top_k_storage == 2;
-    const auto port_shape = packed_top_k ? BHWC(1, 1, 1, (elements + 1) / 2) : shape;
-    const auto port_type = packed_top_k ? DataType::kInt32 : DataType::kFloat32;
+    const auto top_k_storage = ParseTopKStorage(
+        op == NXRT_DRIFT_TOP_K && permutation ? permutation[3] : 0);
+    const bool packed_top_k = top_k_storage.bytes < 4;
+    const bool wide_top_k = top_k_storage.bytes == 8;
+    if (wide_top_k && elements > (INT32_MAX - 3) / 2) {
+      throw std::invalid_argument("ML Drift TopK exceeds GPU word index capacity for 64-bit values");
+    }
+    const int per_word = packed_top_k ? 4 / top_k_storage.bytes : 1;
+    const auto port_shape = packed_top_k ? BHWC(1, 1, 1, (elements + per_word - 1) / per_word)
+        : wide_top_k ? BHWC(1, 1, 1, 2 * elements) : shape;
+    const auto port_type = top_k_storage.fp32 ? DataType::kFloat32 : DataType::kInt32;
     const auto port = builder.AddTensor(port_shape, port_type);
-    const auto value = packed_top_k
-        ? builder.Reshape(TopKPayloads(builder, port, elements, true), shape)
-        : port;
+    auto value = port;
+    std::optional<TensorHandle> upper;
+    if (packed_top_k) {
+      value = builder.Reshape(
+          TopKPayloads(builder, port, elements, top_k_storage.bytes, true), shape);
+    } else if (wide_top_k) {
+      const auto words = builder.Reshape(port, BHWC(1, 1, elements, 2));
+      const int strides[] = {1, 1, 1, 1};
+      const int counts[] = {1, 1, elements, 1};
+      const int lower_starts[] = {0, 0, 0, 0};
+      const int upper_starts[] = {0, 0, 0, 1};
+      value = builder.Reshape(LowerSlice(builder, words, lower_starts, strides, counts), shape);
+      upper = builder.Reshape(LowerSlice(builder, words, upper_starts, strides, counts), shape);
+    }
     auto result = value;
     std::vector<TensorHandle> extra_outputs;
     switch (op) {
@@ -2545,19 +2649,23 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_TOP_K: {
         if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
             permutation[1] <= 0 || permutation[1] > input[permutation[0]] ||
-            (permutation[2] != 0 && permutation[2] != 1) ||
-            (top_k_storage < 0 || top_k_storage > 2)) {
-          throw std::invalid_argument("ML Drift TopK requires a valid axis, K, largest flag and storage width");
+            (permutation[2] != 0 && permutation[2] != 1)) {
+          throw std::invalid_argument("ML Drift TopK requires a valid axis, K and largest flag");
         }
-        const auto selected = SelectTopK(builder, value, permutation[0],
+        const auto selected = SelectTopK(builder, value, upper, permutation[0],
                                          permutation[1], permutation[2] != 0, top_k_storage);
-        result = selected[0];
+        result = selected.values;
+        const int count = (elements / input[permutation[0]]) * permutation[1];
         if (packed_top_k) {
-          const int count = (elements / input[permutation[0]]) * permutation[1];
           const auto words = builder.Reshape(result, BHWC(1, 1, 1, count));
-          result = TopKPayloads(builder, words, count, false);
+          result = TopKPayloads(builder, words, count, top_k_storage.bytes, false);
+        } else if (selected.upper) {
+          const auto low = builder.Reshape(result, BHWC(1, 1, count, 1));
+          const auto high = builder.Reshape(*selected.upper, BHWC(1, 1, count, 1));
+          const auto joined = builder.Concat(low, high, Axis::kChannels);
+          result = builder.Reshape(joined, BHWC(1, 1, 1, 2 * count));
         }
-        extra_outputs.push_back(selected[1]);
+        extra_outputs.push_back(selected.indices);
         break;
       }
       case NXRT_DRIFT_ARG_REDUCTION:

@@ -9338,6 +9338,99 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             }
         }
     }
+    for dtype in [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Uint32,
+        DataType::Uint64,
+        DataType::Int16,
+        DataType::Uint16,
+        DataType::Int8,
+        DataType::Uint8,
+    ] {
+        let width = dtype.byte_size();
+        let maximum = u64::MAX >> (64 - 8 * width);
+        let sign = 1u64 << (8 * width - 1);
+        let nearby = if width == 8 { 1u64 << 53 } else { sign / 2 };
+        let bits = [
+            nearby,
+            nearby + 1,
+            nearby - 1,
+            0,
+            maximum,
+            sign - 1,
+            sign,
+            sign + 1,
+            sign,
+            1,
+            maximum - 1,
+            sign - 1,
+            nearby,
+            nearby + 1,
+            nearby + 1,
+            maximum,
+            sign + 1,
+            nearby - 1,
+            nearby,
+            sign,
+            0,
+        ];
+        let raw: Vec<_> = bits
+            .iter()
+            .flat_map(|value| value.to_le_bytes().into_iter().take(width))
+            .collect();
+        let data = Tensor::from_raw(dtype, vec![3, 7], &raw)?;
+        let numeric = |left: u64, right: u64| match dtype {
+            DataType::Int8 => (left as i8).cmp(&(right as i8)),
+            DataType::Int16 => (left as i16).cmp(&(right as i16)),
+            DataType::Int32 => (left as i32).cmp(&(right as i32)),
+            DataType::Int64 => (left as i64).cmp(&(right as i64)),
+            _ => left.cmp(&right),
+        };
+        for (axis, largest) in [(-1, true), (0, false)] {
+            let mut session = build(dtype, 11, axis, largest, false)
+                .with_context(|| format!("strict integer TopK {dtype:?}, axis {axis}"))?;
+            let (outer, extent, inner) = if axis < 0 { (3, 7, 1) } else { (1, 3, 7) };
+            for count in [1, extent, 2] {
+                let k = Tensor::from_raw(DataType::Int64, vec![1], &(count as i64).to_le_bytes())?;
+                let actual = session.run(&[("x", &data), ("k", &k)])?;
+                let mut expected = vec![0; outer * count * inner * width];
+                let mut indices = vec![0; outer * count * inner];
+                for out in 0..outer {
+                    for stride in 0..inner {
+                        let source = |index| (out * extent + index) * inner + stride;
+                        let mut order = (0..extent).collect::<Vec<_>>();
+                        order.sort_by(|&i, &j| {
+                            let compare = numeric(bits[source(i)], bits[source(j)]);
+                            (if largest { compare.reverse() } else { compare }).then(i.cmp(&j))
+                        });
+                        for (position, &index) in order[..count].iter().enumerate() {
+                            let target = (out * count + position) * inner + stride;
+                            let start = source(index) * width;
+                            expected[target * width..(target + 1) * width]
+                                .copy_from_slice(&raw[start..start + width]);
+                            indices[target] = index as i64;
+                        }
+                    }
+                }
+                let shape = if axis < 0 { [3, count] } else { [count, 7] };
+                assert_eq!(actual[0].dtype, dtype);
+                assert_eq!(actual[0].shape, shape);
+                assert_eq!(
+                    actual[0].as_bytes(),
+                    expected,
+                    "integer TopK {dtype:?}, axis {axis}"
+                );
+                assert_eq!(actual[1].shape, shape);
+                assert_eq!(actual[1].to_vec_i64(), indices);
+            }
+        }
+    }
+    assert!(build(DataType::Int32, 10, -1, true, false).is_err());
+    println!(
+        "PASS: serialized integer TopK compares exact signed and unsigned payloads through INT64/UINT64"
+    );
+
     let bf16_boundary = build(DataType::BFloat16, 23, -1, true, false)
         .err()
         .expect("serialized BF16 TopK must reject opset 23");

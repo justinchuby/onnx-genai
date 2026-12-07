@@ -308,6 +308,8 @@ boolean tensors, preserving NaN payloads, signed zeros and integer bits.
 TopK supports FP32 and FP16 values, and BF16 from opset 24, with INT64
 indices. It reads the
 legacy K attribute through opset 9 and the runtime INT64 K input afterward.
+Signed and unsigned 8-, 16-, 32- and 64-bit integer values are supported
+from opset 11. The GPU compares 64-bit values by their high and low words.
 The narrow GPU path preserves selected payload bits, orders NaNs after
 numbers in either direction, and resolves ties by lower input index.
 The FP32 reduction kernels accept static input tensors up to rank four and
