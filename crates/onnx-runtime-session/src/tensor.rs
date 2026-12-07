@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 
 use onnx_runtime_ep_api::{
     DeviceBuffer, DeviceGraphToken, DeviceValidationRegistration, DeviceValidationToken,
-    ExecutionProvider,
+    ExecutionProvider, ExternalDeviceAllocation,
 };
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, TensorLayout, checked_expected_bytes, read_vec_le};
@@ -459,6 +459,47 @@ pub struct ExternalMemorySpec {
 }
 
 impl ExternalMemorySpec {
+    /// Describe a dense read-only input backed by an external allocation.
+    ///
+    /// Binding this descriptor still requires the caller to keep the owner
+    /// alive, use the correct provider device and complete all device work.
+    pub fn dense_input(
+        input_name: impl Into<String>,
+        dtype: DataType,
+        shape: &[usize],
+        allocation: &impl ExternalDeviceAllocation,
+    ) -> Self {
+        Self::input(
+            input_name,
+            None::<String>,
+            dtype,
+            shape.to_vec(),
+            shape.to_vec(),
+            allocation.address().as_ptr(),
+            allocation.byte_len(),
+        )
+    }
+
+    /// Describe a dense write-only output backed by an external allocation.
+    ///
+    /// The unsafe binding call requires exclusive access to that allocation
+    /// until every write and binding has completed.
+    pub fn dense_output(
+        output_name: impl Into<String>,
+        dtype: DataType,
+        shape: &[usize],
+        allocation: &mut impl ExternalDeviceAllocation,
+    ) -> Self {
+        Self::output(
+            output_name,
+            dtype,
+            shape.to_vec(),
+            shape.to_vec(),
+            allocation.address().as_ptr(),
+            allocation.byte_len(),
+        )
+    }
+
     /// A buffer bound as a graph input, optionally aliased by an output.
     pub fn input(
         input_name: impl Into<String>,

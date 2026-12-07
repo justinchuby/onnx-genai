@@ -144,21 +144,6 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
 
-    use crate::native_decode::NativeExternalKvBuffer;
-    use onnx_runtime_ep_drift_plugin::shared_tensor::SharedTensor;
-    use std::{ffi::c_void, ptr::NonNull};
-
-    // SAFETY: the native Metal handle owns a distinct, stable allocation.
-    unsafe impl NativeExternalKvBuffer for SharedTensor {
-        fn address(&self) -> NonNull<c_void> {
-            NonNull::new(self.as_ptr().cast()).expect("shared tensor guarantees non-null backing")
-        }
-
-        fn byte_len(&self) -> usize {
-            self.byte_len()
-        }
-    }
-
     #[test]
     fn native_plugin_requires_exclusive_claim_only_in_strict_mode() {
         use onnx_runtime_ep_api::ExecutionProvider;

@@ -161,10 +161,9 @@ pub use native_decode::{
     CompressedStateTensorPhase, CompressedStateTransitionRefusal, CudaGraphDebugStats,
     CudaKvDebugStats, NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES,
     NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeCudaOptions, NativeDecodeExtent,
-    NativeDecodeMetadataRefusal, NativeDecodeSession, NativeExternalKvBuffer,
-    NativeExternalKvDecoder, NativeRecurrentSnapshot, NativeStateOperation,
-    NativeStateOperationRefusal, compressed_state_map_lookups,
-    native_cuda_provider_construction_attempts,
+    NativeDecodeMetadataRefusal, NativeDecodeSession, NativeExternalKvDecoder,
+    NativeRecurrentSnapshot, NativeStateOperation, NativeStateOperationRefusal,
+    compressed_state_map_lookups, native_cuda_provider_construction_attempts,
 };
 pub use native_decode_device::{NativeDecodeDevice, NativePluginHostArenaCapacities};
 pub use onnx_genai_kv::{
@@ -180,6 +179,8 @@ pub use onnx_genai_scheduler::{
     FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, ResourceLimit, ResourceLimits,
     resolve_limit,
 };
+#[cfg(feature = "native-backend")]
+pub use onnx_runtime_ep_api::ExternalDeviceAllocation;
 #[cfg(feature = "native-backend")]
 pub use onnx_runtime_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
 pub use onnx_runtime_memory_governor::MappedGrowthMetrics;

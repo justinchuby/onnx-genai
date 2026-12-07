@@ -108,6 +108,17 @@ pub struct SharedTensor {
     shape: Vec<usize>,
 }
 
+// SAFETY: the native backend returns exclusive storage valid until its owner is released.
+unsafe impl onnx_runtime_ep_api::ExternalDeviceAllocation for SharedTensor {
+    fn address(&self) -> NonNull<c_void> {
+        self.data.cast()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for SharedTensor {
     fn drop(&mut self) {
         // SAFETY: raw binding users must finish execution before releasing the owner.

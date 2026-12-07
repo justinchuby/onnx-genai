@@ -4,6 +4,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context as _;
+use onnx_runtime_ep_api::ExternalDeviceAllocation as _;
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
@@ -53,13 +54,11 @@ fn check_metal_shared_tensor_handoff(
         // SAFETY: previous uniquely owns this writable allocation. The run is
         // synchronous and the binding drops before the tensor is borrowed again.
         let mut binding = unsafe {
-            prefill.device_binding_from_external_memory(ExternalMemorySpec::output(
+            prefill.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
                 "result",
                 DataType::Float32,
-                shape.clone(),
-                shape.clone(),
-                previous.as_mut_ptr().cast(),
-                previous.byte_len(),
+                &shape,
+                &mut previous,
             ))
         }?;
         let output = prefill.run_with_device_bindings(
@@ -76,24 +75,19 @@ fn check_metal_shared_tensor_handoff(
         // SAFETY: previous and present are distinct owners, live through the
         // synchronous call and the lifetimes of both bindings.
         let input = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::input(
+            decode.device_binding_from_external_memory(ExternalMemorySpec::dense_input(
                 "left",
-                None::<String>,
                 DataType::Float32,
-                shape.clone(),
-                shape.clone(),
-                previous.as_ptr().cast(),
-                previous.byte_len(),
+                &shape,
+                &previous,
             ))
         }?;
         let output = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::output(
+            decode.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
                 "result",
                 DataType::Float32,
-                shape.clone(),
-                shape,
-                present.as_mut_ptr().cast(),
-                present.byte_len(),
+                &shape,
+                &mut present,
             ))
         }?;
         let mut bindings = [input, output];
@@ -193,27 +187,22 @@ fn check_metal_shared_tensor_batch(
             // SAFETY: each input owns a separate initialized allocation, kept
             // alive through the synchronous call below.
             bindings.push(unsafe {
-                session.device_binding_from_external_memory(ExternalMemorySpec::input(
+                session.device_binding_from_external_memory(ExternalMemorySpec::dense_input(
                     name,
-                    None::<String>,
                     DataType::Float32,
-                    shape.clone(),
-                    shape.clone(),
-                    buffer.as_ptr().cast(),
-                    buffer.byte_len(),
+                    &shape,
+                    buffer,
                 ))
             }?);
         }
         for (name, buffer) in output_names.iter().zip(&mut output_buffers) {
             // SAFETY: each output uniquely owns its allocation until bindings drop.
             bindings.push(unsafe {
-                session.device_binding_from_external_memory(ExternalMemorySpec::output(
+                session.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
                     name,
                     DataType::Float32,
-                    shape.clone(),
-                    shape.clone(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.byte_len(),
+                    &shape,
+                    buffer,
                 ))
             }?);
         }

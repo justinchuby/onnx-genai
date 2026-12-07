@@ -190,12 +190,13 @@ pub struct PluginSharedTensor {
     bytes: usize,
 }
 
-impl PluginSharedTensor {
-    pub fn address(&self) -> NonNull<c_void> {
+// SAFETY: each ABI allocation has a distinct owner and a stable address until release.
+unsafe impl crate::ExternalDeviceAllocation for PluginSharedTensor {
+    fn address(&self) -> NonNull<c_void> {
         self.data
     }
 
-    pub fn byte_len(&self) -> usize {
+    fn byte_len(&self) -> usize {
         self.bytes
     }
 }
