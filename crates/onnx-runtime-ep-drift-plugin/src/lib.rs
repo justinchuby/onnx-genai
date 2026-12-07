@@ -565,11 +565,18 @@ impl Lowering {
     }
 }
 
+const ADD_CODE: u32 = 0;
 const SUB_CODE: u32 = 29;
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
     let (lowering, minimum) = match node.op_type.as_str() {
-        "Add" => (Lowering::Elementwise { code: 0, inputs: 2 }, 7),
+        "Add" => (
+            Lowering::Elementwise {
+                code: ADD_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
         "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
         "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
         "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),

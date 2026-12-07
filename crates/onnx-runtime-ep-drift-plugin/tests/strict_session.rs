@@ -17290,6 +17290,101 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict typed INT64 CastView MatMul region and exposed CastView control");
 
+    let mut mask = Graph::new();
+    mask.opset_imports.insert(String::new(), 14);
+    let ids = mask.create_named_value("ids", DataType::Int64, static_shape([2, 3]));
+    let axes = mask.create_named_value("axes", DataType::Int64, static_shape([2]));
+    let expand = mask.create_named_value("expand", DataType::Int64, static_shape([2, 1, 1, 3]));
+    let converted =
+        mask.create_named_value("converted", DataType::Float32, static_shape([2, 1, 1, 3]));
+    let base = mask.create_named_value("base", DataType::Float32, static_shape([2, 1, 2, 3]));
+    let added = mask.create_named_value("added", DataType::Float32, static_shape([2, 1, 2, 3]));
+    let condition =
+        mask.create_named_value("condition", DataType::Bool, static_shape([2, 1, 2, 3]));
+    let output = mask.create_named_value("output", DataType::Float32, static_shape([2, 1, 2, 3]));
+    let zero = mask.create_named_value("zero", DataType::Float32, static_shape([]));
+    let masked = mask.create_named_value("masked", DataType::Float32, static_shape([]));
+    for input in [ids, base, zero, masked] {
+        mask.add_input(input);
+    }
+    mask.add_output(output);
+    mask.set_initializer(
+        axes,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [1_i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    mask.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(ids), Some(axes)],
+        vec![expand],
+    ));
+    let mut cast = Node::new(NodeId(1), "Cast", vec![Some(expand)], vec![converted]);
+    cast.attributes.insert("to".into(), Attribute::Int(1));
+    mask.insert_node(cast);
+    mask.insert_node(Node::new(
+        NodeId(2),
+        "Add",
+        vec![Some(base), Some(converted)],
+        vec![added],
+    ));
+    mask.insert_node(Node::new(
+        NodeId(3),
+        "Equal",
+        vec![Some(added), Some(zero)],
+        vec![condition],
+    ));
+    mask.insert_node(Node::new(
+        NodeId(4),
+        "Where",
+        vec![Some(condition), Some(masked), Some(base)],
+        vec![output],
+    ));
+    let ids = Tensor::from_i64(
+        &[2, 3],
+        &[16_777_217, 16_777_219, 0, -16_777_217, -16_777_219, 1],
+    )?;
+    let bases = [
+        -16_777_216.,
+        -16_777_220.,
+        0.,
+        3.,
+        4.,
+        5.,
+        16_777_216.,
+        16_777_220.,
+        -1.,
+        6.,
+        7.,
+        8.,
+    ];
+    let base = Tensor::from_f32(&[2, 1, 2, 3], &bases)?;
+    let zero = Tensor::from_f32(&[], &[0.0])?;
+    let masked = Tensor::from_f32(&[], &[-99.0])?;
+    let before = unsafe { (region_count(), regions()) };
+    let result = build(mask)?.run(&[
+        ("ids", &ids),
+        ("base", &base),
+        ("zero", &zero),
+        ("masked", &masked),
+    ])?;
+    anyhow::ensure!(
+        unsafe { (region_count(), regions()) } == (before.0 + 1, before.1 + 2)
+            && result[0].shape == [2, 1, 2, 3]
+            && result[0].to_vec_f32()
+                == [-99., -99., -99., 3., 4., 5., -99., -99., -99., 6., 7., 8.],
+        "strict INT64 CastView Add/Equal/Where changed broadcasting or rounding"
+    );
+    println!(
+        "PASS: strict broadcast INT64 CastView Add/Equal/Where preserves batch and exact FP32 rounding"
+    );
+
     for (input_shape, target_shape, result_shape) in [
         (&[2, 1][..], &[3, 1, 2][..], &[3, 2, 2][..]),
         (

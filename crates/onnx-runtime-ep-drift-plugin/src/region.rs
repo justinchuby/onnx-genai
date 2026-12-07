@@ -11,8 +11,8 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
 
 use super::{
-    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SUB_CODE, SelectOp, WordLayout, bhwc,
-    concat_shape, diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
+    ADD_CODE, Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SUB_CODE, SelectOp, WordLayout,
+    bhwc, concat_shape, diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
 };
 
 static COMPILED_REGIONS: AtomicUsize = AtomicUsize::new(0);
@@ -578,7 +578,7 @@ fn absorb_mean_powers(
         .collect()
 }
 
-/// Absorb an internal CastView used by a region MatMul even when the cast
+/// Absorb an internal CastView used by a region Add or MatMul even when the cast
 /// comes before the region's contiguous source interval.
 fn cast_import(
     graph: &Graph,
@@ -602,7 +602,9 @@ fn cast_import(
     }
     let users = graph.consumers(operand);
     if !users.iter().all(|id| internal.contains(id))
-        || !users.iter().any(|id| instructions[id].op == MATMUL)
+        || !users
+            .iter()
+            .any(|id| matches!(instructions[id].op, ADD_CODE | MATMUL))
     {
         return None;
     }
