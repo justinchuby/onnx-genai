@@ -48,6 +48,60 @@ pub fn transpose(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// Reduce the gradient over leading and broadcasted dimensions.
+pub fn sum_to_shape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(source), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
+        return Ok(());
+    };
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "SumToShape".into(),
+        detail,
+    };
+    if let Some(meta) = ctx.input_shape(1) {
+        let [rank] = meta else {
+            return Err(invalid("target shape must be an INT64 vector".into()));
+        };
+        if rank
+            .as_const()
+            .is_some_and(|rank| rank > source.len() as i64)
+        {
+            return Err(invalid("target rank exceeds gradient rank".into()));
+        }
+    }
+    if ctx
+        .input_dtype(1)
+        .is_some_and(|target| target != DataType::Int64)
+    {
+        return Err(invalid("target shape must be INT64".into()));
+    }
+    let Some(target) = ctx.input_shape_data(1).map(ShapeData::as_shape) else {
+        return Ok(());
+    };
+    let leading = source
+        .len()
+        .checked_sub(target.len())
+        .ok_or_else(|| invalid("target rank exceeds gradient rank".into()))?;
+    for (axis, (dimension, actual)) in target.iter().zip(&source[leading..]).enumerate() {
+        if let Some(value) = dimension.as_const() {
+            if i32::try_from(value).is_err() || value < 0 {
+                return Err(invalid(format!(
+                    "target dimension {axis} must be a nonnegative int32 value; got {value}"
+                )));
+            }
+            if value != 1
+                && let Some(actual) = actual.as_const()
+                && actual != value
+            {
+                return Err(invalid(format!(
+                    "target dimension {axis} cannot broadcast from {value} to {actual}"
+                )));
+            }
+        }
+    }
+    ctx.set_output(0, dtype, target);
+    Ok(())
+}
+
 /// `Reshape`: output shape from the (shape-data) target vector, resolving `0`
 /// (copy) and `-1` (infer) dims symbolically.
 pub fn reshape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {

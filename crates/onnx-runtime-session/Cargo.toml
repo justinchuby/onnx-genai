@@ -39,17 +39,17 @@ rayon = "1"
 thiserror = { workspace = true }
 half = { workspace = true }
 smallvec = { workspace = true }
+libloading = { workspace = true }
+prost = { workspace = true }
 
 [dev-dependencies]
 onnx-runtime-ep-drift-plugin = { path = "../onnx-runtime-ep-drift-plugin" }
-libloading = { workspace = true }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 sha2 = { workspace = true }
 serde_json = { workspace = true }
 libc = "0.2"
 onnx-runtime-hostmon = { workspace = true }
 onnx-runtime-ort-testkit = { workspace = true }
-prost = { workspace = true }
 onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
 # Test-only: the CUDA driver-path WAR regression test (cuda feature) launches a
 # custom slow-read consumer kernel on the compute stream to open a write-after-

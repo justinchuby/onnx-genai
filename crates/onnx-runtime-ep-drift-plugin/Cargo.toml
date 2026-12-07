@@ -24,6 +24,8 @@ onnx-runtime-session.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+onnx-runtime-loader.workspace = true
+prost.workspace = true
 
 [lints]
 workspace = true

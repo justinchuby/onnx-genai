@@ -1031,12 +1031,13 @@ impl SessionBuilder {
     }
 
     fn load_model_source(&mut self, provider: &Provider) -> Result<PreparedSessionModel> {
-        let keep_as_op =
-            |node: &onnx_runtime_ir::Node, opset: u64, dtypes: &[onnx_runtime_ir::DataType]| {
-                provider
-                    .supports_op(node, opset, &[], dtypes, &[])
-                    .is_supported()
-            };
+        let keep_as_op = |node: &onnx_runtime_ir::Node,
+                          opset: u64,
+                          dtypes: &[onnx_runtime_ir::DataType],
+                          function: &onnx_runtime_ir::onnx::FunctionProto,
+                          has_local_calls: bool| {
+            provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
+        };
         let (graph, weights, model_dir, metadata) = match (
             self.model_path.take(),
             self.model_bytes.take(),

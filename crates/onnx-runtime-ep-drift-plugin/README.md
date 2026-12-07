@@ -161,6 +161,18 @@ preserves subnormal squares even on devices that flush them. FP32
 `com.microsoft::Inverse` inverts batched square matrices with GPU partial
 pivoting and reports singular or nonfinite input with its batch index.
 Both accept symbolic extents and empty tensors.
+The `pkg.onnax::SumToShape` broadcast adjoint reduces FP32, FP16, and BF16
+gradients to a live INT64 target vector. The native graph applies the selected
+reductions in FP32 and rounds narrow results once. Empty gradients produce
+zeros of the requested compatible shape, including scalar outputs. The plugin
+preserves the canonical serialized function through model loading after
+verifying its operator body and bound constants. A regular custom function
+with the same name follows its own ONNX definition.
+The standalone FP32 onnax AttentionVJP call supports saved and recomputed
+outputs, grouped heads, packed and explicit head layouts, and boolean or
+additive masks. It computes selected gradients on the GPU using dense score
+buffers. Model-local function bodies remain executable through their ordinary
+ONNX definitions unless the provider verifies the declared semantics.
 FP32 Einsum uses the shared ONNX equation planner. Compatible contractions run
 through batched GPU MatMul. A GPU product-and-sum kernel covers other equations,
 including repeated labels, ellipsis broadcasting and variadic inputs. Sessions

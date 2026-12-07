@@ -976,6 +976,22 @@ fn packed_ssm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 /// Register custom runtime and ORT contrib operators.
+pub(crate) fn attention_vjp(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let config =
+        onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(ctx.node).ok_or_else(|| {
+            ShapeInferError::Invalid {
+                op: "AttentionVJP".into(),
+                detail: "invalid encoded local-function contract".into(),
+            }
+        })?;
+    for (out, input) in config.outputs.into_iter().enumerate() {
+        if let Some(shape) = ctx.input_shape(input) {
+            ctx.set_output(out, DataType::Float32, shape.to_vec());
+        }
+    }
+    Ok(())
+}
+
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "MoE", 1, moe);
     reg.register("com.microsoft", "QMoE", 1, moe);

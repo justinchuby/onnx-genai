@@ -6104,6 +6104,390 @@ fn check_cdist_and_inverse(
     Ok(())
 }
 
+fn check_sum_to_shape(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let graph = |dtype, rank: usize| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("pkg.onnax".into(), 1);
+        let prefix = Dim::Symbolic(graph.intern_symbol("prefix"));
+        let output = (0..rank)
+            .map(|i| Dim::Symbolic(graph.intern_symbol(&format!("output_{i}"))))
+            .collect::<Vec<_>>();
+        let x = graph.create_named_value(
+            "gradient",
+            dtype,
+            vec![prefix, 3.into(), 2.into(), 2.into(), 3.into()],
+        );
+        let shape = graph.create_named_value("target", DataType::Int64, static_shape([rank]));
+        let y = graph.create_named_value("y", dtype, output);
+        graph.add_input(x);
+        graph.add_input(shape);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "SumToShape", vec![Some(x), Some(shape)], vec![y]);
+        node.domain = "pkg.onnax".into();
+        graph.insert_node(node);
+        graph
+    };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let data = |shape: Vec<usize>, values: &[f32]| {
+            let bytes = if dtype == DataType::Float32 {
+                values
+                    .iter()
+                    .flat_map(|&v| v.to_le_bytes())
+                    .collect::<Vec<_>>()
+            } else {
+                values
+                    .iter()
+                    .flat_map(|&v| {
+                        let bits = if dtype == DataType::Float16 {
+                            half::f16::from_f32(v).to_bits()
+                        } else {
+                            half::bf16::from_f32(v).to_bits()
+                        };
+                        bits.to_le_bytes()
+                    })
+                    .collect()
+            };
+            Tensor::from_raw(dtype, shape, &bytes)
+        };
+        let target = |dims: &[i64]| {
+            Tensor::from_raw(
+                DataType::Int64,
+                vec![dims.len()],
+                &dims
+                    .iter()
+                    .flat_map(|&dimension| dimension.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut session = build(graph(dtype, 2))?;
+        let values = (0..72).map(|i| (i % 6) as f32).collect::<Vec<_>>();
+        let gradient = data(vec![2, 3, 2, 2, 3], &values)?;
+        for (shape, expected) in [
+            ([1, 3], vec![36., 60., 84.]),
+            ([2, 1], vec![36., 144.]),
+            ([2, 3], vec![0., 12., 24., 36., 48., 60.]),
+        ] {
+            let shape_input = target(&shape)?;
+            let output = session.run(&[("gradient", &gradient), ("target", &shape_input)])?;
+            let expected = data(shape.map(|v| v as usize).to_vec(), &expected)?;
+            assert_eq!(output[0].shape, expected.shape);
+            assert_eq!(
+                output[0].as_bytes(),
+                expected.as_bytes(),
+                "{dtype:?} {shape:?}"
+            );
+        }
+        let empty = data(vec![0, 3, 2, 2, 3], &[])?;
+        let shape = target(&[1, 3])?;
+        let zero = session.run(&[("gradient", &empty), ("target", &shape)])?;
+        assert_eq!(zero[0].shape, [1, 3]);
+        assert!(zero[0].as_bytes().iter().all(|&value| value == 0));
+
+        let mut scalar_session = build(graph(dtype, 0))?;
+        let shape = target(&[])?;
+        let output = scalar_session.run(&[("gradient", &gradient), ("target", &shape)])?;
+        let sum = data(vec![], &[180.])?;
+        assert!(output[0].shape.is_empty());
+        assert_eq!(output[0].as_bytes(), sum.as_bytes());
+
+        let bad_shape = target(&[1, 2])?;
+        let error = session
+            .run(&[("gradient", &gradient), ("target", &bad_shape)])
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot broadcast"), "{error}");
+    }
+    println!(
+        "PASS: strict SumToShape for FP32, FP16 and BF16 with live shape values, rank-five data, scalar and empty contractions"
+    );
+    Ok(())
+}
+
+fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
+    use onnx_runtime_ir::{onnax, onnx};
+    use onnx_runtime_loader::{Model, encode_model};
+    use onnx_runtime_session::is_plugin_fused_node;
+    use prost::Message as _;
+
+    let model = |dtype, spoofed: bool| -> anyhow::Result<Vec<u8>> {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("pkg.onnax".into(), 1);
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", dtype, static_shape([2, 2]));
+        let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+        let y =
+            graph.create_named_value("y", dtype, static_shape([if spoofed { 2 } else { 1 }, 2]));
+        graph.add_input(x);
+        graph.add_input(shape);
+        graph.add_output(y);
+        let mut call = Node::new(NodeId(0), "SumToShape", vec![Some(x), Some(shape)], vec![y]);
+        call.domain = "pkg.onnax".into();
+        graph.insert_node(call);
+
+        let mut proto = onnx::ModelProto::decode(encode_model(&Model::new(&graph))?.as_slice())?;
+        let mut function = onnax::sum_to_shape_template(18);
+        if spoofed {
+            function.node = vec![onnx::NodeProto {
+                op_type: "Neg".into(),
+                input: vec![function.input[0].clone()],
+                output: function.output.clone(),
+                ..Default::default()
+            }];
+        }
+        proto.functions.push(function);
+        Ok(proto.encode_to_vec())
+    };
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = || {
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            cpu.clone(),
+        )
+    };
+    let target = Tensor::from_raw(
+        DataType::Int64,
+        vec![2],
+        &[1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+    )?;
+    let mut strict = InferenceSession::builder()
+        .model_bytes(model(DataType::Float32, false)?)
+        .execution_provider(Arc::new(provider()?.without_cpu_fallback()))
+        .build()
+        .context("build retained FP32 SumToShape ONNX model")?;
+    let x = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    assert_eq!(
+        strict.run(&[("x", &x), ("shape", &target)])?[0].to_vec_f32(),
+        [4., 6.]
+    );
+    assert_eq!(
+        strict
+            .graph()
+            .nodes
+            .values()
+            .filter(|node| is_plugin_fused_node(node))
+            .count(),
+        1
+    );
+    assert_eq!(strict.graph().num_nodes(), 1);
+
+    let mut spoofed = InferenceSession::builder()
+        .model_bytes(model(DataType::Float32, true)?)
+        .execution_provider(Arc::new(provider()?.without_cpu_fallback()))
+        .build()
+        .context("build ONNX function with reserved name and different body")?;
+    let x = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let spoofed_output = spoofed.run(&[("x", &x), ("shape", &target)])?;
+    assert_eq!(spoofed_output[0].shape, [2, 2]);
+    assert_eq!(spoofed_output[0].to_vec_f32(), [-1., -2., -3., -4.]);
+    let bytes = model(DataType::Float32, true)?;
+    let (mut graph, weights) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &bytes,
+        std::path::Path::new("."),
+        &|_, _, _, _, _| true,
+        &Default::default(),
+    )?;
+    let function = graph.model_functions.values_mut().next().unwrap();
+    // The declaration is valid, but programmatic callers can independently
+    // mutate the executable body. The provider must check the body too.
+    function.declaration = onnax::sum_to_shape_template(18);
+    let mut reflected = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(provider()?))
+        .build()
+        .context("build reflected function with a changed executable body")?;
+    let output = reflected.run(&[("x", &x), ("shape", &target)])?;
+    assert_eq!(output[0].to_vec_f32(), [-1., -2., -3., -4.]);
+    assert!(
+        reflected
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.domain != "pkg.onnax")
+    );
+    use onnx_runtime_ep_api::ExecutionProvider as _;
+    let mut shadowed = onnx::ModelProto::decode(model(DataType::Float32, false)?.as_slice())?;
+    shadowed.functions.push(onnx::FunctionProto {
+        name: "ReduceSum".into(),
+        domain: String::new(),
+        input: vec!["Data".into(), "Axes".into()],
+        output: vec!["Shadowed".into()],
+        node: vec![onnx::NodeProto {
+            op_type: "Neg".into(),
+            input: vec!["Data".into()],
+            output: vec!["Shadowed".into()],
+            ..Default::default()
+        }],
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 18,
+        }],
+        ..Default::default()
+    });
+    let plugin = provider()?.without_cpu_fallback();
+    let guard_observed = std::cell::Cell::new(false);
+    let (inlined, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &shadowed.encode_to_vec(),
+        std::path::Path::new("."),
+        &|node, opset, dtypes, function, has_local_calls| {
+            if node.domain == "pkg.onnax" && node.op_type == "SumToShape" {
+                guard_observed.set(has_local_calls);
+            }
+            plugin.retains_model_function(node, opset, dtypes, function, has_local_calls)
+        },
+        &Default::default(),
+    )?;
+    assert!(guard_observed.get());
+    assert!(
+        inlined
+            .nodes
+            .values()
+            .all(|node| node.domain != "pkg.onnax")
+    );
+    assert!(
+        inlined
+            .nodes
+            .values()
+            .any(|node| node.is_default_domain() && node.op_type == "Neg")
+    );
+    println!(
+        "PASS: SumToShape verifies serialized and reflected local function bodies before GPU claiming"
+    );
+    Ok(())
+}
+
+fn check_attention_vjp(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (rank, depth, recompute, sk, mask) in
+        [(3usize, 8usize, false, 3usize, 1), (4, 32, true, 2, 0)]
+    {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("pkg.onnax".into(), 1);
+        let (sqv, skv) = (
+            Dim::Symbolic(graph.intern_symbol("queries")),
+            Dim::Symbolic(graph.intern_symbol("keys")),
+        );
+        let q_shape = if rank == 3 {
+            vec![1.into(), sqv, (2 * depth).into()]
+        } else {
+            vec![1.into(), 2.into(), sqv, depth.into()]
+        };
+        let k_shape = if rank == 3 {
+            vec![1.into(), skv, depth.into()]
+        } else {
+            vec![1.into(), 1.into(), skv, depth.into()]
+        };
+        let mut input = |name, shape| {
+            let value = graph.create_named_value(name, DataType::Float32, shape);
+            graph.add_input(value);
+            Some(value)
+        };
+        let q = input("q", q_shape.clone());
+        let k = input("k", k_shape.clone());
+        let v = input("v", k_shape.clone());
+        let y = (!recompute).then(|| input("y", q_shape.clone())).flatten();
+        let g = input("g", q_shape.clone());
+        let mask_shape = if mask == 1 {
+            vec![sqv, skv]
+        } else {
+            static_shape([1])
+        };
+        let m = graph.create_named_value("mask", DataType::Bool, mask_shape);
+        graph.add_input(m);
+        let dq = graph.create_named_value("dq", DataType::Float32, q_shape);
+        let dv = graph.create_named_value("dv", DataType::Float32, k_shape);
+        graph.add_output(dq);
+        graph.add_output(dv);
+        let mut inputs = vec![q, k, v];
+        inputs.extend(y.map(Some));
+        inputs.extend([g, Some(m)]);
+        let prefix = if recompute {
+            "AttentionVJPRecompute"
+        } else {
+            "AttentionVJP"
+        };
+        let op = format!(
+            "{prefix}_r{rank}_q2_k1_d{depth}_s3f000000_c{}_o02_m{mask}_0123456789abcdef",
+            i32::from(recompute)
+        );
+        let mut node = Node::new(NodeId(0), op, inputs, vec![dq, dv]);
+        node.domain = "pkg.onnax".into();
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+
+        let q_shape = if rank == 3 {
+            vec![1, 2, 2 * depth]
+        } else {
+            vec![1, 2, 2, depth]
+        };
+        let k_shape = if rank == 3 {
+            vec![1, sk, depth]
+        } else {
+            vec![1, 1, sk, depth]
+        };
+        let q = Tensor::from_f32(&q_shape, &vec![0.; 4 * depth])?;
+        let mut k = vec![0.; sk * depth];
+        let mut v = vec![0.; sk * depth];
+        for i in 0..sk {
+            k[i * depth] = (2 * i) as f32;
+            v[i * depth] = (2 + 4 * i) as f32;
+        }
+        let k = Tensor::from_f32(&k_shape, &k)?;
+        let v = Tensor::from_f32(&k_shape, &v)?;
+        let mut g = vec![0.; 4 * depth];
+        for row in 0..4 {
+            g[row * depth] = 1.;
+        }
+        let g = Tensor::from_f32(&q_shape, &g)?;
+        let mut y = vec![0.; 4 * depth];
+        y[2 * depth] = 6.;
+        y[3 * depth] = 6.;
+        let y = Tensor::from_f32(&q_shape, &y)?;
+        let m = if mask == 1 {
+            Tensor::from_raw(DataType::Bool, vec![2, 3], &[0, 0, 0, 1, 0, 1])?
+        } else {
+            Tensor::from_raw(DataType::Bool, vec![1], &[0])?
+        };
+        let mut feeds = vec![("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &m)];
+        if !recompute {
+            feeds.push(("y", &y));
+        }
+        let gradients = session.run(&feeds)?;
+        assert_eq!(gradients[0].shape, q_shape);
+        assert_eq!(gradients[1].shape, k_shape);
+        let mut expected_q = vec![0.; 4 * depth];
+        let mut expected_v = vec![0.; sk * depth];
+        if recompute {
+            expected_q[depth] = 1.;
+            expected_q[3 * depth] = 1.;
+            expected_v[0] = 3.;
+            expected_v[depth] = 1.;
+        } else {
+            expected_q[2 * depth] = 4.;
+            expected_q[3 * depth] = 4.;
+            expected_v[0] = 1.;
+            expected_v[2 * depth] = 1.;
+        }
+        for (actual, expected) in gradients.iter().zip([expected_q, expected_v]) {
+            assert!(
+                actual
+                    .to_vec_f32()
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, e)| (*a - e).abs() < 1e-6)
+            );
+        }
+    }
+    println!(
+        "PASS: strict FP32 AttentionVJP selected gradients, fully masked rows, GQA, and recompute"
+    );
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -13960,10 +14344,10 @@ fn strict_session() -> anyhow::Result<()> {
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
-            path,
+            path.clone(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
-            device,
+            &device,
             cpu,
         )?
         .without_cpu_fallback(),
@@ -14870,6 +15254,9 @@ fn strict_session() -> anyhow::Result<()> {
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
     check_cdist_and_inverse(build)?;
+    check_sum_to_shape(build)?;
+    check_attention_vjp(build)?;
+    check_sum_to_shape_model_bytes(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;

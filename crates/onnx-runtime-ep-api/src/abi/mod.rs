@@ -41,6 +41,14 @@ use host::{HostGraph, HostNode, HostSupportInfo, check_status, ort_api_base, rel
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
 
+/// Optional plugin ABI extension for model-local function candidacy before inlining.
+pub const RETAIN_MODEL_FUNCTION_SYMBOL: &[u8] = b"nxrt_plugin_retain_model_function";
+
+/// Inspect a bounded protobuf-encoded ONNX FunctionProto before loader inlining.
+/// A result of 1 requests retention for regular graph capability discovery.
+/// This function neither claims a node nor guarantees successful compilation.
+pub type RetainModelFunction = unsafe extern "C" fn(*const u8, usize, u64) -> u8;
+
 /// A read-only projection of a [`Graph`] exposed through the ORT C graph API.
 pub struct OrtGraphView<'view, 'graph> {
     view: &'view GraphView<'graph>,
@@ -253,6 +261,14 @@ impl ExecutionProvider for LegacyOrtEp {
     }
 }
 
+/// Whether capability discovery may decline the entire graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginClaimRequirement {
+    AtLeastOneNode,
+    AllowNoNodes,
+    CompleteTensorBody,
+}
+
 impl PluginExecutionPlan {
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
@@ -272,6 +288,7 @@ impl PluginExecutionPlan {
             registration_name,
             "plugin",
             host_provider,
+            PluginClaimRequirement::AtLeastOneNode,
         )
     }
 
@@ -283,6 +300,7 @@ impl PluginExecutionPlan {
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
@@ -291,7 +309,7 @@ impl PluginExecutionPlan {
             registration_name,
             device_label.into(),
             host_provider,
-            false,
+            requirement,
         )
     }
 
@@ -313,7 +331,7 @@ impl PluginExecutionPlan {
             registration_name,
             device_label.into(),
             host_provider,
-            true,
+            PluginClaimRequirement::CompleteTensorBody,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -328,7 +346,7 @@ impl PluginExecutionPlan {
         registration_name: Option<&CStr>,
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
-        require_complete_body: bool,
+        requirement: PluginClaimRequirement,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -367,8 +385,9 @@ impl PluginExecutionPlan {
         support.exclude_runtime_artifacts(graph)?;
         let mut claims = support.into_claims(graph, EpId(0));
         if claims.is_empty() {
-            if !require_complete_body
-                && graph.nodes.values().any(|node| node.has_runtime_artifact())
+            if requirement == PluginClaimRequirement::AllowNoNodes
+                || (requirement != PluginClaimRequirement::CompleteTensorBody
+                    && graph.nodes.values().any(|node| node.has_runtime_artifact()))
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.
@@ -388,7 +407,7 @@ impl PluginExecutionPlan {
             });
         }
 
-        if require_complete_body {
+        if requirement == PluginClaimRequirement::CompleteTensorBody {
             let complete = claims.len() == 1 && {
                 let nodes: HashSet<_> = claims[0].node_ids.iter().copied().collect();
                 nodes.len() == claims[0].node_ids.len()
@@ -404,7 +423,7 @@ impl PluginExecutionPlan {
             }
         }
 
-        if require_complete_body {
+        if requirement == PluginClaimRequirement::CompleteTensorBody {
             // Fixed initializers are exposed by the claim graph at Compile,
             // rather than occupying caller-supplied Compute input slots.
             // Runtime-rebound expert banks were stripped by request isolation.

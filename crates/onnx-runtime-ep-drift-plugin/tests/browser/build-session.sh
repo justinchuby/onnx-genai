@@ -45,15 +45,18 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-drift-session.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cargo build --locked --release --target "$target" --message-format=json-render-diagnostics \
   -p onnx-runtime-session -p onnx-runtime-ep-drift-plugin --lib > "$scratch/artifacts.jsonl"
-python3 - "$scratch/artifacts.jsonl" > "$scratch/externs" <<'PY'
+python3 - "$scratch/artifacts.jsonl" "$build" > "$scratch/externs" <<'PY'
 import json
 import sys
+from pathlib import Path
 
+target = Path(sys.argv[2]).resolve()
 names = {
     "onnx_runtime_ep_cpu",
     "onnx_runtime_ir",
     "onnx_runtime_loader",
     "onnx_runtime_session",
+    "prost",
 }
 with open(sys.argv[1], encoding="utf-8") as artifacts:
     for line in artifacts:
@@ -63,7 +66,7 @@ with open(sys.argv[1], encoding="utf-8") as artifacts:
         name = event["target"]["name"]
         if name in names:
             for path in event["filenames"]:
-                if path.endswith(".rlib"):
+                if path.endswith(".rlib") and Path(path).resolve().is_relative_to(target):
                     print(f"{name}={path}")
                     names.remove(name)
 if names:

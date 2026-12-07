@@ -17,6 +17,7 @@ mod affine_quantization;
 mod arg_reduce;
 mod array_feature_extractor;
 mod attention;
+mod attention_vjp;
 mod bit_cast;
 mod bitwise;
 mod block_fp4_matmul;
@@ -77,6 +78,7 @@ mod semantic_state;
 mod slice;
 mod stable_unary;
 mod stft;
+mod sum_to_shape;
 mod tfidf;
 mod top_k;
 mod transpose;
@@ -193,6 +195,8 @@ struct Backend {
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
     compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
+    compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
+    compile_sum_to_shape: sum_to_shape::Compile,
     compile_det: det::Compile,
     compile_varlen_conv: packed_ssm::Compile,
     compile_gated_delta: packed_ssm::Compile,
@@ -365,6 +369,12 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_stable_unary: *library
                     .get(b"nxrt_drift_compile_stable_unary")
+                    .map_err(symbol_error)?,
+                compile_attention_vjp: *library
+                    .get(b"nxrt_drift_compile_attention_vjp")
+                    .map_err(symbol_error)?,
+                compile_sum_to_shape: *library
+                    .get(b"nxrt_drift_compile_sum_to_shape")
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
@@ -1696,6 +1706,28 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if let Some(config) = attention_vjp::config(node, opset) {
+            if let Err(error) = attention_vjp::admit(&config, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if sum_to_shape::matches(node, opset) {
+            if let Err(error) = sum_to_shape::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "Det" {
             if opset < 11
                 || !matches!(dtypes, [dtype] if det::Storage::from_dtype(*dtype).is_some())
@@ -2241,6 +2273,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(kind) = matrix_ops::Kind::of(node, opset) {
             return kind.prepare(node, Arc::clone(&self.backend));
+        }
+        if let Some(config) = attention_vjp::config(node, opset) {
+            return Ok(attention_vjp::prepare(config, Arc::clone(&self.backend)));
+        }
+        if sum_to_shape::matches(node, opset) {
+            return Ok(sum_to_shape::prepare(Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(
@@ -4589,6 +4627,24 @@ fn selected_backend(
         ));
     }
     Ok((path, backend))
+}
+
+/// # Safety
+/// The caller provides a live protobuf buffer of `length` bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_plugin_retain_model_function(
+    function: *const u8,
+    length: usize,
+    opset: u64,
+) -> u8 {
+    if opset != 1 || function.is_null() || length == 0 || length > 16 * 1024 {
+        return 0;
+    }
+    // SAFETY: the configured host guarantees a live readable protobuf buffer.
+    let declaration = unsafe { std::slice::from_raw_parts(function, length) };
+    u8::from(onnx_runtime_ir::onnax::is_serialized_sum_to_shape_function(
+        declaration,
+    ))
 }
 
 /// # Safety

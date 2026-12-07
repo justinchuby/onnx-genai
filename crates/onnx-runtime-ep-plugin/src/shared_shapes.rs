@@ -94,6 +94,12 @@ pub(crate) fn infer_shared_node(node: &Node, inputs: &[TensorView<'_>]) -> Share
 pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     let opset = node.local_opset()?;
     let op = node.op_type.as_str();
+    if opset == 1 && onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(node).is_some() {
+        return Some(&[]);
+    }
+    if node.domain == "pkg.onnax" && op == "SumToShape" && opset == 1 {
+        return Some(&[1]);
+    }
     if node.domain == "ai.onnx.ml" && op == "LabelEncoder" && opset >= 2 {
         return Some(&[]);
     }

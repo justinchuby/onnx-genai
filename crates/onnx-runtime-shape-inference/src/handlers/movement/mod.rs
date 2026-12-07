@@ -90,6 +90,7 @@ pub fn register(reg: &mut InferenceRegistry) {
         split_gather::dequantize_packed_gather,
     );
     reg.register("", "Transpose", 1, transpose);
+    reg.register("pkg.onnax", "SumToShape", 1, transform::sum_to_shape);
     reg.register("", "Reshape", 1, reshape);
     reg.register("", "Flatten", 1, flatten);
     // Squeeze/Unsqueeze moved axes from attribute to input at opset 13 — a real

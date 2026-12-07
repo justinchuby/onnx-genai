@@ -724,7 +724,11 @@ fn pure_cpu_single_partition() {
 #[test]
 fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
     let bytes = fused_add_relu_model_bytes();
-    let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "FusedAddRelu";
+    let keep = |node: &Node,
+                _opset: u64,
+                _dtypes: &[DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| node.op_type == "FusedAddRelu";
     let (graph, store) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
         &bytes,
         ".",
@@ -786,7 +790,11 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
 #[test]
 fn attribute_parameterized_kept_function_binds_during_legalization() {
     let bytes = attributed_leaky_relu_model_bytes();
-    let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "ParamLeakyRelu";
+    let keep = |node: &Node,
+                _opset: u64,
+                _dtypes: &[DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| node.op_type == "ParamLeakyRelu";
     let (graph, _store) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
         &bytes,
         ".",

@@ -1148,7 +1148,11 @@ fn filtered_keeps_function_as_op_when_predicate_claims_it() {
     let m = model_with_fused_call(onnx::tensor_proto::DataType::Float16);
     // Predicate: claim `com.microsoft::Fused` on f16 inputs — the "keep-as-op"
     // case. It must receive the claim-view node (op/domain/attrs) plus dtypes.
-    let keep = |node: &Node, opset: u64, dtypes: &[DataType]| {
+    let keep = |node: &Node,
+                opset: u64,
+                dtypes: &[DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| {
         assert_eq!(node.op_type, "Fused");
         assert_eq!(node.domain, "com.microsoft");
         assert_eq!(opset, 1);
@@ -1173,7 +1177,11 @@ fn filtered_inlines_when_predicate_declines_dtype() {
     // Same call, but inputs are f32 and the predicate only claims f16 → fall
     // back to inlining (today's behavior preserved for unclaimed configs).
     let m = model_with_fused_call(onnx::tensor_proto::DataType::Float);
-    let keep = |node: &Node, _opset: u64, dtypes: &[DataType]| {
+    let keep = |node: &Node,
+                _opset: u64,
+                dtypes: &[DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| {
         node.op_type == "Fused" && dtypes.first() == Some(&DataType::Float16)
     };
     let out = inline_functions_filtered(&m, &keep, &Default::default())
@@ -1204,7 +1212,11 @@ fn filtered_still_inlines_functions_no_kernel_claims() {
     };
     let m = model(graph, vec![f]);
     // Predicate only claims `Fused`; declines everything else.
-    let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "Fused";
+    let keep = |node: &Node,
+                _opset: u64,
+                _dtypes: &[DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| node.op_type == "Fused";
     let out = inline_functions_filtered(&m, &keep, &Default::default())
         .unwrap()
         .into_owned();

@@ -2,8 +2,9 @@ use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
 };
-use onnx_runtime_loader::WeightStore;
+use onnx_runtime_loader::{Model, WeightStore, encode_model_proto};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
+use prost::Message as _;
 use std::{path::PathBuf, sync::Arc};
 
 fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::error::Error>> {
@@ -76,6 +77,58 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
     println!(
         "PASS strict nxrt Session WebGPU QMoE with immutable packed banks and a changing router"
     );
+    Ok(())
+}
+
+fn run_sum_to_shape(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    graph.opset_imports.insert("pkg.onnax".into(), 1);
+    let gradient = graph.create_named_value("gradient", DataType::Float32, static_shape([2, 2]));
+    let target = graph.create_named_value("target", DataType::Int64, static_shape([2]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(gradient);
+    graph.add_input(target);
+    graph.add_output(output);
+    let mut op = Node::new(
+        NodeId(0),
+        "SumToShape",
+        vec![Some(gradient), Some(target)],
+        vec![output],
+    );
+    op.domain = "pkg.onnax".into();
+    graph.insert_node(op);
+    let mut model = encode_model_proto(&Model::new(&graph))?;
+    model
+        .functions
+        .push(onnx_runtime_ir::onnax::sum_to_shape_template(24));
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_bytes(model.encode_to_vec())
+        .execution_provider(provider)
+        .build()?;
+    let compiled: Vec<_> = session
+        .graph()
+        .nodes
+        .values()
+        .map(|node| node.op_type.as_str())
+        .collect();
+    if compiled != ["NativePluginFused"] {
+        return Err(
+            format!("expected one retained Drift SumToShape partition, got {compiled:?}").into(),
+        );
+    }
+    let gradient = Tensor::from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0])?;
+    let target = Tensor::from_i64(&[2], &[1, 2])?;
+    let actual = session.run(&[("gradient", &gradient), ("target", &target)])?;
+    if actual[0].shape != [1, 2] || actual[0].to_vec_f32() != [4.0, 6.0] {
+        return Err(
+            "incorrect strict WebGPU SumToShape output for the retained ONNX function".into(),
+        );
+    }
+    println!("PASS strict browser Session retained canonical SumToShape model function");
     Ok(())
 }
 
@@ -217,6 +270,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("PASS strict nxrt Session WebGPU Add with one Drift partition, CPU fallback disabled");
     run_qmoe(provider.clone())?;
     run_grouped_matmul(provider.clone())?;
+    run_sum_to_shape(provider.clone())?;
     run_image_decoder(provider)
 }
 

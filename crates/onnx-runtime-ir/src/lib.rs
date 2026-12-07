@@ -48,6 +48,7 @@
 
 pub mod affine_gather;
 mod arena;
+pub mod attention_vjp;
 pub mod causal_conv_with_state;
 pub mod conv;
 pub mod deform_conv;
@@ -80,6 +81,7 @@ pub mod max_unpool;
 pub mod modulo;
 pub mod moe;
 mod node;
+pub mod onnax;
 pub mod onnx;
 pub mod opset26;
 pub mod packed_arithmetic;
@@ -141,7 +143,7 @@ pub use einsum::{
     EinsumTemporaryValuePlan, EinsumUnaryReductionPlan, EinsumUnsupportedReason, EinsumValueId,
 };
 pub use error::{GraphError, IrError, Result};
-pub use graph::{Graph, GraphAttribute, ModelFunction, ModelFunctionKey};
+pub use graph::{Graph, GraphAttribute, ModelFunction, ModelFunctionKey, function_has_local_calls};
 pub use graph_view::{ConsumerUse, FrozenGraph, GraphView, GraphViewCache, NodeIndex, ValueIndex};
 pub use layout::{
     ContiguousStridePlan, MemoryFormat, TensorLayout, ViewElementRange, ViewElementRangeError,

@@ -851,11 +851,28 @@ fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
 }
 
 #[test]
+fn sum_to_shape_preserves_symbolic_targets_and_rejects_invalid_broadcasts() {
+    let op = with_domain(node("SumToShape", 2, 1), "pkg.onnax");
+    let input = |target| {
+        vec![
+            tin(DataType::BFloat16, vec![c(2), c(4), sym(7)]),
+            sd_vec(target),
+        ]
+    };
+    let result = run(&op, input(vec![c(1), sym(7)]), 1);
+    assert_eq!(out_shape(&result), vec![c(1), sym(7)]);
+    assert_eq!(out_dtype(&result), DataType::BFloat16);
+    assert!(try_run(&op, input(vec![c(3), sym(7)]), 1).is_err());
+    assert!(try_run(&op, input(vec![c(-1), sym(7)]), 1).is_err());
+    assert!(out_shape(&run(&op, input(vec![]), 1)).is_empty());
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        273,
+        274,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -864,7 +881,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        338,
+        339,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8733,6 +8750,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
+    ("pkg.onnax", "SumToShape", 1),
 ];
 
 /// `""` is the normalized spelling of the default ONNX domain (see

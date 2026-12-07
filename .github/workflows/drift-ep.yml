@@ -104,6 +104,7 @@ jobs:
           nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_backend_name$' drift-backend-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
+          grep -E ' _nxrt_plugin_retain_model_function$' drift-plugin-symbols.txt
       - name: Check Windows DLL exports
         if: runner.os == 'Windows'
         shell: pwsh
@@ -116,6 +117,9 @@ jobs:
           $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
           if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_compiled_regions$')) {
             throw 'The nxrt Drift plugin DLL must export nxrt_drift_compiled_regions.'
+          }
+          if (!($symbols -match 'Name: nxrt_plugin_retain_model_function$')) {
+            throw 'The nxrt Drift plugin DLL must export nxrt_plugin_retain_model_function.'
           }
       - uses: actions/upload-artifact@v7
         with:

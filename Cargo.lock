@@ -3270,7 +3270,9 @@ dependencies = [
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
+ "onnx-runtime-loader",
  "onnx-runtime-session",
+ "prost",
  "rustfft",
 ]
 
