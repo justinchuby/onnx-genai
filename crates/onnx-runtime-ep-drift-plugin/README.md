@@ -33,6 +33,9 @@ Log, Mish, Reciprocal, Relu, Shrink, Sign, Sinh, Softsign, Tan and Tanh. Each ca
 run as a standalone Drift kernel or inside a compiled region. The layout
 kernels cover Flatten, Identity, and Squeeze, including Squeeze with omitted
 axes or an explicit runtime INT64 axes input from opset 13.
+CastLike preserves FP32 and INT64 values when their type already matches
+the template, and converts INT64 or BOOL to FP32. The output shape follows
+the data input.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

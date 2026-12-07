@@ -151,6 +151,68 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_cast_like(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let identity_bits = [0x7fc0_0001u32, 0x8000_0000, 1, 0x7f80_0000];
+    let floats = Tensor::from_raw(
+        DataType::Float32,
+        vec![2, 2],
+        &identity_bits.map(u32::to_le_bytes).concat(),
+    )?;
+    let ints = Tensor::from_i64(&[2, 2], &[i64::MIN, -16_777_217, 1, i64::MAX])?;
+    let bools = Tensor::from_raw(DataType::Bool, vec![2, 2], &[0, 1, 1, 0])?;
+    let float_template = Tensor::from_f32(&[3], &[42.; 3])?;
+    let int_template = Tensor::from_i64(&[3], &[42; 3])?;
+    for (source, template, expected) in [
+        (&floats, &float_template, floats.clone()),
+        (&ints, &int_template, ints.clone()),
+        (
+            &ints,
+            &float_template,
+            Tensor::from_f32(
+                &[2, 2],
+                &[i64::MIN as f32, -16_777_217i64 as f32, 1., i64::MAX as f32],
+            )?,
+        ),
+        (
+            &bools,
+            &float_template,
+            Tensor::from_f32(&[2, 2], &[0., 1., 1., 0.])?,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 19);
+        let input = graph.create_named_value("input", source.dtype, static_shape([2, 2]));
+        let target = graph.create_named_value("type", template.dtype, static_shape([3]));
+        let output = graph.create_named_value("output", template.dtype, static_shape([2, 2]));
+        graph.add_input(input);
+        graph.add_input(target);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CastLike",
+            vec![Some(input), Some(target)],
+            vec![output],
+        ));
+        let result = build(graph)?.run(&[("input", source), ("type", template)])?;
+        anyhow::ensure!(
+            result[0].dtype == template.dtype
+                && result[0].shape == [2, 2]
+                && result[0].as_bytes() == expected.as_bytes(),
+            "strict CastLike {:?} to {:?} returned incorrect result bytes {:?}",
+            source.dtype,
+            template.dtype,
+            result[0].as_bytes()
+        );
+        println!(
+            "PASS: strict CastLike {:?} to {:?} with independent template shape",
+            source.dtype, template.dtype
+        );
+    }
+    Ok(())
+}
+
 fn check_float_mod(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3709,6 +3771,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_predicates(build)?;
     check_bitwise(build)?;
     check_float_mod(build)?;
+    check_cast_like(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

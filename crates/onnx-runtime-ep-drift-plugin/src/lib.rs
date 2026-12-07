@@ -978,6 +978,18 @@ impl ExecutionProvider for DriftProvider {
                     && expand_input_shape(shapes).is_some()
                     && (!is_tile(node, opset) || shapes[1] == [shapes[0].len()]);
             }
+            if is_cast_like(node, opset) {
+                return match (shapes, dtypes) {
+                    ([data, _], [from, to]) if from == to => WordLayout::Identity
+                        .word_count(std::slice::from_ref(data), *from)
+                        .is_some(),
+                    ([data, _], [DataType::Int64 | DataType::Bool, DataType::Float32]) => {
+                        cfg!(target_endian = "little")
+                            && cast_elements(std::slice::from_ref(data)).is_some()
+                    }
+                    _ => false,
+                };
+            }
             if is_f32_cast(node, opset) {
                 return matches!(dtypes, [DataType::Int64 | DataType::Bool])
                     && cast_elements(shapes).is_some();
@@ -1228,6 +1240,31 @@ impl ExecutionProvider for DriftProvider {
                 input_dims,
                 rank: shapes[1][0],
                 compiled: Mutex::new(None),
+            }));
+        }
+        if is_cast_like(node, opset) {
+            let [data, _] = shapes else {
+                return Err(EpError::KernelFailed(
+                    "ML Drift CastLike requires two input shapes".into(),
+                ));
+            };
+            let elements = WordLayout::Identity
+                .elements(std::slice::from_ref(data))
+                .ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift CastLike cannot represent input shape {data:?}"
+                    ))
+                })?;
+            return Ok(Box::new(CastLikeKernel {
+                copy: WordLayoutKernel {
+                    backend: Arc::clone(&self.backend),
+                    compiled: Mutex::new(None),
+                    elements,
+                    layout: WordLayout::Identity,
+                    input_shape: data.clone(),
+                    parameter_count: None,
+                },
+                convert: Mutex::new(None),
             }));
         }
         if is_f32_cast(node, opset) {
@@ -2165,6 +2202,66 @@ impl Kernel for TriluKernel {
             return Err(diagnostic("execute Trilu", &error));
         }
         Ok(())
+    }
+}
+
+fn is_cast_like(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "CastLike"
+        && opset >= 15
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && matches!(node.outputs.as_slice(), [Some(_)])
+        && node.attributes.iter().all(|(name, attr)| {
+            opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1))
+        })
+}
+
+struct CastLikeKernel {
+    copy: WordLayoutKernel,
+    convert: Mutex<Option<Box<dyn Kernel>>>,
+}
+
+impl Kernel for CastLikeKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([source, target], [output]) = (inputs, &*outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift CastLike needs data, a type template, and one output".into(),
+            ));
+        };
+        if target.is_absent() || target.dtype != output.dtype {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift CastLike output dtype {:?} must match its type template {:?}",
+                output.dtype, target.dtype
+            )));
+        }
+        let input = std::slice::from_ref(source);
+        if source.dtype == target.dtype {
+            return self.copy.execute(input, outputs);
+        }
+        if !cfg!(target_endian = "little")
+            || !matches!(
+                (source.dtype, target.dtype),
+                (DataType::Int64 | DataType::Bool, DataType::Float32)
+            )
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift CastLike does not support converting {:?} to {:?}",
+                source.dtype, target.dtype
+            )));
+        }
+        let mut cached = self.convert.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift CastLike conversion cache lock is poisoned".into())
+        })?;
+        let shape = &self.copy.input_shape;
+        let kernel = match cached.as_ref() {
+            Some(kernel) => kernel,
+            None => cached.insert(CastF32Kernel::compile(
+                &self.copy.backend,
+                std::slice::from_ref(shape),
+                shape.clone(),
+            )?),
+        };
+        kernel.execute(input, outputs)
     }
 }
 
