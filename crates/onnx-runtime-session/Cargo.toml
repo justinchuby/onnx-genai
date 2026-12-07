@@ -41,6 +41,7 @@ half = { workspace = true }
 smallvec = { workspace = true }
 
 [dev-dependencies]
+onnx-runtime-ep-drift-plugin = { path = "../onnx-runtime-ep-drift-plugin" }
 libloading = { workspace = true }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 sha2 = { workspace = true }

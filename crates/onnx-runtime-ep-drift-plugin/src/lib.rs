@@ -32,6 +32,8 @@ mod slice;
 mod top_k;
 mod transpose;
 
+pub mod shared_tensor;
+
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
 #[repr(C)]

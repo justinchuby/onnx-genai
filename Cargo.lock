@@ -3478,6 +3478,7 @@ dependencies = [
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-cuda",
+ "onnx-runtime-ep-drift-plugin",
  "onnx-runtime-hostmon",
  "onnx-runtime-ir",
  "onnx-runtime-loader",

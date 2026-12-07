@@ -174,7 +174,8 @@ struct Run {
 impl Run {
     fn materialize_shared(&mut self) -> Result<()> {
         for (name, cache) in &self.shared {
-            self.outputs.insert(name.clone(), cache.materialize()?);
+            self.outputs
+                .insert(name.clone(), drift_shared_cache::materialize(cache)?);
         }
         Ok(())
     }
@@ -479,7 +480,8 @@ fn main() -> Result<()> {
         }
         let path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
             .ok_or_else(|| invalid("shared KV requires NXRT_ML_DRIFT_BACKEND_LIBRARY"))?;
-        Some(SharedBackend::load(Path::new(&path))?)
+        // SAFETY: the environment selects the same trusted native library as the EP.
+        Some(unsafe { SharedBackend::load(Path::new(&path)) }?)
     } else {
         None
     };

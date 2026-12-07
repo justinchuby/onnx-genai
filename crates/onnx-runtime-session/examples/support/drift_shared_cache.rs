@@ -1,109 +1,21 @@
 //! Own Metal shared allocations while Session borrows their dense tensor views.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use onnx_runtime_ir::{DataType, as_static_shape, checked_expected_bytes};
+pub(super) use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+use onnx_runtime_ep_drift_plugin::shared_tensor::SharedTensor;
+use onnx_runtime_ir::{DataType, as_static_shape};
 use onnx_runtime_session::{DeviceIoBinding, ExternalMemorySpec, InferenceSession, Tensor};
 
 use super::{Result, invalid};
 
-type Allocate = unsafe extern "C" fn(usize, *mut *mut c_void, *mut c_char, usize) -> *mut c_void;
-type Release = unsafe extern "C" fn(*mut c_void);
-type Transfers = unsafe extern "C" fn(*const c_void, *mut u64, *mut u64);
-
 pub(super) type Cache = BTreeMap<String, SharedTensor>;
 
-pub(super) struct SharedBackend {
-    allocate: Allocate,
-    release: Release,
-    transfers: Transfers,
-    _library: libloading::Library,
-}
-
-impl SharedBackend {
-    pub(super) fn load(path: &Path) -> Result<Arc<Self>> {
-        // SAFETY: the backend path is explicitly chosen for this trusted native EP.
-        unsafe {
-            let library = libloading::Library::new(path)?;
-            Ok(Arc::new(Self {
-                allocate: *library.get(b"nxrt_drift_allocate_shared_tensor")?,
-                release: *library.get(b"nxrt_drift_release_shared_tensor")?,
-                transfers: *library.get(b"nxrt_drift_shared_tensor_transfers")?,
-                _library: library,
-            }))
-        }
-    }
-
-    fn allocate(self: &Arc<Self>, shape: Vec<usize>) -> Result<SharedTensor> {
-        let bytes = checked_expected_bytes(DataType::Float32, &shape)
-            .filter(|&bytes| bytes > 0)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "Metal shared cache cannot allocate FP32 shape {shape:?}"
-                ))
-            })?;
-        let mut data = std::ptr::null_mut();
-        let mut error = [0; 1024];
-        // SAFETY: the backend writes only through the live output slots.
-        let handle = unsafe { (self.allocate)(bytes, &mut data, error.as_mut_ptr(), error.len()) };
-        let Some(handle) = NonNull::new(handle) else {
-            // SAFETY: the native diagnostic preserves NUL termination.
-            let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-            return Err(invalid(format!(
-                "Allocate Metal shared cache for shape {shape:?}: {detail}"
-            ))
-            .into());
-        };
-        let Some(data) = NonNull::new(data.cast::<f32>()).filter(|data| data.as_ptr().is_aligned())
-        else {
-            // SAFETY: ownership of the successful handle has not been transferred.
-            unsafe { (self.release)(handle.as_ptr()) };
-            return Err(
-                invalid("Metal shared cache allocator returned no aligned tensor address").into(),
-            );
-        };
-        Ok(SharedTensor {
-            backend: Arc::clone(self),
-            handle,
-            data,
-            bytes,
-            shape,
-        })
-    }
-}
-
-pub(super) struct SharedTensor {
-    backend: Arc<SharedBackend>,
-    handle: NonNull<c_void>,
-    data: NonNull<f32>,
-    bytes: usize,
-    shape: Vec<usize>,
-}
-
-impl Drop for SharedTensor {
-    fn drop(&mut self) {
-        // SAFETY: all Session binding borrows are local to the step and end before its cache owner.
-        unsafe { (self.backend.release)(self.handle.as_ptr()) };
-    }
-}
-
-impl SharedTensor {
-    fn transfers(&self) -> (u64, u64) {
-        let (mut read, mut written) = (0, 0);
-        // SAFETY: the handle and output slots are live until this returns.
-        unsafe { (self.backend.transfers)(self.handle.as_ptr(), &mut read, &mut written) };
-        (read, written)
-    }
-
-    pub(super) fn materialize(&self) -> Result<Tensor> {
-        // SAFETY: only called after the synchronous runs and all mutable bindings have ended.
-        let view = unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.bytes / 4) };
-        Ok(Tensor::from_f32(&self.shape, view)?)
-    }
+pub(super) fn materialize(cache: &SharedTensor) -> Result<Tensor> {
+    // SAFETY: called only after synchronous Session runs and after bindings end.
+    let view = unsafe { std::slice::from_raw_parts(cache.as_ptr(), cache.byte_len() / 4) };
+    Ok(Tensor::from_f32(cache.shape(), view)?)
 }
 
 pub(super) struct SharedStep<'a> {
@@ -150,7 +62,7 @@ impl SharedStep<'_> {
                 let cache = previous.get(&expected).ok_or_else(|| {
                     invalid(format!("previous shared step omitted cache {expected:?}"))
                 })?;
-                if as_static_shape(&input.shape).as_deref() != Some(cache.shape.as_slice())
+                if as_static_shape(&input.shape).as_deref() != Some(cache.shape())
                     || input.dtype != DataType::Float32
                 {
                     return Err(invalid(format!(
@@ -166,10 +78,10 @@ impl SharedStep<'_> {
                         &input.name,
                         None::<String>,
                         DataType::Float32,
-                        cache.shape.clone(),
-                        cache.shape.clone(),
-                        cache.data.as_ptr().cast(),
-                        cache.bytes,
+                        cache.shape().to_vec(),
+                        cache.shape().to_vec(),
+                        cache.as_ptr().cast(),
+                        cache.byte_len(),
                     ))?
                 });
             }
@@ -180,10 +92,10 @@ impl SharedStep<'_> {
                 session.device_binding_from_external_memory(ExternalMemorySpec::output(
                     name,
                     DataType::Float32,
-                    cache.shape.clone(),
-                    cache.shape.clone(),
-                    cache.data.as_ptr().cast(),
-                    cache.bytes,
+                    cache.shape().to_vec(),
+                    cache.shape().to_vec(),
+                    cache.as_mut_ptr().cast(),
+                    cache.byte_len(),
                 ))?
             });
         }

@@ -20,6 +20,14 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
   cargo test -p onnx-runtime-ep-drift-plugin --test strict_session -- --ignored --nocapture
 ```
 
+The plugin library provides `shared_tensor::SharedBackend` for callers that
+bind Metal shared buffers to a Session. Each `SharedTensor` owns the native
+allocation and keeps the backend library loaded until release. Callers must
+retain the tensor through synchronous execution and exclusively borrow
+writable outputs. This API currently allocates dense FP32 tensors on Metal.
+The [decoder validation](native/decoder-validation.md) measures this path
+with real ONNX prefill and decode.
+
 The integration test uses `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
 compares six runs to a host calculation, and checks that an unsupported Mod causes Session construction to fail.
