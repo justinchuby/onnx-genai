@@ -295,6 +295,29 @@ and 1.63e-4 at 32-token prefill. Cached decode errors were at most
 411–540 ms for Drift and
 463–561 ms for MLX.
 
+### Repeat after FP32 Einsum and FP16 Det integration
+
+On the same M1 Max and FP32 export, the Release harness ran the eight-token
+package prompt and the recorded 32-token prompt serially. Both EPs used one
+partition and zero host nodes in each stage. Drift kept its shared Metal KV
+bindings, and MLX used its ordinary bindings. Each cell is the median of nine
+runs after one warmup and excludes Session construction.
+
+| Prompt tokens | Stage | Drift Metal | MLX |
+| ---: | --- | ---: | ---: |
+| 8 | Prefill | 12.221 ms | 16.282 ms |
+| 8 | Cached decode 1 | 10.535 ms | 9.274 ms |
+| 8 | Cached decode 2 | 10.380 ms | 10.599 ms |
+| 32 | Prefill | 17.841 ms | 17.226 ms |
+| 32 | Cached decode 1 | 10.615 ms | 9.798 ms |
+| 32 | Cached decode 2 | 10.639 ms | 9.352 ms |
+
+The eight-token run matched native CPU tokens 4093, 198 and 1780. The
+recorded 32-token run matched 44, 18 and 23. A separate sequential prompt
+`1..32` matched the CPU greedy token on both EPs, but both exceeded the
+unchanged prefill tolerance. Its max absolute errors against nxrt CPU were
+0.053688 for Drift and 0.049275 for MLX. It is excluded from the timing table.
+
 ### Eight-token package workload
 
 On Apple M1 Max, both EPs ran one partition per stage with CPU fallback
