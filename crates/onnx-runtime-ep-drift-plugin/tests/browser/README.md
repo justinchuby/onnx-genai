@@ -38,8 +38,8 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --locked --release --target wasm32
 
 The Drift EP workflow publishes the browser Session host and both provider
 modules as the `drift-browser-webgpu` artifact. The packaging job verifies
-that the Wasm plugin exports its C ABI and keeps the host Session symbols
-private.
+that the Wasm plugin exports its C ABI and leaves `InferenceSession` method
+symbols in the host module.
 
 Chrome with hardware WebGPU and WebAssembly JS Promise Integration (JSPI) can
 exercise the full synchronous Rust Session API through a promising Wasm export.

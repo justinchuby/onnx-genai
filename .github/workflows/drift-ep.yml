@@ -223,7 +223,7 @@ jobs:
             if (!plugin.has(symbol.slice(1))) throw Error(`Drift Wasm plugin is missing ${symbol}`);
           }
           if ([...plugin].some(symbol => symbol.includes('InferenceSession'))) {
-            throw Error('Drift Wasm plugin exports host Session symbols');
+            throw Error('Drift Wasm plugin exports InferenceSession methods');
           }
           const backend = wasmExports('nxrt_drift_browser_backend.wasm');
           for (const symbol of ['nxrt_drift_backend_name', 'nxrt_drift_compile_broadcast', 'nxrt_drift_run']) {
