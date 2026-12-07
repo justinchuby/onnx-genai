@@ -109,6 +109,9 @@ jobs:
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib
+      - name: Verify native FP64 matrix fallback
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release -p onnx-runtime-session --test host_matrix_fp64
       - name: Compile the native GenAI Engine integration
         if: runner.os == 'Linux'
         run: |
