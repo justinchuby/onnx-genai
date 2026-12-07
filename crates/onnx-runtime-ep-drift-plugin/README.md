@@ -99,10 +99,14 @@ that a compiled region reuses an immutable matrix across runs.
 ONNX ImageDecoder (opset 20+) accepts a rank-one UINT8 encoded byte
 stream and produces RGB, BGR or Grayscale in runtime-sized HWC UINT8.
 It is an explicit host preprocessing kernel in the Drift provider. It
-supports BMP, JPEG, PNG, portable anymap, TIFF, WebP and grayscale or RGB
-JPEG 2000 (JP2 and raw codestreams). Malformed input returns an empty HWC
-tensor with the requested channel count. The host kernel rejects inputs
-that exceed its encoded size, geometry or decode limits with a diagnostic.
+supports BMP, JPEG, PNG, portable anymap, TIFF, WebP and JPEG 2000
+(JP2 and raw codestreams). Boxed JPEG 2000 also supports sYCC, CMYK, YCCK
+and supported ICC profiles with up to four coded components. CMYK/YCCK
+without an embedded profile use the bundled CGATS profile and convert to
+sRGB. Embedded ICC profiles are limited to 1 MiB. RGB-derived grayscale
+uses the ONNX reference decoder's fixed-point BT.601 rounding.
+Malformed input returns an empty HWC tensor with the requested channel
+count. The host kernel rejects inputs that exceed its resource limits.
 JPEG decoding uses the Rust image codec. Its subsampled chroma interpolation
 can differ from the ordered rounding described by the
 [ONNX ImageDecoder specification](https://onnx.ai/onnx/operators/onnx__ImageDecoder.html).

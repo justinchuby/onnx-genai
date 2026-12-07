@@ -15,6 +15,7 @@ const MAX_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ICC_PROFILE_BYTES: usize = 1024 * 1024;
 const JP2_MAGIC: &[u8] = b"\x00\x00\x00\x0c\x6a\x50\x20\x20";
 const J2C_MAGIC: &[u8] = b"\xff\x4f\xff\x51";
 
@@ -78,11 +79,12 @@ fn jp2_box(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 
 // JP2 stores the raw codestream in a top-level jp2c box. Read bounded
 // headers before passing the input to the codec and cap palette expansion.
-fn codestream(mut bytes: &[u8]) -> Option<&[u8]> {
+fn codestream(mut bytes: &[u8]) -> Option<(&[u8], usize)> {
     if bytes.starts_with(J2C_MAGIC) {
-        return Some(bytes);
+        return Some((bytes, 0));
     }
     let mut stream = None;
+    let mut profile_bytes = 0;
     while !bytes.is_empty() {
         let (kind, data, rest) = jp2_box(bytes)?;
         if kind == b"jp2c" {
@@ -97,6 +99,9 @@ fn codestream(mut bytes: &[u8]) -> Option<&[u8]> {
                 match kind {
                     b"pclr" if *data.get(2)? > 4 => return None,
                     b"cmap" if data.len() > 4 * 4 => return None,
+                    b"colr" if data.first() == Some(&2) => {
+                        profile_bytes = profile_bytes.max(data.get(3..)?.len());
+                    }
                     _ => {}
                 }
                 children = rest;
@@ -104,7 +109,7 @@ fn codestream(mut bytes: &[u8]) -> Option<&[u8]> {
         }
         bytes = rest;
     }
-    stream
+    Some((stream?, profile_bytes))
 }
 
 fn check_jpeg2000_geometry(stream: &[u8]) -> Option<Result<()>> {
@@ -144,39 +149,29 @@ fn check_jpeg2000_geometry(stream: &[u8]) -> Option<Result<()>> {
 }
 
 fn decode_jpeg2000(bytes: &[u8], format: PixelFormat) -> Result<KernelSizedOutput> {
-    use hayro_jpeg2000::{ColorSpace, DecodeSettings, DecoderContext, Image};
+    use hayro_jpeg2000::{DecodeSettings, Image};
 
-    let Some(geometry) = codestream(bytes).and_then(check_jpeg2000_geometry) else {
+    let Some((stream, profile_bytes)) = codestream(bytes) else {
+        return Ok(empty(format));
+    };
+    let Some(geometry) = check_jpeg2000_geometry(stream) else {
         return Ok(empty(format));
     };
     geometry?;
+    if profile_bytes > MAX_ICC_PROFILE_BYTES {
+        return Err(failure(format_args!(
+            "JPEG 2000 ICC profile has {profile_bytes} bytes (limit {MAX_ICC_PROFILE_BYTES}); supply an image with a smaller profile"
+        )));
+    }
+
     let Ok(image) = Image::new(bytes, &DecodeSettings::default()) else {
         return Ok(empty(format));
     };
-    let (width, height) = (image.width(), image.height());
-    let mut context = DecoderContext::default();
-    let Ok(decoded) = image.decode(&mut context) else {
-        return Ok(empty(format));
-    };
-    let bytes = decoded.data_u8();
-    let image = match (image.color_space(), image.has_alpha()) {
-        (ColorSpace::Gray, false) => {
-            image::GrayImage::from_raw(width, height, bytes).map(DynamicImage::ImageLuma8)
-        }
-        (ColorSpace::Gray, true) => {
-            image::GrayAlphaImage::from_raw(width, height, bytes).map(DynamicImage::ImageLumaA8)
-        }
-        (ColorSpace::RGB, false) => {
-            image::RgbImage::from_raw(width, height, bytes).map(DynamicImage::ImageRgb8)
-        }
-        (ColorSpace::RGB, true) => {
-            image::RgbaImage::from_raw(width, height, bytes).map(DynamicImage::ImageRgba8)
-        }
-        _ => None,
-    };
-    match image {
-        Some(image) => format_image(image, format),
-        None => Ok(empty(format)),
+    // Hayro decodes sYCC to RGB and uses its color-managed image adapter for
+    // CMYK/YCCK and supported ICC profiles. No OS color APIs are involved.
+    match DynamicImage::from_decoder(image) {
+        Ok(image) => format_image(image, format),
+        Err(error) => decode_error(error, format),
     }
 }
 
@@ -241,7 +236,9 @@ fn format_image(image: DynamicImage, format: PixelFormat) -> Result<KernelSizedO
             })?;
             for (_, _, rgba) in image.pixels() {
                 let [r, g, b, _] = rgba.0.map(u32::from);
-                bytes.push(((299 * r + 587 * g + 114 * b + 500) / 1000) as u8);
+                // BT.601 luma with the fixed-point rounding used by the ONNX
+                // reference decoder's RGB-to-L conversion.
+                bytes.push(((19_595 * r + 38_470 * g + 7_471 * b + 32_768) >> 16) as u8);
             }
             bytes
         }
