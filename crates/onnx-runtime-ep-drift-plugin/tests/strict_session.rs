@@ -122,6 +122,128 @@ fn check_metal_shared_tensor_handoff(
     Ok(())
 }
 
+fn check_metal_shared_tensor_batch(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    backend_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+    use onnx_runtime_session::ExternalMemorySpec;
+
+    // SAFETY: this explicitly selected library backs the strict Session.
+    let backend = unsafe { SharedBackend::load(backend_path) }?;
+    // Check batch/height/width strides and a partial packed channel slice.
+    let shape = vec![2, 3, 5, 7];
+    let length = shape.iter().product();
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut input_names = Vec::new();
+    let mut output_names = Vec::new();
+    for i in 0..6 {
+        let name = format!("batch_input_{i}");
+        let id = graph.create_named_value(&name, DataType::Float32, static_shape(shape.clone()));
+        graph.add_input(id);
+        input_names.push(name);
+        inputs.push(id);
+    }
+    let mut state = inputs[0];
+    for (i, &input) in inputs[1..].iter().enumerate() {
+        let name = format!("batch_output_{i}");
+        let output =
+            graph.create_named_value(&name, DataType::Float32, static_shape(shape.clone()));
+        graph.insert_node(Node::new(
+            NodeId(i as u32),
+            "Add",
+            vec![Some(state), Some(input)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        output_names.push(name);
+        outputs.push(output);
+        state = output;
+    }
+
+    let mut session = build(graph)?;
+    anyhow::ensure!(
+        session.graph().nodes.len() == 1,
+        "shared transfer regression must exercise one fused partition"
+    );
+    let mut input_buffers = Vec::new();
+    let mut output_buffers = Vec::new();
+    for index in 0..inputs.len() {
+        let mut buffer = backend.allocate(shape.clone())?;
+        // SAFETY: this separate allocation contains exactly length FP32 words.
+        let data = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), length) };
+        for (offset, value) in data.iter_mut().enumerate() {
+            *value = (offset + index * length) as f32;
+        }
+        input_buffers.push(buffer);
+    }
+    for _ in outputs {
+        output_buffers.push(backend.allocate(shape.clone())?);
+    }
+
+    {
+        let mut bindings = Vec::new();
+        for (name, buffer) in input_names.iter().zip(&input_buffers) {
+            // SAFETY: each input owns a separate initialized allocation, kept
+            // alive through the synchronous call below.
+            bindings.push(unsafe {
+                session.device_binding_from_external_memory(ExternalMemorySpec::input(
+                    name,
+                    None::<String>,
+                    DataType::Float32,
+                    shape.clone(),
+                    shape.clone(),
+                    buffer.as_ptr().cast(),
+                    buffer.byte_len(),
+                ))
+            }?);
+        }
+        for (name, buffer) in output_names.iter().zip(&mut output_buffers) {
+            // SAFETY: each output uniquely owns its allocation until bindings drop.
+            bindings.push(unsafe {
+                session.device_binding_from_external_memory(ExternalMemorySpec::output(
+                    name,
+                    DataType::Float32,
+                    shape.clone(),
+                    shape.clone(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.byte_len(),
+                ))
+            }?);
+        }
+        let result = session.run_with_device_bindings(&[], &mut bindings)?;
+        anyhow::ensure!(result.len() == output_names.len() && result.iter().all(Option::is_none));
+        anyhow::ensure!(
+            bindings
+                .iter()
+                .all(|binding| binding.transfer_stats() == Default::default())
+        );
+    }
+
+    anyhow::ensure!(
+        input_buffers
+            .iter()
+            .all(|buffer| buffer.transfers() == (1, 0))
+    );
+    for (i, buffer) in output_buffers.iter().enumerate() {
+        anyhow::ensure!(buffer.transfers() == (0, 1));
+        // SAFETY: the unique output contains length initialized words after Run.
+        let actual = unsafe { std::slice::from_raw_parts(buffer.as_ptr(), length) };
+        for (offset, &value) in actual.iter().enumerate() {
+            let expected: usize = (0..=i + 1).map(|input| offset + input * length).sum();
+            anyhow::ensure!(
+                value.to_bits() == (expected as f32).to_bits(),
+                "shared output {i} value {offset}: expected {expected}, got {value}"
+            );
+        }
+    }
+    println!("PASS: Metal batched shared tensor handoff preserves exact BHWC words");
+    Ok(())
+}
+
 fn check_unary_math(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     region_count: impl Fn() -> usize,
@@ -8837,6 +8959,7 @@ fn strict_session() -> anyhow::Result<()> {
             .map(PathBuf::from)
             .expect("backend path validated above");
         check_metal_shared_tensor_handoff(build, &backend)?;
+        check_metal_shared_tensor_batch(build, &backend)?;
     }
 
     for channels in [5, 16] {

@@ -67,6 +67,14 @@ idle shape executors for subsequent requests. Each cached executor retains
 provider allocations. The cache is disabled by default. Prefixes and KV
 buffers are request-owned and are released when each request ends.
 
+On Metal 3 devices with Tier 2 argument buffers, shared tensor transfers
+with similar copy sizes can pack or unpack several independent GPU
+buffers in a single compute dispatch. The original ordered transfer path
+handles overlapping destinations, smaller groups, and older devices.
+`NXRT_DRIFT_METAL_TIMING=1` reports the actual dispatch count and logical
+transfer count per direction. Set `NXRT_DRIFT_METAL_SERIAL_SHARED_COPY=1`
+for a serial reference run using the same backend library.
+
 Callers supplying their own compatible allocator can use
 `Engine::configure_external_kv` or, for a single request,
 `Engine::generate_with_external_kv`. The Engine's decoder must use the same
