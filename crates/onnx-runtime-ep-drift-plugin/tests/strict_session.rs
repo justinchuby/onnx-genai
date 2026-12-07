@@ -151,6 +151,67 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_high_rank_transpose(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let input_shape = [2, 1, 3, 1, 2, 3];
+    let words: Vec<_> = (0..36_u32)
+        .map(|i| match i {
+            0 => 0x8000_0000,
+            1 => 0x7fc0_0246,
+            2 => 1,
+            _ => 0x3f80_0000 | i,
+        })
+        .collect();
+    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let input = Tensor::from_raw(DataType::Float32, input_shape.to_vec(), &bytes)?;
+    for explicit in [false, true] {
+        let perm = if explicit {
+            [4, 0, 3, 5, 1, 2]
+        } else {
+            [5, 4, 3, 2, 1, 0]
+        };
+        let output_shape = perm.map(|axis| input_shape[axis]);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]);
+        if explicit {
+            node.attributes.insert(
+                "perm".into(),
+                Attribute::Ints(perm.map(|axis| axis as i64).to_vec()),
+            );
+        }
+        graph.insert_node(node);
+        let result = build(graph)?.run(&[("x", &input)])?;
+        let expected: Vec<_> = (0..words.len())
+            .flat_map(|mut linear| {
+                let mut coords = [0; 6];
+                for output_axis in (0..6).rev() {
+                    coords[perm[output_axis]] = linear % output_shape[output_axis];
+                    linear /= output_shape[output_axis];
+                }
+                let index = coords
+                    .into_iter()
+                    .zip(input_shape)
+                    .fold(0, |index, (coord, extent)| index * extent + coord);
+                words[index].to_le_bytes()
+            })
+            .collect();
+        anyhow::ensure!(
+            result[0].shape == output_shape && result[0].as_bytes() == expected,
+            "strict rank-six Transpose changed payload with perm={perm:?}"
+        );
+        println!(
+            "PASS: strict FP32 rank-six Transpose preserves bits with explicit_perm={explicit}"
+        );
+    }
+    Ok(())
+}
+
 fn check_group_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4236,6 +4297,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_lp_pool(build)?;
     check_center_crop_pad(build)?;
     check_group_normalization(build)?;
+    check_high_rank_transpose(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

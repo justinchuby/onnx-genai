@@ -285,6 +285,13 @@ nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
 // Outputs use the compiled dense output types.
 // Input and output arrays have the counts supplied to compile.
 // A single compiled graph can be reused. Runs on that graph are serialized.
+// Transpose flat 32-bit storage. The output dimensions and input strides are
+// listed in the requested output axis order, with singleton axes removed.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_flat_transpose(const int32_t *extents, const int32_t *steps,
+                                  size_t rank, int32_t elements, char *error,
+                                  size_t error_size);
+
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
                                      void *const *outputs, char *error,

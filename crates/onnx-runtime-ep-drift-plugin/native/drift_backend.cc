@@ -4331,6 +4331,84 @@ nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_flat_transpose(const int32_t *extents, const int32_t *steps,
+                                  size_t rank, int32_t elements, char *error,
+                                  size_t error_size) {
+  try {
+    using namespace ml_drift;
+    Channels(&elements, 1);
+    if (rank > 30 || (rank != 0 && (!extents || !steps))) {
+      throw std::invalid_argument("ML Drift Transpose has invalid flat axis descriptors");
+    }
+    std::vector<std::pair<int32_t, int32_t>> layout;
+    for (size_t axis = 0; axis < rank; ++axis) {
+      layout.emplace_back(steps[axis], extents[axis]);
+    }
+    std::sort(layout.begin(), layout.end());
+    int64_t span = 1;
+    for (const auto &[step, extent] : layout) {
+      if (step != span || extent <= 1 || span * extent > elements) {
+        throw std::invalid_argument("ML Drift Transpose axes must describe a dense permutation");
+      }
+      span *= extent;
+    }
+    if (span != elements) {
+      throw std::invalid_argument("ML Drift Transpose axis extents disagree with the element count");
+    }
+    const BHWC shape(1, 1, 1, elements);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(shape, DataType::kInt32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("src", source.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  int4 words = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int remaining = 4 * slice + lane;
+    if (remaining < args.dst.Channels()) {
+      int source_index = 0;
+)";
+    for (size_t axis = rank; axis-- > 0;) {
+      const std::string extent = std::to_string(extents[axis]);
+      const std::string step = std::to_string(steps[axis]);
+      op->code_ += "      source_index += (remaining % " + extent + ") * " + step + ";\n";
+      if (axis != 0) op->code_ += "      remaining /= " + extent + ";\n";
+    }
+    op->code_ += R"(
+      int4 packed = args.src.Read(0, 0, source_index / 4);
+      words[lane] = packed[source_index % 4];
+    }
+  }
+  args.dst.Write(words, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({source}, output, std::move(op), "onnx_transpose_flat");
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{shape, DataType::kInt32}};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Transpose",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
   try {
     using namespace ml_drift;

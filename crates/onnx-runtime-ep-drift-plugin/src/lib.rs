@@ -26,6 +26,7 @@ mod reverse_sequence;
 mod rotary;
 mod slice;
 mod top_k;
+mod transpose;
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
@@ -102,6 +103,7 @@ struct Backend {
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
+    compile_flat_transpose: transpose::Compile,
     compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
@@ -182,6 +184,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
+                    .map_err(symbol_error)?,
+                compile_flat_transpose: *library
+                    .get(b"nxrt_drift_compile_flat_transpose")
                     .map_err(symbol_error)?,
                 compile_slice: *library
                     .get(b"nxrt_drift_compile_slice")
@@ -1133,6 +1138,9 @@ impl ExecutionProvider for DriftProvider {
             if node.op_type == "ConvTranspose" {
                 return float_inputs && region::Deconvolution::new(node, shapes).is_some();
             }
+            if transpose::FlatTranspose::parse(node, opset, shapes).is_some() {
+                return float_inputs;
+            }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
                 Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
@@ -1444,6 +1452,9 @@ impl ExecutionProvider for DriftProvider {
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
+        }
+        if let Some(transpose) = transpose::FlatTranspose::parse(node, opset, shapes) {
+            return transpose.compile(&self.backend);
         }
         if let Lowering::Layout(op) = lowering {
             let shape = layout_shape(op, node, opset, shapes).ok_or_else(|| {
