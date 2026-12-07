@@ -133,10 +133,10 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 361 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. The macOS workflow also publishes both arm64 libraries, and the downloaded pair passed strict SmolLM2 prefill and cached decoding. |
-| macOS arm64, OpenCL | Physical M1 Max passed 359 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 359 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 359 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, Metal | Physical M1 Max passed 380 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. The macOS workflow also publishes both arm64 libraries, and the downloaded pair passed strict SmolLM2 prefill and cached decoding. |
+| macOS arm64, OpenCL | Physical M1 Max passed 378 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 378 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 378 strict Session checks and the SmolLM2 fixed-shape decoder test. |
 | iOS 17 target, arm64 | The iPhone 17 simulator passed 361 strict Session checks, including resident QMoE expert banks, SVMClassifier, and ImageDecoder. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
 | Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 358 strict Session checks on Mesa software OpenGL ES, including PagedAttention, block FP4 MatMul, QMoE and SVMClassifier. Physical GPU validation remains pending. |
