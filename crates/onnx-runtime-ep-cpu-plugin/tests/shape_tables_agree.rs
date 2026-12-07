@@ -268,7 +268,7 @@ fn einsum_agrees_on_canonical_gemm_shape() {
 
 #[test]
 fn migrated_shared_rules_agree() {
-    const EXPECTED_RULES: &[&str] = &["ConstantOfShape", "DFT", "Einsum", "Expand", "STFT", "Tile"];
+    const EXPECTED_RULES: &[&str] = &["ConstantOfShape", "DFT", "Einsum", "Expand", "Tile"];
     let rules = onnx_runtime_ep_plugin::compute::shared_native_rule_names_for_test();
     assert_eq!(
         rules, EXPECTED_RULES,
@@ -281,7 +281,6 @@ fn migrated_shared_rules_agree() {
             "DFT" => dft_opset17_default_axis_agrees(),
             "Einsum" => einsum_agrees_on_canonical_gemm_shape(),
             "Expand" => expand_agrees_on_bidirectional_broadcast(),
-            "STFT" => stft_agrees_on_overlapping_frames_and_onesided_bins(),
             "Tile" => tile_agrees(),
             other => panic!("shared rule {other} has no agreement fixture"),
         }
@@ -580,6 +579,7 @@ fn migrated_shared_rules_agree_on_edge_extents() {
     );
 }
 
+#[test]
 fn stft_agrees_on_overlapping_frames_and_onesided_bins() {
     let signal_buf = [0.0f32; 128];
     let signal = view(
@@ -611,8 +611,9 @@ fn stft_agrees_on_overlapping_frames_and_onesided_bins() {
         1,
     );
     assert!(
-        matches!(&strategy, ShapeInference::SharedNative { .. }),
-        "STFT must use the shared native shape adapter"
+        matches!(&strategy, ShapeInference::NativeRegistry { shape_operands, .. }
+            if *shape_operands == [1, 3]),
+        "STFT must read only frame-step and frame-length values for shape inference"
     );
     let plugin = onnx_runtime_ep_plugin::compute::infer_shapes_for_test(&strategy, &plugin_inputs)
         .expect("STFT shared plugin shape inference");

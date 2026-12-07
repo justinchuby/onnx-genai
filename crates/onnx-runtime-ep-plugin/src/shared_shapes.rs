@@ -18,17 +18,15 @@ pub(crate) enum SharedNativeShapeRule {
     Dft,
     Einsum,
     Expand,
-    Stft,
     Tile,
 }
 
 impl SharedNativeShapeRule {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::ConstantOfShape,
         Self::Dft,
         Self::Einsum,
         Self::Expand,
-        Self::Stft,
         Self::Tile,
     ];
 
@@ -45,7 +43,6 @@ impl SharedNativeShapeRule {
             Self::Dft => "DFT",
             Self::Einsum => "Einsum",
             Self::Expand => "Expand",
-            Self::Stft => "STFT",
             Self::Tile => "Tile",
         }
     }
