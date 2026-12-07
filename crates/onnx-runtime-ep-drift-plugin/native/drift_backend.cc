@@ -3645,9 +3645,9 @@ MAIN_FUNCTION($0) {
       code += "  int result = ucl::Reinterpret<uint, int>(acc);\n";
     }
     code += R"(
-  args.dst::type packed = ucl::Init<int4>(0);
-  packed.x = result;
-  args.dst.Write(packed, x, row, 0, 0);
+  args.dst::type out_lane = ucl::Init<int4>(0);
+  out_lane.x = result;
+  args.dst.Write(out_lane, x, row, 0, 0);
 }
 )";
     builder.AddGpuOperation(sources, output, std::move(op),
