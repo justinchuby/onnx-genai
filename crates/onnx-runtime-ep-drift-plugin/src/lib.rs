@@ -4642,7 +4642,7 @@ pub unsafe extern "C" fn nxrt_plugin_retain_model_function(
     }
     // SAFETY: the configured host guarantees a live readable protobuf buffer.
     let declaration = unsafe { std::slice::from_raw_parts(function, length) };
-    u8::from(onnx_runtime_ir::onnax::is_serialized_sum_to_shape_function(
+    u8::from(onnx_runtime_ir::onnax::is_verified_serialized_function(
         declaration,
     ))
 }

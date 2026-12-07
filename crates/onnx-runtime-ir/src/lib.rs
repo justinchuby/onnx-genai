@@ -82,6 +82,7 @@ pub mod modulo;
 pub mod moe;
 mod node;
 pub mod onnax;
+mod onnax_attention_dv;
 pub mod onnx;
 pub mod opset26;
 pub mod packed_arithmetic;

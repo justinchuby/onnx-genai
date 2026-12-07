@@ -172,9 +172,12 @@ fn matches_attribute(actual: &[AttributeProto], expected: Attr) -> bool {
 
 /// Inspect serialized declarations from an optional plugin loader callback.
 /// The canonical declaration is small. Larger declarations are left to ONNX.
-pub fn is_serialized_sum_to_shape_function(bytes: &[u8]) -> bool {
+pub fn is_verified_serialized_function(bytes: &[u8]) -> bool {
     bytes.len() <= 16 * 1024
-        && FunctionProto::decode(bytes).is_ok_and(|function| is_sum_to_shape_function(&function))
+        && FunctionProto::decode(bytes).is_ok_and(|function| {
+            is_sum_to_shape_function(&function)
+                || crate::onnax_attention_dv::verified_explicit_dv(&function)
+        })
 }
 
 #[cfg(test)]

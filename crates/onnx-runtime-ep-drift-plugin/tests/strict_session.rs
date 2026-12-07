@@ -6488,6 +6488,103 @@ fn check_attention_vjp(
     Ok(())
 }
 
+fn check_verified_onnax_attention_model_bytes(
+    path: &std::path::Path,
+    device: &str,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::ExecutionProvider as _;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            cpu,
+        )?
+        .without_cpu_fallback(),
+    );
+
+    // Produced by FuseAttentionVJPPass at onnax 2795b70, using the ordinary
+    // opset-25 exporter. The dV fixture has explicit scale 0.5, no mask or
+    // causality, B=1, Hq=2, Hkv=1, Sq=2, Sk=3, and head width D=32.
+    let dv = include_bytes!("fixtures/onnax-attention-dv-op25.onnx");
+    let dqdk = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    for (bytes, should_retain) in [(dv.as_slice(), true), (dqdk.as_slice(), false)] {
+        let predicate_called = std::cell::Cell::new(false);
+        let (graph, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+            bytes,
+            std::path::Path::new("."),
+            &|node, opset, dtypes, function, has_local_calls| {
+                if node.domain == "pkg.onnax" && node.op_type.starts_with("AttentionVJP_") {
+                    predicate_called.set(true);
+                }
+                provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
+            },
+            &Default::default(),
+        )?;
+        assert!(predicate_called.get());
+        assert_eq!(
+            graph.nodes.values().any(|node| node.domain == "pkg.onnax"),
+            should_retain
+        );
+        if !should_retain {
+            // The exporter uses a centered pivot plus ScatterND row
+            // conservation. The distinct saved-Y GPU route must not replace it.
+            assert!(
+                graph
+                    .nodes
+                    .values()
+                    .any(|node| node.is_default_domain() && node.op_type == "ScatterND")
+            );
+        }
+    }
+    let mut session = InferenceSession::builder()
+        .model_bytes(dv.to_vec())
+        .execution_provider(provider)
+        .build()?;
+    let q = Tensor::from_f32(&[1, 2, 2, 32], &[0.0; 128])?;
+    let k = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let mut seed = [0.0f32; 128];
+    for lane in (0..128).step_by(32) {
+        seed[lane] = 1.0;
+    }
+    let g = Tensor::from_f32(&[1, 2, 2, 32], &seed)?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+    assert_eq!(result[1].shape, [1, 1, 3, 32]);
+    for (i, value) in result[1].to_vec_f32().into_iter().enumerate() {
+        let expected = if i % 32 == 0 { 4.0 / 3.0 } else { 0.0 };
+        anyhow::ensure!(
+            (value - expected).abs() < 1e-6,
+            "exported onnax dV mismatch at {i}: {value}"
+        );
+    }
+    // The unscaled dot products for the first two keys overflow FP32.
+    // The exporter's split scaling makes both finite and distinguishes
+    // them, so softmax must select the larger key alone.
+    let mut extreme_q = [0.0f32; 128];
+    for row in extreme_q.chunks_exact_mut(32) {
+        row[0] = 1.8e19;
+        row[1] = 1.8e19;
+    }
+    let mut extreme_k = [0.0f32; 96];
+    extreme_k[0..2].fill(1.8e19);
+    extreme_k[32..34].fill(1.5e19);
+    let q = Tensor::from_f32(&[1, 2, 2, 32], &extreme_q)?;
+    let k = Tensor::from_f32(&[1, 1, 3, 32], &extreme_k)?;
+    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+    let mut expected = [0.0f32; 96];
+    expected[0] = 4.0;
+    assert_eq!(
+        result[1].to_vec_f32(),
+        expected,
+        "dV must split scale before QK"
+    );
+    println!("PASS: genuine onnax model bytes retain verified dV and preserve exporter dQ/dK body");
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -15344,6 +15441,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_sum_to_shape(build)?;
     check_attention_vjp(build)?;
     check_sum_to_shape_model_bytes(&path, &device)?;
+    check_verified_onnax_attention_model_bytes(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;
