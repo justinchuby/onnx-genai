@@ -304,3 +304,10 @@ installed MLX image declined `/model/Range_1`. Drift generated the expected
 tokens using its shared KV shape profiles. The fixed-shape table measures
 the execution of admitted profiles. A standard Engine request also pays
 for creating its exact profiles and compiling their native graphs.
+
+With the optional three-profile cache enabled, the standard Drift Engine test
+also repeats the same request with a fresh KV prefix. In one M1 Max Debug run,
+the first request took 19.75 s and the repeat took 185.7 ms. Both matched
+`4093,198,1780` and reported zero reused prompt tokens. These request timings
+include Engine overhead and are Debug measurements. New shapes still need
+their own exact profiles.

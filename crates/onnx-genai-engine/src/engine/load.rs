@@ -876,7 +876,7 @@ impl Engine {
                     }));
                 config.native_device = Some(initial_device);
                 config.decode_backend = EngineDecodeBackend::Native;
-                Some((device, axes))
+                Some((device, axes, config.native_shared_kv_profile_cache))
             } else {
                 None
             };
@@ -939,12 +939,12 @@ impl Engine {
             Ok(mut engine) => {
                 engine._prepared_model = Some(Arc::clone(&prepared));
                 #[cfg(feature = "native-backend")]
-                if let Some((device, axes)) = shared_kv {
+                if let Some((device, axes, cache)) = shared_kv {
                     let abi = engine.metadata.decoder_io().cloned().context(
                         "shared KV package load needs the workflow's declared decoder ports and KV state roles",
                     )?;
                     engine
-                        .configure_plugin_shared_kv(device, abi, axes)
+                        .configure_plugin_shared_kv(device, abi, axes, cache)
                         .context("configure shared KV for the loaded native decoder")?;
                 }
                 if let Err(cause) = prepared.checkpoint(crate::ModelLoadPhase::PublishModel) {

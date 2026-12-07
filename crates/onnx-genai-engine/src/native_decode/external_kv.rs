@@ -1,6 +1,13 @@
 //! Own caller-allocated KV buffers across fixed-shape native plugin forwards.
 
-use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::c_void,
+    num::NonZeroUsize,
+    path::PathBuf,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, bail, ensure};
 use onnx_genai_metadata::DecoderAbi;
@@ -71,10 +78,58 @@ struct KvTensor<B> {
 /// validation succeed.
 pub struct NativeExternalKvDecoder<B> {
     source: Arc<ExternalKvModel>,
-    executor: Option<((usize, usize), NativeDecodeSession)>,
+    executor: Option<CompiledProfile>,
+    cache: Option<Arc<ProfileCache>>,
     past: BTreeMap<String, KvTensor<B>>,
     prefix_len: usize,
     binding_stats: Vec<DeviceBindingTransferStats>,
+}
+
+type ShapeProfile = (usize, usize);
+type CompiledProfile = (ShapeProfile, NativeDecodeSession);
+
+struct ProfileCache {
+    capacity: NonZeroUsize,
+    idle: Mutex<VecDeque<CompiledProfile>>,
+}
+
+impl ProfileCache {
+    fn take(&self, profile: ShapeProfile) -> Option<CompiledProfile> {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let index = idle.iter().position(|(shape, _)| *shape == profile)?;
+        idle.remove(index)
+    }
+
+    fn recycle(&self, profile: CompiledProfile) {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if idle.iter().any(|(shape, _)| *shape == profile.0) {
+            return;
+        }
+        let evicted = if idle.len() >= self.capacity.get() {
+            idle.pop_front()
+        } else {
+            None
+        };
+        idle.push_back(profile);
+        drop(idle);
+        drop(evicted);
+    }
+}
+
+impl<B> Drop for NativeExternalKvDecoder<B> {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache
+            && let Some(executor) = self.executor.take()
+        {
+            cache.recycle(executor);
+        }
+    }
 }
 
 struct ExternalKvModel {
@@ -177,15 +232,44 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         Self {
             source,
             executor: None,
+            cache: None,
             past: BTreeMap::new(),
             prefix_len: 0,
             binding_stats: Vec::new(),
         }
     }
 
+    /// Keep up to this many successfully used shape executors idle between requests.
+    /// Each executor retains its compiled graph and any provider-owned allocations.
+    pub fn with_profile_cache(mut self, capacity: NonZeroUsize) -> Self {
+        self.cache = Some(Arc::new(ProfileCache {
+            capacity,
+            idle: Mutex::new(VecDeque::new()),
+        }));
+        self
+    }
+
     pub(crate) fn request_factory(&self) -> impl Fn() -> Self + Send + Sync + 'static {
         let source = Arc::clone(&self.source);
-        move || Self::from_source(Arc::clone(&source))
+        let cache = self.cache.clone();
+        move || {
+            let mut request = Self::from_source(Arc::clone(&source));
+            request.cache = cache.clone();
+            request
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_profiles(&self) -> Vec<(usize, usize)> {
+        self.cache.as_ref().map_or_else(Vec::new, |cache| {
+            cache
+                .idle
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(shape, _)| *shape)
+                .collect()
+        })
     }
 
     pub(crate) fn model_path(&self) -> &std::path::Path {
@@ -237,36 +321,13 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         let mut pending = if self
             .executor
             .as_ref()
-            .is_none_or(|(active, _)| *active != profile)
+            .is_some_and(|(active, _)| *active == profile)
         {
-            let mut builder = InferenceSession::builder()
-                .prepared_model(self.source.model.clone())
-                .option("optimization", "basic")
-                .execution_provider(Arc::clone(&self.source.provider))
-                .fallback_execution_provider(Arc::clone(&self.source.cpu));
-            if let Some((library, capacities)) = &self.source.host_arenas
-                && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
-                    self.source.cpu.as_ref(),
-                    library,
-                    Some(*capacities),
-                )?
-            {
-                builder = builder.execution_resources(Arc::new(resources));
-            }
-            for (port, axis, extent) in &self.source.base_dimensions {
-                builder = builder.dimension_override(port, *axis, *extent);
-            }
-            for (port, axis, extent) in &self.source.shape_axes {
-                let value = extent.resolve(query, past, total);
-                builder = builder.dimension_override(port, *axis, value);
-            }
-            let session = builder.build().with_context(|| {
-                format!("compile external KV decoder for query {query} and past {past}")
-            })?;
-            let decoder = NativeDecodeSession::from_session_with_io(session, &self.source.abi)?;
-            Some((profile, decoder))
-        } else {
             None
+        } else if let Some(executor) = self.cache.as_ref().and_then(|cache| cache.take(profile)) {
+            Some(executor)
+        } else {
+            Some((profile, self.compile_profile(query, past, total)?))
         };
         let (_, decoder) = pending
             .as_mut()
@@ -332,12 +393,48 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .map(|binding| binding.transfer_stats())
             .collect();
         drop(bindings);
-        if let Some(executor) = pending {
-            self.executor = Some(executor);
+        if let Some(executor) = pending
+            && let Some(previous) = self.executor.replace(executor)
+            && let Some(cache) = &self.cache
+        {
+            cache.recycle(previous);
         }
         self.past = next;
         self.prefix_len = total;
         Ok(result)
+    }
+
+    fn compile_profile(
+        &self,
+        query: usize,
+        past: usize,
+        total: usize,
+    ) -> anyhow::Result<NativeDecodeSession> {
+        let mut builder = InferenceSession::builder()
+            .prepared_model(self.source.model.clone())
+            .option("optimization", "basic")
+            .execution_provider(Arc::clone(&self.source.provider))
+            .fallback_execution_provider(Arc::clone(&self.source.cpu));
+        if let Some((library, capacities)) = &self.source.host_arenas
+            && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                self.source.cpu.as_ref(),
+                library,
+                Some(*capacities),
+            )?
+        {
+            builder = builder.execution_resources(Arc::new(resources));
+        }
+        for (port, axis, extent) in &self.source.base_dimensions {
+            builder = builder.dimension_override(port, *axis, *extent);
+        }
+        for (port, axis, extent) in &self.source.shape_axes {
+            let value = extent.resolve(query, past, total);
+            builder = builder.dimension_override(port, *axis, value);
+        }
+        let session = builder.build().with_context(|| {
+            format!("compile external KV decoder for query {query} and past {past}")
+        })?;
+        NativeDecodeSession::from_session_with_io(session, &self.source.abi)
     }
 }
 

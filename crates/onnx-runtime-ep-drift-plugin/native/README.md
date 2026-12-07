@@ -60,7 +60,11 @@ with an explicit decoder ABI. The Engine
 discovers the allocator through the selected plugin's
 [`nxrt_shared_tensor.h`](../../onnx-runtime-ep-api/include/nxrt_shared_tensor.h)
 ABI. Subsequent `Engine::generate` and streaming calls get an empty prefix and
-reuse the admitted model and weights.
+reuse the admitted model and weights. Set
+`EngineConfig::native_shared_kv_profile_cache` to retain a bounded number of
+idle shape executors for subsequent requests. Each cached executor retains
+provider allocations. The cache is disabled by default. Prefixes and KV
+buffers are request-owned and are released when each request ends.
 
 Callers supplying their own compatible allocator can use
 `Engine::configure_external_kv` or, for a single request,

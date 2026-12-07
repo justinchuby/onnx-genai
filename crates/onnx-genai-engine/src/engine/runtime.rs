@@ -2777,6 +2777,7 @@ impl Engine {
         device: crate::NativeDecodeDevice,
         abi: onnx_genai_metadata::DecoderAbi,
         axes: Vec<(String, usize, crate::NativeDecodeExtent)>,
+        profile_cache: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<()> {
         let crate::NativeDecodeDevice::Plugin {
             library,
@@ -2809,6 +2810,10 @@ impl Engine {
             axes,
             self.governor.cpu_memory_resources(Default::default()),
         )?;
+        let decoder = match profile_cache {
+            Some(capacity) => decoder.with_profile_cache(capacity),
+            None => decoder,
+        };
         self.configure_external_kv(decoder, move |dtype, shape| {
             Ok(allocator.allocate(dtype, shape)?)
         })

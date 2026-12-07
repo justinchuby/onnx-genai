@@ -311,9 +311,15 @@ mod tests {
 
         let cache_lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let lengths = cache_lengths.clone();
-        engine.configure_external_kv(make_decoder()?, move |dtype, shape| {
+        let decoder = make_decoder()?.with_profile_cache(std::num::NonZeroUsize::new(3).unwrap());
+        let probe = decoder.request_factory()();
+        let inspect = decoder.request_factory();
+        let idle_at_allocate = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let idle = idle_at_allocate.clone();
+        engine.configure_external_kv(decoder, move |dtype, shape| {
             assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
             lengths.lock().unwrap().push(shape[2]);
+            idle.lock().unwrap().push(inspect().idle_profiles());
             Ok(allocator.allocate(dtype, shape)?)
         })?;
         let mut events = Vec::new();
@@ -331,6 +337,19 @@ mod tests {
         assert_eq!(events, result.token_ids);
         assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
         assert_eq!(engine.scheduler.running_count(), 0);
+
+        assert_eq!(probe.idle_profiles(), [(1, 0), (1, 1), (1, 2)]);
+        idle_at_allocate.lock().unwrap().clear();
+        assert_eq!(
+            engine.generate(request.clone())?.token_ids,
+            result.token_ids
+        );
+        assert_eq!(
+            idle_at_allocate.lock().unwrap()[0],
+            [(1, 1), (1, 2)],
+            "the next request checks out the existing prefill executor before allocation"
+        );
+        assert_eq!(probe.idle_profiles(), [(1, 0), (1, 1), (1, 2)]);
 
         let (device, _, axes) = decoder_parts();
         let unsupported = Engine::from_dir(
@@ -363,12 +382,15 @@ mod tests {
         drop(loaded);
 
         let (device, abi, axes) = decoder_parts();
-        engine.configure_plugin_shared_kv(device, abi, axes)?;
+        engine.configure_plugin_shared_kv(device, abi, axes, None)?;
         // A configured Engine has already admitted the graph and its immutable weights.
         std::fs::rename(&model, package.path().join("admitted-model.onnx"))?;
         let second = engine.generate(request)?;
         assert_eq!(second.token_ids, result.token_ids);
-        assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
+        assert_eq!(
+            *cache_lengths.lock().unwrap(),
+            [1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3]
+        );
         assert_eq!(engine.scheduler.running_count(), 0);
         Ok(())
     }
@@ -432,12 +454,16 @@ mod tests {
         }
 
         for (name, device, axes) in cases {
+            let profile_cache = axes
+                .as_ref()
+                .and_then(|_| std::num::NonZeroUsize::new(expected.len()));
             let mut engine = crate::Engine::from_dir(
                 package.path(),
                 crate::EngineConfig {
                     decode_backend: crate::EngineDecodeBackend::Native,
                     native_device: Some(device),
                     native_shared_kv_axes: axes,
+                    native_shared_kv_profile_cache: profile_cache,
                     ..Default::default()
                 },
             )
@@ -463,7 +489,7 @@ mod tests {
             request.options.cold_start = true;
             request.options.max_new_tokens = expected.len();
             let start = std::time::Instant::now();
-            let output = engine.generate(request).with_context(|| {
+            let output = engine.generate(request.clone()).with_context(|| {
                 format!("generate SmolLM2 through standard Engine and strict {name}")
             })?;
             let elapsed = start.elapsed();
@@ -475,6 +501,19 @@ mod tests {
                 elapsed.as_secs_f64() * 1000.0,
                 output.timings,
             );
+            if profile_cache.is_some() {
+                let start = std::time::Instant::now();
+                let warm = engine
+                    .generate(request)
+                    .context("generate with resident Drift profiles")?;
+                assert_eq!(warm.token_ids, expected);
+                assert_eq!(warm.prefix_cache_hit_len, 0);
+                println!(
+                    "{name} Engine SmolLM2 with cached profiles: request {:.3} ms; timings {:?}",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    warm.timings
+                );
+            }
         }
         Ok(())
     }
