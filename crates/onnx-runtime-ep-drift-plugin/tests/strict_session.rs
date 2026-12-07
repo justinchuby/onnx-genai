@@ -6759,6 +6759,117 @@ fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     Ok(())
 }
 
+fn check_deform_conv_packed16(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (dtype, one, half, quarter, two, negative_half, tie_input, tie_weight) in [
+        (
+            DataType::Float16,
+            0x3c00,
+            0x3800,
+            0x3400,
+            0x4000,
+            0xb800,
+            0x0003,
+            0x3800,
+        ),
+        (
+            DataType::BFloat16,
+            0x3f80,
+            0x3f00,
+            0x3e80,
+            0x4000,
+            0xbf00,
+            0x3fc0,
+            0x3f81,
+        ),
+    ] {
+        let make_graph = |shapes: &[Vec<usize>], output: &[usize], pads: [i64; 4]| {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 22);
+            let names = ["x", "w", "offset", "bias", "mask"];
+            let mut inputs = Vec::new();
+            for (name, shape) in names.iter().zip(shapes) {
+                let id =
+                    graph.create_named_value(*name, dtype, static_shape(shape.iter().copied()));
+                graph.add_input(id);
+                inputs.push(Some(id));
+            }
+            let y = graph.create_named_value("y", dtype, static_shape(output.iter().copied()));
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), "DeformConv", inputs, vec![y]);
+            node.attributes
+                .insert("pads".into(), Attribute::Ints(pads.into()));
+            graph.insert_node(node);
+            graph
+        };
+        let tensor = |shape: &[usize], bits: &[u16]| {
+            let bytes: Vec<_> = bits.iter().flat_map(|&word| word.to_le_bytes()).collect();
+            Tensor::from_raw(dtype, shape.to_vec(), &bytes)
+        };
+        let cases = [
+            (
+                vec![
+                    vec![1, 1, 3, 3],
+                    vec![1, 1, 2, 2],
+                    vec![1, 8, 3, 3],
+                    vec![1],
+                    vec![1, 4, 3, 3],
+                ],
+                vec![1, 1, 3, 3],
+                [1, 1, 0, 0],
+                vec![
+                    vec![one, half, two, 0, negative_half, one, half, two, quarter],
+                    vec![one, negative_half, two, quarter],
+                    vec![quarter; 72],
+                    vec![negative_half],
+                    [half, 0, one].repeat(12),
+                ],
+            ),
+            (
+                vec![vec![1, 1, 1, 3], vec![1, 1, 1, 1], vec![1, 2, 1, 3]],
+                vec![1, 1, 1, 3],
+                [0; 4],
+                vec![
+                    vec![tie_input, tie_input | 0x8000, one],
+                    vec![tie_weight],
+                    vec![0; 6],
+                ],
+            ),
+        ];
+        for (shapes, output_shape, pads, bits) in cases {
+            let graph = make_graph(&shapes, &output_shape, pads);
+            let mut drift = build(graph.clone())?;
+            let mut reference = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+                .build()?;
+            let tensors = shapes
+                .iter()
+                .zip(&bits)
+                .map(|(shape, bits)| tensor(shape, bits))
+                .collect::<Result<Vec<_>, _>>()?;
+            let feeds: Vec<_> = ["x", "w", "offset", "bias", "mask"]
+                .into_iter()
+                .zip(&tensors)
+                .collect();
+            let actual = drift.run(&feeds)?;
+            let expected = reference.run(&feeds)?;
+            assert_eq!(actual[0].dtype, dtype);
+            assert_eq!(actual[0].shape, output_shape);
+            assert_eq!(
+                actual[0].as_bytes(),
+                expected[0].as_bytes(),
+                "{dtype:?} output bits"
+            );
+        }
+        println!(
+            "PASS: strict {dtype:?} DeformConv GPU widening, odd packed tails and IEEE rounding"
+        );
+    }
+    Ok(())
+}
+
 fn check_deform_conv(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -9056,6 +9167,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_resize(build)?;
     check_grid_sample(build)?;
     check_deform_conv(build)?;
+    check_deform_conv_packed16(build)?;
     check_col2im(build)?;
     check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;

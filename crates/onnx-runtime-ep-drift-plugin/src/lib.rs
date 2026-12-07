@@ -248,7 +248,7 @@ impl Backend {
                     .get(b"nxrt_drift_compile_determinant")
                     .map_err(symbol_error)?,
                 compile_deform_conv: *library
-                    .get(b"nxrt_drift_compile_deform_conv")
+                    .get(b"nxrt_drift_compile_deform_convolution")
                     .map_err(symbol_error)?,
                 compile_recurrent: *library
                     .get(b"nxrt_drift_compile_recurrent")
@@ -1683,7 +1683,7 @@ impl ExecutionProvider for DriftProvider {
             return self.host.get_kernel(node, shapes, opset);
         }
         if deform_conv::matches(node) {
-            return deform_conv::prepare(node, Arc::clone(&self.backend));
+            return deform_conv::prepare(node, opset, Arc::clone(&self.backend));
         }
         if random::matches(node) {
             return random::prepare(node, opset, Arc::clone(&self.backend));

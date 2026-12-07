@@ -389,14 +389,15 @@ nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
 typedef struct NxrtDriftDeformConv {
   int32_t batch, input_channels, output_channels, groups, offset_groups;
   int32_t input[2], output[2], kernel[2], strides[2], dilations[2], pads[2];
-  int32_t has_bias, has_mask;
+  int32_t has_bias, has_mask, storage;
 } NxrtDriftDeformConv;
 
-// Flat row-major ONNX FP32 ports: X, W, offsets, then any present B and mask.
-// Empty X or W binds a single dummy FP32 value in its place.
+// Flat row-major ONNX ports: X, W, offsets, then any present B and mask.
+// Storage 0 is FP32. Storage 1 (FP16) and 2 (BF16) pack pairs into INT32
+// words. Empty inputs bind a single dummy word in place of their data.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
-                              char *error, size_t error_size);
+nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,
+                                     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,

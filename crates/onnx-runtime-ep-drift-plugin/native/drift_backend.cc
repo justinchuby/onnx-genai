@@ -4962,6 +4962,143 @@ MAIN_FUNCTION($0) {
   }
 }
 
+namespace {
+
+using namespace ml_drift;
+
+std::unique_ptr<FixedGridOperation> FlatOutputProgram(const TensorHandle &output) {
+  const int slices = (output.tensor_desc.GetBHWCShape().c + 3) / 4;
+  const int grid_x = std::min(slices, 1024);
+  const int rows = (slices + grid_x - 1) / grid_x;
+  const int grid_y = std::min(rows, 1024);
+  auto op = std::make_unique<FixedGridOperation>(
+      int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddInt("grid_x", grid_x);
+  op->args_.AddInt("grid_y", grid_y);
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.dst.Slices()) return;
+)";
+  return op;
+}
+
+TensorHandle UnpackFloat16Words(GpuModelBuilder &builder,
+                                const TensorHandle &source, int elements,
+                                bool bfloat) {
+  const auto output = builder.AddTensor(BHWC(1, 1, 1, elements), DataType::kFloat32);
+  auto op = FlatOutputProgram(output);
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int word = i / 2;
+    uint packed_bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+    uint bits = (packed_bits >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+)";
+  if (bfloat) {
+    op->code_ += "    uint widened = bits << 16u;\n";
+  } else {
+    op->code_ += R"(
+    uint fraction = bits & 0x03ffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint widened = sign;
+    if (exponent == 31u) {
+      widened = sign | 0x7f800000u | (fraction << 13u);
+    } else if (exponent != 0u) {
+      widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+    } else if (fraction != 0u) {
+      // The smallest nonzero FP16 value is a normal FP32 value.
+      uint power = 113u;
+      while (fraction < 0x0400u) {
+        fraction <<= 1u;
+        power -= 1u;
+      }
+      widened = sign | (power << 23u) | ((fraction & 0x03ffu) << 13u);
+    }
+)";
+  }
+  op->code_ += R"(
+    result[lane] = ucl::Reinterpret<uint, float>(widened);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(op), "onnx_unpack_float16_words");
+  return output;
+}
+
+TensorHandle PackFloat16Words(GpuModelBuilder &builder,
+                              const TensorHandle &source, int elements,
+                              bool bfloat) {
+  const auto output = builder.AddTensor(BHWC(1, 1, 1, (elements + 1) / 2),
+                                        DataType::kInt32);
+  auto op = FlatOutputProgram(output);
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    uint packed_bits = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int index = word * 2 + part;
+      if (index >= args.src.Channels()) continue;
+      uint bits = ucl::Reinterpret<float, uint>(args.src.Read(0, 0, index / 4)[index % 4]);
+      uint exponent = (bits >> 23u) & 0xffu;
+      uint fraction = bits & 0x007fffffu;
+)";
+  if (bfloat) {
+    op->code_ += R"(
+      uint narrowed = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+      if (exponent == 255u && fraction != 0u) { narrowed = (bits >> 16u) | 0x0040u; }
+)";
+  } else {
+    op->code_ += R"(
+      uint sign = (bits >> 16u) & 0x8000u;
+      uint narrowed = sign;
+      int power = ucl::Convert<int>(exponent) - 127;
+      if (exponent == 255u) {
+        narrowed |= 0x7c00u;
+        if (fraction != 0u) { narrowed |= 0x0200u | (fraction >> 13u); }
+      } else if (power > 15) {
+        narrowed |= 0x7c00u;
+      } else if (power >= -25) {
+        uint shift = ucl::Convert<uint>(13 + max(0, -14 - power));
+        uint significand = fraction | 0x00800000u;
+        uint halfway = 1u << (shift - 1u);
+        uint truncated = significand >> shift;
+        uint remainder = significand & ((1u << shift) - 1u);
+        if (remainder > halfway || (remainder == halfway && (truncated & 1u) != 0u)) {
+          truncated += 1u;
+        }
+        uint exponent_base = 0u;
+        if (power >= -14) { exponent_base = ucl::Convert<uint>(power + 14) << 10u; }
+        narrowed |= exponent_base + truncated;
+      }
+)";
+  }
+  op->code_ += R"(
+      packed_bits |= narrowed << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(packed_bits);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+  builder.AddGpuOperation({source}, output, std::move(op), "onnx_pack_float16_words");
+  return output;
+}
+
+} // namespace
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
                               char *error, size_t error_size) {
@@ -4986,26 +5123,6 @@ nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
 
-    auto program = [](const TensorHandle &dst) {
-      const int slices = (dst.tensor_desc.GetBHWCShape().c + 3) / 4;
-      const int grid_x = std::min(slices, 1024);
-      const int rows = (slices + grid_x - 1) / grid_x;
-      const int grid_y = std::min(rows, 1024);
-      auto op = std::make_unique<FixedGridOperation>(
-          int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
-      op->AddDstTensor("dst", dst.tensor_desc);
-      op->args_.AddInt("grid_x", grid_x);
-      op->args_.AddInt("grid_y", grid_y);
-      op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int x = ucl::GetGlobalId<0>();
-  int y = ucl::GetGlobalId<1>();
-  if (x >= args.grid_x || y >= args.grid_y) return;
-  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
-  if (slice >= args.dst.Slices()) return;
-)";
-      return op;
-    };
     // Supply one zero word for the empty matrix fill. OpenGL ES requires a
     // bound input buffer even though the logical matrix has no elements.
     const auto input_type = order == 0 || fp16 ? DataType::kInt32 : DataType::kFloat32;
@@ -5014,43 +5131,8 @@ MAIN_FUNCTION($0) {
     graph->inputs = {remaining.id};
     graph->input_ports = {{input_shape, input_type}};
 
-    if (fp16 && order > 1) {
-      auto unpacked = builder.AddTensor(BHWC(1, 1, 1, matrix_channels), DataType::kFloat32);
-      auto unpack = program(unpacked);
-      unpack->AddSrcTensor("src", remaining.tensor_desc);
-      unpack->code_ += R"(
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {
-    int i = slice * 4 + lane;
-    if (i >= args.dst.Channels()) continue;
-    int word = i / 2;
-    uint packed_bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    uint bits = (packed_bits >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
-    uint fraction = bits & 0x03ffu;
-    uint sign = (bits & 0x8000u) << 16u;
-    uint exponent = (bits >> 10u) & 31u;
-    uint widened = sign;
-    if (exponent == 31u) {
-      widened = sign | 0x7f800000u | (fraction << 13u);
-    } else if (exponent != 0u) {
-      widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
-    } else if (fraction != 0u) {
-      // The smallest nonzero FP16 value is a normal FP32 value.
-      uint power = 113u;
-      while (fraction < 0x0400u) {
-        fraction <<= 1u;
-        power -= 1u;
-      }
-      widened = sign | (power << 23u) | ((fraction & 0x03ffu) << 13u);
-    }
-    result[lane] = ucl::Reinterpret<uint, float>(widened);
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-      builder.AddGpuOperation({remaining}, unpacked, std::move(unpack), "onnx_det_unpack_f16");
-      remaining = unpacked;
-    }
+    if (fp16 && order > 1)
+      remaining = UnpackFloat16Words(builder, remaining, matrix_channels, false);
 
     // Each step chooses the largest absolute pivot in the leading column,
     // then writes the next trailing Schur complement into a separate tensor.
@@ -5058,7 +5140,7 @@ MAIN_FUNCTION($0) {
     // a base-two exponent, and the finite/zero/NaN/infinite status.
     for (int span = order; order > 1 && span > 0; --span) {
       const auto next = builder.AddTensor(state_shape, DataType::kInt32);
-      auto pivot = program(next);
+      auto pivot = FlatOutputProgram(next);
       pivot->AddSrcTensor("src", remaining.tensor_desc);
       pivot->args_.AddInt("span", span);
       std::vector<TensorHandle> pivot_inputs{remaining};
@@ -5144,7 +5226,7 @@ MAIN_FUNCTION($0) {
       if (span == 1) break;
       const BHWC reduced_shape(1, 1, 1, batch * (span - 1) * (span - 1));
       const auto reduced = builder.AddTensor(reduced_shape, DataType::kFloat32);
-      auto eliminate = program(reduced);
+      auto eliminate = FlatOutputProgram(reduced);
       eliminate->AddSrcTensor("src", remaining.tensor_desc);
       eliminate->AddSrcTensor("state", state.tensor_desc);
       eliminate->args_.AddInt("span", span);
@@ -5187,7 +5269,7 @@ MAIN_FUNCTION($0) {
     // Use raw bits to round outputs at the subnormal boundary and to retain
     // exact values in the order-one case.
     const auto output = builder.AddTensor(result_shape, DataType::kInt32);
-    auto write = program(output);
+    auto write = FlatOutputProgram(output);
     std::vector<TensorHandle> write_inputs;
     if (order == 0) {
       write->AddSrcTensor("src", remaining.tensor_desc);
@@ -5305,27 +5387,6 @@ MAIN_FUNCTION($0) {
 namespace {
 
 using namespace ml_drift;
-
-std::unique_ptr<FixedGridOperation> FlatOutputProgram(const TensorHandle &output) {
-  const int slices = (output.tensor_desc.GetBHWCShape().c + 3) / 4;
-  const int grid_x = std::min(slices, 1024);
-  const int rows = (slices + grid_x - 1) / grid_x;
-  const int grid_y = std::min(rows, 1024);
-  auto op = std::make_unique<FixedGridOperation>(
-      int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
-  op->AddDstTensor("dst", output.tensor_desc);
-  op->args_.AddInt("grid_x", grid_x);
-  op->args_.AddInt("grid_y", grid_y);
-  op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int x = ucl::GetGlobalId<0>();
-  int y = ucl::GetGlobalId<1>();
-  if (x >= args.grid_x || y >= args.grid_y) return;
-  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
-  if (slice >= args.dst.Slices()) return;
-)";
-  return op;
-}
 
 void EinsumCoordinates(std::string &code, const std::string &linear,
                        const int32_t *dimensions, size_t start, size_t end) {
@@ -6817,7 +6878,7 @@ nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
+nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,
                               char *error, size_t error_size) {
   using namespace ml_drift;
   try {
@@ -6825,6 +6886,11 @@ nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
       throw std::invalid_argument("ML Drift DeformConv needs a geometry descriptor");
     }
     const auto &g = *descriptor;
+    if (g.storage < 0 || g.storage > 2)
+      throw std::invalid_argument("ML Drift DeformConv has an unsupported storage type");
+    const bool packed16 = g.storage != 0;
+    const bool bfloat = g.storage == 2;
+    const auto port_dtype = packed16 ? DataType::kInt32 : DataType::kFloat32;
     if (g.batch <= 0 || g.input_channels < 0 || g.output_channels <= 0 ||
         g.groups <= 0 || g.offset_groups <= 0 ||
         g.input_channels % g.groups != 0 ||
@@ -6865,10 +6931,11 @@ nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     std::vector<TensorHandle> inputs;
     auto add_input = [&](int count) {
-      const BHWC shape(1, 1, 1, count);
-      inputs.push_back(builder.AddTensor(shape, DataType::kFloat32));
-      graph->inputs.push_back(inputs.back().id);
-      graph->input_ports.push_back({shape, DataType::kFloat32});
+      const BHWC shape(1, 1, 1, packed16 ? (count + 1) / 2 : count);
+      const auto source = builder.AddTensor(shape, port_dtype);
+      graph->inputs.push_back(source.id);
+      graph->input_ports.push_back({shape, port_dtype});
+      inputs.push_back(packed16 ? UnpackFloat16Words(builder, source, count, bfloat) : source);
     };
     add_input(source_count);
     add_input(weight_count);
@@ -7004,8 +7071,9 @@ nxrt_drift_compile_deform_conv(const NxrtDriftDeformConv *descriptor,
       op->code_ += "    acc += args.bias.Read(0, 0, output_c / 4)[output_c % 4];\n";
     op->code_ += "    result[lane] = acc;\n  }\n  args.dst.Write(result, 0, 0, slice);\n}\n";
     builder.AddGpuOperation(inputs, output, std::move(op), "onnx_deform_conv");
-    graph->outputs = {output.id};
-    graph->output_ports = {{output_shape, DataType::kFloat32}};
+    const auto result = packed16 ? PackFloat16Words(builder, output, output_shape.c, bfloat) : output;
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(), port_dtype}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift DeformConv",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
