@@ -7983,7 +7983,7 @@ fn check_verified_onnax_masked_implicit(
         }
         Ok(())
     };
-    let mut session = build(boolean)?;
+    let mut session = build(&boolean)?;
     for (mask_bits, expected) in [
         (&[][..], [0.0, 0.0, 0.0]),
         (&[1, 0][..], [2.0 / 3.0; 3]),
@@ -8035,7 +8035,7 @@ fn check_verified_onnax_masked_implicit(
     ])?;
     assert!(result[0].to_vec_f32().into_iter().all(f32::is_nan));
 
-    let mut session = build(additive)?;
+    let mut session = build(&additive)?;
     let bias = Tensor::from_f32(&[2, 3], &[0.0, 0.0, 0.0, 0.0, 3.0_f32.ln(), 0.0])?;
     let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &bias)])?;
     checked(&result[0], [2.5, 1.5, 0.0])?;
@@ -8078,7 +8078,7 @@ fn check_verified_onnax_masked_implicit(
     // Reciprocal(Sqrt(Cast(width))) by one ULP. Both leading scores
     // overflow at the nominal scale, while the exported scale keeps them
     // finite and ranks the first key strictly ahead of the second.
-    let mut session = build(implicit)?;
+    let mut session = build(&implicit)?;
     let qs = [1, 2, 2, 96];
     let ks = [1, 1, 3, 96];
     let mut q = [0.0; 384];
