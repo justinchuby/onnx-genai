@@ -45,6 +45,7 @@ const TRANSPOSE: u32 = 11;
 const SOFTMAX: u32 = 12;
 const LOG_SOFTMAX: u32 = 57;
 const HARDMAX: u32 = 58;
+const LP_NORMALIZATION: u32 = 59;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
@@ -276,6 +277,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
                 LayoutOp::Softmax => SOFTMAX,
                 LayoutOp::LogSoftmax => LOG_SOFTMAX,
                 LayoutOp::Hardmax => HARDMAX,
+                LayoutOp::LpNormalization => LP_NORMALIZATION,
                 LayoutOp::Mean => MEAN,
             };
             (output == layout.output).then_some(Instruction {

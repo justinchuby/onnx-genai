@@ -525,6 +525,68 @@ fn check_global_pooling(
     Ok(())
 }
 
+fn check_lp_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let x = Tensor::from_f32(&[2, 3], &[0., -3., 4., 0., 0., 0.])?;
+    for (power, axis, expected) in [
+        (1, -1, [0., -3. / 7., 4. / 7., 0., 0., 0.]),
+        (2, -1, [0., -0.6, 0.8, 0., 0., 0.]),
+        (2, 0, [0., -1., 1., 0., 0., 0.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+        let normalized =
+            graph.create_named_value("normalized", DataType::Float32, static_shape([2, 3]));
+        let output = graph.create_named_value("z", DataType::Float32, static_shape([2, 3]));
+        graph.add_input(input);
+        graph.add_output(normalized);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "LpNormalization",
+            vec![Some(input)],
+            vec![normalized],
+        );
+        node.attributes.insert("p".into(), Attribute::Int(power));
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Neg",
+            vec![Some(normalized)],
+            vec![output],
+        ));
+        let mut session = build(graph)?;
+        anyhow::ensure!(
+            session.graph().nodes.len() == 1
+                && session
+                    .graph()
+                    .nodes
+                    .values()
+                    .all(|node| node.op_type == "NativePluginFused"),
+            "LpNormalization and Neg must compile as one Drift region"
+        );
+        let output = session.run(&[("x", &x)])?;
+        let actual = output[0].to_vec_f32();
+        let negated = output[1].to_vec_f32();
+        anyhow::ensure!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+                && negated
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a + b).abs() < 1e-6),
+            "strict LpNormalization p={power} axis={axis}: got {actual:?}, expected {expected:?}"
+        );
+    }
+    println!("PASS: strict FP32 LpNormalization with L1, L2, zero norms, and non-final axes");
+    Ok(())
+}
+
 fn check_channel_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -2106,6 +2168,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_gemm(build)?;
     check_variadic(build)?;
     check_normalization(build)?;
+    check_lp_normalization(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

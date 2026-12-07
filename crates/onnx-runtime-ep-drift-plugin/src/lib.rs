@@ -196,6 +196,7 @@ enum LayoutOp {
     Mean = 2,
     LogSoftmax = 16,
     Hardmax = 17,
+    LpNormalization = 21,
 }
 
 #[cfg(test)]
@@ -397,6 +398,18 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             let minimum = if node.op_type == "LogSoftmax" { 1 } else { 13 };
             (Lowering::Layout(op), minimum)
         }
+        "LpNormalization"
+            if node
+                .attributes
+                .iter()
+                .all(|(name, value)| match name.as_str() {
+                    "axis" => value.as_int().is_some(),
+                    "p" => matches!(value.as_int(), Some(1 | 2)),
+                    _ => false,
+                }) =>
+        {
+            (Lowering::Layout(LayoutOp::LpNormalization), 1)
+        }
         "ReduceMean"
             if opset <= 17
                 && node
@@ -575,6 +588,12 @@ fn layout_shape(
             } else {
                 [(4 - rank + axis) as i32, 0, 0, 0]
             };
+        }
+        LayoutOp::LpNormalization => {
+            let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1);
+            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
+            let power = node.attr("p").and_then(Attribute::as_int).unwrap_or(2);
+            permutation = [(4 - rank + axis) as i32, i32::try_from(power).ok()?, 0, 0];
         }
         LayoutOp::Mean => {
             match node.attr("axes") {

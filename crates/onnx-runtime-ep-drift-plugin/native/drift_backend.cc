@@ -243,7 +243,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 }
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu
+  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -274,6 +274,9 @@ MAIN_FUNCTION($0) {
   float4 right = args.right.Read(x, y, s, b);
   float4 result;
 )";
+  if (action == FloatBinaryAction::kNormalize) {
+    op->code_ += "  float tiny = ucl::Reinterpret<uint, float>(0x00800000u);\n";
+  }
   for (char lane : {'x', 'y', 'z', 'w'}) {
     const std::string a = std::string("left.") + lane;
     const std::string b = std::string("right.") + lane;
@@ -292,6 +295,11 @@ MAIN_FUNCTION($0) {
       op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
                    result_lane + " = " + a + " == " + b + " ? 1.0f : 0.0f;\n";
       op->code_ += "  } else {\n    " + result_lane + " = exp(" + a + " - " + b + ");\n  }\n";
+    } else if (action == FloatBinaryAction::kNormalize) {
+      const std::string denominator = std::string("denom_") + lane;
+      op->code_ += "  float " + denominator + " = " + b + ";\n"
+                   "  if (" + denominator + " < tiny) { " + denominator + " = tiny; }\n"
+                   "  " + result_lane + " = " + a + " / " + denominator + ";\n";
     } else if (action == FloatBinaryAction::kThresholdRelu) {
       op->code_ += "  " + result_lane + " = " + a + " > " + b +
                    " ? " + a + " : 0.0f;\n";
@@ -1009,6 +1017,23 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+static ml_drift::TensorHandle LpNormalization(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const int32_t *parameters) {
+  using namespace ml_drift;
+  if (!parameters || parameters[0] < 0 || parameters[0] >= 4 ||
+      (parameters[1] != 1 && parameters[1] != 2)) {
+    throw std::invalid_argument("ML Drift LpNormalization needs a valid axis and p of 1 or 2");
+  }
+  const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
+  const bool square = parameters[1] == 2;
+  const auto magnitudes = builder.Elementwise(
+      source, square ? OperationType::kSquare : OperationType::kAbs);
+  auto norm = builder.Reduce(magnitudes, Reduce::Type::kSum, {axes[parameters[0]]});
+  if (square) norm = builder.Elementwise(norm, OperationType::kSqrt);
+  return FloatBinary(builder, source, norm, FloatBinaryAction::kNormalize);
+}
+
 static ml_drift::TensorHandle LogSoftmax(
     ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &input, const int32_t *parameters) {
@@ -1098,7 +1123,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
            node.op > NXRT_DRIFT_REGION_PAD_WRAP) &&
           node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D &&
           node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX &&
-          node.op != NXRT_DRIFT_REGION_HARDMAX) {
+          node.op != NXRT_DRIFT_REGION_HARDMAX &&
+          node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION) {
         throw std::invalid_argument(
             "ML Drift region instruction is unsupported");
       }
@@ -1526,6 +1552,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             builder.Transpose(left, BHWC(perm[0], perm[1], perm[2], perm[3])));
       } else if (node.op == NXRT_DRIFT_REGION_SOFTMAX) {
         values.push_back(builder.Softmax(left));
+      } else if (node.op == NXRT_DRIFT_REGION_LP_NORMALIZATION) {
+        values.push_back(LpNormalization(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {
         values.push_back(Hardmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LOG_SOFTMAX) {
@@ -1788,6 +1816,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         }
         result = SelectAxisIndex(builder, value, permutation[0],
                                  permutation[1] != 0, permutation[2] != 0);
+        break;
+      case NXRT_DRIFT_LP_NORMALIZATION:
+        result = LpNormalization(builder, value, permutation);
         break;
       case NXRT_DRIFT_HARDMAX:
         result = Hardmax(builder, value, permutation);
