@@ -35,6 +35,13 @@ fn norm_domain(domain: &str) -> &str {
     if domain == "ai.onnx" { "" } else { domain }
 }
 
+/// Retained cold compilation context for independently compiled expert programs.
+/// Uses the existing executor scope and resource owners; creates no new domain.
+pub struct ExpertProgramContext {
+    pub scope: crate::GraphKernelScope,
+    pub resources: Option<std::sync::Arc<crate::resources::ExecutionResources>>,
+}
+
 /// A selected factory's independently placeable expert program. Provider
 /// orchestration sees only a complete tensor graph; source arithmetic, bindings,
 /// routing and final publication stay with the factory that proved them.
@@ -49,6 +56,7 @@ pub trait ExpertProgramBuilder: Send {
         target: std::sync::Arc<dyn crate::ExecutionProvider>,
         eligible_experts: &[usize],
         placement: crate::ExpertPlacementPolicy,
+        context: ExpertProgramContext,
     ) -> Result<Box<dyn Kernel>>;
 }
 

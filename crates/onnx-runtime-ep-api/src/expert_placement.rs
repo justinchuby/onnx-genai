@@ -40,6 +40,47 @@ impl ExpertCostEstimate {
     }
 }
 
+/// Bounded complete-expert program retention and miss placement per routed operator.
+/// The byte limit
+/// counts original encoded expert operands, not total process/device memory;
+/// backend allocations remain governed by their existing resource scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertCachePolicy {
+    bytes: std::num::NonZeroU64,
+    cpu_share_q16: u32,
+    max_batch_rows: std::num::NonZeroUsize,
+}
+impl ExpertCachePolicy {
+    /// Cache decode/small-batch experts. Larger batches use the existing target
+    /// body without changing the cache. Misses warm the cache before CPU sharing.
+    pub fn new(bytes: u64, cpu_miss_share: f64, max_batch_rows: usize) -> Result<Self> {
+        let bytes = std::num::NonZeroU64::new(bytes).ok_or_else(|| EpError::KernelFailed(
+            "expert cache byte limit must be positive; omit Cached placement to disable caching".into()))?;
+        let max_batch_rows = std::num::NonZeroUsize::new(max_batch_rows).ok_or_else(|| EpError::KernelFailed(
+            "expert cache max_batch_rows must be positive; specify the largest batch eligible for cached placement".into()))?;
+        if !cpu_miss_share.is_finite() || !(0.0..=1.0).contains(&cpu_miss_share) {
+            return Err(EpError::KernelFailed(format!(
+                "expert cache CPU miss share {cpu_miss_share} must be finite and between 0 and 1"
+            )));
+        }
+        Ok(Self {
+            bytes,
+            cpu_share_q16: (cpu_miss_share * 65536.0).round() as u32,
+            max_batch_rows,
+        })
+    }
+    pub fn bytes(self) -> u64 {
+        self.bytes.get()
+    }
+    pub fn max_batch_rows(self) -> usize {
+        self.max_batch_rows.get()
+    }
+    /// Fixed-point share in units of 1/65536; carry avoids per-call rounding bias.
+    pub fn cpu_share_q16(self) -> u32 {
+        self.cpu_share_q16
+    }
+}
+
 /// Eligibility is a separate cold list of global expert IDs. This policy only
 /// decides whether an eligible expert's entire current route group uses target
 /// or CPU. It never splits a group across devices or changes slot/rank folding.
@@ -47,6 +88,9 @@ impl ExpertCostEstimate {
 pub enum ExpertPlacementPolicy {
     /// Preserve explicit placement: every eligible selected expert uses target.
     StaticEligible,
+    /// Hits remain on target; after warm-up a fraction of cold experts runs on
+    /// CPU. Only certified immutable operands may enter the bounded cache.
+    Cached(ExpertCachePolicy),
     /// Opt in to caller-supplied estimates. Actual tile launches must be counted
     /// from the complete snapshot's stable rows, not ceil(group rows/tile size).
     EstimatedCosts {
@@ -60,6 +104,7 @@ impl ExpertPlacementPolicy {
     pub fn select_target(self, rows: usize, actual_tile_launches: usize) -> Result<bool> {
         match self {
             Self::StaticEligible => Ok(true),
+            Self::Cached(_) => Err(EpError::KernelFailed("cached expert placement requires the complete routed snapshot and live cache state; use the routed expert dispatcher".into())),
             Self::EstimatedCosts { cpu, target } => {
                 Ok(target.cost(rows, actual_tile_launches, "target")?
                     < cpu.cost(rows, actual_tile_launches, "CPU")?)
@@ -71,6 +116,45 @@ impl ExpertPlacementPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_policy_rejects_invalid_limits_and_shares_before_use() {
+        for share in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert!(
+                ExpertCachePolicy::new(1024, share, 8)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("share")
+            );
+        }
+        assert!(
+            ExpertCachePolicy::new(0, 0.5, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("positive")
+        );
+        assert!(
+            ExpertCachePolicy::new(1024, 0.5, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("max_batch_rows")
+        );
+        let policy = ExpertCachePolicy::new(1024, 0.5, 8).unwrap();
+        assert_eq!(
+            (
+                policy.bytes(),
+                policy.cpu_share_q16(),
+                policy.max_batch_rows()
+            ),
+            (1024, 32768, 8)
+        );
+        assert!(
+            ExpertPlacementPolicy::Cached(policy)
+                .select_target(1, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("live cache state")
+        );
+    }
     #[test]
     fn explicit_estimates_charge_actual_launches_and_ties_prefer_cpu() {
         let policy = ExpertPlacementPolicy::EstimatedCosts {

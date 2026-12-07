@@ -700,6 +700,10 @@ impl ExecutionProvider for CpuExecutionProvider {
                 target.provider.clone(),
                 &target.eligible_experts,
                 target.placement,
+                onnx_runtime_ep_api::ExpertProgramContext {
+                    scope: request.scope,
+                    resources: request.execution_resources.cloned(),
+                },
             );
         }
         let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
