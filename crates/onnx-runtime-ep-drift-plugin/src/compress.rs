@@ -166,7 +166,7 @@ impl Kernel for CompressKernel {
             _ => {
                 // SAFETY: all dimensions form a checked four-integer descriptor.
                 let handle = unsafe {
-                    (self.backend.compile_compress)(
+                    (self.backend.compile_indexed_copy)(
                         geometry.as_ptr(),
                         message.as_mut_ptr(),
                         message.len(),

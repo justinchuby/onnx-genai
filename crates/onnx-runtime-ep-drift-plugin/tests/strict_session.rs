@@ -4767,6 +4767,43 @@ fn strict_session() -> anyhow::Result<()> {
         "strict GatherND changed batch, tuple or slice order"
     );
     println!("PASS: strict FP32 GatherND with batch dimensions and negative tuple indices");
+    let mut gather_int = Graph::new();
+    gather_int.opset_imports.insert(String::new(), 29);
+    let x = gather_int.create_named_value("data", DataType::Int64, static_shape([2, 2]));
+    let ids = gather_int.create_named_value("indices", DataType::Int32, static_shape([5, 1]));
+    let y = gather_int.create_named_value("output", DataType::Int64, static_shape([5, 2]));
+    gather_int.add_input(x);
+    gather_int.add_input(ids);
+    gather_int.add_output(y);
+    gather_int.insert_node(Node::new(
+        NodeId(0),
+        "GatherND",
+        vec![Some(x), Some(ids)],
+        vec![y],
+    ));
+    let values = [i64::MIN, 9_007_199_254_740_993, -2, i64::MAX];
+    let data = Tensor::from_i64(&[2, 2], &values)?;
+    let indices = Tensor::from_raw(
+        DataType::Int32,
+        vec![5, 1],
+        &[-1i32, 0, 1, 0, 0].map(i32::to_le_bytes).concat(),
+    )?;
+    let result = build(gather_int)?.run(&[("data", &data), ("indices", &indices)])?;
+    let expected: Vec<_> = [1, 0, 1, 0, 0]
+        .into_iter()
+        .flat_map(|row| {
+            values[row * 2..row * 2 + 2]
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+        })
+        .collect();
+    anyhow::ensure!(
+        result[0].dtype == DataType::Int64
+            && result[0].shape == [5, 2]
+            && result[0].as_bytes() == expected,
+        "strict GatherND-29 changed raw INT64 words"
+    );
+    println!("PASS: strict GatherND-29 preserves INT64 values with repeated INT32 tuple indices");
 
     check_split(build)?;
     check_pad(build)?;

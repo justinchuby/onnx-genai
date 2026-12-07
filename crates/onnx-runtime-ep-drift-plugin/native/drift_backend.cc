@@ -4580,17 +4580,16 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_compress(const int32_t geometry[4], char *error,
+nxrt_drift_compile_indexed_copy(const int32_t geometry[4], char *error,
                            size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!geometry) throw std::invalid_argument("ML Drift Compress geometry is missing");
+    if (!geometry) throw std::invalid_argument("ML Drift indexed copy geometry is missing");
     const int outer = geometry[0], rows = geometry[1];
     const int inner = geometry[2], count = geometry[3];
     Channels(geometry, 3);
-    if (count <= 0 || count > rows) {
-      throw std::invalid_argument("ML Drift Compress selected count must lie within the axis extent");
-    }
+    const int32_t output_dims[] = {outer, count, inner};
+    Channels(output_dims, 3);
     const BHWC data_shape(1, outer, rows, inner);
     const BHWC index_shape(1, 1, count, 1);
     const BHWC out_shape(1, outer, count, inner);
@@ -4617,14 +4616,14 @@ MAIN_FUNCTION($0) {
   args.output.Write(words, row, outer, slice);
 }
 )";
-    builder.AddGpuOperation({input, indices}, output, std::move(op), "onnx_compress");
+    builder.AddGpuOperation({input, indices}, output, std::move(op), "onnx_indexed_copy");
     graph->inputs = {input.id, indices.id};
     graph->outputs = {output.id};
     graph->input_ports = {{data_shape, DataType::kInt32},
                           {index_shape, DataType::kInt32}};
     graph->output_ports = {{out_shape, DataType::kInt32}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Compress",
+    nxrt_drift::Check("Finalize ML Drift indexed copy",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
