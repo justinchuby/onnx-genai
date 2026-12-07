@@ -485,8 +485,9 @@ wrote 60 shared KV outputs per stage, and verified zero host binding transfers
 and reuse across requests.
 
 A rebuilt native GenAI Engine also passed this Metal test after the
-model-local function loader changed. The three maximum absolute logit errors
-were 0.000132, 0.0000610 and 0.0000534.
+model-local function loader changed. A repeat at `b78bcfa84` returned the
+same three greedy tokens through `Engine::generate` and reproduced the
+maximum absolute logit errors of 0.000132, 0.0000610 and 0.0000534.
 
 ### Browser WebGPU decoder
 
@@ -508,7 +509,9 @@ bindings, and the next decoder stage reused those tensors. Chrome
 recorded 271 GPU queue submissions and 198 asynchronous buffer maps across
 the three stages. A repeat on `d939700e8` with hardware WebGPU also
 matched all three expected tokens, returned 60 caches per stage, and kept
-the same submission and readback counts.
+the same submission and readback counts. A rebuild at `b78bcfa84` repeated
+the independent CPU comparison and reproduced all three maximum errors in
+the table on the hardware Metal adapter.
 
 The embedded-weight protobuf failed while reading the original 514 MiB
 file into the Wasm heap. The verified browser host used external weights
