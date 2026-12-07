@@ -128,6 +128,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "Normalizer"
                 | "OneHotEncoder"
                 | "Scaler"
+                | "SVMClassifier"
                 | "SVMRegressor"
         )
     {

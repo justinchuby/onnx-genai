@@ -301,6 +301,16 @@ MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
 accuracy levels use FP32 arithmetic.
+QMoE accepts canonical expert-major symmetric UINT8-packed INT4 and INT8
+weights with per-output-row or power-of-two blocked scales. Activations, router
+scores, scales and optional biases share the FP32, FP16, or BF16 element type.
+GPU routing resolves ties in expert-index order and applies the ONNX
+`normalize_routing_weights` attribute. Both GPU projections decode selected
+packed coefficients in the dot product. Intermediate activation storage is
+proportional to token count times top-k rather than the total expert count.
+The fused path covers ReLU, tanh GELU, SiLU, identity and both fused SwiGLU
+layouts. Expert banks and feature widths require static shapes. Symbolic
+token counts and empty token batches are supported.
 CausalConvWithState runs a channels-first, depthwise convolution on FP32,
 FP16, and BF16 activations. Bias and past state are optional. The GPU
 returns the trailing history for use by the next chunk and copies packed
@@ -320,6 +330,10 @@ ONNX-ML SVMRegressor accepts rank-one or rank-two FP32, INT32, or INT64
 inputs and returns FP32 predictions. The GPU uses resident direct weights or
 support vectors with LINEAR, POLY, RBF, or SIGMOID kernels, followed by
 the specified post-transform or one-class decision.
+Numeric ONNX-ML SVMClassifier uses the same GPU kernels for support-vector
+scores. It emits exact INT64 labels and FP32 direct or pairwise scores, with
+GPU voting and optional binary probability calibration. Drift matches MLX's
+numeric label behavior and rejects multiclass calibration.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.

@@ -57,13 +57,7 @@ impl<'a> Attributes<'a> {
                 ("one_class", Attribute::Int(0 | 1)) => one_class = value.as_int() == Some(1),
                 ("kernel_params", Attribute::Floats(vals)) => parameters = Some(vals.as_slice()),
                 ("kernel_type", _) => {
-                    kind = match value.as_str() {
-                        Some("LINEAR") => KernelKind::Linear,
-                        Some("POLY") => KernelKind::Polynomial,
-                        Some("RBF") => KernelKind::Rbf,
-                        Some("SIGMOID") => KernelKind::Sigmoid,
-                        _ => return Err(format!("invalid SVMRegressor kernel_type {value:?}")),
-                    };
+                    kind = parse_kernel(value)?;
                 }
                 ("post_transform", _) => transform = parse_transform(value)?,
                 _ => return Err(format!("invalid SVMRegressor attribute {name}={value:?}")),
@@ -101,5 +95,15 @@ impl<'a> Attributes<'a> {
             one_class,
             transform,
         })
+    }
+}
+
+pub(super) fn parse_kernel(value: &Attribute) -> Result<KernelKind, String> {
+    match value.as_str() {
+        Some("LINEAR") => Ok(KernelKind::Linear),
+        Some("POLY") => Ok(KernelKind::Polynomial),
+        Some("RBF") => Ok(KernelKind::Rbf),
+        Some("SIGMOID") => Ok(KernelKind::Sigmoid),
+        _ => Err(format!("invalid SVM kernel_type {value:?}")),
     }
 }

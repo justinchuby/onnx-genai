@@ -185,6 +185,35 @@ fn linear_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn svm_classifier(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "SVMClassifier".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::svm_classifier::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if let Some(features) = features.as_const()
+        && usize::try_from(features).ok() != Some(attrs.features)
+    {
+        return Err(invalid(format!(
+            "model requires {} input features",
+            attrs.features
+        )));
+    }
+    let scores =
+        i64::try_from(attrs.score_count).map_err(|_| invalid("score count exceeds i64".into()))?;
+    ctx.set_output(0, attrs.labels.dtype(), vec![rows.clone()]);
+    ctx.set_output(1, DataType::Float32, vec![rows, DimExpr::constant(scores)]);
+    Ok(())
+}
+
 fn svm_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail| ShapeInferError::Invalid {
         op: "SVMRegressor".into(),
@@ -361,6 +390,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "Normalizer", 1, float_output);
     reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
     reg.register(ML, "Scaler", 1, float_output);
+    reg.register(ML, "SVMClassifier", 1, svm_classifier);
     reg.register(ML, "SVMRegressor", 1, svm_regressor);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.

@@ -6198,7 +6198,7 @@ nxrt_drift_compile_linear_regressor(int32_t rows, int32_t features, int32_t targ
 
 static ml_drift::TensorHandle LinearClassifierLabels(
     ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
-    const ml_drift::TensorHandle &scores, const int64_t *labels, int rows, int targets) {
+    const ml_drift::TensorHandle &scores, const int64_t *labels, int rows, int targets, int svm_threshold = 0) {
   using namespace ml_drift;
   std::vector<int32_t> words;
   for (int i = 0; i < std::max(2, targets); ++i) {
@@ -6232,6 +6232,11 @@ MAIN_FUNCTION($0) {
     }
   }
 )";
+  if (svm_threshold == 1) {
+    op->code_ += "  if (maximum > 0.0f) selected = 1;\n";
+  } else if (svm_threshold == 2) {
+    op->code_ += "  if (maximum >= 0.5f) selected = 1;\n";
+  }
   op->code_ += R"(
   args.dst.Write(args.labels.Read(selected, 0, 0, 0), row, 0, 0, 0);
 }
@@ -6242,7 +6247,7 @@ MAIN_FUNCTION($0) {
 
 static ml_drift::TensorHandle BinaryLinearClassifierScores(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &scores,
-    int rows, bool logistic) {
+    int rows, bool logistic, bool negate = false) {
   using namespace ml_drift;
   const auto output = builder.AddTensor(BHWC(1, 1, rows, 2), DataType::kFloat32);
   auto op = std::make_unique<GPUOperation>();
@@ -6259,6 +6264,10 @@ MAIN_FUNCTION($0) {
   if (logistic) op->code_ += R"(
   result.x = 1.0f / (1.0f + exp(raw));
   result.y = 1.0f / (1.0f + exp(-raw));
+)";
+  else if (negate) op->code_ += R"(
+  result.x = -raw;
+  result.y = raw;
 )";
   else op->code_ += R"(
   result.x = 1.0f - raw;
@@ -6352,6 +6361,36 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+static ml_drift::TensorHandle SvmKernelScores(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
+    const ml_drift::TensorHandle &input, int rows, int features, int supports,
+    int kind, const float *vectors, const float *parameters) {
+    using namespace ml_drift;
+    const auto scalar = [&](float value) {
+      return nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 1), &value);
+    };
+      auto scores = kind == 2 && features > 0
+          ? SvmSquaredDistances(builder, info, input, rows, features, supports, vectors)
+          : MlProjection(builder, info, input, rows, features, supports, vectors, nullptr);
+      if (kind != 0) {
+        const auto gamma = scalar(kind == 2 ? -parameters[0] : parameters[0]);
+        scores = builder.Elementwise(scores, gamma, OperationType::kMul);
+        if (kind == 2) {
+          scores = builder.Elementwise(scores, OperationType::kExp);
+        } else {
+          const auto offset = scalar(parameters[1]);
+          scores = builder.Elementwise(scores, offset, OperationType::kAdd);
+          if (kind == 1) {
+            const auto degree = scalar(parameters[2]);
+            scores = FloatBinary(builder, scores, degree, FloatBinaryAction::kPow);
+          } else {
+            scores = builder.Elementwise(scores, OperationType::kTanh);
+          }
+        }
+      }
+    return scores;
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coefficients,
                                  const float *vectors, const float *parameters,
@@ -6375,32 +6414,12 @@ nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coeffic
     GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
                             TensorStorageType::kBuffer);
     const auto input = BindMlFeatures(*graph, builder, rows, features, storage);
-    const auto scalar = [&](float value) {
-      return nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 1), &value);
-    };
     TensorHandle result;
     if (supports == 0) {
       result = MlProjection(builder, info, input, rows, features, 1, coefficients, &rho);
     } else {
-      auto scores = kind == 2 && features > 0
-          ? SvmSquaredDistances(builder, info, input, rows, features, supports, vectors)
-          : MlProjection(builder, info, input, rows, features, supports, vectors, nullptr);
-      if (kind != 0) {
-        const auto gamma = scalar(kind == 2 ? -parameters[0] : parameters[0]);
-        scores = builder.Elementwise(scores, gamma, OperationType::kMul);
-        if (kind == 2) {
-          scores = builder.Elementwise(scores, OperationType::kExp);
-        } else {
-          const auto offset = scalar(parameters[1]);
-          scores = builder.Elementwise(scores, offset, OperationType::kAdd);
-          if (kind == 1) {
-            const auto degree = scalar(parameters[2]);
-            scores = FloatBinary(builder, scores, degree, FloatBinaryAction::kPow);
-          } else {
-            scores = builder.Elementwise(scores, OperationType::kTanh);
-          }
-        }
-      }
+      const auto scores = SvmKernelScores(builder, info, input, rows, features,
+                                         supports, kind, vectors, parameters);
       result = MlProjection(builder, info, scores, rows, supports, 1, coefficients, &rho);
     }
     if (one_class) {
@@ -6417,6 +6436,258 @@ nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coeffic
     graph->output_ports = {{result.tensor_desc.GetBHWCShape(), DataType::kFloat32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift SVMRegressor",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+static std::pair<ml_drift::TensorHandle, ml_drift::TensorHandle> SvmPairsAndVotes(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
+    const ml_drift::TensorHandle &kernel, int rows, int classes, int supports,
+    const int32_t *counts, const float *coefficient, const float *rho,
+    const int64_t *labels) {
+  using namespace ml_drift;
+  const int64_t pairs64 = int64_t(classes) * (classes - 1) / 2;
+  if (pairs64 > INT32_MAX / 4 || supports > (INT32_MAX - 3) / (classes - 1)) {
+    throw std::invalid_argument("ML Drift SVMClassifier pair or coefficient capacity exceeded");
+  }
+  const int pairs = static_cast<int>(pairs64);
+  const int32_t pair_dims[] = {rows, pairs};
+  Channels(pair_dims, 2);
+  std::vector<int32_t> ranges;
+  std::vector<int32_t> pair_classes;
+  std::vector<int32_t> names;
+  int start = 0;
+  int pair_start = 0;
+  for (int i = 0; i < classes; ++i) {
+    if (counts[i] < 0 || counts[i] > supports - start) {
+      throw std::invalid_argument("ML Drift SVMClassifier invalid vectors_per_class");
+    }
+    ranges.insert(ranges.end(), {start, start + counts[i], pair_start});
+    start += counts[i];
+    pair_start += classes - i - 1;
+    for (int j = i + 1; j < classes; ++j) {
+      pair_classes.insert(pair_classes.end(), {i, j});
+    }
+    const auto label = std::bit_cast<uint64_t>(labels[i]);
+    names.push_back(std::bit_cast<int32_t>(static_cast<uint32_t>(label)));
+    names.push_back(std::bit_cast<int32_t>(static_cast<uint32_t>(label >> 32)));
+  }
+  if (start != supports) {
+    throw std::invalid_argument("ML Drift SVMClassifier class counts do not cover support vectors");
+  }
+  const auto range_tensor = nxrt_drift::AddBufferConstant(
+      builder, info, BHWC(1, 1, classes, 3), ranges.data());
+  const auto pair_tensor = nxrt_drift::AddBufferConstant(
+      builder, info, BHWC(1, 1, pairs, 2), pair_classes.data());
+  const auto coefficient_tensor = nxrt_drift::AddBufferConstant(
+      builder, info, BHWC(1, 1, classes - 1, supports), coefficient);
+  const auto biases = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, pairs), rho);
+  const auto names_tensor = nxrt_drift::AddBufferConstant(
+      builder, info, BHWC(1, 1, classes, 2), names.data());
+  const auto scores = builder.AddTensor(BHWC(1, 1, rows, pairs), DataType::kFloat32);
+  auto projection = std::make_unique<GPUOperation>();
+  projection->AddSrcTensor("kernel", kernel.tensor_desc);
+  projection->AddSrcTensor("ranges", range_tensor.tensor_desc);
+  projection->AddSrcTensor("pairs", pair_tensor.tensor_desc);
+  projection->AddSrcTensor("coefficients", coefficient_tensor.tensor_desc);
+  projection->AddSrcTensor("rho", biases.tensor_desc);
+  projection->AddDstTensor("dst", scores.tensor_desc);
+  projection->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  projection->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice_id = ucl::GetGlobalId<2>();
+  if (row >= args.dst.Width() || slice_id >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  float4 offsets = args.rho.Read(0, 0, slice_id, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int pair_index = slice_id * 4 + lane;
+    if (pair_index >= args.dst.Channels()) continue;
+    int4 pair_ids = args.pairs.Read(pair_index, 0, 0, 0);
+    int4 first = args.ranges.Read(pair_ids.x, 0, 0, 0);
+    int4 second = args.ranges.Read(pair_ids.y, 0, 0, 0);
+    float left = 0.0f;
+    for (int k = first.x; k < first.y; ++k) {
+      float4 values = args.kernel.Read(row, 0, k / 4, 0);
+      float4 coeff = args.coefficients.Read(pair_ids.y - 1, 0, k / 4, 0);
+      left += values[k % 4] * coeff[k % 4];
+    }
+    float right = 0.0f;
+    for (int k = second.x; k < second.y; ++k) {
+      float4 values = args.kernel.Read(row, 0, k / 4, 0);
+      float4 coeff = args.coefficients.Read(pair_ids.x, 0, k / 4, 0);
+      right += values[k % 4] * coeff[k % 4];
+    }
+    result[lane] = (left + right) + offsets[lane];
+  }
+  args.dst.Write(result, row, 0, slice_id, 0);
+}
+)";
+  builder.AddGpuOperation({kernel, range_tensor, pair_tensor, coefficient_tensor, biases},
+                          scores, std::move(projection), "onnx_ml_svm_pairwise_scores");
+
+  const auto chosen = builder.AddTensor(BHWC(1, 1, rows, 2), DataType::kInt32);
+  auto vote = std::make_unique<GPUOperation>();
+  vote->AddSrcTensor("scores", scores.tensor_desc);
+  vote->AddSrcTensor("ranges", range_tensor.tensor_desc);
+  vote->AddSrcTensor("names", names_tensor.tensor_desc);
+  vote->AddDstTensor("dst", chosen.tensor_desc);
+  vote->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  vote->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  if (row >= args.dst.Width()) return;
+  int selected = 0;
+  int best = -1;
+  for (int candidate = 0; candidate < args.ranges.Width(); ++candidate) {
+    int votes = 0;
+    for (int other = 0; other < args.ranges.Width(); ++other) {
+      if (other == candidate) continue;
+      int first = min(candidate, other);
+      int second = max(candidate, other);
+      int start = args.ranges.Read(first, 0, 0, 0).z;
+      int pair_index = start + (second - first - 1);
+      float4 scores = args.scores.Read(row, 0, pair_index / 4, 0);
+      bool first_won = scores[pair_index % 4] > 0.0f;
+      if (first_won == (candidate == first)) votes += 1;
+    }
+    if (votes > best) {
+      best = votes;
+      selected = candidate;
+    }
+  }
+  args.dst.Write(args.names.Read(selected, 0, 0, 0), row, 0, 0, 0);
+}
+)";
+  builder.AddGpuOperation({scores, range_tensor, names_tensor}, chosen, std::move(vote),
+                          "onnx_ml_svm_vote");
+  return {chosen, scores};
+}
+
+static ml_drift::TensorHandle SvmBinaryProbability(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &scores,
+    int rows, const float *probability) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(BHWC(1, 1, rows, 2), DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("src", scores.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddFloat("a", probability[0]);
+  op->args_.AddFloat("b", probability[1]);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  if (row >= args.dst.Width()) return;
+  float margin = args.src.Read(row, 0, 0, 0).x;
+  float r01 = clamp(1.0f - 1.0f / (1.0f + exp(-(args.a * margin + args.b))),
+                    1.0e-7f, 1.0f - 1.0e-7f);
+  float r10 = 1.0f - r01;
+  float q00 = r10 * r10;
+  float q11 = r01 * r01;
+  float q01 = -r10 * r01;
+  float p0 = 0.5f;
+  float p1 = 0.5f;
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    float qp0 = q00 * p0 + q01 * p1;
+    float qp1 = q01 * p0 + q11 * p1;
+    float pqp = p0 * qp0 + p1 * qp1;
+    if (max(fabs(qp0 - pqp), fabs(qp1 - pqp)) < 0.0025f) break;
+    for (int coordinate = 0; coordinate < 2; ++coordinate) {
+      float qii = coordinate == 0 ? q00 : q11;
+      float qpi = coordinate == 0 ? qp0 : qp1;
+      float diff = (pqp - qpi) / qii;
+      if (coordinate == 0) {
+        p0 += diff;
+      } else {
+        p1 += diff;
+      }
+      float denominator = 1.0f + diff;
+      pqp = (pqp + diff * (diff * qii + 2.0f * qpi)) / (denominator * denominator);
+      float qi0 = coordinate == 0 ? q00 : q01;
+      float qi1 = coordinate == 0 ? q01 : q11;
+      qp0 = (qp0 + diff * qi0) / denominator;
+      qp1 = (qp1 + diff * qi1) / denominator;
+      p0 /= denominator;
+      p1 /= denominator;
+    }
+  }
+  float4 result = ucl::Init<float4>(0.0f);
+  result.x = p0;
+  result.y = p1;
+  args.dst.Write(result, row, 0, 0, 0);
+}
+)";
+  builder.AddGpuOperation({scores}, output, std::move(op), "onnx_ml_svm_binary_probability");
+  return output;
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_svm_classifier(
+    const int32_t geometry[7], const float *coefficients, const float *vectors,
+    const float *rho, const int32_t *counts, const int64_t *labels,
+    const float *parameters, const float *probability, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || !rho || !labels || !parameters) {
+      throw std::invalid_argument("ML Drift SVMClassifier requires geometry, labels, biases and kernel parameters");
+    }
+    const int rows = geometry[0], features = geometry[1], classes = geometry[2];
+    const int supports = geometry[3], storage = geometry[4], transform = geometry[5], kind = geometry[6];
+    if (classes < 2 || classes > INT32_MAX / 4 || rows > INT32_MAX / 4 ||
+        supports < 0 || kind < 0 || kind > 3 || transform < 0 || transform > 4 ||
+        (probability && classes != 2) ||
+        (supports > 0 && (!counts || !coefficients || (features > 0 && !vectors)))) {
+      throw std::invalid_argument("ML Drift SVMClassifier has invalid class, support-vector or transform geometry");
+    }
+    const int32_t feature_dims[] = {rows, std::max(supports, classes)};
+    Channels(feature_dims, 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    const auto &info = graph->backend->Info();
+    GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto input = BindMlFeatures(*graph, builder, rows, features, storage);
+    TensorHandle chosen, scores;
+    if (supports == 0) {
+      const std::vector<float> intercepts(classes, rho[0]);
+      const auto raw = MlProjection(builder, info, input, rows, features, classes,
+                                    coefficients, intercepts.data());
+      int svm_threshold = 0;
+      if (classes == 2) {
+        const size_t count = static_cast<size_t>(classes) * features;
+        const bool nonnegative = count == 0 ||
+            std::all_of(coefficients, coefficients + count, [](float x) { return x >= 0.0f; });
+        svm_threshold = nonnegative ? 2 : 1;
+      }
+      chosen = LinearClassifierLabels(builder, info, raw, labels, rows, classes, svm_threshold);
+      scores = ApplyMlLinearTransform(builder, raw, transform);
+    } else {
+      const auto kernel = SvmKernelScores(builder, info, input, rows, features, supports, kind,
+                                         vectors, parameters);
+      auto [label_values, margins] =
+          SvmPairsAndVotes(builder, info, kernel, rows, classes, supports, counts, coefficients, rho, labels);
+      chosen = label_values;
+      if (probability) {
+        scores = ApplyMlLinearTransform(builder, SvmBinaryProbability(builder, margins, rows, probability), transform);
+      } else if (classes == 2) {
+        scores = BinaryLinearClassifierScores(builder, margins, rows, transform == 1, transform == 0);
+      } else {
+        scores = ApplyMlLinearTransform(builder, margins, transform);
+      }
+    }
+    graph->outputs = {chosen.id, scores.id};
+    graph->output_ports = {{chosen.tensor_desc.GetBHWCShape(), DataType::kInt32},
+                           {scores.tensor_desc.GetBHWCShape(), DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift SVMClassifier",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -7164,6 +7435,284 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 }
 
 } // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
+                        char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!dims || !activation) throw std::invalid_argument("missing QMoE geometry");
+    const int rows = dims[0], hidden = dims[1], fc1 = dims[2], inter = dims[3];
+    const int experts = dims[4], k = dims[5], bits = dims[6], block = dims[7];
+    const int normalize = dims[8], function = dims[9], fusion = dims[10];
+    const int biases = dims[11], storage = dims[12];
+    if (bits != 4 && bits != 8) throw std::invalid_argument("invalid QMoE bit width");
+    if (rows <= 0 || hidden <= 0 || experts <= 0 || inter <= 0 || k <= 0 || k > experts ||
+        normalize < 0 || normalize > 1 || storage < 0 || storage > 2 || biases < 0 ||
+        biases > 3 || function < 0 || function > 4 || fusion < 0 || fusion > 2 ||
+        (fusion != 0) != (function == 3) || int64_t(inter) * (fusion ? 2 : 1) != fc1 ||
+        block < 0 || (block && (block < 16 || (block & (block - 1)) ||
+                                hidden % block || inter % block))) {
+      throw std::invalid_argument("invalid QMoE geometry");
+    }
+    const auto elements = [](std::initializer_list<int32_t> shape) {
+      return Channels(shape.begin(), shape.size());
+    };
+    const auto flat = [](int count) { return BHWC(1, 1, 1, count); };
+    const int pack = 8 / bits;
+    const int packed1 = (hidden - 1) / pack + 1, packed2 = (inter - 1) / pack + 1;
+    const int block1 = block ? block : hidden, block2 = block ? block : inter;
+    const int g1 = hidden / block1, g2 = inter / block2;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto port = [&](int count, bool packed) {
+      const auto shape = flat(count);
+      const auto dtype = packed ? DataType::kInt32 : DataType::kFloat32;
+      auto tensor = builder.AddTensor(shape, dtype);
+      graph->inputs.push_back(tensor.id);
+      graph->input_ports.push_back({shape, dtype});
+      return tensor;
+    };
+    const auto floats = [&](int count) {
+      if (!storage) return port(count, false);
+      return UnpackFloat16Words(builder, port((count + 1) / 2, true), count, storage == 2);
+    };
+    const auto values = floats(elements({rows, hidden}));
+    const auto router = floats(elements({rows, experts}));
+    const auto w1 = port((elements({experts, fc1, packed1}) + 3) / 4, true);
+    const auto s1 = floats(elements({experts, fc1, g1}));
+    std::optional<TensorHandle> b1, b2;
+    if (biases & 1) b1 = floats(elements({experts, fc1}));
+    const auto w2 = port((elements({experts, hidden, packed2}) + 3) / 4, true);
+    const auto s2 = floats(elements({experts, hidden, g2}));
+    if (biases & 2) b2 = floats(elements({experts, hidden}));
+
+    // One invocation selects a token's routes in descending total float order.
+    // The expert index breaks exact ties; only k route records are materialized.
+    const auto routes = builder.AddTensor(flat(elements({rows, k, 4})), DataType::kInt32);
+    const int route_width = std::min(rows, 1024);
+    auto route = std::make_unique<FixedGridOperation>(int3(route_width, (rows + route_width - 1) / route_width, 1));
+    route->AddSrcTensor("router", router.tensor_desc);
+    route->AddDstTensor("dst", routes.tensor_desc);
+    route->args_.AddInt("rows", rows);
+    route->args_.AddInt("width", route_width);
+    route->args_.AddInt("experts", experts);
+    route->args_.AddInt("count", k);
+    route->args_.AddInt("normalize", normalize);
+    route->args_.AddInt("neg_inf", std::bit_cast<int32_t>(0xff800000u));
+    route->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.width) return;
+  int row = ucl::GetGlobalId<1>() * args.width + x;
+  if (row >= args.rows) return;
+  int base = row * args.experts;
+  float max_score = ucl::Reinterpret<int, float>(args.neg_inf);
+  for (int expert = 0; expert < args.experts; ++expert) {
+    int at = base + expert;
+    max_score = max(max_score, args.router.Read(0, 0, at / 4)[at % 4]);
+  }
+  float all_sum = 0.0f;
+  if (args.normalize == 0) {
+    for (int expert = 0; expert < args.experts; ++expert) {
+      int at = base + expert;
+      all_sum += exp(args.router.Read(0, 0, at / 4)[at % 4] - max_score);
+    }
+  }
+  uint previous_key = 0u;
+  int previous_expert = -1;
+  for (int slot = 0; slot < args.count; ++slot) {
+    uint best = 0u;
+    int selected = -1;
+    float selected_score = 0.0f;
+    for (int expert = 0; expert < args.experts; ++expert) {
+      int at = base + expert;
+      float score = args.router.Read(0, 0, at / 4)[at % 4];
+      uint key = ucl::Reinterpret<float, uint>(score);
+      if ((key & 0x7fffffffu) == 0u) {
+        key = 0u;
+      }
+      if ((key & 0x80000000u) != 0u) {
+        key = ~key;
+      } else {
+        key = key | 0x80000000u;
+      }
+      bool eligible = slot == 0 || key < previous_key ||
+                      (key == previous_key && expert > previous_expert);
+      if (eligible && (selected < 0 || key > best)) {
+        best = key;
+        selected = expert;
+        selected_score = score;
+      }
+    }
+    float numerator = exp(selected_score - max_score);
+    int4 route = ucl::Init<int4>(0);
+    route.x = selected;
+    route.y = ucl::Reinterpret<float, int>(numerator);
+    route.z = ucl::Reinterpret<float, int>(all_sum);
+    args.dst.Write(route, 0, 0, row * args.count + slot);
+    previous_key = best;
+    previous_expert = selected;
+  }
+}
+)";
+    builder.AddGpuOperation({router}, routes, std::move(route), "onnx_qmoe_route");
+
+    const auto activated = builder.AddTensor(flat(elements({rows, k, inter})), DataType::kFloat32);
+    const auto add_packed_projection = [&](FixedGridOperation &op, const TensorHandle &weight,
+                                          const TensorHandle &scales, const std::optional<TensorHandle> &bias,
+                                          int pitch, int group_width, int groups) {
+      op.AddSrcTensor("weight", weight.tensor_desc);
+      op.AddSrcTensor("scales", scales.tensor_desc);
+      if (bias) op.AddSrcTensor("bias", bias->tensor_desc);
+      op.args_.AddInt("pitch", pitch);
+      op.args_.AddInt("pack", pack);
+      op.args_.AddInt("bits", bits);
+      op.args_.AddInt("mask", (1 << bits) - 1);
+      op.args_.AddInt("midpoint", 1 << (bits - 1));
+      op.args_.AddInt("block", group_width);
+      op.args_.AddInt("groups", groups);
+      op.args_.AddInt("hidden", hidden);
+      op.args_.AddInt("inter", inter);
+      op.args_.AddInt("count", k);
+    };
+    // Packed expert bytes are consumed in place, one selected output row at a
+    // time. The same low-bit decoding applies to both linear projections.
+    const std::string dot = R"(
+      int byte_index = weight_row * args.pitch + feature / args.pack;
+      int word_index = byte_index / 4;
+      uint word = ucl::Reinterpret<int, uint>(args.weight.Read(0, 0, word_index / 4)[word_index % 4]);
+      int shift = (byte_index % 4) * 8 + (feature % args.pack) * args.bits;
+      int q = ucl::Convert<int>((word >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+      int scale_index = weight_row * args.groups + feature / args.block;
+      float scale = args.scales.Read(0, 0, scale_index / 4)[scale_index % 4];
+      int index = source_base + feature;
+      float source = args.source.Read(0, 0, index / 4)[index % 4];
+      sum += source * (ucl::Convert<float>(q - args.midpoint) * scale);
+)";
+    const std::string bias = R"(
+    sum += args.bias.Read(0, 0, weight_row / 4)[weight_row % 4];
+)";
+    auto first = FlatOutputProgram(activated);
+    first->AddSrcTensor("source", values.tensor_desc);
+    first->AddSrcTensor("routes", routes.tensor_desc);
+    add_packed_projection(*first, w1, s1, b1, packed1, block1, g1);
+    first->args_.AddInt("fc1", fc1);
+    first->args_.AddInt("function", function);
+    first->args_.AddInt("fusion", fusion);
+    first->args_.AddFloat("alpha", activation[0]);
+    first->args_.AddFloat("beta", activation[1]);
+    first->args_.AddFloat("limit", activation[2]);
+    first->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int at = slice * 4 + lane;
+    if (at >= args.dst.Channels()) continue;
+    int route_index = at / args.inter;
+    int column = at % args.inter;
+    int expert = args.routes.Read(0, 0, route_index).x;
+    int source_base = (route_index / args.count) * args.hidden;
+    float gate = 0.0f;
+    float linear = 0.0f;
+    int projections = 1;
+    if (args.fusion != 0) {
+      projections = 2;
+    }
+    for (int branch = 0; branch < projections; ++branch) {
+      int weight_row = expert * args.fc1 + column;
+      if (args.fusion == 1) {
+        weight_row = expert * args.fc1 + 2 * column + branch;
+      } else if (args.fusion == 2) {
+        weight_row += branch * args.inter;
+      }
+      float sum = 0.0f;
+      for (int feature = 0; feature < args.hidden; ++feature) {
+)" + dot + "}\n" + (b1 ? bias : "") + R"(
+      if (branch == 0) {
+        gate = sum;
+      } else {
+        linear = sum;
+      }
+    }
+    if (args.function == 0) {
+      gate = max(0.0f, gate);
+    } else if (args.function == 1) {
+      gate = 0.5f * gate * (1.0f + tanh(0.7978845608f * (gate + 0.044715f * gate * gate * gate)));
+    } else if (args.function == 2) {
+      gate = gate / (1.0f + exp(-gate));
+    } else if (args.function == 3) {
+      gate = min(gate, args.limit);
+      linear = clamp(linear, -args.limit, args.limit);
+      gate = gate / (1.0f + exp(-args.alpha * gate)) * (linear + args.beta);
+    }
+    result[lane] = gate;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    std::vector<TensorHandle> first_inputs = {values, routes, w1, s1};
+    if (b1) first_inputs.push_back(*b1);
+    builder.AddGpuOperation(first_inputs, activated, std::move(first), "onnx_qmoe_project_in");
+
+    const int output_count = elements({rows, hidden});
+    auto output = builder.AddTensor(flat(output_count), DataType::kFloat32);
+    auto second = FlatOutputProgram(output);
+    second->AddSrcTensor("source", activated.tensor_desc);
+    second->AddSrcTensor("routes", routes.tensor_desc);
+    add_packed_projection(*second, w2, s2, b2, packed2, block2, g2);
+    second->args_.AddInt("normalize", normalize);
+    second->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int at = slice * 4 + lane;
+    if (at >= args.dst.Channels()) continue;
+    int row = at / args.hidden;
+    int column = at % args.hidden;
+    float mixture = 0.0f;
+    float denominator = 0.0f;
+    if (args.normalize == 0) {
+      denominator = ucl::Reinterpret<int, float>(args.routes.Read(0, 0, row * args.count).z);
+    } else {
+      for (int slot = 0; slot < args.count; ++slot) {
+        denominator += ucl::Reinterpret<int, float>(args.routes.Read(0, 0, row * args.count + slot).y);
+      }
+    }
+    for (int slot = 0; slot < args.count; ++slot) {
+      int route_index = row * args.count + slot;
+      int4 routing = args.routes.Read(0, 0, route_index);
+      float weight = ucl::Reinterpret<int, float>(routing.y) / denominator;
+      int source_base = route_index * args.inter;
+      int weight_row = routing.x * args.hidden + column;
+      float sum = 0.0f;
+      for (int feature = 0; feature < args.inter; ++feature) {
+)" + dot + "}\n" + (b2 ? bias : "") + R"(
+      mixture += weight * sum;
+    }
+    result[lane] = mixture;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    std::vector<TensorHandle> second_inputs = {activated, routes, w2, s2};
+    if (b2) second_inputs.push_back(*b2);
+    builder.AddGpuOperation(second_inputs, output, std::move(second), "onnx_qmoe_project_out");
+    if (storage) output = PackFloat16Words(builder, output, output_count, storage == 2);
+    graph->outputs = {output.id};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(),
+                            storage ? DataType::kInt32 : DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift QMoE", builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_block_fp8_matmul(const int32_t geometry[5], char *error,

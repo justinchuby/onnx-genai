@@ -246,6 +246,11 @@ nxrt_drift_compile_resident_gather_block_quantized(
     const float *immutable_scales, const int32_t *immutable_zeros,
     char *error, size_t error_size);
 
+// QMoE routes tokens and projects selected symmetric packed integer experts.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
+                       char *error, size_t error_size);
+
 // Block FP8 MatMul accepts packed 16-bit activations, raw E4M3FN weight words,
 // FP32 block scales, optional FP32 activation scale and optional packed bias.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -353,6 +358,13 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coefficients,
                                  const float *vectors, const float *parameters,
                                  float rho, char *error, size_t error_size);
+
+// Geometry: rows, features, classes, supports, storage, transform, kernel.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_svm_classifier(
+    const int32_t geometry[7], const float *coefficients, const float *vectors,
+    const float *rho, const int32_t *counts, const int64_t *labels,
+    const float *parameters, const float *probability, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,

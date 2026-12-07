@@ -7,7 +7,7 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, Shape, linear_classifier as classifier, linear_regressor as regressor,
-    svm_regressor as svm,
+    svm_classifier as svm_class, svm_regressor as svm,
 };
 
 use super::{
@@ -50,11 +50,24 @@ pub(super) type CompileSvm = unsafe extern "C" fn(
     usize,
 ) -> *mut c_void;
 
+pub(super) type CompileSvmClassifier = unsafe extern "C" fn(
+    *const i32,
+    *const f32,
+    *const f32,
+    *const f32,
+    *const i32,
+    *const i64,
+    *const f32,
+    *const f32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == regressor::DOMAIN
         && matches!(
             node.op_type.as_str(),
-            regressor::OP | classifier::OP | svm::OP
+            regressor::OP | classifier::OP | svm::OP | svm_class::OP
         )
         && opset >= 1
 }
@@ -70,6 +83,7 @@ struct ModelAttributes<'a> {
     targets: usize,
     labels: Option<&'a [i64]>,
     svm: Option<svm::Attributes<'a>>,
+    svm_classifier: Option<svm_class::Attributes<'a>>,
     transform: regressor::Transform,
 }
 
@@ -97,7 +111,33 @@ impl<'a> ModelAttributes<'a> {
                 targets: intercepts.len(),
                 labels: Some(labels),
                 svm: None,
+                svm_classifier: None,
                 transform: attrs.transform,
+            }
+        } else if node.op_type == svm_class::OP {
+            let attrs = svm_class::Attributes::parse(node).map_err(error)?;
+            let classifier::Labels::Ints(labels) = attrs.labels else {
+                return Err(error("SVMClassifier requires numeric INT64 class labels"));
+            };
+            if !cfg!(target_endian = "little")
+                || attrs.supports > LIMIT
+                || attrs.support_vectors.len() > LIMIT
+                || attrs.score_count > LIMIT
+                || (attrs.supports > 0 && attrs.score_count > LIMIT / 4)
+            {
+                return Err(error(
+                    "SVMClassifier geometry exceeds GPU limits or host is not little-endian",
+                ));
+            }
+            Self {
+                coefficients: attrs.coefficients,
+                intercepts: None,
+                features: attrs.features,
+                targets: labels.len(),
+                labels: Some(labels),
+                transform: attrs.transform,
+                svm: None,
+                svm_classifier: Some(attrs),
             }
         } else if node.op_type == svm::OP {
             let attrs = svm::Attributes::parse(node).map_err(error)?;
@@ -114,6 +154,7 @@ impl<'a> ModelAttributes<'a> {
                 labels: None,
                 transform: attrs.transform,
                 svm: Some(attrs),
+                svm_classifier: None,
             }
         } else {
             let attrs = regressor::Attributes::parse(node).map_err(error)?;
@@ -125,6 +166,7 @@ impl<'a> ModelAttributes<'a> {
                 labels: None,
                 transform: attrs.transform,
                 svm: None,
+                svm_classifier: None,
             }
         };
         if model.targets > LIMIT
@@ -139,7 +181,10 @@ impl<'a> ModelAttributes<'a> {
     }
 
     fn width(&self) -> usize {
-        self.labels.map_or(self.targets, <[i64]>::len)
+        self.svm_classifier.as_ref().map_or_else(
+            || self.labels.map_or(self.targets, <[i64]>::len),
+            |model| model.score_count,
+        )
     }
 }
 
@@ -180,6 +225,9 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     if let Some(rows) = rows {
         validate_geometry(rows, attrs.features, attrs.width(), code)?;
         validate_labels(rows, attrs.labels.is_some())?;
+        if let Some(svm) = attrs.svm_classifier.as_ref() {
+            validate_geometry(rows, attrs.features, svm.supports, code)?;
+        }
         if let Some(svm) = attrs.svm.as_ref() {
             validate_geometry(rows, attrs.features, svm.supports, code)?;
         }
@@ -214,6 +262,27 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         features: attrs.features,
         targets: attrs.targets,
         labels: attrs.labels.map(<[i64]>::to_vec),
+        svm_classifier: attrs
+            .svm_classifier
+            .as_ref()
+            .map(|model| SvmClassifierModel {
+                supports: model.supports,
+                scores: model.score_count,
+                vectors: model.support_vectors.to_vec(),
+                counts: if model.supports != 0 {
+                    model
+                        .vectors_per_class
+                        .iter()
+                        .map(|&count| count as i32)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                rho: model.rho.to_vec(),
+                kind: model.kind as i32,
+                parameters: model.parameters,
+                probability: model.probability,
+            }),
         svm: attrs.svm.as_ref().map(|model| SvmModel {
             supports: model.supports,
             vectors: model.support_vectors.to_vec(),
@@ -237,6 +306,17 @@ struct SvmModel {
     one_class: bool,
 }
 
+struct SvmClassifierModel {
+    supports: usize,
+    scores: usize,
+    vectors: Vec<f32>,
+    counts: Vec<i32>,
+    rho: Vec<f32>,
+    kind: i32,
+    parameters: [f32; 3],
+    probability: Option<[f32; 2]>,
+}
+
 struct LinearModel {
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
@@ -244,6 +324,7 @@ struct LinearModel {
     targets: usize,
     labels: Option<Vec<i64>>,
     svm: Option<SvmModel>,
+    svm_classifier: Option<SvmClassifierModel>,
     transform: i32,
     backend: Arc<Backend>,
     cache: Mutex<Option<((i32, i32), DeviceGraph)>>,
@@ -259,7 +340,10 @@ impl Kernel for LinearModel {
             [labels, output] if self.labels.is_some() => (Some(labels), output),
             _ => return Err(error("bind the model's label and prediction outputs")),
         };
-        let width = self.labels.as_ref().map_or(self.targets, Vec::len);
+        let width = self.svm_classifier.as_ref().map_or_else(
+            || self.labels.as_ref().map_or(self.targets, Vec::len),
+            |model| model.scores,
+        );
         let code = storage(input.dtype)?;
         let (rows, features) = match *input.shape {
             [features] => (1, features),
@@ -288,6 +372,9 @@ impl Kernel for LinearModel {
         let count = input.validate()?;
         output.validate()?;
         validate_geometry(rows, features, width, code)?;
+        if let Some(svm) = self.svm_classifier.as_ref() {
+            validate_geometry(rows, features, svm.supports, code)?;
+        }
         if let Some(svm) = self.svm.as_ref() {
             validate_geometry(rows, features, svm.supports, code)?;
         }
@@ -330,7 +417,33 @@ impl Kernel for LinearModel {
                         .intercepts
                         .as_ref()
                         .map_or(std::ptr::null(), |values| values.as_ptr());
-                    if let Some(svm) = self.svm.as_ref() {
+                    if let (Some(svm), Some(labels)) =
+                        (self.svm_classifier.as_ref(), self.labels.as_ref())
+                    {
+                        let geometry = [
+                            key.0,
+                            self.features as i32,
+                            labels.len() as i32,
+                            svm.supports as i32,
+                            key.1,
+                            self.transform,
+                            svm.kind,
+                        ];
+                        (self.backend.compile_svm_classifier)(
+                            geometry.as_ptr(),
+                            self.coefficients.as_ptr(),
+                            svm.vectors.as_ptr(),
+                            svm.rho.as_ptr(),
+                            svm.counts.as_ptr(),
+                            labels.as_ptr(),
+                            svm.parameters.as_ptr(),
+                            svm.probability
+                                .as_ref()
+                                .map_or(std::ptr::null(), |v| v.as_ptr()),
+                            error_buffer.as_mut_ptr(),
+                            error_buffer.len(),
+                        )
+                    } else if let Some(svm) = self.svm.as_ref() {
                         let geometry = [
                             key.0,
                             self.features as i32,

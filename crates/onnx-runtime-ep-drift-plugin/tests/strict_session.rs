@@ -7989,6 +7989,221 @@ fn check_one_hot_encoder(
     Ok(())
 }
 
+fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    // Three experts, with two exactly tied at the k=1 boundary. Their
+    // projections differ so including both or selecting the later one fails.
+    for (bits, width, block, fusion, normalize, dtype) in [
+        (4usize, 3usize, 0, 0, 0, DataType::Float32),
+        (8, 16, 16, 0, 1, DataType::Float32),
+        (4, 3, 0, 1, 1, DataType::Float16),
+        (4, 3, 0, 2, 0, DataType::BFloat16),
+    ] {
+        let experts = 3usize;
+        let rows = 3usize;
+        let fc1 = if fusion == 0 { width } else { 2 * width };
+        let pack = 8 / bits;
+        let packed_width = width.div_ceil(pack);
+        let midpoint = 1 << (bits - 1);
+        let packed = |outputs: usize, first: bool| {
+            let mut data = vec![0u8; experts * outputs * packed_width];
+            for expert in 0..experts {
+                for output in 0..outputs {
+                    let mapped = if first && fusion == 1 {
+                        output / 2
+                    } else {
+                        output % width
+                    };
+                    for input in 0..width {
+                        let value = midpoint + if input == mapped { expert + 1 } else { 0 };
+                        let at = (expert * outputs + output) * packed_width + input / pack;
+                        data[at] |= (value as u8) << ((input % pack) * bits);
+                    }
+                }
+            }
+            data
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let scale_shape = |outputs| {
+            if block == 0 {
+                vec![experts, outputs]
+            } else {
+                vec![experts, outputs, 1]
+            }
+        };
+        let specs = [
+            ("x", dtype, vec![1, rows, width]),
+            ("router", dtype, vec![rows, experts]),
+            ("fc1", DataType::Uint8, vec![experts, fc1, packed_width]),
+            ("scale1", dtype, scale_shape(fc1)),
+            ("fc2", DataType::Uint8, vec![experts, width, packed_width]),
+            ("scale2", dtype, scale_shape(width)),
+            ("bias2", dtype, vec![experts, width]),
+        ];
+        let tokens = Dim::Symbolic(graph.intern_symbol("tokens"));
+        let ids = specs.each_ref().map(|(name, dt, shape)| {
+            let shape = match *name {
+                "x" => vec![1.into(), tokens, width.into()],
+                "router" => vec![tokens, experts.into()],
+                _ => static_shape(shape.iter().copied()),
+            };
+            let id = graph.create_named_value(*name, *dt, shape);
+            graph.add_input(id);
+            id
+        });
+        let out = graph.create_named_value("y", dtype, vec![1.into(), tokens, width.into()]);
+        let mut node = Node::new(
+            NodeId(0),
+            "QMoE",
+            vec![
+                Some(ids[0]),
+                Some(ids[1]),
+                Some(ids[2]),
+                Some(ids[3]),
+                None,
+                Some(ids[4]),
+                Some(ids[5]),
+                Some(ids[6]),
+            ],
+            vec![out],
+        );
+        node.domain = "com.microsoft".into();
+        let k = if normalize == 0 { 1 } else { 2 };
+        node.attributes
+            .insert("expert_weight_bits".into(), Attribute::Int(bits as i64));
+        node.attributes
+            .insert("block_size".into(), Attribute::Int(block as i64));
+        node.attributes.insert(
+            "normalize_routing_weights".into(),
+            Attribute::Int(normalize),
+        );
+        node.attributes.insert("k".into(), Attribute::Int(k as i64));
+        node.attributes
+            .insert("swiglu_fusion".into(), Attribute::Int(fusion));
+        node.attributes.insert(
+            "activation_type".into(),
+            Attribute::String(if fusion == 0 { "identity" } else { "swiglu" }.into()),
+        );
+        graph.insert_node(node);
+        graph.add_output(out);
+        let mut session = build(graph)?;
+        let floats = |shape: &[usize], data: &[f32]| -> anyhow::Result<Tensor> {
+            if dtype == DataType::Float32 {
+                return Ok(Tensor::from_f32(shape, data)?);
+            }
+            let bits: Vec<_> = data
+                .iter()
+                .flat_map(|&x| {
+                    (if dtype == DataType::Float16 {
+                        half::f16::from_f32(x).to_bits()
+                    } else {
+                        half::bf16::from_f32(x).to_bits()
+                    })
+                    .to_le_bytes()
+                })
+                .collect();
+            Ok(Tensor::from_raw(dtype, shape.to_vec(), &bits)?)
+        };
+        let x: Vec<_> = (0..rows * width)
+            .map(|i| (i % 9) as f32 / 16.0 - 0.25)
+            .collect();
+        let logits = [[1.0f32, 1.0, 0.0], [-1.0, 0.0, 2.0], [-0.0, 0.0, -0.0]];
+        let logits_flat: Vec<_> = logits.into_iter().flatten().collect();
+        let bias: Vec<_> = (0..experts * width)
+            .map(|i| (i / width) as f32 / 4.0)
+            .collect();
+        let data = [
+            floats(&specs[0].2, &x)?,
+            floats(&specs[1].2, &logits_flat)?,
+            Tensor::from_raw(DataType::Uint8, specs[2].2.clone(), &packed(fc1, true))?,
+            floats(&specs[3].2, &vec![1.0; experts * fc1])?,
+            Tensor::from_raw(DataType::Uint8, specs[4].2.clone(), &packed(width, false))?,
+            floats(&specs[5].2, &vec![1.0; experts * width])?,
+            floats(&specs[6].2, &bias)?,
+        ];
+        let feeds: Vec<_> = specs
+            .iter()
+            .zip(&data)
+            .map(|((name, _, _), tensor)| (*name, tensor))
+            .collect();
+        let decode = |tensor: &Tensor| {
+            assert_eq!(tensor.dtype, dtype);
+            if dtype == DataType::Float32 {
+                return tensor.to_vec_f32();
+            }
+            tensor
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| {
+                    let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                    if dtype == DataType::Float16 {
+                        half::f16::from_bits(bits).to_f32()
+                    } else {
+                        half::bf16::from_bits(bits).to_f32()
+                    }
+                })
+                .collect()
+        };
+        let actual = decode(&session.run(&feeds)?[0]);
+        let mut expected = Vec::new();
+        for (row, logits) in logits.iter().enumerate() {
+            let mut sorted = [0usize, 1, 2];
+            sorted.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+            let maximum = logits[sorted[0]];
+            let denom = sorted[..if normalize == 0 { experts } else { k }]
+                .iter()
+                .map(|&expert| (logits[expert] - maximum).exp())
+                .sum::<f32>();
+            for column in 0..width {
+                let mut value = 0.0;
+                for &expert in &sorted[..k] {
+                    let factor = (expert + 1) as f32;
+                    let h = x[row * width + column] * factor;
+                    let activated = if fusion == 0 {
+                        h
+                    } else {
+                        h * h / (1.0 + (-h).exp())
+                    };
+                    value += ((logits[expert] - maximum).exp() / denom)
+                        * (activated * factor + bias[expert * width + column]);
+                }
+                expected.push(value);
+            }
+        }
+        let tolerance = if dtype == DataType::Float32 {
+            1e-5
+        } else {
+            8e-3
+        };
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(&expected) {
+            anyhow::ensure!(
+                (*a - *e).abs() <= tolerance,
+                "QMoE ({bits}, {block}, {fusion}, {normalize}, {dtype:?}): {a} != {e}"
+            );
+        }
+        for count in [1, 0] {
+            let x_actual = floats(&[1, count, width], &x[..count * width])?;
+            let route_actual = floats(&[count, experts], &logits_flat[..count * experts])?;
+            let mut feeds = feeds.clone();
+            feeds[0].1 = &x_actual;
+            feeds[1].1 = &route_actual;
+            let values = decode(&session.run(&feeds)?[0]);
+            anyhow::ensure!(
+                values.len() == count * width
+                    && values
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, e)| (*a - *e).abs() <= tolerance)
+            );
+        }
+        println!(
+            "PASS: strict QMoE {bits} bits block={block} fusion={fusion} normalize={normalize} {dtype:?}"
+        );
+    }
+    Ok(())
+}
+
 fn check_linear_regressor(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8341,6 +8556,148 @@ fn check_svm_regressor(
         );
         println!(
             "PASS: strict SVMRegressor {kind} {dtype:?}, supports={supports}, one_class={one_class}, transform={post}"
+        );
+    }
+    Ok(())
+}
+
+fn check_svm_classifier(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let labels = [i64::MIN + 17, (1i64 << 48) + 5, -77, i64::MAX - 4];
+    let graph_for = |dtype,
+                     features: usize,
+                     rows: usize,
+                     labels: &[i64],
+                     scores: usize,
+                     attrs: Vec<(&str, Attribute)>| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        let input = graph.create_named_value("x", dtype, static_shape([rows, features]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([rows]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([rows, scores]));
+        graph.add_input(input);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(input)], vec![y, z]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes
+            .insert("classlabels_ints".into(), Attribute::Ints(labels.to_vec()));
+        for (name, attr) in attrs {
+            node.attributes.insert(name.into(), attr);
+        }
+        graph.insert_node(node);
+        graph
+    };
+    {
+        let x = Tensor::from_f32(&[2, 1], &[0.25, 0.5])?;
+        let graph = graph_for(
+            x.dtype,
+            1,
+            2,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+            ],
+        );
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), labels[..2]);
+        assert_eq!(actual[1].to_vec_f32(), [0.25, 0.0, 0.5, 0.0]);
+        println!(
+            "PASS: strict direct SVMClassifier with exact INT64 labels and positive-weight threshold"
+        );
+    }
+    for calibrated in [false, true] {
+        let x = Tensor::from_raw(
+            DataType::Int64,
+            vec![3, 1],
+            &[-1i64, 0, 1]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let mut attrs = vec![
+            ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+            ("support_vectors", Attribute::Floats(vec![1.0, -1.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 1])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ];
+        if calibrated {
+            attrs.push(("prob_a", Attribute::Floats(vec![-1.0])));
+            attrs.push(("prob_b", Attribute::Floats(vec![0.0])));
+        }
+        let graph = graph_for(x.dtype, 1, 3, &labels[..2], 2, attrs);
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), [labels[1], labels[1], labels[0]]);
+        let scores = actual[1].to_vec_f32();
+        if calibrated {
+            for (&margin, pair) in [-2.0f32, 0.0, 2.0].iter().zip(scores.chunks_exact(2)) {
+                let probability = 1.0 / (1.0 + (-margin).exp());
+                anyhow::ensure!(
+                    (pair[0] - probability).abs() < 0.004
+                        && (pair[1] - (1.0 - probability)).abs() < 0.004,
+                    "SVMClassifier calibrated scores {scores:?}"
+                );
+            }
+        } else {
+            assert_eq!(scores, [2.0, -2.0, 0.0, 0.0, -2.0, 2.0]);
+        }
+        println!(
+            "PASS: strict binary support-vector SVMClassifier with calibrated={calibrated}, score sign and zero-to-second vote"
+        );
+    }
+    {
+        let x = Tensor::from_raw(
+            DataType::Int32,
+            vec![2, 1],
+            &[-1i32, 2]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let offsets = [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0];
+        let graph = graph_for(
+            x.dtype,
+            1,
+            2,
+            &labels,
+            6,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0; 9])),
+                ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+                ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+                ("rho", Attribute::Floats(offsets.to_vec())),
+            ],
+        );
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        let mut expected_scores = Vec::new();
+        let mut expected_labels = Vec::new();
+        for x in [-1.0f32, 2.0] {
+            let values = [x, 0.0, 2.0 * x, -2.0 * x];
+            let mut votes = [0; 4];
+            let mut pair = 0;
+            for first in 0..4 {
+                for second in first + 1..4 {
+                    let score = values[first] + values[second] + offsets[pair];
+                    votes[if score > 0.0 { first } else { second }] += 1;
+                    expected_scores.push(score);
+                    pair += 1;
+                }
+            }
+            let winner = votes
+                .iter()
+                .position(|v| v == votes.iter().max().unwrap())
+                .unwrap();
+            expected_labels.push(labels[winner]);
+        }
+        assert_eq!(actual[0].to_vec_i64(), expected_labels);
+        assert_eq!(actual[1].shape, [2, 6]);
+        assert_eq!(actual[1].to_vec_f32(), expected_scores);
+        println!(
+            "PASS: strict four-class SVMClassifier pairwise score order, empty support range and vote labels"
         );
     }
     Ok(())
@@ -12392,9 +12749,11 @@ fn strict_session() -> anyhow::Result<()> {
     check_ml_features(build)?;
     check_label_encoder(build)?;
     check_one_hot_encoder(build)?;
+    check_qmoe(build)?;
     check_linear_regressor(build)?;
     check_linear_classifier(build)?;
     check_svm_regressor(build)?;
+    check_svm_classifier(build)?;
     check_control_flow(build)?;
     check_structural_values(build)?;
     check_classification_losses(build)?;

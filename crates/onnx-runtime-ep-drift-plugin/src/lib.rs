@@ -52,6 +52,7 @@ mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
 mod paged_attention;
+mod qmoe;
 mod quantized_conv;
 mod random;
 mod range;
@@ -141,6 +142,7 @@ struct Backend {
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
+    compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_resident_gather_block_quantized: gather_block_quantized::Compile,
@@ -173,6 +175,7 @@ struct Backend {
     compile_linear_regressor: ml_linear::Compile,
     compile_linear_classifier: ml_linear::CompileClassifier,
     compile_svm_regressor: ml_linear::CompileSvm,
+    compile_svm_classifier: ml_linear::CompileSvmClassifier,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
@@ -262,6 +265,9 @@ impl Backend {
                 compile_block_fp4_matmul: *library
                     .get(b"nxrt_drift_compile_block_fp4_matmul")
                     .map_err(symbol_error)?,
+                compile_qmoe: *library
+                    .get(b"nxrt_drift_compile_qmoe")
+                    .map_err(symbol_error)?,
                 compile_block_fp8_matmul: *library
                     .get(b"nxrt_drift_compile_block_fp8_matmul")
                     .map_err(symbol_error)?,
@@ -306,6 +312,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_label_encoder: *library
                     .get(b"nxrt_drift_compile_label_encoder")
+                    .map_err(symbol_error)?,
+                compile_svm_classifier: *library
+                    .get(b"nxrt_drift_compile_svm_classifier")
                     .map_err(symbol_error)?,
                 compile_svm_regressor: *library
                     .get(b"nxrt_drift_compile_svm_regressor")
@@ -1435,6 +1444,19 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if qmoe::matches(node, opset) {
+            if !qmoe::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift QMoE requires matching symmetric INT4/INT8 expert geometry and float inputs",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if ml_linear::matches(node, opset) {
             if let Err(error) = ml_linear::admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -2004,6 +2026,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if qmoe::matches(node, opset) {
+            return Ok(qmoe::prepare(node, Arc::clone(&self.backend)));
         }
         if ml_linear::matches(node, opset) {
             return ml_linear::prepare(node, Arc::clone(&self.backend));

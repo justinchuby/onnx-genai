@@ -14,7 +14,7 @@ pub enum Labels<'a> {
 }
 
 impl Labels<'_> {
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         match self {
             Self::Ints(values) => values.len(),
             Self::Strings(count) => *count,

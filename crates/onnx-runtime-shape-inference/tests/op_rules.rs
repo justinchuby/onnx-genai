@@ -775,7 +775,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        264,
+        265,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -784,7 +784,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        329,
+        330,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1273,6 +1273,25 @@ fn linear_classifier_infers_exact_label_type_and_class_count() {
     assert_eq!(out_dtype(&output[1..]), DataType::Float32);
     assert_eq!(out_shape(&output), vec![sym(76)]);
     assert_eq!(out_shape(&output[1..]), vec![sym(76), c(3)]);
+}
+
+#[test]
+fn svm_classifier_shapes_include_full_pair_count() {
+    let mut model = with_domain(node("SVMClassifier", 1, 2), "ai.onnx.ml");
+    for (name, value) in [
+        ("classlabels_ints", Attribute::Ints(vec![1, 7, 12, 40])),
+        ("vectors_per_class", Attribute::Ints(vec![1; 4])),
+        ("coefficients", Attribute::Floats(vec![1.0; 12])),
+        ("support_vectors", Attribute::Floats(vec![1.0; 8])),
+        ("rho", Attribute::Floats(vec![0.0; 6])),
+    ] {
+        model = with_attr(model, name, value);
+    }
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(77), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Int64);
+    assert_eq!(out_shape(&output), vec![sym(77)]);
+    assert_eq!(out_dtype(&output[1..]), DataType::Float32);
+    assert_eq!(out_shape(&output[1..]), vec![sym(77), c(6)]);
 }
 
 #[test]
@@ -8529,6 +8548,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "LinearRegressor", 1),
     ("ai.onnx.ml", "Normalizer", 1),
     ("ai.onnx.ml", "OneHotEncoder", 1),
+    ("ai.onnx.ml", "SVMClassifier", 1),
     ("ai.onnx.ml", "SVMRegressor", 1),
     ("ai.onnx.ml", "Scaler", 1),
     ("com.microsoft", "Attention", 1),
