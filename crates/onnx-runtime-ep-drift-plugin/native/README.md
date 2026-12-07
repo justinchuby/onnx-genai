@@ -67,9 +67,12 @@ Each phase must compile into one Drift partition. The test transfers
 host KV snapshots between fixed-shape executors and compares prefill
 and both cached decode steps against the native CPU decoder. Set
 `NXRT_ML_DRIFT_TEST_SHARED_KV=1` with Metal to exercise the production
-`NativeDecodeSession::decode_with_external_kv` path. Each present output
-has its own shared allocation, which is passed to the next executor as
-the corresponding past input.
+`NativeExternalKvDecoder` cursor. Supply the decoder ABI, the port axes
+that vary with query and prefix length, and a shared allocator. The cursor
+binds each present output to a fresh shared allocation and passes it to
+the next executor as the corresponding past input. A failed forward
+keeps the last committed prefix. Changing shapes currently recompiles the
+executor, so per-step load time is separate from GPU execution timing.
 
 ## Platform evidence
 

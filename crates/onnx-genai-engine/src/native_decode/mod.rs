@@ -27,6 +27,8 @@ mod backend;
 mod cpu;
 mod csa;
 mod cuda;
+mod external_kv;
+pub use external_kv::{NativeDecodeExtent, NativeExternalKvBuffer, NativeExternalKvDecoder};
 mod hidden;
 mod io;
 #[cfg(test)]

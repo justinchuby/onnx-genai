@@ -132,6 +132,21 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
 
+    use crate::native_decode::NativeExternalKvBuffer;
+    use onnx_runtime_ep_drift_plugin::shared_tensor::SharedTensor;
+    use std::{ffi::c_void, ptr::NonNull};
+
+    // SAFETY: the native Metal handle owns a distinct, stable allocation.
+    unsafe impl NativeExternalKvBuffer for SharedTensor {
+        fn address(&self) -> NonNull<c_void> {
+            NonNull::new(self.as_ptr().cast()).expect("shared tensor guarantees non-null backing")
+        }
+
+        fn byte_len(&self) -> usize {
+            self.byte_len()
+        }
+    }
+
     #[test]
     fn native_plugin_requires_exclusive_claim_only_in_strict_mode() {
         use onnx_runtime_ep_api::ExecutionProvider;
@@ -158,10 +173,9 @@ mod tests {
     #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a configured backend"]
     fn drift_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> {
         use crate::NativeDecodeSession;
-        use onnx_runtime_ep_drift_plugin::shared_tensor::{SharedBackend, SharedTensor};
-        use onnx_runtime_ir::{DataType, as_static_shape};
-        use onnx_runtime_session::ExternalMemorySpec;
-        use std::collections::BTreeMap;
+        use crate::native_decode::{NativeDecodeExtent, NativeExternalKvDecoder};
+        use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+        use onnx_runtime_ir::DataType;
 
         let model = std::env::var("NXRT_ML_DRIFT_TEST_DECODER")?;
         let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
@@ -189,11 +203,6 @@ mod tests {
             None
         };
         let tokens = [1, 42, 314, 209, 15, 7, 91, 12];
-        enum Extent {
-            Query,
-            Past,
-            Total,
-        }
         let mut ports = Vec::new();
         let mut kv_ports = Vec::new();
         {
@@ -207,14 +216,14 @@ mod tests {
                 }
                 let port = graph.value(id).name.as_deref().unwrap_or_default();
                 let (axis, extent) = match port {
-                    "input_ids" | "position_ids" | "logits" => (1, Extent::Query),
-                    "attention_mask" => (1, Extent::Total),
+                    "input_ids" | "position_ids" | "logits" => (1, NativeDecodeExtent::Query),
+                    "attention_mask" => (1, NativeDecodeExtent::QueryAndPast),
                     name if name.starts_with("past_key_values.") => {
                         let suffix = name.strip_prefix("past_key_values.").unwrap();
                         kv_ports.push((name.to_string(), format!("present.{suffix}")));
-                        (2, Extent::Past)
+                        (2, NativeDecodeExtent::Past)
                     }
-                    name if name.starts_with("present.") => (2, Extent::Total),
+                    name if name.starts_with("present.") => (2, NativeDecodeExtent::QueryAndPast),
                     _ => anyhow::bail!("unexpected SmolLM2 test port {port:?}"),
                 };
                 ports.push((port.to_string(), axis, extent));
@@ -241,27 +250,51 @@ mod tests {
             0,
         )));
         let scope = crate::ProcessorAllocationScope::external_host(books, &manager)?;
+        let template = NativeDecodeDevice::Plugin {
+            library: plugin.into(),
+            registration_name: Some(format!("ml_drift:{backend}")),
+            provider_name: backend.clone(),
+            require_full_graph: true,
+            dimension_overrides: ports
+                .iter()
+                .map(|(port, _, _)| (port.clone(), 0, 1))
+                .collect(),
+            host_arenas: None,
+        };
+        let mut external = if shared_backend.is_some() {
+            Some(NativeExternalKvDecoder::new(
+                model.clone().into(),
+                template.clone(),
+                abi.clone(),
+                ports.clone(),
+            )?)
+        } else {
+            None
+        };
         let load = |query: usize, past: usize| -> anyhow::Result<NativeDecodeSession> {
             let dimension_overrides = ports
                 .iter()
                 .flat_map(|(port, axis, extent)| {
                     let length = match extent {
-                        Extent::Query => query,
-                        Extent::Past => past,
-                        Extent::Total => query + past,
+                        NativeDecodeExtent::Query => query,
+                        NativeDecodeExtent::Past => past,
+                        NativeDecodeExtent::QueryAndPast => query + past,
                     };
                     [(port.clone(), 0, 1), (port.clone(), *axis, length)]
                 })
                 .collect();
             let mut decoder = NativeDecodeSession::load_with_io(
                 &model,
-                NativeDecodeDevice::Plugin {
-                    library: plugin.clone().into(),
-                    registration_name: Some(format!("ml_drift:{backend}")),
-                    provider_name: backend.clone(),
-                    require_full_graph: true,
-                    dimension_overrides,
-                    host_arenas: None,
+                {
+                    let mut selected = template.clone();
+                    if let NativeDecodeDevice::Plugin {
+                        dimension_overrides: dims,
+                        ..
+                    } = &mut selected
+                    {
+                        *dims = dimension_overrides;
+                    }
+                    selected
                 },
                 Some(&abi),
                 None,
@@ -285,98 +318,75 @@ mod tests {
         let mut reference =
             NativeDecodeSession::load_with_io(&model, NativeDecodeDevice::Cpu, Some(&abi), None)?;
         let mut previous = None;
-        let mut shared_past: BTreeMap<String, SharedTensor> = BTreeMap::new();
         let mut query = tokens.to_vec();
         let mut past = 0;
         for stage in ["prefill", "decode 1", "decode 2"] {
-            let mut decoder = load(query.len(), past)?;
-            if let Some(snapshot) = previous.take() {
-                decoder.restore_owned_past_snapshot(snapshot)?;
-            }
-            let actual = if let Some(backend) = &shared_backend {
-                let mut shared_present = BTreeMap::new();
-                let mut bindings = Vec::new();
-                if stage == "prefill" {
-                    let failure = decoder
-                        .decode_with_external_kv(&query, past, &mut [])
+            let actual = if let Some((cursor, allocator)) =
+                external.as_mut().zip(shared_backend.as_ref())
+            {
+                if stage == "decode 1" {
+                    let error = cursor
+                        .forward(&query, |_, _| {
+                            anyhow::bail!("injected shared KV allocation failure")
+                        })
                         .err()
                         .ok_or_else(|| {
                             anyhow::anyhow!(
-                                "external decode unexpectedly accepted missing present buffers"
+                                "expected allocation failure to leave the prefix uncommitted"
                             )
                         })?;
-                    assert!(failure.to_string().contains("all present ports"));
+                    assert!(format!("{error:#}").contains("injected shared KV allocation failure"));
+                    assert_eq!(cursor.prefix_len(), past);
+                    assert_eq!(
+                        cursor.cached_buffers().count(),
+                        abi.kv_inputs.as_ref().unwrap().len()
+                    );
                 }
-                for (input, output) in abi
-                    .kv_inputs
-                    .iter()
-                    .flatten()
-                    .zip(abi.kv_outputs.iter().flatten())
-                {
-                    if let Some(source) = shared_past.get(input) {
-                        // SAFETY: the previously written allocation remains live
-                        // and read-only until all bindings for this step drop.
-                        bindings.push(unsafe {
-                            decoder.bind_external_kv(ExternalMemorySpec::input(
-                                input,
-                                None::<String>,
-                                DataType::Float32,
-                                source.shape().to_vec(),
-                                source.shape().to_vec(),
-                                source.as_ptr().cast(),
-                                source.byte_len(),
-                            ))
-                        }?);
-                    }
-                    let shape = decoder
-                        .inference_session()
-                        .outputs()
-                        .iter()
-                        .find(|port| &port.name == output)
-                        .and_then(|port| as_static_shape(&port.shape))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing static shape for present port {output}")
-                        })?;
-                    let mut destination = backend.allocate(shape.clone())?;
-                    // SAFETY: this is a distinct, writable allocation retained
-                    // in shared_present until the synchronous bindings drop.
-                    bindings.push(unsafe {
-                        decoder.bind_external_kv(ExternalMemorySpec::output(
-                            output,
-                            DataType::Float32,
-                            shape.clone(),
-                            shape,
-                            destination.as_mut_ptr().cast(),
-                            destination.byte_len(),
-                        ))
-                    }?);
-                    shared_present.insert(input.clone(), destination);
-                }
-                let logits = decoder.decode_with_external_kv(&query, past, &mut bindings)?;
-                assert!(
-                    bindings
-                        .iter()
-                        .all(|binding| binding.transfer_stats() == Default::default())
+                let logits = cursor.forward(&query, |dtype, shape| {
+                    anyhow::ensure!(
+                        dtype == DataType::Float32,
+                        "Drift shared Metal cache needs FP32, got {dtype:?}"
+                    );
+                    Ok(allocator.allocate(shape.to_vec())?)
+                })?;
+                assert_eq!(cursor.prefix_len(), past + query.len());
+                let graph = cursor
+                    .compiled_graph()
+                    .expect("successful external forward compiled its graph");
+                assert_eq!(graph.nodes.len(), 1);
+                let node = graph.nodes.values().next().unwrap();
+                assert_eq!(node.op_type, "NativePluginFused");
+                assert_eq!(
+                    node.device.expect("Drift partition placement").device_type,
+                    device
                 );
-                drop(bindings);
+
                 assert!(
-                    shared_past
-                        .values()
-                        .all(|tensor| tensor.transfers() == (1, 1))
+                    cursor
+                        .binding_transfer_stats()
+                        .iter()
+                        .all(|stats| *stats == Default::default())
                 );
                 assert!(
-                    shared_present
-                        .values()
-                        .all(|tensor| tensor.transfers() == (0, 1))
+                    cursor
+                        .cached_buffers()
+                        .all(|(_, tensor)| tensor.transfers() == (0, 1))
                 );
                 println!(
                     "Drift Metal {stage}: {} shared KV outputs and no host binding transfers",
-                    shared_present.len()
+                    cursor.cached_buffers().count()
                 );
-                shared_past = shared_present;
                 logits
             } else {
-                decoder.decode(&query, past)?
+                let mut decoder = load(query.len(), past)?;
+                if let Some(snapshot) = previous.take() {
+                    decoder.restore_owned_past_snapshot(snapshot)?;
+                }
+                let logits = decoder.decode(&query, past)?;
+                if stage != "decode 2" {
+                    previous = Some(decoder.snapshot_past()?);
+                }
+                logits
             };
             let expected = reference.decode(&query, past)?;
             let actual = actual
@@ -397,9 +407,6 @@ mod tests {
             println!(
                 "Drift {backend} {stage}: one partition, greedy token {token}, max logit error {max_error}"
             );
-            if shared_backend.is_none() && stage != "decode 2" {
-                previous = Some(decoder.snapshot_past()?);
-            }
             past += query.len();
             query = vec![u32::try_from(token)?];
         }
