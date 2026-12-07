@@ -4645,7 +4645,8 @@ MAIN_FUNCTION($0) {
 
 static ml_drift::TensorHandle AttentionValues(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &probabilities,
-    const ml_drift::TensorHandle &value, bool bfloat = false) {
+    const ml_drift::TensorHandle &value, bool bfloat = false,
+    std::optional<float> pullback_root = std::nullopt) {
   using namespace ml_drift;
   const auto p = probabilities.tensor_desc.GetBHWCShape();
   const auto v = value.tensor_desc.GetBHWCShape();
@@ -4655,6 +4656,7 @@ static ml_drift::TensorHandle AttentionValues(
   op->AddSrcTensor("values", value.tensor_desc);
   op->AddDstTensor("dst", output.tensor_desc);
   op->args_.AddInt("head_group", p.h / v.h);
+  if (pullback_root) op->args_.AddFloat("pullback_root", *pullback_root);
   op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   op->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -4666,7 +4668,21 @@ MAIN_FUNCTION($0) {
   int value_head = head / args.head_group;
   float4 sum = args.dst::zero_value;
 )";
-  if (!bfloat) {
+  if (pullback_root) {
+    op->code_ += R"(
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 grad = args.probabilities.Read(qpos, head, block, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int token = block * 4 + lane;
+      if (token < args.values.Width()) {
+        float4 scaled = args.values.Read(token, value_head, slice, 0) * args.pullback_root;
+        sum += grad[lane] * scaled;
+      }
+    }
+  }
+  sum *= args.pullback_root;
+)";
+  } else if (!bfloat) {
     op->code_ += R"(
   for (int block = 0; block < args.probabilities.Slices(); ++block) {
     float4 prob = args.probabilities.Read(qpos, head, block, 0);
@@ -9343,6 +9359,79 @@ nxrt_drift_compile_inverse(const int32_t geometry[4], char *error, size_t error_
   }
 }
 
+// Portable onnax derivative. Replacing both pivot contributions mirrors
+// ScatterND in the verified function, including a first-maximum tie break.
+static ml_drift::TensorHandle CenteredAttentionDerivative(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &probability,
+    const ml_drift::TensorHandle &gradient) {
+  using namespace ml_drift;
+  const auto shape = probability.tensor_desc.GetBHWCShape();
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<FixedGridOperation>(int3(shape.w, shape.h, 1));
+  op->AddSrcTensor("p", probability.tensor_desc);
+  op->AddSrcTensor("dp", gradient.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      ucl::GetGlobalId<2>() != 0) return;
+  int pivot = 0;
+  float maximum = args.p.Read(x, y, 0, 0).x;
+  for (int slice = 0; slice < args.dst.Slices(); ++slice) {
+    float4 p = args.p.Read(x, y, slice, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int key = 4 * slice + lane;
+      if (key < args.dst.Channels() && p[lane] > maximum) {
+        maximum = p[lane];
+        pivot = key;
+      }
+    }
+  }
+  float pivot_dp = args.dp.Read(x, y, pivot / 4, 0)[pivot % 4];
+  float center = 0.0f;
+  for (int slice = 0; slice < args.dst.Slices(); ++slice) {
+    float4 p = args.p.Read(x, y, slice, 0);
+    float4 dp = args.dp.Read(x, y, slice, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int key = 4 * slice + lane;
+      if (key < args.dst.Channels()) {
+        float diff = key == pivot ? 0.0f : dp[lane] - pivot_dp;
+        center += p[lane] * diff;
+      }
+    }
+  }
+  float remainder = 0.0f;
+  for (int slice = 0; slice < args.dst.Slices(); ++slice) {
+    float4 p = args.p.Read(x, y, slice, 0);
+    float4 dp = args.dp.Read(x, y, slice, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int key = 4 * slice + lane;
+      if (key < args.dst.Channels() && key != pivot) {
+        remainder += p[lane] * ((dp[lane] - pivot_dp) - center);
+      }
+    }
+  }
+  for (int slice = 0; slice < args.dst.Slices(); ++slice) {
+    float4 p = args.p.Read(x, y, slice, 0);
+    float4 dp = args.dp.Read(x, y, slice, 0);
+    float4 result = args.dst::zero_value;
+    for (int lane = 0; lane < 4; ++lane) {
+      int key = 4 * slice + lane;
+      if (key < args.dst.Channels()) {
+        result[lane] = key == pivot ? -remainder : p[lane] * ((dp[lane] - pivot_dp) - center);
+      }
+    }
+    args.dst.Write(result, x, y, slice, 0);
+  }
+}
+)";
+  builder.AddGpuOperation({probability, gradient}, output, std::move(op),
+                          "onnax_attention_vjp_centered_derivative");
+  return output;
+}
+
 // Packed/explicit-head tensor views are normalized to [1,B*H,T,D] so the
 // forward attention helpers can share their masks, grouping, and causal logic.
 extern "C" NxrtDriftGraph *
@@ -9352,16 +9441,15 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     if (!dims) throw std::invalid_argument("ML Drift AttentionVJP requires geometry");
     const int batch = dims[0], sq = dims[1], sk = dims[2];
     const int qheads = dims[3], kheads = dims[4], depth = dims[5], rank = dims[6];
-    const int recompute = dims[7], flags = dims[8], mask_type = dims[9], outputs = dims[10];
-    const bool causal = (flags & 1) != 0;
-    const bool exporter_dv = (flags & 2) != 0;
+    const int recompute = dims[7], mode = dims[8], mask_type = dims[9], outputs = dims[10];
+    const bool causal = (mode & 1) != 0, exporter_pullback = (mode & 2) != 0;
     const float scale = std::bit_cast<float>(dims[11]);
     const int *mask_dims = dims + 12;
     if (batch <= 0 || sq <= 0 || sk <= 0 || kheads <= 0 || qheads <= 0 ||
         qheads % kheads != 0 || depth < 8 || depth % 8 != 0 || depth > 256 ||
         !(scale > 0.0f) || !std::isfinite(scale) || (rank != 3 && rank != 4) ||
-        (recompute != 0 && recompute != 1) || flags < 0 || flags > 3 ||
-        (exporter_dv && (outputs != 4 || mask_type != 0)) ||
+        (recompute != 0 && recompute != 1) || mode < 0 || mode > 3 ||
+        (exporter_pullback && mask_type != 0) ||
         mask_type < 0 || mask_type > 2 || outputs < 1 || outputs > 7 ||
         (recompute && depth < 32)) {
       throw std::invalid_argument("ML Drift AttentionVJP has invalid rank, head, scale, or output configuration");
@@ -9431,11 +9519,15 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     const auto raw = AttentionScores(builder, q, k, mask ? &*mask : nullptr, nullptr,
                                       qheads, mask_dims, mask_dims[3] == 1,
                                       causal, 0, scale, 0.0f, true, -1,
-                                      nullptr, false, false, causal && exporter_dv);
-    const auto p = AttentionSoftmax(builder, raw, nullptr, exporter_dv);
-    if (recompute && (outputs & 3)) y = AttentionValues(builder, p, v);
+                                      nullptr, false, false, causal && exporter_pullback);
+    const auto p = AttentionSoftmax(builder, raw, nullptr, exporter_pullback);
     std::optional<TensorHandle> ds;
-    if (outputs & 3) {
+    if (exporter_pullback && (outputs & 3)) {
+      const auto dp = AttentionScores(builder, g, v, nullptr, nullptr, qheads,
+                                       nullptr, false, false, 0, 1.0f, 0.0f, false, -1);
+      ds = CenteredAttentionDerivative(builder, p, dp);
+    } else if (outputs & 3) {
+      if (recompute) y = AttentionValues(builder, p, v);
       const auto delta = builder.Reduce(builder.Elementwise(*y, g, OperationType::kMul),
                                         Reduce::Type::kSum, {Axis::kChannels});
       auto ds_shape = p.tensor_desc.GetBHWCShape();
@@ -9473,13 +9565,15 @@ MAIN_FUNCTION($0) {
 )";
       builder.AddGpuOperation({p, g, v, delta}, *ds, std::move(op), "onnax_attention_vjp_ds");
     }
-    const auto key_gradient = [&](const TensorHandle &weights, const TensorHandle &rows) {
+    const auto key_gradient = [&](const TensorHandle &weights, const TensorHandle &rows,
+                                  std::optional<float> pullback_root = std::nullopt) {
       auto result = builder.AddTensor(BHWC(1, batch * kheads, sk, depth), DataType::kFloat32);
       auto op = std::make_unique<GPUOperation>();
       op->AddSrcTensor("weights", weights.tensor_desc);
       op->AddSrcTensor("rows", rows.tensor_desc);
       op->AddDstTensor("dst", result.tensor_desc);
       op->args_.AddInt("groups", qheads / kheads);
+      if (pullback_root) op->args_.AddFloat("pullback_root", *pullback_root);
       op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
       op->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -9491,17 +9585,22 @@ MAIN_FUNCTION($0) {
   for (int group = 0; group < args.groups; ++group) {
     int qh = head * args.groups + group;
 )";
-      if (exporter_dv) {
+      if (exporter_pullback) {
         // MatMul sums token products before ReduceSum combines head groups.
         // A zero probability still participates in IEEE multiplication.
         op->code_ += R"(
     float4 group_result = ucl::Init<float4>(0.0f);
     for (int q = 0; q < args.rows.Width(); ++q) {
       float weight = args.weights.Read(q, qh, pos / 4)[pos % 4];
-      group_result += weight * args.rows.Read(q, qh, slice);
-    }
-    result += group_result;
+      float4 value = args.rows.Read(q, qh, slice);
 )";
+        if (pullback_root) op->code_ += "      value *= args.pullback_root;\n";
+        op->code_ += R"(
+      group_result += weight * value;
+    }
+)";
+        if (pullback_root) op->code_ += "    group_result *= args.pullback_root;\n";
+        op->code_ += "    result += group_result;\n";
       } else {
         op->code_ += R"(
     for (int q = 0; q < args.rows.Width(); ++q) {
@@ -9527,8 +9626,9 @@ MAIN_FUNCTION($0) {
       graph->outputs.push_back(grad.id);
       graph->output_ports.push_back({grad.tensor_desc.GetBHWCShape(), DataType::kFloat32});
     };
-    if (outputs & 1) add_output(AttentionValues(builder, *ds, k), qheads, sq);
-    if (outputs & 2) add_output(key_gradient(*ds, q), kheads, sk);
+    const auto pullback_root = exporter_pullback ? std::optional(std::sqrt(scale)) : std::nullopt;
+    if (outputs & 1) add_output(AttentionValues(builder, *ds, k, false, pullback_root), qheads, sq);
+    if (outputs & 2) add_output(key_gradient(*ds, q, pullback_root), kheads, sk);
     if (outputs & 4) add_output(key_gradient(p, g), kheads, sk);
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift AttentionVJP",

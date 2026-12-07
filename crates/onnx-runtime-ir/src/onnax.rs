@@ -170,10 +170,12 @@ fn matches_attribute(actual: &[AttributeProto], expected: Attr) -> bool {
     attribute(expected).as_slice() == [normalized]
 }
 
-/// Plugin classifier tag for the verified exporter dV causal-bias lowering.
+/// Plugin classifier tag for verified exporter dV with a causal bias.
 pub const VERIFIED_DV_CAUSAL_BIAS: u8 = 2;
 /// Plugin classifier tag for verified exporter dV without a causal bias.
 pub const VERIFIED_DV_UNMASKED: u8 = 3;
+/// Plugin classifier tag for an exporter Q or K centered softmax pullback.
+pub const VERIFIED_CENTERED_PULLBACK: u8 = 4;
 
 /// Inspect serialized declarations from an optional plugin loader callback.
 /// Large or unrecognized declarations stay on their ordinary ONNX path.
@@ -187,16 +189,12 @@ pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
     if is_sum_to_shape_function(&function) {
         return 1;
     }
-    if crate::onnax_attention_dv::verified_explicit_dv(&function) {
-        return if crate::attention_vjp::AttentionVjp::parse(&function.name)
-            .is_some_and(|config| config.causal)
-        {
-            VERIFIED_DV_CAUSAL_BIAS
-        } else {
-            VERIFIED_DV_UNMASKED
-        };
+    match crate::onnax_attention_pullback::verified_attention_pullback(&function) {
+        Some(config) if config.outputs != [2] => VERIFIED_CENTERED_PULLBACK,
+        Some(config) if config.causal => VERIFIED_DV_CAUSAL_BIAS,
+        Some(_) => VERIFIED_DV_UNMASKED,
+        None => 0,
     }
-    0
 }
 
 #[cfg(test)]

@@ -179,11 +179,12 @@ outputs, grouped heads, packed and explicit head layouts, and boolean or
 additive masks. It computes selected gradients on the GPU using dense score
 buffers. Model-local function bodies remain executable through their ordinary
 ONNX definitions unless the provider verifies the declared semantics.
-The loader recognizes exported opset-25 dV-only bodies with explicit scale,
-rank-three packed heads or rank-four explicit heads, and saved or recomputed
-outputs. This verified path covers causal and noncausal attention without a mask. The
-loader verifies the full structure before selecting GPU execution and expands
-exported dQ/dK functions into their declared ONNX operators.
+The loader recognizes exported opset-25 dQ, dK and dV bodies with explicit
+scale, rank-three packed or rank-four explicit heads, and saved or recomputed
+outputs. This verified path covers causal and noncausal attention without an
+external mask. The dQ and dK kernels select the first probability maximum and
+replace its cotangent to conserve each softmax row, as in the exported body.
+The loader expands unmatched functions into their declared ONNX operators.
 FP32 Einsum uses the shared ONNX equation planner. Compatible contractions run
 through batched GPU MatMul. A GPU product-and-sum kernel covers other equations,
 including repeated labels, ellipsis broadcasting and variadic inputs. Sessions

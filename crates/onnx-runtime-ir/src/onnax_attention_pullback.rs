@@ -89,16 +89,7 @@ impl<'a> Matcher<'a> {
     }
 
     fn constant(&mut self, value: TensorProto) -> Option<&'a str> {
-        self.node(
-            "Constant",
-            &[],
-            &[AttributeProto {
-                name: "value".into(),
-                r#type: attribute_proto::AttributeType::Tensor as i32,
-                t: Some(value),
-                ..Default::default()
-            }],
-        )
+        self.node("Constant", &[], &[tensor_attribute(value)])
     }
 
     fn dim(&mut self, x: &str, axis: i64) -> Option<&'a str> {
@@ -133,6 +124,88 @@ impl<'a> Matcher<'a> {
         self.plain("Unsqueeze", &[x, axis])
     }
 
+    fn reshape(&mut self, x: &str, shape: &str) -> Option<&'a str> {
+        self.int("Reshape", &[x, shape], "allowzero", 1)
+    }
+
+    fn flatten_heads(&mut self, x: &str, q: &str, width: &str) -> Option<&'a str> {
+        let batch = self.dim(q, 0)?;
+        let heads = self.ints(&[self.config.query_heads as i64])?;
+        let queries = self.dim(q, 2)?;
+        let shape = self.int("Concat", &[batch, heads, queries, width], "axis", 0)?;
+        self.reshape(x, shape)
+    }
+
+    fn restore(&mut self, x: &'a str, primal: &str) -> Option<&'a str> {
+        if self.config.rank == 4 {
+            return Some(x);
+        }
+        let x = self.transpose(x, &[0, 2, 1, 3])?;
+        let shape = self.plain("Shape", &[primal])?;
+        self.reshape(x, shape)
+    }
+
+    fn reduce_kv(&mut self, x: &str, primal: &str) -> Option<&'a str> {
+        let axis = self.ints(&[2])?;
+        let reduced = self.int("ReduceSum", &[x, axis], "keepdims", 0)?;
+        self.restore(reduced, primal)
+    }
+
+    fn centered_softmax_product(&mut self, probability: &str, dp: &str) -> Option<&'a str> {
+        let dp = self.int("Cast", &[dp], "to", 1)?;
+        let probability_shape = self.plain("Shape", &[probability])?;
+        let dp = self.plain("Expand", &[dp, probability_shape])?;
+        let last = self.ints(&[-1])?;
+        let pivot = self.node(
+            "ArgMax",
+            &[probability],
+            &[integer("axis", -1), integer("keepdims", 1)],
+        )?;
+        let flat = self.ints(&[-1])?;
+        let rows = self.plain("Size", &[pivot])?;
+        let width = self.int("Shape", &[probability], "start", -1)?;
+        let axis = self.ints(&[0])?;
+        let width = self.plain("Squeeze", &[width, axis])?;
+        let start = self.int_scalar(0)?;
+        let step = self.int_scalar(1)?;
+        let indices = self.plain("Range", &[start, rows, step])?;
+        let row_start = self.plain("Mul", &[indices, width])?;
+        let flat_pivot = self.reshape(pivot, flat)?;
+        let flat_index = self.plain("Add", &[row_start, flat_pivot])?;
+        let axis = self.ints(&[-1])?;
+        let coordinates = self.plain("Unsqueeze", &[flat_index, axis])?;
+        let shape = self.plain("Shape", &[flat_index])?;
+        let zero = TensorProto {
+            data_type: tensor_proto::DataType::Float as i32,
+            dims: vec![1],
+            float_data: vec![0.0],
+            ..Default::default()
+        };
+        let zeros = self.node("ConstantOfShape", &[shape], &[tensor_attribute(zero)])?;
+        let shape = self.plain("Shape", &[dp])?;
+        let dp_flat = self.reshape(dp, flat)?;
+        let pivot_value = self.int("Gather", &[dp_flat, flat_index], "axis", 0)?;
+        let pivot_shape = self.plain("Shape", &[pivot])?;
+        let pivot_value = self.reshape(pivot_value, pivot_shape)?;
+        let differences = self.plain("Sub", &[dp, pivot_value])?;
+        let differences = self.reshape(differences, flat)?;
+        let differences = self.plain("ScatterND", &[differences, coordinates, zeros])?;
+        let differences = self.reshape(differences, shape)?;
+        let weighted = self.plain("Mul", &[probability, differences])?;
+        let total = self.int("ReduceSum", &[weighted, last], "keepdims", 1)?;
+        let centered = self.plain("Sub", &[differences, total])?;
+        let deriv = self.plain("Mul", &[probability, centered])?;
+        let deriv = self.reshape(deriv, flat)?;
+        let others_flat = self.plain("ScatterND", &[deriv, coordinates, zeros])?;
+        let others = self.reshape(others_flat, shape)?;
+        let correction = self.int("ReduceSum", &[others, last], "keepdims", 1)?;
+        let correction = self.plain("Neg", &[correction])?;
+        let correction = self.reshape(correction, flat)?;
+        let conserved = self.plain("ScatterND", &[others_flat, coordinates, correction])?;
+        let conserved = self.reshape(conserved, shape)?;
+        self.int("Cast", &[conserved], "to", 1)
+    }
+
     fn positions(&mut self, value: &str) -> Option<&'a str> {
         let tokens = self.dim(value, 2)?;
         let axis = self.ints(&[0])?;
@@ -145,8 +218,14 @@ impl<'a> Matcher<'a> {
     }
 
     // Match the body emitted by onnax 2795b70 with explicit FP32 scale,
-    // no external mask or window, and only the V cotangent requested.
-    fn pullback(&mut self, q: &'a str, k: &'a str, v: &'a str, g: &'a str) -> Option<&'a str> {
+    // no external mask or window, and any requested Q/K/V cotangents.
+    fn pullback(
+        &mut self,
+        q: &'a str,
+        k: &'a str,
+        v: &'a str,
+        g: &'a str,
+    ) -> Option<[Option<&'a str>; 3]> {
         let hq = self.config.query_heads as i64;
         let hk = self.config.key_heads as i64;
         let scale = f32::from_bits(self.config.scale_bits);
@@ -170,19 +249,15 @@ impl<'a> Matcher<'a> {
         let v4 = self.to_heads(v, hk)?;
         let q5 = self.group(q4)?;
         let k5 = self.lift_kv(k4)?;
-        self.lift_kv(v4)?;
+        let v5 = self.lift_kv(v4)?;
         let scale = self.float(scale)?;
         let root = self.plain("Sqrt", &[scale])?;
         let sq = self.plain("Mul", &[q5, root])?;
         let sk = self.plain("Mul", &[k5, root])?;
-        let sk = self.transpose(sk, &[0, 1, 2, 4, 3])?;
-        let raw = self.plain("MatMul", &[sq, sk])?;
+        let sk_t = self.transpose(sk, &[0, 1, 2, 4, 3])?;
+        let raw = self.plain("MatMul", &[sq, sk_t])?;
         let keys = self.dim(k4, 2)?;
-        let batch = self.dim(q4, 0)?;
-        let heads = self.ints(&[hq])?;
-        let queries = self.dim(q4, 2)?;
-        let shape = self.int("Concat", &[batch, heads, queries, keys], "axis", 0)?;
-        let scores = self.int("Reshape", &[raw, shape], "allowzero", 1)?;
+        let scores = self.flatten_heads(raw, q4, keys)?;
         let scores = if self.config.causal {
             let q = self.positions(q4)?;
             let k = self.positions(k4)?;
@@ -205,38 +280,55 @@ impl<'a> Matcher<'a> {
         let probability = self.int("Softmax", &[safe], "axis", -1)?;
         let zero = self.float(0.0)?;
         let probability = self.plain("Where", &[empty, zero, probability])?;
-        let probability = self.int("Cast", &[probability], "to", 1)?;
-        let probability = self.group(probability)?;
+        let p = self.int("Cast", &[probability], "to", 1)?;
+        let p5 = self.group(p)?;
         let g4 = self.to_heads(g, hq)?;
         let g5 = self.group(g4)?;
-        let probability = self.transpose(probability, &[0, 1, 2, 4, 3])?;
-        let dv = self.plain("MatMul", &[probability, g5])?;
-        let axis = self.ints(&[2])?;
-        let dv = self.int("ReduceSum", &[dv, axis], "keepdims", 0)?;
-        if self.config.rank == 3 {
-            let dv = self.transpose(dv, &[0, 2, 1, 3])?;
-            let shape = self.plain("Shape", &[v])?;
-            return self.int("Reshape", &[dv, shape], "allowzero", 1);
+        let mut result = [None; 3];
+        if self.config.outputs.contains(&2) {
+            let p_t = self.transpose(p5, &[0, 1, 2, 4, 3])?;
+            let dv = self.plain("MatMul", &[p_t, g5])?;
+            result[2] = Some(self.reduce_kv(dv, v)?);
         }
-        Some(dv)
+        let need_dq = self.config.outputs.contains(&0);
+        let need_dk = self.config.outputs.contains(&1);
+        if need_dq || need_dk {
+            let v_t = self.transpose(v5, &[0, 1, 2, 4, 3])?;
+            let dp = self.plain("MatMul", &[g5, v_t])?;
+            let keys = self.dim(k4, 2)?;
+            let dp = self.flatten_heads(dp, q4, keys)?;
+            let ds = self.centered_softmax_product(probability, dp)?;
+            let ds = self.group(ds)?;
+            if need_dq {
+                let dq = self.plain("MatMul", &[ds, sk])?;
+                let dq = self.plain("Mul", &[dq, root])?;
+                let width = self.dim(q4, 3)?;
+                let dq = self.flatten_heads(dq, q4, width)?;
+                result[0] = Some(self.restore(dq, q)?);
+            }
+            if need_dk {
+                let ds_t = self.transpose(ds, &[0, 1, 2, 4, 3])?;
+                let dk = self.plain("MatMul", &[ds_t, sq])?;
+                let dk = self.plain("Mul", &[dk, root])?;
+                result[1] = Some(self.reduce_kv(dk, k)?);
+            }
+        }
+        Some(result)
     }
 }
 
-pub(crate) fn verified_explicit_dv(function: &FunctionProto) -> bool {
-    let Some(config) = AttentionVjp::parse(&function.name) else {
-        return false;
-    };
+pub(crate) fn verified_attention_pullback(function: &FunctionProto) -> Option<AttentionVjp> {
+    let config = AttentionVjp::parse(&function.name)?;
     if function.domain != "pkg.onnax"
         || !function.overload.is_empty()
         || !function.attribute.is_empty()
         || !function.attribute_proto.is_empty()
         || config.mask != 0
-        || config.outputs != [2]
-        || function.output.len() != 1
+        || function.output.len() != config.outputs.len()
         || !matches!(function.opset_import.as_slice(), [opset]
             if crate::normalize_domain(&opset.domain).is_empty() && opset.version == 25)
     {
-        return false;
+        return None;
     }
 
     let names = function
@@ -245,19 +337,33 @@ pub(crate) fn verified_explicit_dv(function: &FunctionProto) -> bool {
         .map(String::as_str)
         .collect::<HashSet<_>>();
     if names.len() != function.input.len() || names.contains("") {
-        return false;
+        return None;
     }
     let (q, k, v, g) = match (config.recompute, function.input.as_slice()) {
         (false, [q, k, v, _, g, _mask]) | (true, [q, k, v, g, _mask]) => (q, k, v, g),
-        _ => return false,
+        _ => return None,
     };
     let mut matcher = Matcher {
         nodes: function.node.iter(),
         names,
         config,
     };
-    matcher.pullback(q, k, v, g) == Some(function.output[0].as_str())
-        && matcher.nodes.next().is_none()
+    (matcher.pullback(q, k, v, g).is_some_and(|outputs| {
+        outputs
+            .into_iter()
+            .flatten()
+            .eq(function.output.iter().map(String::as_str))
+    }) && matcher.nodes.next().is_none())
+    .then_some(matcher.config)
+}
+
+fn tensor_attribute(value: TensorProto) -> AttributeProto {
+    AttributeProto {
+        name: "value".into(),
+        r#type: attribute_proto::AttributeType::Tensor as i32,
+        t: Some(value),
+        ..Default::default()
+    }
 }
 
 fn integer(name: &str, value: i64) -> AttributeProto {

@@ -6872,6 +6872,124 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
     Ok(())
 }
 
+fn check_verified_onnax_centered_pullback(
+    path: &std::path::Path,
+    device: &str,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ir::onnx;
+    use prost::Message as _;
+
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?
+        .without_cpu_fallback(),
+    );
+    let saved = include_bytes!("fixtures/onnax-attention-dqdk-explicit-op25.onnx");
+    let causal = include_bytes!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx");
+    let build = |model: Vec<u8>| {
+        InferenceSession::builder()
+            .model_bytes(model)
+            .execution_provider(provider.clone())
+            .build()
+    };
+
+    for (bytes, packed) in [(saved.as_slice(), false), (causal.as_slice(), true)] {
+        let mut proto = onnx::ModelProto::decode(bytes)?;
+        if !packed {
+            // The declared exporter function does not read saved Y. An
+            // arbitrary tensor on that edge must leave both gradients intact.
+            proto.graph.as_mut().expect("pinned graph").node[1].input[3] = "q".to_owned();
+        }
+        let mut session = build(proto.encode_to_vec())?;
+        let qs = if packed {
+            &[1, 2, 64][..]
+        } else {
+            &[1, 2, 2, 32][..]
+        };
+        let ks = if packed {
+            &[1, 3, 32][..]
+        } else {
+            &[1, 1, 3, 32][..]
+        };
+        let mut q = [0.0f32; 128];
+        let mut k = [0.0f32; 96];
+        let mut v = [0.0f32; 96];
+        let mut g = [0.0f32; 128];
+        let mut dq = [0.0f64; 128];
+        let mut dk = [0.0f64; 96];
+        let mut dv = [0.0f64; 96];
+        let keys = [-1.0, 0.5, 2.0];
+        let values = [1.0, -2.0, 5.0];
+        for j in 0..3 {
+            k[j * 32] = keys[j] as f32;
+            k[j * 32 + 1] = 0.5;
+            v[j * 32] = values[j] as f32;
+        }
+        for row in 0..4 {
+            let x = (row + 1) as f64 * 0.25;
+            q[row * 32] = x as f32;
+            g[row * 32] = 1.0;
+            let count = if packed { row / 2 + 1 } else { 3 };
+            let weights: Vec<_> = keys[..count]
+                .iter()
+                .map(|&key| (0.5 * x * key).exp())
+                .collect();
+            let total = weights.iter().sum::<f64>();
+            let mean = weights.iter().zip(values).map(|(w, v)| w * v).sum::<f64>() / total;
+            for j in 0..count {
+                let probability = weights[j] / total;
+                let ds = probability * (values[j] - mean);
+                dq[row * 32] += 0.5 * ds * keys[j];
+                dk[j * 32] += 0.5 * ds * x;
+                dv[j * 32] += probability;
+            }
+        }
+        let q = Tensor::from_f32(qs, &q)?;
+        let k = Tensor::from_f32(ks, &k)?;
+        let g = Tensor::from_f32(qs, &g)?;
+        let v = Tensor::from_f32(ks, &v)?;
+        let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        let expected = [&dq[..], &dk[..], &dv[..]];
+        // The exporter preserves output creation order in the model.
+        let slots: &[usize] = if packed { &[2, 0, 1] } else { &[0, 1] };
+        assert_eq!(result.len() - 1, slots.len());
+        for (&slot, tensor) in slots.iter().zip(&result[1..]) {
+            assert_eq!(tensor.shape, if slot == 0 { qs } else { ks });
+            for (i, (actual, &expected)) in tensor
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[slot])
+                .enumerate()
+            {
+                anyhow::ensure!(
+                    (actual as f64 - expected).abs() < 2e-6,
+                    "exported VJP gradient {slot}, index {i}, packed={packed}: {actual} != {expected}"
+                );
+            }
+        }
+        // A huge common upstream value cancels before weighting. This is
+        // exact even though the QK logits and the probability row are nonuniform.
+        let mut constant = [0.0f32; 96];
+        for value in constant.iter_mut().step_by(32) {
+            *value = 1e20;
+        }
+        let v = Tensor::from_f32(ks, &constant)?;
+        let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        for (&slot, tensor) in slots.iter().zip(&result[1..]) {
+            if slot < 2 {
+                assert!(tensor.to_vec_f32().into_iter().all(|x| x == 0.0));
+            }
+        }
+    }
+    println!("PASS: exporter-centered dQ/dK ignores saved Y and conserves rows with large shifts");
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -15731,6 +15849,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_sum_to_shape_model_bytes(&path, &device)?;
     check_verified_onnax_attention_model_bytes(&path, &device)?;
     check_verified_onnax_causal_dv(&path, &device)?;
+    check_verified_onnax_centered_pullback(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;
