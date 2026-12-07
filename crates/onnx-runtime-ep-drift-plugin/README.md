@@ -5,7 +5,8 @@ The plugin uses the nxrt Session plugin bridge. Set
 [`drift_backend.h`](native/drift_backend.h). The bridge uses host
 allocations at the boundary. The backend manages GPU allocations, dispatch,
 and completion. Current operator coverage includes static FP32 elementwise operations, including broadcasting for rank at most four, FP32 MatMul with equal batch prefixes or a shared right matrix,
-and row-wise Gather from an FP32 matrix with integer indices.
+and Gather of 32-, 64-, and 128-bit elements along any axis with INT32 or INT64 indices.
+FP32 row-wise embedding lookups retain their specialized lowering.
 
 To exercise the physical GPU through the Session on macOS, first build the
 Metal backend using the pinned ML Drift checkout, then build the nxrt plugin

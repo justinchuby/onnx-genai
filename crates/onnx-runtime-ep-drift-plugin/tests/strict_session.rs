@@ -3497,6 +3497,80 @@ fn check_space_depth(
     Ok(())
 }
 
+fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let values = [
+        i64::MIN,
+        9_007_199_254_740_993,
+        -2,
+        i64::MAX,
+        4,
+        5,
+        -6,
+        7,
+        8,
+        9,
+        10,
+        -11,
+    ];
+    let data = Tensor::from_i64(&[2, 3, 2], &values)?;
+    for (index_shape, indices, output_shape) in [
+        (vec![2, 2], vec![-1, 0, 0, 1], vec![2, 2, 2, 2]),
+        (vec![], vec![-2], vec![2, 2]),
+        (vec![0], vec![], vec![2, 0, 2]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let x = graph.create_named_value("data", DataType::Int64, static_shape([2, 3, 2]));
+        let ids = graph.create_named_value(
+            "indices",
+            DataType::Int64,
+            static_shape(index_shape.iter().copied()),
+        );
+        let y = graph.create_named_value(
+            "output",
+            DataType::Int64,
+            static_shape(output_shape.iter().copied()),
+        );
+        graph.add_input(x);
+        graph.add_input(ids);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Gather", vec![Some(x), Some(ids)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(-2));
+        graph.insert_node(node);
+
+        let mut session = build(graph)?;
+        let index_tensor = Tensor::from_i64(&index_shape, &indices)?;
+        let result = session.run(&[("data", &data), ("indices", &index_tensor)])?;
+        let mut expected = Vec::new();
+        for batch in 0..2 {
+            for &index in &indices {
+                let start = batch * 6 + 2 * index.rem_euclid(3) as usize;
+                expected.extend(
+                    values[start..start + 2]
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes()),
+                );
+            }
+        }
+        anyhow::ensure!(
+            result[0].dtype == DataType::Int64
+                && result[0].shape == output_shape
+                && result[0].as_bytes() == expected,
+            "strict Gather axis -2 changed the shape or INT64 bits for indices {index_shape:?}"
+        );
+        println!("PASS: strict INT64 Gather axis -2 with indices {index_shape:?}");
+
+        if index_shape.is_empty() {
+            let invalid = Tensor::from_i64(&[], &[-4])?;
+            let error = session
+                .run(&[("data", &data), ("indices", &invalid)])
+                .unwrap_err();
+            anyhow::ensure!(error.to_string().contains("index -4 is outside"), "{error}");
+        }
+    }
+    Ok(())
+}
+
 fn check_gather_elements(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4778,6 +4852,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_conv2d(build)?;
     check_space_depth(build)?;
+    check_gather(build)?;
     check_gather_elements(build)?;
     check_window_pool(build)?;
     let mut gather_nd = Graph::new();
