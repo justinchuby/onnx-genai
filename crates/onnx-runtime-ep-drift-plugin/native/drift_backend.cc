@@ -1708,12 +1708,14 @@ static ml_drift::TensorHandle MaskInvalidSoftmaxRows(
   ElementwiseDescriptor invalid;
   for (const char lane : {'x', 'y', 'z', 'w'}) {
     const std::string field(1, lane);
+    const std::string destination = "out_value." + field;
     classify.code += "{ uint bits = ucl::Reinterpret<float, uint>(in_value." + field +
-        "); out_value." + field +
-        " = (bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u) ? 2.0f "
-        ": (bits == 0xff800000u ? 0.0f : 1.0f); }\n";
-    invalid.code += "out_value." + field + " = in_value." + field +
-                    " == 1.0f ? 0.0f : 1.0f;\n";
+        "); float code = 1.0f;\n"
+        "  if (bits == 0xff800000u) { code = 0.0f; }\n"
+        "  if (bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u) { code = 2.0f; }\n"
+        "  " + destination + " = code; }\n";
+    invalid.code += destination + " = 1.0f;\n"
+                    "if (in_value." + field + " == 1.0f) { " + destination + " = 0.0f; }\n";
   }
   // A NaN or positive infinity invalidates the entire group. A group of
   // exclusively negative infinities is invalid too.
