@@ -105,6 +105,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             | ("Bernoulli", 15..)
             | ("Multinomial", 7..)
             | ("Det", 11..)
+            | ("TfIdfVectorizer", 9..)
             | ("NegativeLogLikelihoodLoss" | "SoftmaxCrossEntropyLoss", 12..)
             | ("RNN", 1)
             | ("RNN" | "GRU" | "LSTM", 7..)

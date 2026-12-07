@@ -379,6 +379,13 @@ nxrt_drift_compile_sampler(int32_t mode, int32_t rows, int32_t classes,
                           int32_t samples, int32_t result_words,
                           char *error, size_t error_size);
 
+// geometry: batch, row size, output width, token words (1 or 2), maximum
+// stride, groups, grams, and pool words. Each group and gram uses four words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
+                        const int32_t *groups, const int32_t *grams,
+                        const int32_t *pool, char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size);

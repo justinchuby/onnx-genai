@@ -8,6 +8,12 @@ can use ordinary host bindings or Metal shared bindings for supported dense
 FP32 tensors. See [platform evidence](native/README.md#platform-evidence) for
 validated backend and device combinations.
 
+The deployable Session plugin is built from `src/`. It loads the native GPU
+backend built from `native/`. The strict Session integration test lives in
+`tests/`, and the decoder performance benchmark is a Cargo bench in the
+Session crate. Applications use the same Session or native GenAI APIs that
+the validation targets exercise.
+
 Native GenAI callers can set `require_full_graph: true` on
 `NativeDecodeDevice::Plugin` and use the
 registration name `ml_drift:<backend>`. The Session then rejects a graph
@@ -115,6 +121,8 @@ FP32 NegativeLogLikelihoodLoss and SoftmaxCrossEntropyLoss compute per-label
 losses and reductions on the GPU. They support class weights and ignored
 labels. SoftmaxCrossEntropyLoss also supports the optional log-probability
 output from the same graph.
+TfIdfVectorizer matches numeric INT32 and INT64 tokens on the GPU, including
+skip-grams and sparse output coordinates. It supports TF, IDF and TFIDF modes.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects

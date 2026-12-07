@@ -51,6 +51,7 @@ mod scatter;
 mod semantic_state;
 mod slice;
 mod stft;
+mod tfidf;
 mod top_k;
 mod transpose;
 mod unique;
@@ -142,6 +143,7 @@ struct Backend {
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
+    compile_tfidf: tfidf::Compile,
     compile_det: det::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
@@ -236,6 +238,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
+                    .map_err(symbol_error)?,
+                compile_tfidf: *library
+                    .get(b"nxrt_drift_compile_tfidf")
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
@@ -1206,6 +1211,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if node.is_default_domain() && node.op_type == tfidf::OP {
+            if let Err(error) = tfidf::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "Det" {
             if opset < 11
                 || !matches!(dtypes, [dtype] if det::Storage::from_dtype(*dtype).is_some())
@@ -1665,6 +1681,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
+            return tfidf::prepare(node, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(

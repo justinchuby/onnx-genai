@@ -6417,13 +6417,13 @@ nxrt_drift_compile_sampler(int32_t mode, int32_t rows, int32_t classes,
     int row = element / args.samples;
     float total = args.data.Read(row, 0, args.last_class / 4)[args.last_class % 4];
     float below_total = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(total) - 1u);
-    float target = min(total * unit, below_total);
+    float draw_threshold = min(total * unit, below_total);
     int lo = 0;
     int hi = args.last_class;
     while (lo < hi) {
       int middle = lo + (hi - lo) / 2;
       float bound = args.data.Read(row, 0, middle / 4)[middle % 4];
-      if (target < bound) { hi = middle; } else { lo = middle + 1; }
+      if (draw_threshold < bound) { hi = middle; } else { lo = middle + 1; }
     }
     result[lane] = lo;
 )";
@@ -6608,6 +6608,202 @@ nxrt_drift_compile_loss(const int32_t geometry[3], int32_t reduction,
     }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift classification loss",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
+                        const int32_t *groups, const int32_t *grams,
+                        const int32_t *pool, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || mode < 0 || mode > 2) {
+      throw std::invalid_argument("ML Drift TfIdfVectorizer has invalid geometry or weighting mode");
+    }
+    const int batch = geometry[0], row_size = geometry[1], width = geometry[2];
+    const int words = geometry[3], max_stride = geometry[4], group_count = geometry[5];
+    const int gram_count = geometry[6], pool_words = geometry[7];
+    if (row_size < 0 || (words != 1 && words != 2) || max_stride <= 0 ||
+        group_count < 0 || gram_count < 0 || pool_words < 0 || pool_words % 2 != 0 ||
+        (group_count == 0) != (gram_count == 0) ||
+        (gram_count == 0) != (pool_words == 0)) {
+      throw std::invalid_argument("ML Drift TfIdfVectorizer has inconsistent row or vocabulary geometry");
+    }
+    const int32_t result_dims[] = {batch, width};
+    const int32_t token_dims[] = {batch, row_size, words};
+    const int32_t group_dims[] = {group_count, 4};
+    const int32_t gram_dims[] = {gram_count, 4};
+    const bool active = row_size != 0 && group_count != 0;
+    const BHWC token_shape(1, 1, 1, active ? Channels(token_dims, 3) : 1);
+    const BHWC result_shape(1, 1, 1, Channels(result_dims, 2));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto tokens = builder.AddTensor(token_shape, DataType::kInt32);
+    const auto result = builder.AddTensor(result_shape, DataType::kInt32);
+    auto op = FlatOutputProgram(result);
+    op->AddSrcTensor("tokens", tokens.tensor_desc);
+    std::vector<TensorHandle> sources{tokens};
+    if (!active) {
+      // GLES still needs a bound input buffer. The dummy contains one zero.
+      op->code_ += R"(
+  args.dst.Write(ucl::Init<int4>(args.tokens.Read(0, 0, 0).x), 0, 0, slice);
+}
+)";
+    } else {
+      Channels(group_dims, 2);
+      Channels(gram_dims, 2);
+      if (!groups || !grams || !pool || pool_words > INT32_MAX - 3) {
+        throw std::invalid_argument("ML Drift TfIdfVectorizer vocabulary buffers must be valid");
+      }
+      // Validate the sparse directory before uploading it. Each group owns a
+      // disjoint, nonempty range of increasing-length n-grams.
+      int previous_output = -1;
+      int next_gram = 0;
+      for (int g = 0; g < group_count; ++g) {
+        const int32_t *group = groups + g * 4;
+        if (group[0] <= previous_output || group[0] >= width ||
+            group[1] != next_gram || group[2] <= group[1] || group[2] > gram_count) {
+          throw std::invalid_argument("ML Drift TfIdfVectorizer has an invalid sparse output directory");
+        }
+        int last_length = 0;
+        int shortest_skipping = 0;
+        for (int i = group[1]; i < group[2]; ++i) {
+          const int32_t *gram = grams + i * 4;
+          if (gram[0] < 0 || gram[1] <= 0 || gram[1] < last_length ||
+              int64_t{gram[0]} + gram[1] > pool_words / 2) {
+            throw std::invalid_argument("ML Drift TfIdfVectorizer n-gram is outside the token pool");
+          }
+          last_length = gram[1];
+          if (gram[1] > 1 && shortest_skipping == 0) shortest_skipping = gram[1];
+        }
+        if (group[3] != shortest_skipping) {
+          throw std::invalid_argument("ML Drift TfIdfVectorizer has invalid minimum skip-gram length");
+        }
+        previous_output = group[0];
+        next_gram = group[2];
+      }
+      if (next_gram != gram_count) {
+        throw std::invalid_argument("ML Drift TfIdfVectorizer sparse directory does not cover the pool");
+      }
+      auto constant = [&](const char *name, const int32_t *data, int size) {
+        TensorDescriptor contents(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+        contents.SetBHWCShape(BHWC(1, 1, 1, size));
+        contents.UploadData(data);
+        const auto tensor = builder.AddConstantTensor(std::move(contents));
+        sources.push_back(tensor);
+        op->AddSrcTensor(name, tensor.tensor_desc);
+      };
+      constant("groups", groups, group_count * 4);
+      constant("grams", grams, gram_count * 4);
+      constant("pool", pool, pool_words);
+      op->args_.AddInt("width", width);
+      op->args_.AddInt("row_size", row_size);
+      op->args_.AddInt("word_count", words);
+      op->args_.AddInt("max_stride", std::min(max_stride, std::max(1, row_size - 1)));
+      op->args_.AddInt("mode", mode);
+      op->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int item = 4 * slice + lane;
+    if (item >= args.dst.Channels()) continue;
+    int feature = item % args.width;
+    int row_start = (item / args.width) * args.row_size;
+    int lo = 0;
+    int hi = args.groups.Slices();
+    while (lo < hi) {
+      int mid = lo + (hi - lo) / 2;
+      int key = args.groups.Read(0, 0, mid).x;
+      if (key < feature) { lo = mid + 1; }
+      else { hi = mid; }
+    }
+    if (lo >= args.groups.Slices()) continue;
+    int4 group = args.groups.Read(0, 0, lo);
+    if (group.x != feature) continue;
+    int first_length = args.grams.Read(0, 0, group.y).y;
+    if (first_length > args.row_size) continue;
+    int max_distance = 1;
+    if (group.w > 1) {
+      max_distance = max(1, min(args.max_stride, (args.row_size - 1) / (group.w - 1)));
+    }
+    float accumulated = 0.0f;
+    uint special_bits = 0u;
+    for (int distance = 1; distance <= max_distance; ++distance) {
+      int min_length = first_length;
+      if (distance != 1) { min_length = group.w; }
+      int last_start = args.row_size - 1 - (min_length - 1) * distance;
+      for (int start = 0; start <= last_start; ++start) {
+        int reach = (args.row_size - 1 - start) / distance;
+        for (int g = group.y; g < group.z; ++g) {
+          int4 gram = args.grams.Read(0, 0, g);
+          if (distance != 1 && gram.y == 1) continue;
+          if (gram.y - 1 > reach) break;
+          bool same = true;
+          for (int part = 0; part < gram.y; ++part) {
+            int token_index = row_start + start + part * distance;
+            int word = token_index * args.word_count;
+            int4 token_slice = args.tokens.Read(0, 0, word / 4);
+            int low_word = token_slice[word % 4];
+            int high_word = 0;
+            if (args.word_count == 2) { high_word = token_slice[(word % 4) + 1]; }
+            else if (low_word < 0) { high_word = -1; }
+            int at = 2 * (gram.x + part);
+            int4 expected_slice = args.pool.Read(0, 0, at / 4);
+            if (low_word != expected_slice[at % 4] ||
+                high_word != expected_slice[(at % 4) + 1]) {
+              same = false;
+              break;
+            }
+          }
+          if (!same) continue;
+          if (args.mode == 0) {
+            accumulated += 1.0f;
+          } else {
+            uint weight_bits = ucl::Reinterpret<int, uint>(gram.z);
+            uint magnitude = weight_bits & 0x7fffffffu;
+            if (args.mode == 1) {
+              // Preserve the latest match in distance/start/length order,
+              // including when distinct grams share an output index.
+              special_bits = weight_bits;
+            } else if (magnitude >= 0x7f800000u) {
+              if (magnitude > 0x7f800000u ||
+                  (special_bits != 0u && special_bits != weight_bits)) {
+                special_bits = 0x7fc00000u;
+              } else {
+                special_bits = weight_bits;
+              }
+            } else if (special_bits == 0u) {
+              accumulated += ucl::Reinterpret<uint, float>(weight_bits);
+            }
+          }
+        }
+      }
+    }
+    if (args.mode != 1 && special_bits == 0u) {
+      special_bits = ucl::Reinterpret<float, uint>(accumulated);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(special_bits);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    }
+    builder.AddGpuOperation(sources, result, std::move(op), "onnx_tfidf_vectorize");
+    graph->inputs = {tokens.id};
+    graph->input_ports = {{token_shape, DataType::kInt32}};
+    graph->outputs = {result.id};
+    graph->output_ports = {{result_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift TfIdfVectorizer",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

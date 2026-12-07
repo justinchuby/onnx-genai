@@ -5371,6 +5371,202 @@ fn check_classification_losses(
     Ok(())
 }
 
+fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let wide = (1_i64 << 32) + 7;
+    for (
+        mode,
+        dtype,
+        input_shape,
+        input,
+        counts,
+        pool,
+        indexes,
+        weights,
+        [min_gram, max_skip],
+        expected,
+    ) in [
+        (
+            "TF",
+            DataType::Int32,
+            vec![12],
+            vec![1, 1, 3, 3, 3, 7, 8, 6, 7, 5, 6, 8],
+            vec![0, 4],
+            vec![2, 3, 5, 4, 5, 6, 7, 8, 6, 7],
+            vec![0, 1, 2, 3, 4, 5, 6],
+            vec![],
+            [2, 5],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 1.0],
+        ),
+        (
+            "TF",
+            DataType::Int64,
+            vec![2, 5],
+            vec![-1, 7, -1, 7, -1, wide, -1, 7, wide, -1],
+            vec![0, 2],
+            vec![-1, wide, -1, 7, 7, -1, -1, -1, wide, -1],
+            vec![2, 7, 2, 2, 2, 9],
+            vec![2.0, 4.0, 5.0, 7.0, 13.0, 2.0],
+            [1, 1],
+            vec![
+                0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0,
+                0.0, 2.0, 0.0, 2.0,
+            ],
+        ),
+        (
+            "IDF",
+            DataType::Int64,
+            vec![2, 5],
+            vec![-1, 7, -1, 7, -1, wide, -1, 7, wide, -1],
+            vec![0, 2],
+            vec![-1, wide, -1, 7, 7, -1, -1, -1, wide, -1],
+            vec![2, 7, 2, 2, 2, 9],
+            vec![2.0, 4.0, 5.0, 7.0, 13.0, 2.0],
+            [1, 1],
+            vec![
+                0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0,
+                0.0, 4.0, 0.0, 2.0,
+            ],
+        ),
+        (
+            "TFIDF",
+            DataType::Int64,
+            vec![2, 5],
+            vec![-1, 7, -1, 7, -1, wide, -1, 7, wide, -1],
+            vec![0, 2],
+            vec![-1, wide, -1, 7, 7, -1, -1, -1, wide, -1],
+            vec![2, 7, 2, 2, 2, 9],
+            vec![2.0, 4.0, 5.0, 7.0, 13.0, 2.0],
+            [1, 1],
+            vec![
+                0.0, 0.0, 56.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0,
+                0.0, 8.0, 0.0, 4.0,
+            ],
+        ),
+        (
+            "IDF",
+            DataType::Int32,
+            vec![2],
+            vec![7, -1],
+            vec![0, 2],
+            vec![-1, wide, -1, 7, 7, -1, -1, -1, wide, -1],
+            vec![2, 7, 2, 2, 2, 9],
+            vec![2.0, 4.0, 5.0, 7.0, 13.0, 2.0],
+            [1, 1],
+            // INT32 7 may match [7,-1] but never [wide,-1].
+            vec![0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            "TFIDF",
+            DataType::Int64,
+            vec![1, 4],
+            vec![3, 7, 5, -8],
+            vec![0, 0, 0],
+            vec![3, 5, -8],
+            vec![0],
+            vec![0.5],
+            [3, i64::MAX],
+            // No constant stride matches this trigram in the row.
+            vec![0.0],
+        ),
+        (
+            "TFIDF",
+            DataType::Int64,
+            vec![5],
+            vec![3, 7, 5, 7, -8],
+            vec![0, 0, 0],
+            vec![3, 5, -8],
+            vec![0],
+            vec![0.5],
+            [3, i64::MAX],
+            vec![0.5],
+        ),
+    ] {
+        let features = *indexes.iter().max().unwrap() as usize + 1;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let seq = Dim::Symbolic(graph.intern_symbol("tokens_per_document"));
+        let output_shape = if input_shape.len() == 1 {
+            vec![features]
+        } else {
+            vec![input_shape[0], features]
+        };
+        let token_shape = if input_shape.len() == 1 {
+            vec![seq]
+        } else {
+            vec![Dim::Static(input_shape[0]), seq]
+        };
+        let tokens = graph.create_named_value("tokens", dtype, token_shape);
+        let output = graph.create_named_value(
+            "features",
+            DataType::Float32,
+            static_shape(output_shape.iter().copied()),
+        );
+        graph.add_input(tokens);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "TfIdfVectorizer",
+            vec![Some(tokens)],
+            vec![output],
+        );
+        node.attributes.extend([
+            ("mode".into(), Attribute::String(mode.as_bytes().to_vec())),
+            (
+                "max_gram_length".into(),
+                Attribute::Int(counts.len() as i64),
+            ),
+            ("min_gram_length".into(), Attribute::Int(min_gram)),
+            ("max_skip_count".into(), Attribute::Int(max_skip)),
+            ("ngram_counts".into(), Attribute::Ints(counts)),
+            ("ngram_indexes".into(), Attribute::Ints(indexes)),
+            ("pool_int64s".into(), Attribute::Ints(pool)),
+        ]);
+        if !weights.is_empty() {
+            node.attributes
+                .insert("weights".into(), Attribute::Floats(weights));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph).map_err(|error| {
+            anyhow::anyhow!("build strict TfIdfVectorizer {mode} {dtype:?}: {error:#}")
+        })?;
+        let make_tokens = |shape: &[usize], input: &[i64]| {
+            if dtype == DataType::Int64 {
+                Tensor::from_i64(shape, input)
+            } else {
+                let bytes: Vec<_> = input
+                    .iter()
+                    .flat_map(|&v| (v as i32).to_le_bytes())
+                    .collect();
+                Tensor::from_raw(dtype, shape.to_vec(), &bytes)
+            }
+        };
+        let mut empty_shape = input_shape.clone();
+        *empty_shape.last_mut().unwrap() = 0;
+        let empty_expected = vec![0.0; output_shape.iter().product()];
+        for (shape, input, expected) in [
+            (&input_shape, input.as_slice(), &expected),
+            (&empty_shape, &[][..], &empty_expected),
+            (&input_shape, input.as_slice(), &expected),
+        ] {
+            let tensor = make_tokens(shape, input)?;
+            let actual = session.run(&[("tokens", &tensor)]).map_err(|error| {
+                anyhow::anyhow!("run strict TfIdfVectorizer {mode} {dtype:?} {shape:?}: {error:#}")
+            })?;
+            assert_eq!(actual[0].dtype, DataType::Float32);
+            assert_eq!(actual[0].shape, output_shape);
+            assert_eq!(
+                &actual[0].to_vec_f32(),
+                expected,
+                "{mode} {dtype:?} {shape:?}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict TfIdfVectorizer sparse numeric tokens, three weighting modes, skip distances and changing row lengths"
+    );
+    Ok(())
+}
+
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
     use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
@@ -8271,6 +8467,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_det(build)?;
     check_det_fp16(build)?;
     check_einsum(build)?;
+    check_tfidf(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;
     check_rnn(build)?;
