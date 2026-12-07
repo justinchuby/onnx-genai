@@ -28,6 +28,7 @@ mod code;
 mod ffi_helpers;
 mod host;
 pub mod input_backing;
+pub mod model_function;
 pub mod native_arena;
 mod output_allocation;
 pub mod resources;
@@ -45,7 +46,9 @@ use runtime::{PluginKernelShared, PluginRuntime};
 pub const RETAIN_MODEL_FUNCTION_SYMBOL: &[u8] = b"nxrt_plugin_retain_model_function";
 
 /// Inspect a bounded protobuf-encoded ONNX FunctionProto before loader inlining.
-/// A result of 1 requests retention for regular graph capability discovery.
+/// Zero declines retention. One requests regular capability discovery.
+/// Tags above one request a provider-local specialization. Such tags only reach
+/// a plugin's OrtNode after the host re-verifies the declaration and projected body.
 /// This function neither claims a node nor guarantees successful compilation.
 pub type RetainModelFunction = unsafe extern "C" fn(*const u8, usize, u64) -> u8;
 

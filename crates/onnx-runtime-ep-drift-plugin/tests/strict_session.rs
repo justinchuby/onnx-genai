@@ -6613,6 +6613,124 @@ fn check_verified_onnax_attention_model_bytes(
     Ok(())
 }
 
+fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::ExecutionProvider as _;
+    use onnx_runtime_ir::onnx;
+    use prost::Message as _;
+
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?
+        .without_cpu_fallback(),
+    );
+    // Exact function bodies exported by onnax 2795b70. Only the graph name
+    // and the output type information were filled in after export.
+    let saved = include_bytes!("fixtures/onnax-attention-dv-causal-op25.onnx");
+    let packed = include_bytes!("fixtures/onnax-attention-dv-rank3-causal-recompute-op25.onnx");
+    let build = |model: Vec<u8>| {
+        InferenceSession::builder()
+            .model_bytes(model)
+            .execution_provider(provider.clone())
+            .build()
+    };
+    let mut seed = [0.0f32; 128];
+    for lane in (0..128).step_by(32) {
+        seed[lane] = 1.0;
+    }
+    let mut blocked_key = [0.0f32; 96];
+    blocked_key[64] = f32::NAN;
+    for (model, qs, ks) in [
+        (
+            saved.as_slice(),
+            &[1usize, 2, 2, 32][..],
+            &[1usize, 1, 3, 32][..],
+        ),
+        (packed.as_slice(), &[1, 2, 64][..], &[1, 3, 32][..]),
+    ] {
+        let mut session = build(model.to_vec())?;
+        let q = Tensor::from_f32(qs, &[0.0; 128])?;
+        let v = Tensor::from_f32(ks, &[0.0; 96])?;
+        let g = Tensor::from_f32(qs, &seed)?;
+        let k = Tensor::from_f32(ks, &[0.0; 96])?;
+        let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        let mut expected = [0.0f32; 96];
+        expected[0] = 3.0;
+        expected[32] = 1.0;
+        assert_eq!(result[1].to_vec_f32(), expected);
+        let k = Tensor::from_f32(ks, &blocked_key)?;
+        let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        assert!(result[1].to_vec_f32().into_iter().all(f32::is_nan));
+    }
+
+    let mut changed = onnx::ModelProto::decode(saved.as_slice())?;
+    changed.functions[0]
+        .node
+        .iter_mut()
+        .find(|node| node.op_type == "LessOrEqual")
+        .expect("pinned exporter causal predicate")
+        .op_type = "GreaterOrEqual".to_owned();
+    let (expanded, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &changed.encode_to_vec(),
+        std::path::Path::new("."),
+        &|node, opset, dtypes, function, shadowed| {
+            provider.retains_model_function(node, opset, dtypes, function, shadowed)
+        },
+        &Default::default(),
+    )?;
+    assert!(
+        expanded
+            .nodes
+            .values()
+            .any(|node| node.op_type == "GreaterOrEqual")
+    );
+    assert!(
+        expanded
+            .nodes
+            .values()
+            .all(|node| node.domain != "pkg.onnax")
+    );
+
+    // Deleting the function exposes a standalone private call with exactly
+    // the same name. Even a valid-looking ONNX model/node property cannot
+    // change its existing mask behavior or acquire the trusted host tag.
+    changed.functions.clear();
+    let graph = changed.graph.as_mut().expect("pinned fixture graph");
+    graph.node[1]
+        .metadata_props
+        .push(onnx::StringStringEntryProto {
+            key: "nxrt.model_function".to_owned(),
+            value: "2".to_owned(),
+        });
+    let mut standalone = build(changed.encode_to_vec())?;
+    let q = Tensor::from_f32(&[1, 2, 2, 32], &[0.0; 128])?;
+    let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let k = Tensor::from_f32(&[1, 1, 3, 32], &blocked_key)?;
+    let g = Tensor::from_f32(&[1, 2, 2, 32], &seed)?;
+    let result = standalone.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+    let mut expected = [0.0; 96];
+    expected[0] = 3.0;
+    expected[32] = 1.0;
+    assert_eq!(result[1].to_vec_f32(), expected);
+    changed.graph.as_mut().expect("pinned fixture graph").node[1]
+        .attribute
+        .push(onnx::AttributeProto {
+            name: "nxrt.model_function".to_owned(),
+            r#type: onnx::attribute_proto::AttributeType::Int as i32,
+            i: 2,
+            ..Default::default()
+        });
+    assert!(build(changed.encode_to_vec()).is_err());
+    println!(
+        "PASS: verified causal dV preserves additive mask arithmetic and ignores spoofed tags"
+    );
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -15470,6 +15588,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_attention_vjp(build)?;
     check_sum_to_shape_model_bytes(&path, &device)?;
     check_verified_onnax_attention_model_bytes(&path, &device)?;
+    check_verified_onnax_causal_dv(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;

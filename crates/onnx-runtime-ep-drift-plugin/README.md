@@ -179,7 +179,7 @@ buffers. Model-local function bodies remain executable through their ordinary
 ONNX definitions unless the provider verifies the declared semantics.
 The loader recognizes exported opset-25 dV-only bodies with explicit scale,
 rank-three packed heads or rank-four explicit heads, and saved or recomputed
-outputs. This verified path covers noncausal attention without a mask. The
+outputs. This verified path covers causal and noncausal attention without a mask. The
 loader verifies the full structure before selecting GPU execution and expands
 exported dQ/dK functions into their declared ONNX operators.
 FP32 Einsum uses the shared ONNX equation planner. Compatible contractions run

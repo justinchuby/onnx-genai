@@ -170,14 +170,31 @@ fn matches_attribute(actual: &[AttributeProto], expected: Attr) -> bool {
     attribute(expected).as_slice() == [normalized]
 }
 
+/// Plugin classifier tag for the verified exporter dV causal-bias lowering.
+pub const VERIFIED_DV_CAUSAL_BIAS: u8 = 2;
+
 /// Inspect serialized declarations from an optional plugin loader callback.
-/// The canonical declaration is small. Larger declarations are left to ONNX.
-pub fn is_verified_serialized_function(bytes: &[u8]) -> bool {
-    bytes.len() <= 16 * 1024
-        && FunctionProto::decode(bytes).is_ok_and(|function| {
-            is_sum_to_shape_function(&function)
-                || crate::onnax_attention_dv::verified_explicit_dv(&function)
-        })
+/// Large or unrecognized declarations stay on their ordinary ONNX path.
+pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
+    if bytes.len() > 16 * 1024 {
+        return 0;
+    }
+    let Ok(function) = FunctionProto::decode(bytes) else {
+        return 0;
+    };
+    if is_sum_to_shape_function(&function) {
+        return 1;
+    }
+    if crate::onnax_attention_dv::verified_explicit_dv(&function) {
+        return if crate::attention_vjp::AttentionVjp::parse(&function.name)
+            .is_some_and(|config| config.causal)
+        {
+            VERIFIED_DV_CAUSAL_BIAS
+        } else {
+            1
+        };
+    }
+    0
 }
 
 #[cfg(test)]

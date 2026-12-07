@@ -2275,7 +2275,11 @@ impl ExecutionProvider for DriftProvider {
             return kind.prepare(node, Arc::clone(&self.backend));
         }
         if let Some(config) = attention_vjp::config(node, opset) {
-            return Ok(attention_vjp::prepare(config, Arc::clone(&self.backend)));
+            return Ok(attention_vjp::prepare(
+                config,
+                node,
+                Arc::clone(&self.backend),
+            ));
         }
         if sum_to_shape::matches(node, opset) {
             return Ok(sum_to_shape::prepare(Arc::clone(&self.backend)));
@@ -4642,9 +4646,7 @@ pub unsafe extern "C" fn nxrt_plugin_retain_model_function(
     }
     // SAFETY: the configured host guarantees a live readable protobuf buffer.
     let declaration = unsafe { std::slice::from_raw_parts(function, length) };
-    u8::from(onnx_runtime_ir::onnax::is_verified_serialized_function(
-        declaration,
-    ))
+    onnx_runtime_ir::onnax::classify_verified_serialized_function(declaration)
 }
 
 /// # Safety

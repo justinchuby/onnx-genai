@@ -69,15 +69,19 @@ impl PluginFunctionMatcher {
     }
 
     fn retains(&self, function: &onnx_runtime_ir::onnx::FunctionProto, opset: u64) -> bool {
+        self.classify(function, opset) != 0
+    }
+
+    fn classify(&self, function: &onnx_runtime_ir::onnx::FunctionProto, opset: u64) -> u8 {
         use prost::Message as _;
         const MAX_DECLARATION_BYTES: usize = 16 * 1024;
         if function.encoded_len() > MAX_DECLARATION_BYTES {
-            return false;
+            return 0;
         }
         let bytes = function.encode_to_vec();
         // SAFETY: the configured plugin stays loaded and the encoded bytes
         // remain valid for the synchronous optional callback.
-        unsafe { (self.callback)(bytes.as_ptr(), bytes.len(), opset) == 1 }
+        unsafe { (self.callback)(bytes.as_ptr(), bytes.len(), opset) }
     }
 }
 
@@ -703,50 +707,97 @@ impl PluginFusionCostModel {
     }
 }
 
+fn model_function_catalog<'a>(graph: &'a Graph, inherited: &'a Graph) -> &'a Graph {
+    if graph.model_functions.is_empty() {
+        inherited
+    } else {
+        graph
+    }
+}
+
+/// Zero means an ordinary node. A local function needs a matching classification
+/// for both its original protobuf and the actual executable body.
+fn verified_model_function(
+    graph: &Graph,
+    catalog: &Graph,
+    node_id: NodeId,
+    matcher: Option<&PluginFunctionMatcher>,
+) -> Option<u8> {
+    let node = graph.node(node_id);
+    let key = onnx_runtime_ir::ModelFunctionKey::from_node(node);
+    let Some(function) = catalog.model_functions.get(&key) else {
+        return Some(0);
+    };
+    let matcher = matcher?;
+    if !node.attributes.is_empty() {
+        return None;
+    }
+    let opset = graph.effective_opset(node).unwrap_or(0);
+    let classify = |declaration: &onnx_runtime_ir::onnx::FunctionProto| {
+        let local =
+            onnx_runtime_ir::function_has_local_calls(declaration, |domain, name, overload| {
+                catalog
+                    .model_functions
+                    .contains_key(&onnx_runtime_ir::ModelFunctionKey::new(
+                        domain, name, overload,
+                    ))
+            });
+        if local {
+            0
+        } else {
+            matcher.classify(declaration, opset)
+        }
+    };
+    let declared = classify(&function.declaration);
+    (declared != 0
+        && onnx_runtime_loader::encode_model_function(function)
+            .is_ok_and(|body| classify(&body) == declared))
+    .then_some(declared)
+}
+
 fn verified_model_functions(
     graph: &Graph,
     inherited: &Graph,
     node_id: NodeId,
     matcher: Option<&PluginFunctionMatcher>,
 ) -> bool {
-    let node = graph.node(node_id);
-    let catalog = if graph.model_functions.is_empty() {
-        inherited
-    } else {
-        graph
-    };
-    let key = onnx_runtime_ir::ModelFunctionKey::from_node(node);
-    if let Some(function) = catalog.model_functions.get(&key) {
-        let opset = graph.effective_opset(node).unwrap_or(0);
-        let no_local_calls = |declaration: &onnx_runtime_ir::onnx::FunctionProto| {
-            !onnx_runtime_ir::function_has_local_calls(declaration, |domain, name, overload| {
-                catalog
-                    .model_functions
-                    .contains_key(&onnx_runtime_ir::ModelFunctionKey::new(
-                        domain, name, overload,
-                    ))
+    let catalog = model_function_catalog(graph, inherited);
+    verified_model_function(graph, catalog, node_id, matcher).is_some()
+        && graph
+            .subgraphs
+            .iter()
+            .filter(|((id, _), _)| *id == node_id)
+            .all(|(_, body)| {
+                body.nodes
+                    .keys()
+                    .all(|id| verified_model_functions(body, catalog, id, matcher))
             })
-        };
-        if !node.attributes.is_empty()
-            || !matcher.is_some_and(|matcher| {
-                no_local_calls(&function.declaration)
-                    && matcher.retains(&function.declaration, opset)
-                    && onnx_runtime_loader::encode_model_function(function)
-                        .is_ok_and(|body| no_local_calls(&body) && matcher.retains(&body, opset))
-            })
-        {
-            return false;
+}
+
+fn has_model_function_catalog(graph: &Graph) -> bool {
+    !graph.model_functions.is_empty() || graph.subgraphs.values().any(has_model_function_catalog)
+}
+
+fn attach_model_function_specializations(
+    graph: &Graph,
+    inherited: &Graph,
+    projection: &mut Graph,
+    matcher: &PluginFunctionMatcher,
+) {
+    let catalog = model_function_catalog(graph, inherited);
+    for id in graph.nodes.keys() {
+        let tag = verified_model_function(graph, catalog, id, Some(matcher))
+            .filter(|&tag| tag > 1)
+            .and_then(std::num::NonZeroU8::new);
+        projection
+            .node_mut(id)
+            .set_verified_function_specialization(tag);
+    }
+    for (key, body) in &graph.subgraphs {
+        if let Some(target) = projection.subgraphs.get_mut(key) {
+            attach_model_function_specializations(body, catalog, target, matcher);
         }
     }
-    graph
-        .subgraphs
-        .iter()
-        .filter(|((id, _), _)| *id == node_id)
-        .all(|(_, body)| {
-            body.nodes
-                .keys()
-                .all(|id| verified_model_functions(body, catalog, id, matcher))
-        })
 }
 
 impl OptimizationPass for PluginFusionPass {
@@ -784,8 +835,21 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 PluginClaimRequirement::AtLeastOneNode
             };
+        let projected;
+        let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
+            && has_model_function_catalog(graph)
+        {
+            projected = {
+                let mut projection = graph.clone();
+                attach_model_function_specializations(graph, graph, &mut projection, matcher);
+                projection
+            };
+            &projected
+        } else {
+            &*graph
+        };
         let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
-            graph,
+            plugin_graph,
             ctx.initializer_resolver(),
             &self.library,
             registration.as_deref(),

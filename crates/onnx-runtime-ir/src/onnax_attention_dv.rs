@@ -72,6 +72,14 @@ impl<'a> Matcher<'a> {
         })
     }
 
+    fn int_scalar(&mut self, value: i64) -> Option<&'a str> {
+        self.constant(TensorProto {
+            data_type: tensor_proto::DataType::Int64 as i32,
+            int64_data: vec![value],
+            ..Default::default()
+        })
+    }
+
     fn float(&mut self, value: f32) -> Option<&'a str> {
         self.constant(TensorProto {
             data_type: tensor_proto::DataType::Float as i32,
@@ -125,15 +133,26 @@ impl<'a> Matcher<'a> {
         self.plain("Unsqueeze", &[x, axis])
     }
 
-    // Match the body emitted by onnax 2795b70 with explicit FP32 scale, no
-    // bias or causal constraint, and only the V cotangent requested.
+    fn positions(&mut self, value: &str) -> Option<&'a str> {
+        let tokens = self.dim(value, 2)?;
+        let axis = self.ints(&[0])?;
+        let stop = self.plain("Squeeze", &[tokens, axis])?;
+        let start = self.int_scalar(0)?;
+        let step = self.int_scalar(1)?;
+        let positions = self.plain("Range", &[start, stop, step])?;
+        let axis = self.ints(&[1])?;
+        self.plain("Unsqueeze", &[positions, axis])
+    }
+
+    // Match the body emitted by onnax 2795b70 with explicit FP32 scale,
+    // no external mask or window, and only the V cotangent requested.
     fn pullback(&mut self, q: &'a str, k: &'a str, v: &'a str, g: &'a str) -> Option<&'a str> {
         let hq = self.config.query_heads as i64;
         let hk = self.config.key_heads as i64;
         let scale = f32::from_bits(self.config.scale_bits);
         if self.config.recompute {
             let mut attrs = vec![
-                integer("is_causal", 0),
+                integer("is_causal", i64::from(self.config.causal)),
                 AttributeProto {
                     name: "scale".into(),
                     r#type: attribute_proto::AttributeType::Float as i32,
@@ -164,6 +183,18 @@ impl<'a> Matcher<'a> {
         let queries = self.dim(q4, 2)?;
         let shape = self.int("Concat", &[batch, heads, queries, keys], "axis", 0)?;
         let scores = self.int("Reshape", &[raw, shape], "allowzero", 1)?;
+        let scores = if self.config.causal {
+            let q = self.positions(q4)?;
+            let k = self.positions(k4)?;
+            let k = self.transpose(k, &[1, 0])?;
+            let allowed = self.plain("LessOrEqual", &[k, q])?;
+            let zero = self.float(0.0)?;
+            let infinity = self.float(f32::NEG_INFINITY)?;
+            let bias = self.plain("Where", &[allowed, zero, infinity])?;
+            self.plain("Add", &[scores, bias])?
+        } else {
+            scores
+        };
         let scores = self.int("Cast", &[scores], "to", 1)?;
         let axis = self.ints(&[-1])?;
         let maximum = self.int("ReduceMax", &[scores, axis], "keepdims", 1)?;
@@ -199,7 +230,6 @@ pub(crate) fn verified_explicit_dv(function: &FunctionProto) -> bool {
         || !function.overload.is_empty()
         || !function.attribute.is_empty()
         || !function.attribute_proto.is_empty()
-        || config.causal
         || config.mask != 0
         || config.outputs != [2]
         || function.output.len() != 1

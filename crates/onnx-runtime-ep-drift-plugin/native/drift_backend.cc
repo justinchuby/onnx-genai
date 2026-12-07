@@ -4320,7 +4320,7 @@ static ml_drift::TensorHandle AttentionScores(
     const int32_t *mask_shape, bool scalar_mask, bool causal, int32_t causal_offset,
     float scale, float softcap, bool split_scale, int32_t local_window,
     const AttentionPadding *padding = nullptr, bool finite_causal_fill = false,
-    bool bfloat = false) {
+    bool bfloat = false, bool additive_causal_bias = false) {
   using namespace ml_drift;
   const auto qs = query.tensor_desc.GetBHWCShape();
   const auto ks = key.tensor_desc.GetBHWCShape();
@@ -4391,10 +4391,16 @@ MAIN_FUNCTION($0) {
         blocked = qpos + causal_frontier - kpos >= args.window;
       }
 )";
-  op->code_ += R"(
+  if (additive_causal_bias) {
+    op->code_ += "      {\n";
+  } else {
+    op->code_ += R"(
       if (blocked) {
         result[lane] = ucl::Reinterpret<int, float>(args.blocked_bits);
       } else {
+)";
+  }
+  op->code_ += R"(
         float score = 0.0f;
         for (int d = 0; d < args.query.Slices(); ++d) {
 )";
@@ -4468,6 +4474,11 @@ MAIN_FUNCTION($0) {
           score += bias[mk % 4];
         }
 )";
+  if (additive_causal_bias) {
+    // The exported graph adds the causal bias after the dot product. A
+    // blocked NaN or positive infinity propagates through that addition.
+    op->code_ += "        score += blocked ? negative_infinity : 0.0f;\n";
+  }
   if (padding) op->code_ += R"(
         bool keep;
         if (args.padding_mode <= 2) {
@@ -4523,13 +4534,16 @@ MAIN_FUNCTION($0) {
 
 static ml_drift::TensorHandle AttentionSoftmax(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &scores,
-    const ml_drift::TensorHandle *sink = nullptr) {
+    const ml_drift::TensorHandle *sink = nullptr, bool exporter_softmax = false) {
   using namespace ml_drift;
   const auto shape = scores.tensor_desc.GetBHWCShape();
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
   auto op = std::make_unique<FixedGridOperation>(int3(shape.w, shape.h, 1));
   op->AddSrcTensor("scores", scores.tensor_desc);
   if (sink) op->AddSrcTensor("sink", sink->tensor_desc);
+  if (exporter_softmax) {
+    op->args_.AddInt("exporter_nan_bits", std::bit_cast<int32_t>(0x7fc00000u));
+  }
   op->AddDstTensor("dst", output.tensor_desc);
   op->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -4571,6 +4585,14 @@ MAIN_FUNCTION($0) {
     }
   }
   bool maximum_infinite = ucl::Reinterpret<float, uint>(maximum) == 0x7f800000u;
+)";
+  if (exporter_softmax) op->code_ += R"(
+  if (maximum_infinite && !nonfinite) {
+    nonfinite = true;
+    nan_value = ucl::Reinterpret<int, float>(args.exporter_nan_bits);
+  }
+)";
+  op->code_ += R"(
   float total = 0.0f;
   if (any && !nonfinite) {
 )";
@@ -9336,7 +9358,8 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     if (batch <= 0 || sq <= 0 || sk <= 0 || kheads <= 0 || qheads <= 0 ||
         qheads % kheads != 0 || depth < 8 || depth % 8 != 0 || depth > 256 ||
         !(scale > 0.0f) || !std::isfinite(scale) || (rank != 3 && rank != 4) ||
-        (recompute != 0 && recompute != 1) || (causal != 0 && causal != 1) ||
+        (recompute != 0 && recompute != 1) || causal < 0 || causal > 2 ||
+        (causal == 2 && (outputs != 4 || mask_type != 0)) ||
         mask_type < 0 || mask_type > 2 || outputs < 1 || outputs > 7 ||
         (recompute && depth < 32)) {
       throw std::invalid_argument("ML Drift AttentionVJP has invalid rank, head, scale, or output configuration");
@@ -9405,8 +9428,9 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
     }
     const auto raw = AttentionScores(builder, q, k, mask ? &*mask : nullptr, nullptr,
                                       qheads, mask_dims, mask_dims[3] == 1,
-                                      causal != 0, 0, scale, 0.0f, true, -1);
-    const auto p = AttentionSoftmax(builder, raw);
+                                      causal != 0, 0, scale, 0.0f, true, -1,
+                                      nullptr, false, false, causal == 2);
+    const auto p = AttentionSoftmax(builder, raw, nullptr, causal == 2);
     if (recompute && (outputs & 3)) y = AttentionValues(builder, p, v);
     std::optional<TensorHandle> ds;
     if (outputs & 3) {
@@ -9464,10 +9488,27 @@ MAIN_FUNCTION($0) {
   float4 result = ucl::Init<float4>(0.0f);
   for (int group = 0; group < args.groups; ++group) {
     int qh = head * args.groups + group;
+)";
+      if (causal == 2) {
+        // MatMul sums token products before ReduceSum combines head groups.
+        // A zero probability still participates in IEEE multiplication.
+        op->code_ += R"(
+    float4 group_result = ucl::Init<float4>(0.0f);
+    for (int q = 0; q < args.rows.Width(); ++q) {
+      float weight = args.weights.Read(q, qh, pos / 4)[pos % 4];
+      group_result += weight * args.rows.Read(q, qh, slice);
+    }
+    result += group_result;
+)";
+      } else {
+        op->code_ += R"(
     for (int q = 0; q < args.rows.Width(); ++q) {
       float weight = args.weights.Read(q, qh, pos / 4)[pos % 4];
       if (weight != 0.0f) result += weight * args.rows.Read(q, qh, slice);
     }
+)";
+      }
+      op->code_ += R"(
   }
   args.dst.Write(result, pos, head, slice);
 }

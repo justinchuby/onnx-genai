@@ -202,6 +202,11 @@ pub(super) unsafe extern "C" fn get_api(
             b"nxrt" if version == 0 || version == RESOURCE_API_VERSION => {
                 (&API as *const NxrtResourceApi).cast()
             }
+            super::model_function::API_NAME
+                if version == 0 || version == super::model_function::API_VERSION =>
+            {
+                super::model_function::api_ptr()
+            }
             super::input_backing::API_NAME
                 if version == 0 || version == super::input_backing::API_VERSION =>
             {
@@ -209,8 +214,9 @@ pub(super) unsafe extern "C" fn get_api(
             }
             _ => {
                 return Err(format!(
-                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION} or nxrt.input_backing version {}",
+                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION} or nxrt.input_backing version {} or nxrt.model_function version {}",
                     super::input_backing::API_VERSION,
+                    super::model_function::API_VERSION,
                 ));
             }
         };

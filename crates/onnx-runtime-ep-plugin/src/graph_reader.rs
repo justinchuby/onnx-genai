@@ -166,6 +166,10 @@ impl OutboundGraphReader {
             return Err("host ORT API not initialized".into());
         }
 
+        // This is separate from ONNX node attributes. Ordinary ORT hosts do
+        // not negotiate this optional nxrt interface.
+        let verified_function =
+            unsafe { onnx_runtime_ep_api::abi::model_function::discover(&*api) };
         let mut ir_graph = Graph::new();
         let mut ir_version = 0;
         Self::check(unsafe {
@@ -396,6 +400,11 @@ impl OutboundGraphReader {
             let mut node = Node::new_with_output_slots(NodeId(0), &op_type, inputs, outputs);
             node.name = name;
             node.domain = domain.clone();
+            if let Some(verified_function) = verified_function {
+                // SAFETY: the node was returned by this same live host graph.
+                let tag = unsafe { verified_function(*ort_node) };
+                node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+            }
             if since_version > 0 {
                 node.version = Some(since_version as i64);
             }
