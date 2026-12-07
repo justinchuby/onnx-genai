@@ -302,6 +302,10 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
                          size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
+                                     size_t error_size);
+
+NxrtDriftGraph *
 nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
                           size_t error_size);
 

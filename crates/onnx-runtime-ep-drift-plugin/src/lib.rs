@@ -23,6 +23,7 @@ mod eye_like;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
+mod mel_weight_matrix;
 mod one_hot;
 mod range;
 mod reduction;
@@ -111,6 +112,7 @@ struct Backend {
     compile_eye_like: eye_like::Compile,
     compile_one_hot: one_hot::Compile,
     compile_window: window::Compile,
+    compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
     compile_indexed_copy: compress::Compile,
@@ -195,6 +197,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_mel_weight_matrix: *library
+                    .get(b"nxrt_drift_compile_mel_weight_matrix")
                     .map_err(symbol_error)?,
                 compile_window: *library
                     .get(b"nxrt_drift_compile_window")
@@ -1059,6 +1064,9 @@ impl ExecutionProvider for DriftProvider {
             if range::matches(node, opset, shapes) {
                 return range::supports(dtypes);
             }
+            if mel_weight_matrix::matches(node, opset, shapes) {
+                return mel_weight_matrix::supports(dtypes);
+            }
             if window::Window::parse(node, opset, shapes).is_some() {
                 return window::Window::supports(dtypes);
             }
@@ -1296,6 +1304,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if mel_weight_matrix::matches(node, opset, shapes) {
+            return Ok(mel_weight_matrix::prepare(Arc::clone(&self.backend)));
         }
         if let Some(window) = window::Window::parse(node, opset, shapes) {
             return Ok(window.prepare(Arc::clone(&self.backend)));

@@ -68,6 +68,9 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
+MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
+count, DFT length, sample rate, and frequency edges. The host computes
+the integer band boundaries and the GPU expands them into the dense matrix.
 HannWindow, HammingWindow, and BlackmanWindow generate FP32 coefficients on
 the GPU, with a runtime INT32 or INT64 length and periodic or symmetric
 geometry.

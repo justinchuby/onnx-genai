@@ -4643,6 +4643,71 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
+                                     size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (bins <= 0 || bins > INT32_MAX - 5) {
+      throw std::invalid_argument("ML Drift MelWeightMatrix has an invalid bin count");
+    }
+    const int32_t factors[] = {rows, bins};
+    const BHWC edge_shape(1, 1, 1, bins + 2);
+    const BHWC result_shape(1, 1, 1, Channels(factors, 2));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto edges = builder.AddTensor(edge_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("edges", edges.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("bins", bins);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.dst.Channels()) {
+      int bin = index % args.bins;
+      int row = index / args.bins;
+      int lower = args.edges.Read(0, 0, bin / 4)[bin % 4];
+      int center = args.edges.Read(0, 0, (bin + 1) / 4)[(bin + 1) % 4];
+      int upper = args.edges.Read(0, 0, (bin + 2) / 4)[(bin + 2) % 4];
+      if (row == center) {
+        result[lane] = 1.0f;
+      } else if (row >= lower && row < center) {
+        result[lane] = ucl::Convert<float>(row - lower) / ucl::Convert<float>(center - lower);
+      } else if (row > center && row < upper) {
+        result[lane] = ucl::Convert<float>(upper - row) / ucl::Convert<float>(upper - center);
+      }
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({edges}, output, std::move(op), "onnx_mel_weight_matrix");
+    graph->inputs = {edges.id};
+    graph->input_ports = {{edge_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{result_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MelWeightMatrix",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
                           size_t error_size) {
   try {

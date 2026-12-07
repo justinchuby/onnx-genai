@@ -3868,6 +3868,105 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_mel_weight_matrix(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let names = ["bins", "dft", "rate", "lower", "upper"];
+    let ports = names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let dtype = if index < 3 {
+                DataType::Int32
+            } else {
+                DataType::Float32
+            };
+            let value = graph.create_named_value(name, dtype, vec![]);
+            graph.add_input(value);
+            Some(value)
+        })
+        .collect();
+    let rows = graph.intern_symbol("spectral_bins");
+    let cols = graph.intern_symbol("mel_bins");
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![
+            onnx_runtime_ir::Dim::Symbolic(rows),
+            onnx_runtime_ir::Dim::Symbolic(cols),
+        ],
+    );
+    graph.add_output(output);
+    graph.insert_node(Node::new(NodeId(0), "MelWeightMatrix", ports, vec![output]));
+    let mut session = build(graph)?;
+    let scalar = |value: i32| Tensor::from_raw(DataType::Int32, vec![], &value.to_le_bytes());
+    // The first row uses the ONNX backend fixture. The other rows use reference
+    // bin boundaries for runtime geometry and edge changes.
+    for (bins, dft, rate, lower, upper, edges) in [
+        (
+            8,
+            16,
+            8192,
+            0.0,
+            4096.0,
+            &[0, 0, 0, 1, 1, 2, 3, 4, 5, 6][..],
+        ),
+        (3, 31, 16000, 0.0, 8000.0, &[0, 0, 2, 4, 9][..]),
+        (3, 31, 16000, 1000.0, 8000.0, &[2, 3, 5, 7, 11][..]),
+        (3, 32, 16000, 1000.0, 8000.0, &[2, 3, 5, 7, 11][..]),
+    ] {
+        let inputs = [
+            scalar(bins)?,
+            scalar(dft)?,
+            scalar(rate)?,
+            Tensor::from_f32(&[], &[lower])?,
+            Tensor::from_f32(&[], &[upper])?,
+        ];
+        let feeds: Vec<_> = names.into_iter().zip(&inputs).collect();
+        let outputs = session.run(&feeds)?;
+        let rows = (dft / 2 + 1) as usize;
+        assert_eq!(outputs[0].shape, [rows, bins as usize]);
+        let mut expected = vec![0.0f32; rows * bins as usize];
+        for (column, band) in edges.windows(3).enumerate() {
+            let [left, peak, right] = <[usize; 3]>::try_from(band)?;
+            expected[peak * bins as usize + column] = 1.0;
+            for row in left..peak {
+                expected[row * bins as usize + column] = (row - left) as f32 / (peak - left) as f32;
+            }
+            for row in peak + 1..right {
+                expected[row * bins as usize + column] =
+                    (right - row) as f32 / (right - peak) as f32;
+            }
+        }
+        let actual = outputs[0].to_vec_f32();
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "MelWeightMatrix {rows}x{bins}, lower={lower} at {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+    let invalid = [
+        scalar(3)?,
+        scalar(31)?,
+        scalar(16000)?,
+        Tensor::from_f32(&[], &[8000.0])?,
+        Tensor::from_f32(&[], &[0.0])?,
+    ];
+    let feeds: Vec<_> = names.into_iter().zip(&invalid).collect();
+    let error = session.run(&feeds).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("frequency edges"),
+        "{error:#}"
+    );
+    println!(
+        "PASS: strict MelWeightMatrix ONNX fixture, changed edges and lengths, invalid frequency range"
+    );
+    Ok(())
+}
+
 fn check_signal_windows(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5528,6 +5627,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_mel_weight_matrix(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;
