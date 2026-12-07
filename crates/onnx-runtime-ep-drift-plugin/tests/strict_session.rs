@@ -3868,6 +3868,59 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_signal_windows(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for op in ["HannWindow", "HammingWindow", "BlackmanWindow"] {
+        for (periodic, dtype) in [(true, DataType::Int64), (false, DataType::Int32)] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 17);
+            let size = graph.create_named_value("size", dtype, vec![]);
+            let length = graph.intern_symbol("window_length");
+            let output = graph.create_named_value(
+                "output",
+                DataType::Float32,
+                vec![onnx_runtime_ir::Dim::Symbolic(length)],
+            );
+            graph.add_input(size);
+            graph.add_output(output);
+            let mut node = Node::new(NodeId(0), op, vec![Some(size)], vec![output]);
+            if !periodic {
+                node.attributes.insert("periodic".into(), Attribute::Int(0));
+                node.attributes
+                    .insert("output_datatype".into(), Attribute::Int(1));
+            }
+            graph.insert_node(node);
+            let mut reference = InferenceSession::from_graph(graph.clone())?;
+            let mut session = build(graph)?;
+            for count in [0_i32, 1, 17, 257, 17] {
+                let size = if dtype == DataType::Int64 {
+                    Tensor::from_i64(&[], &[i64::from(count)])?
+                } else {
+                    Tensor::from_raw(dtype, vec![], &count.to_le_bytes())?
+                };
+                let inputs = [("size", &size)];
+                let expected = reference.run(&inputs)?;
+                let actual = session.run(&inputs)?;
+                assert_eq!(actual[0].shape, [count as usize]);
+                assert_eq!(actual[0].shape, expected[0].shape);
+                for (actual, expected) in actual[0]
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(expected[0].to_vec_f32())
+                {
+                    assert!(
+                        (actual.is_nan() && expected.is_nan()) || (actual - expected).abs() <= 2e-6,
+                        "{op} periodic={periodic} size={count}: got {actual}, expected {expected}"
+                    );
+                }
+            }
+            println!("PASS: strict FP32 {op} periodic={periodic}, runtime sizes and CPU parity");
+        }
+    }
+    Ok(())
+}
+
 fn check_one_hot(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (axis, dtype) in [
         (0, DataType::Float32),
@@ -5474,6 +5527,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_range(build)?;
     check_float_range(build)?;
     check_one_hot(build)?;
+    check_signal_windows(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;

@@ -348,7 +348,7 @@ fn mel_weight_matrix(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> 
 fn window(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let dtype = output_datatype(ctx);
     let length = match scalar_int(ctx, 0) {
-        Some(size) if size > 0 => DimExpr::constant(size),
+        Some(size) if size >= 0 => DimExpr::constant(size),
         _ => ctx.fresh_dim(),
     };
     ctx.set_output(0, dtype, vec![length]);

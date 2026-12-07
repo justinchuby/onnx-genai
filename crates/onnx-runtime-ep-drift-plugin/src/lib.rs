@@ -34,6 +34,7 @@ mod semantic_state;
 mod slice;
 mod top_k;
 mod transpose;
+mod window;
 
 pub mod shared_tensor;
 
@@ -109,6 +110,7 @@ struct Backend {
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
     compile_one_hot: one_hot::Compile,
+    compile_window: window::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
     compile_indexed_copy: compress::Compile,
@@ -193,6 +195,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_window: *library
+                    .get(b"nxrt_drift_compile_window")
                     .map_err(symbol_error)?,
                 compile_one_hot: *library
                     .get(b"nxrt_drift_compile_one_hot")
@@ -1054,6 +1059,9 @@ impl ExecutionProvider for DriftProvider {
             if range::matches(node, opset, shapes) {
                 return range::supports(dtypes);
             }
+            if window::Window::parse(node, opset, shapes).is_some() {
+                return window::Window::supports(dtypes);
+            }
             if one_hot::OneHot::parse(node, opset, shapes).is_some() {
                 return one_hot::OneHot::supports(dtypes);
             }
@@ -1288,6 +1296,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(window) = window::Window::parse(node, opset, shapes) {
+            return Ok(window.prepare(Arc::clone(&self.backend)));
         }
         if let Some(one_hot) = one_hot::OneHot::parse(node, opset, shapes) {
             return Ok(one_hot.prepare(Arc::clone(&self.backend)));

@@ -302,6 +302,10 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
                          size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
+                          size_t error_size);
+
+NxrtDriftGraph *
 nxrt_drift_compile_one_hot(const int32_t geometry[4], char *error,
                           size_t error_size);
 

@@ -172,6 +172,51 @@ bool IsBinary(uint32_t op) {
           op <= NXRT_DRIFT_REGION_THRESHOLD_RELU);
 }
 
+// Emit the portable FP32 trig calculation for a local variable named value.
+static void AppendPortableTrig(std::string &code, bool sine) {
+  code += R"(
+  uint bits = ucl::Reinterpret<float, uint>(value);
+  uint magnitude = bits & 0x7fffffffu;
+  if (magnitude >= 0x7f800000u) {
+    value = ucl::Reinterpret<uint, float>(0x7fc00000u | (bits & 0x80000000u));
+  } else if (magnitude <= 0x45800000u) {
+    float x = fabs(value);
+    float multiple = floor(x * 0.63661977236758134f + 0.5f);
+    int quadrant = ucl::Convert<int>(multiple);
+    // Subtract the high multiple in integer space. The remaining terms
+    // are small even if the shader compiler reassociates the FP32 sum.
+    float r;
+    if (magnitude >= 0x3f800000u) {
+      uint exponent = (magnitude >> 23u) - 127u;
+      uint fractional_bits = 14u - exponent;
+      uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+      int high = ucl::Convert<int>(significand >> fractional_bits);
+      uint fraction = significand & ((1u << fractional_bits) - 1u);
+      float unit = ucl::Reinterpret<uint, float>((104u + exponent) << 23u);
+      r = ucl::Convert<float>(high - quadrant * 804) * 0.001953125f +
+          ucl::Convert<float>(fraction) * unit - multiple * 0.00048382679489661923f;
+    } else {
+      r = (x - multiple * 1.5703125f) - multiple * 0.00048382679489661923f;
+    }
+    float rr = r * r;
+)";
+  if (!sine) code += "    quadrant += 1;\n";
+  code += R"(
+    if ((quadrant & 1) == 0) {
+      value = r * (1.0f + rr * (-0.166666666667f + rr *
+          (0.008333333333f + rr * (-0.000198412698f + rr *
+          (0.000002755732f - rr * 0.000000025052f)))));
+    } else {
+      value = 1.0f + rr * (-0.5f + rr * (0.041666666667f + rr *
+          (-0.001388888889f + rr * (0.000024801587f - rr * 0.000000275573f))));
+    }
+    if ((quadrant & 2) != 0) value = -value;
+)";
+  if (sine) code += "    if ((bits & 0x80000000u) != 0u) value = -value;\n";
+  code += sine ? "  } else { value = sin(value); }\n"
+                          : "  } else { value = cos(value); }\n";
+}
+
 ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
                                  const ml_drift::TensorHandle &source,
                                  uint32_t opcode,
@@ -332,47 +377,7 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
     ElementwiseDescriptor descriptor;
     for (char lane : {'x', 'y', 'z', 'w'}) {
       descriptor.code += std::string("{ float value = in_value.") + lane + ";\n";
-      descriptor.code += R"(
-  uint bits = ucl::Reinterpret<float, uint>(value);
-  uint magnitude = bits & 0x7fffffffu;
-  if (magnitude >= 0x7f800000u) {
-    value = ucl::Reinterpret<uint, float>(0x7fc00000u | (bits & 0x80000000u));
-  } else if (magnitude <= 0x45800000u) {
-    float x = fabs(value);
-    float multiple = floor(x * 0.63661977236758134f + 0.5f);
-    int quadrant = ucl::Convert<int>(multiple);
-    // Subtract the high multiple in integer space. The remaining terms
-    // are small even if the shader compiler reassociates the FP32 sum.
-    float r;
-    if (magnitude >= 0x3f800000u) {
-      uint exponent = (magnitude >> 23u) - 127u;
-      uint fractional_bits = 14u - exponent;
-      uint significand = (magnitude & 0x7fffffu) | 0x800000u;
-      int high = ucl::Convert<int>(significand >> fractional_bits);
-      uint fraction = significand & ((1u << fractional_bits) - 1u);
-      float unit = ucl::Reinterpret<uint, float>((104u + exponent) << 23u);
-      r = ucl::Convert<float>(high - quadrant * 804) * 0.001953125f +
-          ucl::Convert<float>(fraction) * unit - multiple * 0.00048382679489661923f;
-    } else {
-      r = (x - multiple * 1.5703125f) - multiple * 0.00048382679489661923f;
-    }
-    float rr = r * r;
-)";
-      if (!sine) descriptor.code += "    quadrant += 1;\n";
-      descriptor.code += R"(
-    if ((quadrant & 1) == 0) {
-      value = r * (1.0f + rr * (-0.166666666667f + rr *
-          (0.008333333333f + rr * (-0.000198412698f + rr *
-          (0.000002755732f - rr * 0.000000025052f)))));
-    } else {
-      value = 1.0f + rr * (-0.5f + rr * (0.041666666667f + rr *
-          (-0.001388888889f + rr * (0.000024801587f - rr * 0.000000275573f))));
-    }
-    if ((quadrant & 2) != 0) value = -value;
-)";
-      if (sine) descriptor.code += "    if ((bits & 0x80000000u) != 0u) value = -value;\n";
-      descriptor.code += sine ? "  } else { value = sin(value); }\n"
-                              : "  } else { value = cos(value); }\n";
+      AppendPortableTrig(descriptor.code, sine);
       descriptor.code += std::string("  out_value.") + lane + " = value; }\n";
     }
     return builder.Elementwise(source, std::move(descriptor),
@@ -4635,6 +4640,90 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
     return nullptr;
   }
   return CompileWordCopy(words, mask_elements, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
+                          size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (count <= 0 || count > INT32_MAX - 3 || kind < 0 || kind > 2) {
+      throw std::invalid_argument("ML Drift window has an invalid extent or kind");
+    }
+    const BHWC scalar(1, 1, 1, 1), shape(1, 1, 1, count);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(scalar, DataType::kFloat32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("parameter", input.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  float denominator = args.parameter.Read(0, 0, 0).x;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.dst.Channels()) {
+      if (denominator == 0.0f) {
+        result[lane] = 2143289344;
+      } else {
+        float n = ucl::Convert<float>(index);
+        float pi = 3.14159265358979323846f;
+)";
+    const auto append_wave = [&](const char *name, const char *angle, bool sine) {
+      op->code_ += std::string("float ") + name + "; { float value = " + angle + ";\n";
+      AppendPortableTrig(op->code_, sine);
+      op->code_ += std::string(name) + " = value; }\n";
+    };
+    if (kind == 0) {
+      append_wave("wave", "n * pi / denominator", true);
+      op->code_ += "result[lane] = ucl::Reinterpret<float, int>(wave * wave);\n";
+    } else if (kind == 1) {
+      append_wave("wave", "n * pi * 2.0f / denominator", false);
+      op->code_ += R"(
+        float alpha = 25.0f / 46.0f;
+        result[lane] = ucl::Reinterpret<float, int>(alpha - wave * (1.0f - alpha));
+)";
+    } else {
+      append_wave("first", "n * (pi * 2.0f) / denominator", false);
+      append_wave("second", "n * (pi * 4.0f) / denominator", false);
+      op->code_ += R"(
+        float a = first * -0.5f;
+        float b = second * 0.08f;
+        result[lane] = ucl::Reinterpret<float, int>((a + b) + 0.42f);
+)";
+    }
+    op->code_ += R"(
+      }
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input}, output, std::move(op), "onnx_signal_window");
+    graph->inputs = {input.id};
+    graph->input_ports = {{scalar}};
+    graph->outputs = {output.id};
+    // The degenerate symmetric singleton carries NaN bits. WGSL rejects
+    // nonfinite float constants, so the output travels as raw FP32 words.
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift window",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
 }
 
 extern "C" NxrtDriftGraph *

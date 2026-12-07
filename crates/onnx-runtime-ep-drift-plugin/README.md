@@ -68,6 +68,9 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
+HannWindow, HammingWindow, and BlackmanWindow generate FP32 coefficients on
+the GPU, with a runtime INT32 or INT64 length and periodic or symmetric
+geometry.
 OneHot runs with runtime INT32 or INT64 indices and positive scalar depth,
 arbitrary insertion axes, and exact 32- or 64-bit numeric output values.
 Negative in-range indices wrap and invalid indices yield the off value.
