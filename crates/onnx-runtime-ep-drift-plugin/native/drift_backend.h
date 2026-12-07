@@ -303,6 +303,10 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
 
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_nonzero(int32_t rank, int32_t count, char *error,
+                           size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_max_unpool(int32_t input_words, int32_t output_words,
                               int32_t elements, int32_t bytes_per_element,
                               char *error, size_t error_size);

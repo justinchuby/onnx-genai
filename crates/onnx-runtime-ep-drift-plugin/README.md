@@ -84,6 +84,9 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+NonZero compacts positions from dense numeric or boolean host inputs,
+then generates axis-major INT64 coordinates on the GPU. Scalar and empty
+inputs use the ONNX zero-storage output shapes.
 MaxUnpool preserves FP16, BF16, FP32 and FP64 payload bits, supports runtime
 output shapes, and uses the last input value for repeated flat indices.
 MaxRoiPool uses exact clipped integer bin boundaries and GPU maximum

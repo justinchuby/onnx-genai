@@ -3868,6 +3868,112 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_nonzero(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let make = |dtype, rank: usize| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let dims = (0..rank)
+            .map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("nonzero_axis_{axis}"))))
+            .collect();
+        let input = graph.create_named_value("x", dtype, dims);
+        let nnz = Dim::Symbolic(graph.intern_symbol("nnz"));
+        let output =
+            graph.create_named_value("output", DataType::Int64, vec![Dim::Static(rank), nnz]);
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(input)],
+            vec![output],
+        ));
+        graph
+    };
+
+    let mut session = build(make(DataType::Float32, 3))?;
+    for (shape, input, coords) in [
+        (
+            [2, 1, 3],
+            vec![0., 3., -0., f32::NAN, 0., f32::from_bits(1)],
+            vec![0, 1, 1, 0, 0, 0, 1, 0, 2],
+        ),
+        (
+            [1, 2, 3],
+            vec![0., 3., -0., f32::NAN, 0., 5.],
+            vec![0, 0, 0, 0, 1, 1, 1, 0, 2],
+        ),
+        ([2, 1, 3], vec![-0.; 6], vec![]),
+        ([0, 2, 3], vec![], vec![]),
+    ] {
+        let input = Tensor::from_f32(&shape, &input)?;
+        let actual = session.run(&[("x", &input)])?;
+        assert_eq!(actual[0].shape, [3, coords.len() / 3]);
+        assert_eq!(actual[0].to_vec_i64(), coords);
+    }
+
+    for (dtype, bytes, nnz) in [
+        (DataType::Bool, vec![0, 1, 1, 0], vec![1, 2]),
+        (
+            DataType::Float16,
+            [0u16, 0x8000, 1, 0x7e00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            vec![2, 3],
+        ),
+        (
+            DataType::BFloat16,
+            [0u16, 0x8000, 1, 0x7fc0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            vec![2, 3],
+        ),
+        (
+            DataType::Float64,
+            [0u64, 0x8000000000000000, 1, 0x7ff8000000000000]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+            vec![2, 3],
+        ),
+        (
+            DataType::Int64,
+            [0i64, i64::MIN, 1, 0]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+            vec![1, 2],
+        ),
+        (
+            DataType::Complex64,
+            [0u32, 0x80000000, 0, 1, 0x80000000, 0, 0x7fc00000, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            vec![1, 3],
+        ),
+    ] {
+        let mut session = build(make(dtype, 1))?;
+        let input = Tensor::from_raw(dtype, vec![4], &bytes)?;
+        let actual = session.run(&[("x", &input)])?;
+        assert_eq!(actual[0].shape, [1, 2]);
+        assert_eq!(actual[0].to_vec_i64(), nnz, "{dtype:?}");
+    }
+
+    let mut scalar = build(make(DataType::Float32, 0))?;
+    for (value, nnz) in [(-0.0, 0), (1.0, 1)] {
+        let input = Tensor::from_f32(&[], &[value])?;
+        let actual = scalar.run(&[("x", &input)])?;
+        assert_eq!(actual[0].shape, [0, nnz]);
+        assert!(actual[0].as_bytes().is_empty());
+    }
+    println!(
+        "PASS: strict NonZero dynamic axis-major INT64 coordinates, exact zero classification, scalars and empty input"
+    );
+    Ok(())
+}
+
 fn check_max_unpool(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -6389,6 +6495,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_nonzero(build)?;
     check_max_unpool(build)?;
     check_max_roi_pool(build)?;
     check_roi_align(build)?;

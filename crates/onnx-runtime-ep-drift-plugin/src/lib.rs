@@ -29,6 +29,7 @@ mod matmul_nbits;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
+mod nonzero;
 mod one_hot;
 mod range;
 mod reduction;
@@ -125,6 +126,7 @@ struct Backend {
     compile_resize: resize::Compile,
     compile_roi_pool: roi_align::Compile,
     compile_max_unpool: max_unpool::Compile,
+    compile_nonzero: nonzero::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -210,6 +212,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_nonzero: *library
+                    .get(b"nxrt_drift_compile_nonzero")
                     .map_err(symbol_error)?,
                 compile_max_unpool: *library
                     .get(b"nxrt_drift_compile_max_unpool")
@@ -1023,7 +1028,11 @@ impl ExecutionProvider for DriftProvider {
         Ok(graph
             .nodes
             .values()
-            .filter(|node| region::is_region(node) || region::is_cast_view(node))
+            .filter(|node| {
+                region::is_region(node)
+                    || region::is_cast_view(node)
+                    || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
+            })
             .map(|node| node.id)
             .collect())
     }
@@ -1032,8 +1041,11 @@ impl ExecutionProvider for DriftProvider {
         &self,
         request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
         shapes: &[Vec<usize>],
-        _: u64,
+        opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if nonzero::claims(request.node, request.graph, opset) {
+            return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
+        }
         if region::is_cast_view(request.node) {
             let [Some(input)] = request.node.inputs.as_slice() else {
                 return Err(EpError::KernelFailed(
