@@ -29,6 +29,7 @@ mod det;
 mod dft;
 mod dropout;
 mod einsum;
+mod elementary_contrib;
 mod eye_like;
 mod feature_vectorizer;
 mod fourier;
@@ -52,6 +53,7 @@ mod nonzero;
 mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
+mod packed_codecs;
 mod paged_attention;
 mod qmoe;
 mod quantized_conv;
@@ -68,6 +70,7 @@ mod sampler;
 mod scatter;
 mod semantic_state;
 mod slice;
+mod stable_unary;
 mod stft;
 mod tfidf;
 mod top_k;
@@ -143,6 +146,8 @@ struct Backend {
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
+    compile_dequantize_packed: packed_codecs::CompileDequantize,
+    compile_packing: packed_codecs::CompilePacking,
     compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
@@ -180,9 +185,11 @@ struct Backend {
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
+    compile_stable_unary: stable_unary::Compile,
     compile_det: det::Compile,
     compile_causal_conv: causal_conv::Compile,
     compile_linear_attention: linear_attention::Compile,
+    compile_elementary_contrib: elementary_contrib::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
@@ -266,6 +273,12 @@ impl Backend {
                 compile_block_fp4_matmul: *library
                     .get(b"nxrt_drift_compile_block_fp4_matmul")
                     .map_err(symbol_error)?,
+                compile_packing: *library
+                    .get(b"nxrt_drift_compile_packing")
+                    .map_err(symbol_error)?,
+                compile_dequantize_packed: *library
+                    .get(b"nxrt_drift_compile_dequantize_packed")
+                    .map_err(symbol_error)?,
                 compile_qmoe: *library
                     .get(b"nxrt_drift_compile_qmoe")
                     .map_err(symbol_error)?,
@@ -332,6 +345,9 @@ impl Backend {
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
                     .map_err(symbol_error)?,
+                compile_stable_unary: *library
+                    .get(b"nxrt_drift_compile_stable_unary")
+                    .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
                     .map_err(symbol_error)?,
@@ -340,6 +356,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_causal_conv: *library
                     .get(b"nxrt_drift_compile_causal_conv")
+                    .map_err(symbol_error)?,
+                compile_elementary_contrib: *library
+                    .get(b"nxrt_drift_compile_elementary_contrib")
                     .map_err(symbol_error)?,
                 compile_deform_conv: *library
                     .get(b"nxrt_drift_compile_deform_convolution")
@@ -1204,6 +1223,12 @@ impl ExecutionProvider for DriftProvider {
                     || region::is_cast_view(node)
                     || causal_conv::claims_dilated(node, graph)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
+                    || elementary_contrib::Spec::claim(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
+                    .is_some()
                     || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
                         .is_some()
             })
@@ -1237,6 +1262,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if nonzero::claims(request.node, request.graph, opset) {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
+        }
+        if let Some(spec) = elementary_contrib::Spec::claim(request.node, request.graph, opset) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {
             return Ok(Box::new(format));
@@ -1448,6 +1476,44 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if packed_codecs::is_packing(node, opset) {
+            if !packed_codecs::packing_admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift Pack/Unpack requires valid radix and word geometry",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if packed_codecs::is_dequantize(node, opset) {
+            if !packed_codecs::dequantize_admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift DequantizePacked needs a supported GGUF format and float output",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if stable_unary::opcode(node, opset).is_some() {
+            return if matches!(dtypes, [dtype] if stable_unary::supports(*dtype)) {
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                }
+            } else {
+                KernelMatch::unsupported("ML Drift Expm1/Log1p requires FP32, FP16 or BF16 input")
             };
         }
         if qmoe::matches(node, opset) {
@@ -2032,6 +2098,15 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if packed_codecs::is_packing(node, opset) {
+            return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));
+        }
+        if packed_codecs::is_dequantize(node, opset) {
+            return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
+        }
+        if let Some(op) = stable_unary::opcode(node, opset) {
+            return Ok(stable_unary::prepare(op, Arc::clone(&self.backend)));
         }
         if qmoe::matches(node, opset) {
             return Ok(qmoe::prepare(node, Arc::clone(&self.backend)));

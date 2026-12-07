@@ -7591,6 +7591,465 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 
 } // namespace
 
+namespace {
+
+std::string PackedByte(const std::string &position) {
+  const std::string word = "((" + position + ") / 4)";
+  return "((ucl::Reinterpret<int, uint>(args.src.Read(0, 0, " + word +
+      " / 4)[" + word + " % 4]) >> ucl::Convert<uint>(8 * ((" + position +
+      ") % 4))) & 255u)";
+}
+
+std::string GgufHalf(const std::string &name, int offset) {
+  return "uint " + name + "_bits = " + PackedByte("base + " + std::to_string(offset)) +
+      " | (" + PackedByte("base + " + std::to_string(offset + 1)) + " << 8u);\n" + R"(
+  {
+    uint fraction = BITS & 1023u;
+    uint sign = (BITS & 0x8000u) << 16u;
+    uint exponent = (BITS >> 10u) & 31u;
+    uint widened = sign;
+    if (exponent == 31u) {
+      widened = sign | 0x7f800000u | (fraction << 13u);
+    } else if (exponent != 0u) {
+      widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+    } else if (fraction != 0u) {
+      uint power = 113u;
+      while (fraction < 1024u) {
+        fraction <<= 1u;
+        power -= 1u;
+      }
+      widened = sign | (power << 23u) | ((fraction & 1023u) << 13u);
+    }
+    VALUE = ucl::Reinterpret<uint, float>(widened);
+  }
+)";
+}
+
+std::string GgufDecodeProgram(int format) {
+  std::string code;
+  const auto read = [&](const std::string &name, const std::string &offset) {
+    code += "    uint " + name + " = " + PackedByte("base + (" + offset + ")") + ";\n";
+  };
+  const auto half = [&](const std::string &name, int offset) {
+    auto expression = GgufHalf(name, offset);
+    for (const auto &[token, value] : {std::pair{std::string("BITS"), name + "_bits"},
+                                        std::pair{std::string("VALUE"), name}}) {
+      for (size_t at = expression.find(token); at != std::string::npos;
+           at = expression.find(token, at + value.size())) {
+        expression.replace(at, token.size(), value);
+      }
+    }
+    code += "    float " + name + " = 0.0f;\n" + expression;
+  };
+  if (format <= 9) {
+    const bool affine = format == 3 || format == 7;
+    half("delta", 0);
+    if (format >= 8) {
+      read("byte", format == 8 ? "2 + i" : "4 + i");
+      code += R"(
+    int q = ucl::Convert<int>(byte ^ 128u) - 128;
+    result[lane] = delta * ucl::Convert<float>(q);
+)";
+    } else {
+      const bool five = format >= 6;
+      const int metadata = affine ? 4 : 2;
+      read("low", std::to_string(metadata + (five ? 4 : 0)) + " + i % 16");
+      code += "    uint q = (low >> ucl::Convert<uint>(4 * (i / 16))) & 15u;\n";
+      if (five) {
+        read("high", std::to_string(metadata) + " + i / 8");
+        code += "    q |= ((high >> ucl::Convert<uint>(i % 8)) & 1u) << 4u;\n";
+      }
+      if (affine) {
+        half("minimum", 2);
+        code += "    result[lane] = delta * ucl::Convert<float>(q) + minimum;\n";
+      } else {
+        code += "    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>(q) - " +
+            std::to_string(five ? 16 : 8) + ");\n";
+      }
+    }
+  } else if (format == 10 || format == 11) {
+    read("code_byte", std::to_string(format == 10 ? 16 : 32) + " + (i / 128) * 32 + i % 32");
+    code += "    uint q = (code_byte >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;\n";
+    if (format == 10) {
+      read("scale_byte", "i / 16");
+      half("delta", 80);
+      half("minimum", 82);
+      code += R"(
+    float coefficient = delta * ucl::Convert<float>(scale_byte & 15u);
+    float offset = minimum * ucl::Convert<float>(scale_byte >> 4u);
+    result[lane] = coefficient * ucl::Convert<float>(q) - offset;
+)";
+    } else {
+      read("high", "i % 32");
+      read("scale_low", "96 + (i / 16) % 8");
+      read("scale_high", "104 + (i / 16) % 4");
+      half("delta", 108);
+      code += R"(
+    uint low = (scale_low >> ucl::Convert<uint>(4 * (i / 128))) & 15u;
+    uint upper = (scale_high >> ucl::Convert<uint>(2 * (i / 64))) & 3u;
+    int coefficient = ucl::Convert<int>(low | (upper << 4u)) - 32;
+    int digit = ucl::Convert<int>(q) -
+        4 * (1 - ucl::Convert<int>((high >> ucl::Convert<uint>(i / 32)) & 1u));
+    result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
+)";
+    }
+  } else if (format <= 13) {
+    read("code_byte", std::to_string(format == 12 ? 16 : 48) + " + (i / 64) * 32 + i % 32");
+    code += "    uint q = (code_byte >> ucl::Convert<uint>(4 * ((i / 32) % 2))) & 15u;\n";
+    if (format == 13) {
+      read("high", "16 + i % 32");
+      code += "    q |= ((high >> ucl::Convert<uint>(i / 32)) & 1u) << 4u;\n";
+    }
+    half("delta", 0);
+    half("minimum", 2);
+    read("coeff_byte", "4 + i / 32");
+    read("offset_byte", "8 + i / 32");
+    read("upper_byte", "i / 32");
+    code += R"(
+    uint coefficient = coeff_byte & 63u;
+    uint offset = offset_byte & 63u;
+    if (i >= 128) {
+      coefficient = (offset_byte & 15u) | ((upper_byte >> 6u) << 4u);
+      offset = (offset_byte >> 4u) | ((coeff_byte >> 6u) << 4u);
+    }
+    float scaled = delta * ucl::Convert<float>(coefficient);
+    result[lane] = scaled * ucl::Convert<float>(q) - minimum * ucl::Convert<float>(offset);
+)";
+  } else {
+    read("low", "(i / 128) * 64 + i % 64");
+    read("upper", "128 + (i / 128) * 32 + i % 32");
+    read("coeff_byte", "192 + i / 16");
+    half("delta", 208);
+    code += R"(
+    uint q = (low >> ucl::Convert<uint>(4 * ((i / 64) % 2))) & 15u;
+    uint high = (upper >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;
+    int digit = ucl::Convert<int>(q | (high << 4u)) - 32;
+    int coefficient = ucl::Convert<int>(coeff_byte ^ 128u) - 128;
+    result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
+)";
+  }
+  return code;
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("missing DequantizePacked geometry");
+    const int count = geometry[0], format = geometry[1], block = geometry[2];
+    const int bytes = geometry[3], storage = geometry[4];
+    int expected_bytes = 0;
+    switch (format) {
+      case 2: expected_bytes = 18; break;
+      case 3: expected_bytes = 20; break;
+      case 6: expected_bytes = 22; break;
+      case 7: expected_bytes = 24; break;
+      case 8: expected_bytes = 34; break;
+      case 9: expected_bytes = 36; break;
+      case 10: expected_bytes = 84; break;
+      case 11: expected_bytes = 110; break;
+      case 12: expected_bytes = 144; break;
+      case 13: expected_bytes = 176; break;
+      case 14: expected_bytes = 210; break;
+    }
+    if (!expected_bytes || bytes != expected_bytes || block != (format < 10 ? 32 : 256) ||
+        count <= 0 || count > INT32_MAX - 3 || count % block || storage < 0 || storage > 2 ||
+        int64_t(count / block) * bytes > INT32_MAX - 3) {
+      throw std::invalid_argument("invalid DequantizePacked geometry");
+    }
+    const BHWC packed_shape(1, 1, 1, (count / block * bytes + 3) / 4);
+    const BHWC output_shape(1, 1, 1, count);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(packed_shape, DataType::kInt32);
+    auto result = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto kernel = FlatOutputProgram(result);
+    kernel->AddSrcTensor("src", source.tensor_desc);
+    kernel->args_.AddInt("block", block);
+    kernel->args_.AddInt("bytes", bytes);
+    kernel->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int i = index % args.block;
+    int base = (index / args.block) * args.bytes;
+)" + GgufDecodeProgram(format) + R"(
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({source}, result, std::move(kernel), "onnx_dequantize_packed");
+    if (storage) result = PackFloat16Words(builder, result, count, storage == 2);
+    graph->inputs = {source.id};
+    graph->input_ports = {{packed_shape, DataType::kInt32}};
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
+                            storage ? DataType::kInt32 : DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift DequantizePacked",
+                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packing(const int32_t *d, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!d) throw std::invalid_argument("missing Pack/Unpack geometry");
+    const int outer = d[0], inner = d[1], count = d[2], words = d[3], word_bits = d[4];
+    const int group_size = d[5], bits = d[6], radix = d[7], unpack = d[8];
+    if (outer <= 0 || inner <= 0 || count <= 0 || words <= 0 ||
+        (word_bits != 8 && word_bits != 32) || group_size <= 0 || group_size > 62 ||
+        bits <= 0 || bits >= 64 || radix < 2 || radix > 256 || unpack < 0 || unpack > 1) {
+      throw std::invalid_argument("invalid Pack/Unpack geometry");
+    }
+    const int groups = (count - 1) / group_size + 1;
+    const int64_t bit_count = int64_t(groups) * bits;
+    if (bit_count > INT32_MAX - 32 || words != (bit_count + word_bits - 1) / word_bits) {
+      throw std::invalid_argument("Pack/Unpack bitstream exceeds GPU indexing limits");
+    }
+    const int32_t group_shape[] = {outer, groups, inner, 4};
+    const int32_t code_shape[] = {outer, count, inner};
+    const int32_t packed_shape[] = {outer, words, inner};
+    const int group_channels = Channels(group_shape, 4);
+    const int code_channels = Channels(code_shape, 3);
+    const int word_channels = Channels(packed_shape, 3);
+    const int words_per_buffer_word = 32 / word_bits;
+    const auto flat = [](int channels) { return BHWC(1, 1, 1, channels); };
+    const auto source_shape = flat(unpack ? (word_channels - 1) / words_per_buffer_word + 1
+                                          : (code_channels - 1) / 4 + 1);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(source_shape, DataType::kInt32);
+    const auto groups_data = builder.AddTensor(flat(group_channels), DataType::kInt32);
+    auto grouping = FlatOutputProgram(groups_data);
+    grouping->AddSrcTensor("src", source.tensor_desc);
+    grouping->args_.AddInt("inner", inner);
+    grouping->args_.AddInt("groups", groups);
+    grouping->args_.AddInt("count", count);
+    grouping->args_.AddInt("words", words);
+    grouping->args_.AddInt("word_bits", word_bits);
+    grouping->args_.AddInt("radix", radix);
+    grouping->args_.AddInt("group_size", group_size);
+    grouping->args_.AddInt("bits", bits);
+    grouping->args_.AddInt("limit_hi", d[9]);
+    grouping->args_.AddInt("limit_lo", d[10]);
+    grouping->code_ += R"(
+  int suffix = slice % args.inner;
+  int group_index = (slice / args.inner) % args.groups;
+  int prefix = slice / args.inner / args.groups;
+  uint lo = 0u;
+  uint hi = 0u;
+  int invalid_code = 0;
+)";
+    if (unpack) {
+      const auto encoded = word_bits == 8 ? PackedByte("index")
+          : "ucl::Reinterpret<int, uint>(args.src.Read(0, 0, index / 4)[index % 4])";
+      grouping->code_ += R"(
+  int group_start = group_index * args.bits;
+  int remaining = args.bits;
+  int written = 0;
+  while (remaining > 0) {
+    int start = group_start + written;
+    int word_offset = start % args.word_bits;
+    int index = (prefix * args.words + start / args.word_bits) * args.inner + suffix;
+    uint value = )" + std::string(encoded) + R"(;
+    int take = min(args.word_bits - word_offset, remaining);
+    uint segment = value >> ucl::Convert<uint>(word_offset);
+    if (take < 32) {
+      segment &= (1u << ucl::Convert<uint>(take)) - 1u;
+    }
+    if (written < 32) {
+      lo |= segment << ucl::Convert<uint>(written);
+      if (written != 0 && written + take > 32) {
+        hi |= segment >> ucl::Convert<uint>(32 - written);
+      }
+    } else {
+      hi |= segment << ucl::Convert<uint>(written - 32);
+    }
+    written += take;
+    remaining -= take;
+  }
+  uint limit_hi = ucl::Reinterpret<int, uint>(args.limit_hi);
+  uint limit_lo = ucl::Reinterpret<int, uint>(args.limit_lo);
+  if (hi > limit_hi || (hi == limit_hi && lo >= limit_lo)) {
+    invalid_code = 1;
+  }
+)";
+    } else {
+      grouping->code_ += R"(
+  uint radix = ucl::Convert<uint>(args.radix);
+  for (int lane = args.group_size - 1; lane >= 0; --lane) {
+    uint digit = 0u;
+    int c = group_index * args.group_size + lane;
+    if (c < args.count) {
+      int index = (prefix * args.count + c) * args.inner + suffix;
+      digit = )" + PackedByte("index") + R"(;
+      if (digit >= radix) {
+        invalid_code = 1;
+        digit = 0u;
+      }
+    }
+    // Horner in two 32-bit words. Split low at 16 bits so the carry
+    // is exact even when the native shading language has no uint64.
+    uint low_product = (lo & 65535u) * radix + digit;
+    uint high_product = (lo >> 16u) * radix + (low_product >> 16u);
+    lo = (high_product << 16u) | (low_product & 65535u);
+    hi = hi * radix + (high_product >> 16u);
+  }
+)";
+    }
+    grouping->code_ += R"(
+  int4 encoded = ucl::Init<int4>(0);
+  encoded.x = ucl::Reinterpret<uint, int>(lo);
+  encoded.y = ucl::Reinterpret<uint, int>(hi);
+  encoded.z = invalid_code;
+  args.dst.Write(encoded, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({source}, groups_data, std::move(grouping), "onnx_packing_groups");
+
+    // Reduce validation on-device and expose only one status value to the host.
+    const auto flags = builder.AddTensor(flat(group_channels / 4), DataType::kFloat32);
+    auto validation = FlatOutputProgram(flags);
+    validation->AddSrcTensor("groups", groups_data.tensor_desc);
+    validation->code_ += R"(
+  float4 flags = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.dst.Channels()) {
+      flags[lane] = ucl::Convert<float>(args.groups.Read(0, 0, index).z);
+    }
+  }
+  args.dst.Write(flags, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({groups_data}, flags, std::move(validation), "onnx_packing_check");
+    const auto status = builder.Reduce(flags, Reduce::Type::kMaximum, {Axis::kChannels});
+
+    const int lanes = unpack ? 4 : words_per_buffer_word;
+    const int output_count = unpack ? code_channels : word_channels;
+    const auto output_shape = flat((output_count - 1) / lanes + 1);
+    const auto result = builder.AddTensor(output_shape, DataType::kInt32);
+    auto encode = FlatOutputProgram(result);
+    encode->AddSrcTensor("groups", groups_data.tensor_desc);
+    encode->args_.AddInt("inner", inner);
+    encode->args_.AddInt("groups_count", groups);
+    encode->args_.AddInt("count", count);
+    encode->args_.AddInt("words", words);
+    encode->args_.AddInt("word_bits", word_bits);
+    encode->args_.AddInt("radix", radix);
+    encode->args_.AddInt("group_size", group_size);
+    encode->args_.AddInt("bits", bits);
+    encode->args_.AddInt("lanes", lanes);
+    encode->args_.AddInt("result_count", output_count);
+    encode->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int buffer_word = slice * 4 + lane;
+    if (buffer_word >= args.dst.Channels()) continue;
+    uint assembled = 0u;
+    for (int part = 0; part < args.lanes; ++part) {
+      int index = buffer_word * args.lanes + part;
+      if (index >= args.result_count) continue;
+      int suffix = index % args.inner;
+)";
+    if (unpack) {
+      encode->code_ += R"(
+      int axis = (index / args.inner) % args.count;
+      int prefix = index / args.inner / args.count;
+      int at = (prefix * args.groups_count + axis / args.group_size) * args.inner + suffix;
+      int4 data = args.groups.Read(0, 0, at);
+      uint lo = ucl::Reinterpret<int, uint>(data.x);
+      uint hi = ucl::Reinterpret<int, uint>(data.y);
+      uint radix = ucl::Convert<uint>(args.radix);
+      uint digit = 0u;
+      for (int step = 0; step <= axis % args.group_size; ++step) {
+        // Long division in 16-bit limbs. A remainder smaller than radix
+        // leaves room for the next limb in portable 32-bit arithmetic.
+        uint a = hi >> 16u;
+        uint b = ((a % radix) << 16u) | (hi & 65535u);
+        uint c = ((b % radix) << 16u) | (lo >> 16u);
+        uint d = ((c % radix) << 16u) | (lo & 65535u);
+        hi = ((a / radix) << 16u) | (b / radix);
+        lo = ((c / radix) << 16u) | (d / radix);
+        digit = d % radix;
+      }
+      assembled |= digit << ucl::Convert<uint>(part * 8);
+)";
+    } else {
+      encode->code_ += R"(
+      int axis = (index / args.inner) % args.words;
+      int prefix = index / args.inner / args.words;
+      int chunk_start = axis * args.word_bits;
+      int remaining = min(args.word_bits, args.groups_count * args.bits - chunk_start);
+      int written = 0;
+      while (remaining > 0) {
+        int start = chunk_start + written;
+        int at = (prefix * args.groups_count + start / args.bits) * args.inner + suffix;
+        int4 data = args.groups.Read(0, 0, at);
+        uint lo = ucl::Reinterpret<int, uint>(data.x);
+        uint hi = ucl::Reinterpret<int, uint>(data.y);
+        int offset = start % args.bits;
+        int take = min(args.bits - offset, remaining);
+        uint segment = 0u;
+        if (offset == 0) {
+          segment = lo;
+        } else if (offset < 32) {
+          segment = (lo >> ucl::Convert<uint>(offset)) |
+                    (hi << ucl::Convert<uint>(32 - offset));
+        } else {
+          segment = hi >> ucl::Convert<uint>(offset - 32);
+        }
+        if (take < 32) {
+          segment &= (1u << ucl::Convert<uint>(take)) - 1u;
+        }
+        assembled |= segment << ucl::Convert<uint>(part * args.word_bits + written);
+        remaining -= take;
+        written += take;
+      }
+)";
+    }
+    encode->code_ += R"(
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(assembled);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({groups_data}, result, std::move(encode), "onnx_packing_store");
+    graph->inputs = {source.id};
+    graph->input_ports = {{source_shape, DataType::kInt32}};
+    graph->outputs = {result.id, status.id};
+    graph->output_ports = {{output_shape, DataType::kInt32},
+                           {status.tensor_desc.GetBHWCShape(), DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Pack/Unpack",
+                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
                         const void *const immutable_banks[4], char *error, size_t error_size) {
@@ -8141,6 +8600,95 @@ nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
     graph->output_ports = {{packed_output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift block FP4 MatMul",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_stable_unary(int32_t count, uint32_t opcode, int32_t storage,
+                               char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (count <= 0 || count > INT32_MAX - 3 || storage < 0 || storage > 2 ||
+        (opcode != NXRT_DRIFT_EXPM1 && opcode != NXRT_DRIFT_LOG1P)) {
+      throw std::invalid_argument("ML Drift Expm1/Log1p requires valid element count, opcode, and storage");
+    }
+    const bool narrow = storage != 0, bfloat = storage == 2;
+    const auto dtype = narrow ? DataType::kInt32 : DataType::kFloat32;
+    const BHWC shape(1, 1, 1, narrow ? (count + 1) / 2 : count);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto port = builder.AddTensor(shape, dtype);
+    const auto input = narrow ? UnpackFloat16Words(builder, port, count, bfloat) : port;
+    const auto values = builder.AddTensor(BHWC(1, 1, 1, count), DataType::kFloat32);
+    auto op = FlatOutputProgram(values);
+    op->AddSrcTensor("src", input.tensor_desc);
+    if (opcode == NXRT_DRIFT_LOG1P) {
+      op->args_.AddInt("nan_bits", 0x7fc00000);
+      op->args_.AddInt("negative_infinity_bits", -8388608);
+    }
+    op->code_ += R"(
+  float4 items = args.src.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    float x = items[lane];
+    uint bits = ucl::Reinterpret<float, uint>(x);
+    uint magnitude = bits & 0x7fffffffu;
+    // Preserve signed zero, very small inputs, and NaN payloads.
+    if (magnitude < 0x33000000u || magnitude > 0x7f800000u) continue;
+)";
+    if (opcode == NXRT_DRIFT_EXPM1) {
+      op->code_ += R"(
+    if (magnitude == 0x7f800000u) {
+      if ((bits & 0x80000000u) != 0u) items[lane] = -1.0f;
+    } else if (fabs(x) <= 0.5f) {
+      items[lane] = x * (1.0f + x * (0.5f + x * (0.166666666667f +
+          x * (0.041666666667f + x * (0.008333333333f + x * (0.001388888889f +
+          x * (0.000198412698f + x * (0.0000248015873f + x * 0.000002755732f))))))));
+    } else {
+      items[lane] = exp(x) - 1.0f;
+    }
+)";
+    } else {
+      op->code_ += R"(
+    if (x < -1.0f) {
+      items[lane] = ucl::Reinterpret<int, float>(args.nan_bits);
+    } else if (x == -1.0f) {
+      // Some GPU log intrinsics saturate at the minimum finite input.
+      items[lane] = ucl::Reinterpret<int, float>(args.negative_infinity_bits);
+    } else if (magnitude == 0x7f800000u) {
+      continue;
+    } else if (fabs(x) <= 0.0625f) {
+      items[lane] = x * (1.0f + x * (-0.5f + x * (0.333333333333f +
+          x * (-0.25f + x * (0.2f + x * (-0.166666666667f + x * 0.142857142857f))))));
+    } else {
+      float sum = 1.0f + x;
+      items[lane] = log(sum) + (x - (sum - 1.0f)) / sum;
+    }
+)";
+    }
+    op->code_ += R"(
+  }
+  args.dst.Write(items, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input}, values, std::move(op),
+                            opcode == NXRT_DRIFT_EXPM1 ? "onnx_expm1" : "onnx_log1p");
+    const auto output = narrow ? PackFloat16Words(builder, values, count, bfloat) : values;
+    graph->inputs = {port.id};
+    graph->input_ports = {{shape, dtype}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{shape, dtype}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Expm1/Log1p",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -10554,6 +11102,245 @@ nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift DeformConv",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+namespace {
+using namespace ml_drift;
+
+// Separate the storage rounding from stage arithmetic so packed FP16 and
+// BF16 both retain their intermediate rounding on drivers without native half.
+TensorHandle ElementaryStage(GpuModelBuilder &builder, int count,
+                             const std::vector<TensorHandle> &inputs,
+                             const std::string &name, const std::string &code,
+                             int channels = 0) {
+  auto output = builder.AddTensor(BHWC(1, 1, 1, count), DataType::kFloat32);
+  auto op = FlatOutputProgram(output);
+  op->AddSrcTensor("x", inputs[0].tensor_desc);
+  if (inputs.size() > 1) op->AddSrcTensor("y", inputs[1].tensor_desc);
+  if (channels != 0) op->args_.AddInt("channels", channels);
+  op->code_ += code;
+  op->code_ += "\n}\n";
+  builder.AddGpuOperation(inputs, output, std::move(op), name);
+  return output;
+}
+
+TensorHandle FiniteChunks(GpuModelBuilder &builder, TensorHandle input,
+                          int count, int storage, int flags) {
+  constexpr int chunk = 64;
+  auto output = builder.AddTensor(BHWC(1, 1, 1, 1 + (count - 1) / chunk),
+                                  DataType::kInt32);
+  auto op = FlatOutputProgram(output);
+  op->AddSrcTensor("src", input.tensor_desc);
+  op->args_.AddInt("count", count);
+  op->args_.AddInt("flags", flags);
+  op->code_ += R"(
+  int4 accepted = ucl::Init<int4>(1);
+  for (int lane = 0; lane < 4; ++lane) {
+    int cell = slice * 4 + lane;
+    if (cell >= args.dst.Channels()) continue;
+    int base = cell * 64;
+    for (int i = base; i < base + min(64, args.count - base); ++i) {
+)";
+  switch (storage) {
+    case -1:
+      op->code_ += R"(
+      if (args.src.Read(0, 0, i / 4)[i % 4] == 0) { accepted[lane] = 0; break; }
+)";
+      break;
+    case 0:
+      op->code_ += R"(
+      uint bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, i / 4)[i % 4]);
+      bool special = (bits & 0x7f800000u) == 0x7f800000u;
+      bool nan = (bits & 0x007fffffu) != 0u;
+)";
+      break;
+    case 1:
+    case 2:
+      op->code_ += R"(
+      int word = i / 2;
+      uint pair = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+      uint bits = (pair >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+)";
+      op->code_ += storage == 1
+          ? R"(
+      bool special = (bits & 0x7c00u) == 0x7c00u;
+      bool nan = (bits & 0x03ffu) != 0u;
+)"
+          : R"(
+      bool special = (bits & 0x7f80u) == 0x7f80u;
+      bool nan = (bits & 0x007fu) != 0u;
+)";
+      break;
+    case 3:
+      op->code_ += R"(
+      int word = i * 2;
+      int4 words = args.src.Read(0, 0, word / 4);
+      uint low = ucl::Reinterpret<int, uint>(words[word % 4]);
+      uint high = ucl::Reinterpret<int, uint>(words[word % 4 + 1]);
+      bool special = (high & 0x7ff00000u) == 0x7ff00000u;
+      bool nan = (high & 0x000fffffu) != 0u || low != 0u;
+)";
+      break;
+  }
+  if (storage != -1) op->code_ += R"(
+      if (special && (args.flags == 0 || (args.flags == 1 && nan) ||
+          (args.flags == 2 && !nan))) { accepted[lane] = 0; break; }
+)";
+  op->code_ += R"(
+    }
+  }
+  args.dst.Write(accepted, 0, 0, slice);
+}
+)";
+  builder.AddGpuOperation({input}, output, std::move(op), "onnx_finite_chunks");
+  return output;
+}
+
+TensorHandle MergeFinite(GpuModelBuilder &builder, TensorHandle left, TensorHandle right) {
+  auto output = builder.AddTensor(BHWC(1, 1, 1, 1), DataType::kInt32);
+  auto op = FlatOutputProgram(output);
+  op->AddSrcTensor("left", left.tensor_desc);
+  op->AddSrcTensor("right", right.tensor_desc);
+  op->code_ += R"(
+  args.dst.Write(args.left.Read(0, 0, 0) & args.right.Read(0, 0, 0), 0, 0, 0);
+}
+)";
+  builder.AddGpuOperation({left, right}, output, std::move(op), "onnx_merge_finite");
+  return output;
+}
+} // namespace
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_elementary_contrib(
+    const int32_t config[5], const int32_t *sizes, size_t arity,
+    char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!config || !sizes || arity == 0 || config[0] < 0 || config[0] > 3 ||
+        config[1] < 0 || config[1] > 3) {
+      throw std::invalid_argument("ML Drift elementary contrib requires valid operator geometry");
+    }
+    const int opcode = config[0], storage = config[1], channels = config[3];
+    const float alpha = std::bit_cast<float>(config[2]);
+    const int scale_storage = config[4];
+    if ((opcode == 0 && arity != 1) ||
+        (opcode == 1 && (arity != 3 || channels <= 0 || sizes[1] != channels ||
+                        sizes[0] != sizes[2] || sizes[0] % channels != 0)) ||
+        (opcode == 2 && (scale_storage < -1 || scale_storage > 2 ||
+                         arity != size_t(scale_storage == -1 ? 1 : 2) ||
+                         (arity == 2 && sizes[1] != 1))) ||
+        (opcode == 3 && (config[2] < 0 || config[2] > 2)) ||
+        (opcode != 3 && storage == 3)) {
+      throw std::invalid_argument("ML Drift elementary contrib ports do not match the operator");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](int count, int kind, bool word_bits) {
+      const int width = kind == 1 || kind == 2 ? (count + 1) / 2 : kind == 3 ? count * 2 : count;
+      const auto type = kind == 0 && !word_bits ? DataType::kFloat32 : DataType::kInt32;
+      const BHWC shape(1, 1, 1, width);
+      auto input = builder.AddTensor(shape, type);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({shape, type});
+      return kind == 0 || word_bits ? input : UnpackFloat16Words(builder, input, count, kind == 2);
+    };
+    for (size_t i = 0; i < arity; ++i) {
+      if (sizes[i] <= 0 || sizes[i] > (std::numeric_limits<int>::max() - 3) / (storage == 3 ? 2 : 1)) {
+        throw std::invalid_argument("ML Drift elementary input exceeds GPU indexing limits");
+      }
+    }
+    TensorHandle result;
+    if (opcode == 3) {
+      std::vector<TensorHandle> scalars;
+      for (size_t i = 0; i < arity; ++i) {
+        auto source = bind(sizes[i], storage, true);
+        auto scalar = FiniteChunks(builder, source, sizes[i], storage, config[2]);
+        while (scalar.tensor_desc.GetBHWCShape().c > 1) {
+          scalar = FiniteChunks(builder, scalar, scalar.tensor_desc.GetBHWCShape().c, -1, 0);
+        }
+        scalars.push_back(scalar);
+      }
+      while (scalars.size() > 1) {
+        std::vector<TensorHandle> merged;
+        for (size_t i = 0; i < scalars.size(); i += 2) {
+          merged.push_back(i + 1 < scalars.size()
+              ? MergeFinite(builder, scalars[i], scalars[i + 1]) : scalars[i]);
+        }
+        scalars = std::move(merged);
+      }
+      result = scalars.front();
+    } else {
+      const int count = sizes[0];
+      auto x = bind(count, storage, false);
+      const auto round = [&](TensorHandle value, int elements) {
+        if (storage == 0) return value;
+        return UnpackFloat16Words(
+            builder, PackFloat16Words(builder, value, elements, storage == 2),
+            elements, storage == 2);
+      };
+      if (opcode == 1) {
+        const auto bias = bind(channels, storage, false);
+        const auto skip = bind(count, storage, false);
+        auto biased = ElementaryStage(builder, count, {x, bias}, "onnx_bias_add_bias", R"(
+  float4 result = args.x.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i < args.dst.Channels()) {
+      int index = i % args.channels;
+      result[lane] += args.y.Read(0, 0, index / 4)[index % 4];
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+ )", channels);
+        result = ElementaryStage(builder, count, {round(biased, count), skip}, "onnx_bias_add_skip", R"(
+  args.dst.Write(args.x.Read(0, 0, slice) + args.y.Read(0, 0, slice), 0, 0, slice);
+)");
+      } else {
+        const BHWC scalar_shape(1, 1, 1, 1);
+        TensorHandle factor;
+        if (scale_storage != -1) {
+          factor = bind(1, scale_storage, false);
+        } else {
+          factor = builder.AddConstantTensor(nxrt_drift::InputTensor(scalar_shape, &alpha), DataType::kFloat32);
+          if (opcode == 0) factor = round(factor, 1);
+        }
+        auto z = ElementaryStage(builder, count, {x, factor}, "onnx_elementary_scale", R"(
+  args.dst.Write(args.x.Read(0, 0, slice) * args.y.Read(0, 0, 0).x, 0, 0, slice);
+)");
+        z = round(z, count);
+        auto gate = ElementaryStage(builder, count, {z}, "onnx_elementary_sigmoid", R"(
+  float4 value = args.x.Read(0, 0, slice);
+  float4 e = exp(-fabs(value));
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    float numerator = 1.0f;
+    if (value[lane] < 0.0f) numerator = e[lane];
+    result[lane] = numerator / (1.0f + e[lane]);
+  }
+  args.dst.Write(result, 0, 0, slice);
+)");
+        result = ElementaryStage(builder, count, {opcode == 0 ? x : z, round(gate, count)},
+            "onnx_elementary_gate", R"(
+  args.dst.Write(args.x.Read(0, 0, slice) * args.y.Read(0, 0, slice), 0, 0, slice);
+)");
+      }
+      if (storage != 0) result = PackFloat16Words(builder, result, count, storage == 2);
+    }
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
+        opcode == 3 || storage != 0 ? DataType::kInt32 : DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift elementary contrib",
+                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;

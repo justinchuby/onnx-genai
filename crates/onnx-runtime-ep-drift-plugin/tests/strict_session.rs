@@ -244,6 +244,104 @@ fn check_metal_shared_tensor_batch(
     Ok(())
 }
 
+fn check_stable_unary(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let values = [
+        -0.0,
+        0.0,
+        1.0e-8,
+        -1.0e-8,
+        0.001,
+        -0.001,
+        0.0625,
+        0.5,
+        -0.5,
+        -1.0,
+        -2.0,
+        4.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for op in ["Expm1", "Log1p"] {
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let encode = |values: &[f32]| -> Vec<u8> {
+                match dtype {
+                    DataType::Float32 => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    DataType::Float16 => values
+                        .iter()
+                        .flat_map(|&x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                        .collect(),
+                    DataType::BFloat16 => values
+                        .iter()
+                        .flat_map(|&x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                        .collect(),
+                    _ => unreachable!(),
+                }
+            };
+            let decode = |bytes: &[u8]| -> Vec<f32> {
+                match dtype {
+                    DataType::Float32 => bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .collect(),
+                    DataType::Float16 | DataType::BFloat16 => bytes
+                        .chunks_exact(2)
+                        .map(|b| {
+                            let bits = u16::from_le_bytes(b.try_into().unwrap());
+                            if dtype == DataType::Float16 {
+                                half::f16::from_bits(bits).to_f32()
+                            } else {
+                                half::bf16::from_bits(bits).to_f32()
+                            }
+                        })
+                        .collect(),
+                    _ => unreachable!(),
+                }
+            };
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let x = graph.create_named_value("x", dtype, static_shape([values.len()]));
+            let y = graph.create_named_value("y", dtype, static_shape([values.len()]));
+            graph.add_input(x);
+            graph.add_output(y);
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![y]));
+            let mut session = build(graph)?;
+            let bytes = encode(&values);
+            let tensor = Tensor::from_raw(dtype, vec![values.len()], &bytes)?;
+            let output = session.run(&[("x", &tensor)])?;
+            let actual = decode(output[0].as_bytes());
+            let expected = decode(&bytes)
+                .into_iter()
+                .map(|x| {
+                    let x = f64::from(x);
+                    (if op == "Expm1" { x.exp_m1() } else { x.ln_1p() }) as f32
+                })
+                .collect::<Vec<_>>();
+            for (&actual, expected) in actual.iter().zip(decode(&encode(&expected))) {
+                let tolerance = match dtype {
+                    DataType::Float32 => 0.000003,
+                    DataType::Float16 => 0.001,
+                    _ => 0.008,
+                };
+                anyhow::ensure!(
+                    if expected.is_nan() {
+                        actual.is_nan()
+                    } else if expected == 0.0 || expected.is_infinite() {
+                        actual.to_bits() == expected.to_bits()
+                    } else {
+                        (actual - expected).abs() <= tolerance * expected.abs()
+                    },
+                    "{op} {dtype:?}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+    println!("PASS: strict stable Expm1 and Log1p preserve small values and IEEE boundaries");
+    Ok(())
+}
+
 fn check_unary_math(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     region_count: impl Fn() -> usize,
@@ -8479,6 +8577,161 @@ fn check_one_hot_encoder(
     Ok(())
 }
 
+fn check_packed_codecs(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let build_cpu = |graph| -> anyhow::Result<_> {
+        Ok(InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?)
+    };
+    for (radix, group, count, word) in [
+        (3_i64, 5_i64, 7_usize, DataType::Uint8),
+        (3, 39, 47, DataType::Uint32),
+        (2, 62, 61, DataType::Uint8),
+        (256, 1, 0, DataType::Uint32),
+    ] {
+        let bits = (64 - ((radix as u64).pow(group as u32) - 1).leading_zeros()) as usize;
+        let words = (count.div_ceil(group as usize) * bits).div_ceil(word.byte_size() * 8);
+        let input_shape = [2, count, 3];
+        let packed_shape = [2, words, 3];
+        let codes = (0..input_shape.iter().product::<usize>())
+            .map(|i| (i as i64 * 11 % radix) as u8)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_raw(DataType::Uint8, input_shape.to_vec(), &codes)?;
+        let count_input = Tensor::from_raw(DataType::Int64, vec![], &(count as i64).to_le_bytes())?;
+        let make = |unpack: bool| {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let (op, in_type, in_shape, out_type, out_shape) = if unpack {
+                ("Unpack", word, packed_shape, DataType::Uint8, input_shape)
+            } else {
+                ("Pack", DataType::Uint8, input_shape, word, packed_shape)
+            };
+            let input = graph.create_named_value("x", in_type, static_shape(in_shape));
+            let output = graph.create_named_value("y", out_type, static_shape(out_shape));
+            graph.add_input(input);
+            graph.add_output(output);
+            let mut inputs = vec![Some(input)];
+            if unpack {
+                let value = graph.create_named_value("count", DataType::Int64, vec![]);
+                graph.add_input(value);
+                inputs.push(Some(value));
+            }
+            let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+            node.attributes.insert("axis".into(), Attribute::Int(-2));
+            node.attributes
+                .insert("radix".into(), Attribute::Int(radix));
+            node.attributes
+                .insert("group_size".into(), Attribute::Int(group));
+            if !unpack {
+                node.attributes.insert(
+                    "output_type".into(),
+                    Attribute::Int(i64::from(word.to_onnx())),
+                );
+            }
+            graph.insert_node(node);
+            graph
+        };
+        let expected = build_cpu(make(false))?.run(&[("x", &x)])?;
+        let actual = build(make(false))?.run(&[("x", &x)])?;
+        anyhow::ensure!(
+            actual[0].dtype == word
+                && actual[0].shape == packed_shape
+                && actual[0].as_bytes() == expected[0].as_bytes(),
+            "Pack differs from CPU for radix={radix}, group={group}, {word:?}"
+        );
+        let actual = build(make(true))?.run(&[("x", &actual[0]), ("count", &count_input)])?;
+        anyhow::ensure!(
+            actual[0].shape == input_shape && actual[0].as_bytes() == codes,
+            "Unpack differs for radix={radix}, group={group}, {word:?}"
+        );
+        if radix < 256 && count > 0 {
+            let invalid = Tensor::from_raw(
+                DataType::Uint8,
+                input_shape.to_vec(),
+                &vec![radix as u8; codes.len()],
+            )?;
+            anyhow::ensure!(build(make(false))?.run(&[("x", &invalid)]).is_err());
+        }
+        println!("PASS: strict Pack/Unpack radix={radix}, group={group}, count={count}, {word:?}");
+    }
+
+    use onnx_runtime_ir::dequantize_packed::Format;
+    let cases = [
+        Format::Q4_0,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Q8_0,
+        Format::Q8_1,
+        Format::Q2K,
+        Format::Q3K,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+    ];
+    for format in cases {
+        let (width, bytes) = format.block();
+        let scales = match format {
+            Format::Q4_1 | Format::Q5_1 | Format::Q4K | Format::Q5K => &[0, 2][..],
+            Format::Q2K => &[80, 82],
+            Format::Q3K => &[108],
+            Format::Q6K => &[208],
+            _ => &[0],
+        };
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let mut packed: Vec<_> = (0..2 * bytes)
+                .map(|i| (i * 73 + i / 7 * 17) as u8)
+                .collect();
+            for block in 0..2 {
+                for &at in scales {
+                    let index = block * bytes + at;
+                    packed[index..index + 2].copy_from_slice(&[1, 0x34]);
+                }
+            }
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let input =
+                graph.create_named_value("x", DataType::Uint8, static_shape([packed.len()]));
+            let output = graph.create_named_value("y", dtype, static_shape([2, width]));
+            graph.add_input(input);
+            graph.add_output(output);
+            let mut node = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(input)],
+                vec![output],
+            );
+            node.attributes
+                .insert("format".into(), Attribute::String(format.name().into()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![2, width as i64]));
+            node.attributes.insert(
+                "output_dtype".into(),
+                Attribute::Int(i64::from(dtype.to_onnx())),
+            );
+            graph.insert_node(node);
+            let x = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
+            let expected = build_cpu(graph.clone())?.run(&[("x", &x)])?;
+            let actual = build(graph)?.run(&[("x", &x)])?;
+            anyhow::ensure!(
+                actual[0].dtype == dtype
+                    && actual[0].shape == [2, width]
+                    && actual[0].as_bytes() == expected[0].as_bytes(),
+                "DequantizePacked {} {dtype:?} differs from CPU",
+                format.name()
+            );
+        }
+        println!(
+            "PASS: strict DequantizePacked {} FP32, FP16 and BF16",
+            format.name()
+        );
+    }
+    Ok(())
+}
+
 fn check_qmoe(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     resident_initializers: impl Fn() -> usize,
@@ -8894,6 +9147,198 @@ fn check_linear_regressor(
             x.dtype, x.shape
         );
     }
+    Ok(())
+}
+
+fn check_elementary_contrib(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let make = |op: &str,
+                inputs: &[(DataType, &[usize])],
+                output: (DataType, &[usize]),
+                attrs: &[(&str, Attribute)],
+                omit_scale| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let mut ports = Vec::new();
+        for (i, &(dtype, shape)) in inputs.iter().enumerate() {
+            let id = graph.create_named_value(
+                format!("x{i}"),
+                dtype,
+                static_shape(shape.iter().copied()),
+            );
+            ports.push(Some(id));
+            graph.add_input(id);
+        }
+        if omit_scale {
+            ports.push(None);
+        }
+        let y = graph.create_named_value("y", output.0, static_shape(output.1.iter().copied()));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, ports, vec![y]);
+        node.domain = "com.microsoft".into();
+        node.attributes.extend(
+            attrs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+        );
+        graph.insert_node(node);
+        graph
+    };
+    let tensor = |dtype, shape: &[usize], values: &[f32]| -> anyhow::Result<Tensor> {
+        let bytes: Vec<_> = match dtype {
+            DataType::Float16 => values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
+                .collect(),
+            DataType::BFloat16 => values
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_ne_bytes())
+                .collect(),
+            DataType::Float32 => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            DataType::Float64 => values
+                .iter()
+                .flat_map(|&v| f64::from(v).to_ne_bytes())
+                .collect(),
+            _ => unreachable!("test fixture dtype"),
+        };
+        Ok(Tensor::from_raw(dtype, shape.to_vec(), &bytes)?)
+    };
+    let sigmoid = |x: f32| {
+        let exp = (-x.abs()).exp();
+        (if x < 0.0 { exp } else { 1.0 }) / (1.0 + exp)
+    };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let round = |value| match dtype {
+            DataType::Float16 => half::f16::from_f32(value).to_f32(),
+            DataType::BFloat16 => half::bf16::from_f32(value).to_f32(),
+            _ => value,
+        };
+        let data = [-6.25, -0.91, -0.004, 0.911, 5.625].map(round);
+        let x = tensor(dtype, &[5], &data)?;
+        for (op, attr, runtime_scale, omit_scale) in [
+            ("QuickGelu", 1.7033, None, false),
+            ("ScaledSiLU", 1.7033, None, true),
+            ("ScaledSiLU", 2.0, Some(1.70183), false),
+        ] {
+            let mut ports: Vec<(DataType, &[usize])> = vec![(dtype, &[5])];
+            if runtime_scale.is_some() {
+                ports.push((DataType::Float32, &[]));
+            }
+            let mut session = build(make(
+                op,
+                &ports,
+                (dtype, &[5]),
+                &[("alpha", Attribute::Float(attr))],
+                omit_scale,
+            ))?;
+            let scale = tensor(DataType::Float32, &[], &[runtime_scale.unwrap_or(1.0)])?;
+            let mut inputs = vec![("x0", &x)];
+            if runtime_scale.is_some() {
+                inputs.push(("x1", &scale));
+            }
+            let y = session.run(&inputs)?;
+            let expected = data.map(|x| {
+                let (factor, quick) = if op == "QuickGelu" {
+                    (round(attr), true)
+                } else {
+                    (runtime_scale.unwrap_or(attr), false)
+                };
+                let z = round(factor * x);
+                round((if quick { x } else { z }) * round(sigmoid(z)))
+            });
+            let want = tensor(dtype, &[5], &expected)?;
+            if dtype == DataType::Float32 {
+                for (actual, expected) in y[0].to_vec_f32().into_iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() <= 1e-6,
+                        "{op} {actual} != {expected}"
+                    );
+                }
+            } else {
+                assert_eq!(y[0].as_bytes(), want.as_bytes(), "{op} {dtype:?}");
+            }
+        }
+    }
+    for op in ["QuickGelu", "ScaledSiLU"] {
+        let mut session = build(make(
+            op,
+            &[(DataType::Float32, &[4])],
+            (DataType::Float32, &[4]),
+            &[],
+            false,
+        ))?;
+        let x = tensor(
+            DataType::Float32,
+            &[4],
+            &[f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -0.0],
+        )?;
+        let output = session.run(&[("x0", &x)])?;
+        let values = output[0].to_vec_f32();
+        assert!(values[0].is_nan() && values[2].is_nan(), "{op}: {values:?}");
+        assert_eq!(values[1], f32::INFINITY, "{op}");
+        assert_eq!(values[3].to_bits(), (-0.0f32).to_bits(), "{op}");
+    }
+    for (dtype, midpoint) in [
+        (DataType::Float32, 2f32.powi(-24)),
+        (DataType::Float16, 2f32.powi(-11)),
+    ] {
+        let mut session = build(make(
+            "BiasAdd",
+            &[(dtype, &[1, 2, 3]), (dtype, &[3]), (dtype, &[1, 2, 3])],
+            (dtype, &[1, 2, 3]),
+            &[],
+            false,
+        ))?;
+        let x = tensor(dtype, &[1, 2, 3], &[1., 2., 3., 1., 2., 3.])?;
+        let bias = tensor(dtype, &[3], &[midpoint, 1., -1.])?;
+        let skip = tensor(dtype, &[1, 2, 3], &[-1., 1., -2., -1., -1., 2.])?;
+        let y = session.run(&[("x0", &x), ("x1", &bias), ("x2", &skip)])?;
+        let expected = tensor(dtype, &[1, 2, 3], &[0., 4., 0., 0., 2., 4.])?;
+        assert_eq!(y[0].as_bytes(), expected.as_bytes(), "BiasAdd {dtype:?}");
+    }
+    for dtype in [
+        DataType::Float32,
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float64,
+    ] {
+        for flag in [None, Some("isnan_only"), Some("isinf_only")] {
+            let attrs: Vec<_> = flag
+                .into_iter()
+                .map(|name| (name, Attribute::Int(1)))
+                .collect();
+            let mut session = build(make(
+                "IsAllFinite",
+                &[(dtype, &[133]), (dtype, &[0]), (dtype, &[2, 1])],
+                (DataType::Bool, &[]),
+                &attrs,
+                false,
+            ))?;
+            let empty = tensor(dtype, &[0], &[])?;
+            let good = tensor(dtype, &[2, 1], &[42., -0.0])?;
+            for (bad, expectation) in [
+                (42., true),
+                (f32::NEG_INFINITY, flag == Some("isnan_only")),
+                (f32::NAN, flag == Some("isinf_only")),
+            ] {
+                let mut values = vec![1.; 133];
+                values[132] = bad;
+                let x = tensor(dtype, &[133], &values)?;
+                let y = session.run(&[("x0", &x), ("x1", &empty), ("x2", &good)])?;
+                assert!(y[0].shape.is_empty());
+                assert_eq!(
+                    y[0].as_bytes(),
+                    [u8::from(expectation)],
+                    "IsAllFinite {dtype:?} {flag:?}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict QuickGelu, ScaledSiLU, BiasAdd and variadic IsAllFinite with reduced-precision rounding"
+    );
     Ok(())
 }
 
@@ -13270,6 +13715,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
 
     // SAFETY: the region diagnostic remains backed by the live library.
+    check_stable_unary(build)?;
     check_unary_math(build, || unsafe { region_count() })?;
     let mut squeeze = Graph::new();
     squeeze.opset_imports.insert(String::new(), 13);
@@ -13421,9 +13867,11 @@ fn strict_session() -> anyhow::Result<()> {
     check_ml_features(build)?;
     check_label_encoder(build)?;
     check_one_hot_encoder(build)?;
+    check_packed_codecs(build)?;
     check_qmoe(build, || unsafe { weights() })?;
     check_linear_regressor(build)?;
     check_linear_classifier(build)?;
+    check_elementary_contrib(build)?;
     check_svm_regressor(build)?;
     check_svm_classifier(build)?;
     check_control_flow(build)?;

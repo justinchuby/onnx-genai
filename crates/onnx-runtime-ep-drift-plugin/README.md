@@ -93,6 +93,13 @@ JPEG decoding uses the Rust image codec. Its subsampled chroma interpolation
 can differ from the ordered rounding described by the
 [ONNX ImageDecoder specification](https://onnx.ai/onnx/operators/onnx__ImageDecoder.html).
 
+The com.microsoft operators QuickGelu and ScaledSiLU support FP32,
+FP16 and BF16. BiasAdd supports FP32 and FP16, with intermediate rounding
+before the skip addition. ScaledSiLU accepts an optional scalar FP32,
+FP16 or BF16 scale independent of the input type. IsAllFinite reduces
+variadic homogeneous FP16, BF16, FP32 or FP64 inputs to scalar BOOL on
+the GPU, including NaN-only and infinity-only checks.
+
 The FP32 unary kernels include Abs, Acos, Acosh, Asin, Asinh, Atan, Atanh,
 Ceil, Cosh, Erf, Exp, Floor, Gelu (including its tanh approximation), HardSwish,
 Log, Mish, Reciprocal, Relu, Shrink, Sign, Sinh, Softsign, Tan and Tanh. Each can
@@ -331,6 +338,15 @@ MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
 accuracy levels use FP32 arithmetic.
+Opset-29 Expm1 and Log1p support FLOAT, FLOAT16 and BFLOAT16. The GPU kernels
+preserve tiny inputs and signed zero and handle IEEE domain boundaries.
+Opset-29 Pack and Unpack implement the shared fixed-width and grouped-radix
+formats on the GPU with UINT8 or UINT32 storage, arbitrary axes, and exact zero
+padding of packed tails. Unpack takes its logical extent from the INT64 scalar
+input. The GPU checks digit or group validity and returns one error flag.
+DequantizePacked decodes GGUF Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K,
+Q3_K, Q4_K, Q5_K and Q6_K to FLOAT, FLOAT16 or BFLOAT16. It uses the ONNX
+format metadata for shape validation and little-endian packed storage.
 QMoE accepts canonical expert-major symmetric UINT8-packed INT4 and INT8
 weights with per-output-row or power-of-two blocked scales. Activations, router
 scores, scales and optional biases share the FP32, FP16, or BF16 element type.

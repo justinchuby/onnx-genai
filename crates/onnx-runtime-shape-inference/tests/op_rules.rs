@@ -775,7 +775,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        266,
+        269,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -784,7 +784,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        331,
+        334,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -3156,6 +3156,35 @@ fn squeeze_and_unsqueeze_static_axes_and_dynamic_axes() {
         24,
     );
     assert!(dynamic_axes[0].type_info.is_none());
+}
+
+#[test]
+fn elementary_contrib_output_shapes_follow_operator_contracts() {
+    let shape = vec![c(2), sym(0), c(5)];
+    let mut op = node("BiasAdd", 3, 1);
+    op.domain = "com.microsoft".into();
+    let output = run(
+        &op,
+        vec![
+            f32in(shape.clone()),
+            f32in(vec![c(5)]),
+            f32in(shape.clone()),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&output), shape);
+    let mut op = node("ScaledSiLU", 2, 1);
+    op.domain = "com.microsoft".into();
+    assert_eq!(
+        out_shape(&run(&op, vec![f32in(shape.clone()), f32in(vec![])], 1)),
+        shape
+    );
+    assert!(try_run(&op, vec![f32in(shape.clone()), f32in(vec![c(1)])], 1).is_err());
+    let mut op = node("IsAllFinite", 2, 1);
+    op.domain = "com.microsoft".into();
+    let output = run(&op, vec![f32in(shape), f32in(vec![c(0)])], 1);
+    assert!(out_shape(&output).is_empty());
+    assert_eq!(out_dtype(&output), DataType::Bool);
 }
 
 #[test]
@@ -8573,6 +8602,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "SVMRegressor", 1),
     ("ai.onnx.ml", "Scaler", 1),
     ("com.microsoft", "Attention", 1),
+    ("com.microsoft", "BiasAdd", 1),
     ("com.microsoft", "BiasGelu", 1),
     ("com.microsoft", "CausalConvWithState", 1),
     ("com.microsoft", "CompressedSparseAttention", 1),
@@ -8586,6 +8616,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "GatherBlockQuantized", 1),
     ("com.microsoft", "Gelu", 1),
     ("com.microsoft", "GroupQueryAttention", 1),
+    ("com.microsoft", "IsAllFinite", 1),
     ("com.microsoft", "LayerNormalization", 1),
     ("com.microsoft", "LinearAttention", 1),
     ("com.microsoft", "LinearAttentionGate", 1),
@@ -8600,6 +8631,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "QMoE", 1),
     ("com.microsoft", "QuickGelu", 1),
     ("com.microsoft", "RotaryEmbedding", 1),
+    ("com.microsoft", "ScaledSiLU", 1),
     ("com.microsoft", "Silu", 1),
     ("com.microsoft", "SimplifiedLayerNormalization", 1),
     ("com.microsoft", "SkipLayerNormalization", 1),

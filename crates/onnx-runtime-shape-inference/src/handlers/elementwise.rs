@@ -18,6 +18,37 @@ pub fn unary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn bias_add(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    for (index, (name, rank)) in [("X", 3), ("bias", 1), ("skip", 3)].into_iter().enumerate() {
+        if let Some(actual) = ctx.input_rank(index)
+            && actual != rank
+        {
+            return Err(ShapeInferError::Invalid {
+                op: "BiasAdd".into(),
+                detail: format!("{name} must have rank {rank}, got {actual}"),
+            });
+        }
+    }
+    unary(ctx)
+}
+
+fn scaled_silu(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    if let Some(rank) = ctx.input_rank(1)
+        && rank != 0
+    {
+        return Err(ShapeInferError::Invalid {
+            op: "ScaledSiLU".into(),
+            detail: format!("scale must be a scalar, got rank {rank}"),
+        });
+    }
+    unary(ctx)
+}
+
+fn is_all_finite(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.set_output(0, onnx_runtime_ir::DataType::Bool, Vec::new());
+    Ok(())
+}
+
 fn linear_attention_gate(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     unary(ctx)?;
     if ctx.node.outputs.get(1).is_some_and(Option::is_some) {
@@ -384,6 +415,9 @@ pub fn register(reg: &mut InferenceRegistry) {
     ] {
         reg.register("com.microsoft", op, 1, unary);
     }
+    reg.register("com.microsoft", "BiasAdd", 1, bias_add);
+    reg.register("com.microsoft", "ScaledSiLU", 1, scaled_silu);
+    reg.register("com.microsoft", "IsAllFinite", 1, is_all_finite);
     reg.register(
         "com.microsoft",
         "LinearAttentionGate",

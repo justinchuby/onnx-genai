@@ -73,6 +73,8 @@ enum NxrtDriftOp {
   NXRT_DRIFT_ACOSH = 66,
   NXRT_DRIFT_ATANH = 67,
   NXRT_DRIFT_ERF = 68,
+  NXRT_DRIFT_EXPM1 = 71,
+  NXRT_DRIFT_LOG1P = 72,
 };
 
 typedef struct NxrtDriftNode {
@@ -245,6 +247,12 @@ nxrt_drift_compile_resident_gather_block_quantized(
     const int32_t geometry[9], const int32_t *immutable_data,
     const float *immutable_scales, const int32_t *immutable_zeros,
     char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packing(const int32_t *geometry, char *error, size_t error_size);
 
 // QMoE routes tokens and projects selected symmetric packed integer experts.
 // Non-null entries bake FC1 packed weights, FC1 scales, FC2 packed weights, and
@@ -461,12 +469,17 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
                          size_t error_size);
 
-// Packed row-major FP32 matrices, or one zero INT32 word for order zero.
-// Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
+// Stable unary storage: 0 = FP32, 1 = packed FP16, 2 = packed BF16.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_stable_unary(int32_t count, uint32_t op, int32_t storage,
+                               char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
                                    size_t error_size);
 
+// Packed row-major matrices, or one zero INT32 word for order zero.
+// Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
                               char *error, size_t error_size);
@@ -582,6 +595,10 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
                                    int32_t reduction, char *error,
                                    size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_elementary_contrib(
+    const int32_t config[5], const int32_t *sizes, size_t arity,
+    char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
