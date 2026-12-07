@@ -3868,6 +3868,122 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_max_unpool(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (dtype, opset, explicit, elements, bytes) in [
+        (
+            DataType::Float32,
+            9,
+            false,
+            3,
+            [0x3f800000u32, 0x7fc12345, 0x80000000]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            DataType::Float16,
+            11,
+            true,
+            3,
+            [0x3c00u16, 0x7e07, 0x8000]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        (
+            DataType::BFloat16,
+            22,
+            true,
+            3,
+            [0x3f80u16, 0x7fc7, 0x8000]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        (
+            DataType::Float64,
+            22,
+            true,
+            3,
+            [
+                0x3ff0000000000000u64,
+                0x7ff8000000001234,
+                0x8000000000000000,
+            ]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect(),
+        ),
+        (DataType::Float16, 22, true, 0, Vec::new()),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let shape = [1, 1, elements];
+        let x = graph.create_named_value("x", dtype, static_shape(shape));
+        let indices = graph.create_named_value("indices", DataType::Int64, static_shape(shape));
+        graph.add_input(x);
+        graph.add_input(indices);
+        let mut inputs = vec![Some(x), Some(indices)];
+        if explicit {
+            let output_shape =
+                graph.create_named_value("output_shape", DataType::Int64, static_shape([3]));
+            graph.add_input(output_shape);
+            inputs.push(Some(output_shape));
+        }
+        let spatial = Dim::Symbolic(graph.intern_symbol("unpooled_length"));
+        let output = graph.create_named_value(
+            "output",
+            dtype,
+            vec![Dim::Static(1), Dim::Static(1), spatial],
+        );
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "MaxUnpool", inputs, vec![output]);
+        node.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![3]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0]));
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph.clone())?;
+        let x = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
+        let indices = Tensor::from_i64(&shape, &[1, 1, 4][..elements])?;
+        let extents: &[i64] = if explicit { &[5, 8, 5] } else { &[7] };
+        for &extent in extents {
+            let output_shape = Tensor::from_i64(&[3], &[1, 1, extent])?;
+            let mut feeds = vec![("x", &x), ("indices", &indices)];
+            if explicit {
+                feeds.push(("output_shape", &output_shape));
+            }
+            let expected = cpu.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, [1, 1, extent as usize]);
+            assert_eq!(
+                actual[0].as_bytes(),
+                expected[0].as_bytes(),
+                "{dtype:?} extent {extent}"
+            );
+        }
+        if opset == 9 {
+            let invalid = Tensor::from_i64(&shape, &[1, 7, 0])?;
+            let error = build(graph)?
+                .run(&[("x", &x), ("indices", &invalid)])
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("I[1]=7 is outside [0, 7)"),
+                "{error:#}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict MaxUnpool runtime output shape, repeated and invalid flat indices, empty input, and exact FP16 BF16 FP32 FP64 bytes"
+    );
+    Ok(())
+}
+
 fn check_max_roi_pool(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -6273,6 +6389,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_max_unpool(build)?;
     check_max_roi_pool(build)?;
     check_roi_align(build)?;
     check_resize(build)?;

@@ -4643,6 +4643,93 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_max_unpool(int32_t input_words, int32_t output_words,
+                              int32_t elements, int32_t bytes_per_element,
+                              char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if ((bytes_per_element != 2 && bytes_per_element != 4 && bytes_per_element != 8) ||
+        (int64_t{elements} * bytes_per_element + 3) / 4 != output_words) {
+      throw std::invalid_argument("ML Drift MaxUnpool has invalid word geometry");
+    }
+    const BHWC input_shape(1, 1, 1, Channels(&input_words, 1));
+    const BHWC output_shape(1, 1, 1, Channels(&output_words, 1));
+    const BHWC lookup_shape(1, 1, 1, Channels(&elements, 1));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(input_shape, DataType::kInt32);
+    const auto lookup = builder.AddTensor(lookup_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    const int slices = (output_words + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("input", input.tensor_desc);
+    op->AddSrcTensor("lookup", lookup.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("bytes_per_element", bytes_per_element);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    if (args.bytes_per_element == 2) {
+      uint packed = 0u;
+      for (int part = 0; part < 2; ++part) {
+        int element = word * 2 + part;
+        if (element >= args.lookup.Channels()) continue;
+        int source = args.lookup.Read(0, 0, element / 4)[element % 4];
+        if (source < 0) continue;
+        int source_word = source / 2;
+        int bits = args.input.Read(0, 0, source_word / 4)[source_word % 4];
+        uint shift = ucl::Convert<uint>(16 * (source % 2));
+        uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & 65535u;
+        packed |= value << ucl::Convert<uint>(16 * part);
+      }
+      result[lane] = ucl::Reinterpret<uint, int>(packed);
+    } else {
+      int words_per_element = args.bytes_per_element / 4;
+      int element = word / words_per_element;
+      int source = args.lookup.Read(0, 0, element / 4)[element % 4];
+      if (source < 0) continue;
+      int source_word = source * words_per_element + word % words_per_element;
+      result[lane] = args.input.Read(0, 0, source_word / 4)[source_word % 4];
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input, lookup}, output, std::move(op), "onnx_max_unpool");
+    graph->inputs = {input.id, lookup.id};
+    graph->input_ports = {{input_shape, DataType::kInt32}, {lookup_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MaxUnpool",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,
                              int32_t output_width, int32_t pool_kind,
                              int32_t output_elements, char *error, size_t error_size) {
