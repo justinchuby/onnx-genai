@@ -477,13 +477,17 @@ ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
                              FloatBinaryAction action) {
   using namespace ml_drift;
   const auto shape = left.tensor_desc.GetBHWCShape();
-  const auto expanded = right.tensor_desc.GetBHWCShape() == shape
-                           ? right
-                           : builder.Tile(right, shape);
+  const auto right_shape = right.tensor_desc.GetBHWCShape();
+  const bool broadcast = (right_shape.b == 1 || right_shape.b == shape.b) &&
+                         (right_shape.h == 1 || right_shape.h == shape.h) &&
+                         (right_shape.w == 1 || right_shape.w == shape.w) &&
+                         (right_shape.c == 1 || right_shape.c == shape.c);
+  const auto operand = broadcast ? right : builder.Tile(right, shape);
+  const auto operand_shape = operand.tensor_desc.GetBHWCShape();
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
   auto op = std::make_unique<GPUOperation>();
   op->AddSrcTensor("left", left.tensor_desc);
-  op->AddSrcTensor("right", expanded.tensor_desc);
+  op->AddSrcTensor("right", operand.tensor_desc);
   op->AddDstTensor("output", output.tensor_desc);
   op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   op->code_ = R"(
@@ -496,9 +500,24 @@ MAIN_FUNCTION($0) {
   if (x >= args.output.Width() || y >= args.output.Height() ||
       s >= args.output.Slices()) return;
   float4 left = args.left.Read(x, y, s, b);
-  float4 right = args.right.Read(x, y, s, b);
-  float4 result;
 )";
+  const bool scalar_channel = operand_shape.c == 1 && shape.c != 1;
+  const auto coordinate = [](int size, const char *index) {
+    return size == 1 ? "0" : index;
+  };
+  const auto read = std::string("args.right.Read(") + coordinate(operand_shape.w, "x") +
+      ", " + coordinate(operand_shape.h, "y") + ", " +
+      (scalar_channel ? "0" : "s") + ", " + coordinate(operand_shape.b, "b") + ")";
+  op->code_ += "  float4 right = " +
+      (scalar_channel ? "ucl::Init<float4>(" + read + ".x)" : read) + ";\n";
+  if (scalar_channel && shape.c % 4 != 0) {
+    op->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    if (s * 4 + lane >= args.output.Channels()) right[lane] = 0.0f;
+  }
+)";
+  }
+  op->code_ += "  float4 result;\n";
   if (action == FloatBinaryAction::kNormalizeNaNOnZero) {
     op->args_.AddInt("quiet_nan", std::bit_cast<int32_t>(0x7fc00000u));
   }
@@ -606,7 +625,7 @@ MAIN_FUNCTION($0) {
     }
   }
   op->code_ += "  args.output.Write(result, x, y, s, b);\n}\n";
-  builder.AddGpuOperation({left, expanded}, output, std::move(op),
+  builder.AddGpuOperation({left, operand}, output, std::move(op),
                           "onnx_float_binary");
   return output;
 }

@@ -15416,6 +15416,36 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         }
         println!("PASS: strict FP32 Pow handles signed bases with exponent shape {shape:?}");
     }
+    let base_shape = [2, 3, 2, 5];
+    let exponent_shape = [1, 3, 1, 1];
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 15);
+    let a = graph.create_named_value("base", DataType::Float32, static_shape(base_shape));
+    let b = graph.create_named_value("exponent", DataType::Float32, static_shape(exponent_shape));
+    let y = graph.create_named_value("output", DataType::Float32, static_shape(base_shape));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Pow", vec![Some(a), Some(b)], vec![y]));
+    let base_values = (0..60).map(|i| (i % 11) as f32 - 5.0).collect::<Vec<_>>();
+    let exponents = [0.0, 1.0, 2.0];
+    let base = Tensor::from_f32(&base_shape, &base_values)?;
+    let exponent = Tensor::from_f32(&exponent_shape, &exponents)?;
+    let output = build(graph)?.run(&[("base", &base), ("exponent", &exponent)])?;
+    assert_eq!(output[0].shape, base_shape);
+    for (index, (actual, base)) in output[0]
+        .to_vec_f32()
+        .into_iter()
+        .zip(base_values)
+        .enumerate()
+    {
+        let expected = base.powf(exponents[index / 10 % 3]);
+        anyhow::ensure!(
+            (actual - expected).abs() < 1e-4,
+            "broadcast Pow index {index}: expected {expected}, got {actual}"
+        );
+    }
+    println!("PASS: strict FP32 Pow reads broadcast batch, width, and odd channels directly");
     Ok(())
 }
 

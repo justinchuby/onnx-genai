@@ -439,6 +439,8 @@ public:
         if (!model.nodes.empty()) {
           const auto &first = model.nodes.front();
           timing_first_op_ = first.op_name.empty() ? first.name : first.op_name;
+          const auto &last = model.nodes.back();
+          timing_last_op_ = last.op_name.empty() ? last.name : last.op_name;
         }
       }
       Check("Compile ML Drift Metal graph",
@@ -629,7 +631,7 @@ public:
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
                      "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
-                     "in_copies=%zu/%zu out_copies=%zu/%zu graph_nodes=%zu first_op=%s\n",
+                     "in_copies=%zu/%zu out_copies=%zu/%zu graph_nodes=%zu first_op=%s last_op=%s\n",
                      input_ids.size(), output_ids.size(),
                      milliseconds(encoded - begin),
                      milliseconds(complete - encoded),
@@ -637,7 +639,7 @@ public:
                      milliseconds(Clock::now() - complete),
                      input_copy_dispatches, shared_inputs.size(),
                      output_copy_dispatches, shared_outputs.size(),
-                     timing_graph_nodes_, timing_first_op_.c_str());
+                     timing_graph_nodes_, timing_first_op_.c_str(), timing_last_op_.c_str());
       }
     }
   }
@@ -657,7 +659,7 @@ private:
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
   size_t timing_graph_nodes_ = 0;
-  std::string timing_first_op_;
+  std::string timing_first_op_, timing_last_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
   std::vector<std::shared_ptr<MetalSharedTensor>> output_staging_;
 };
