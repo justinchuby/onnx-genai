@@ -404,6 +404,12 @@ Standard LayerNormalization (opset 17+, rank 1–4) supports FLOAT, FLOAT16
 and BFLOAT16 with FLOAT stash precision and any subset of its optional
 FLOAT mean and inverse standard deviation outputs. Packed inputs retain
 normalized and affine intermediate rounding on the GPU.
+Standard RMSNormalization (opset 23+) accepts FLOAT16 and BFLOAT16 tensors
+and supports FLOAT, FLOAT16 and BFLOAT16 stash precision. It rounds the
+normalized value to the Scale dtype before multiplying by Scale.
+Both registered SimplifiedLayerNormalization domains also accept FLOAT16 and
+BFLOAT16. They use FLOAT computation and retain nxrt's activation-typed Y and
+optional inverse RMS outputs, including when Scale uses FLOAT storage.
 Standard InstanceNormalization also supports FLOAT16 from opset 6 and
 BFLOAT16 from opset 22. It accepts rank 3 and higher with one-dimensional
 channel scale and bias, computes spatial statistics and the affine transform

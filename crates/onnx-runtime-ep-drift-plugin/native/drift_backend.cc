@@ -9109,7 +9109,7 @@ nxrt_drift_compile_grouped_matmul(const int32_t g[8], char *error, size_t error_
   }
 }
 
-enum class NormalizationKind { Layer, Instance, Group };
+enum class NormalizationKind { Layer, Instance, Group, Rms, SimplifiedRms };
 
 static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
                                            NormalizationKind kind, char *error,
@@ -9118,13 +9118,21 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
     using namespace ml_drift;
     const bool instance = kind == NormalizationKind::Instance;
     const bool group = kind == NormalizationKind::Group;
+    const bool simplified = kind == NormalizationKind::SimplifiedRms;
+    const bool rms = kind == NormalizationKind::Rms || simplified;
     const char *op = instance ? "InstanceNormalization"
-                             : group ? "GroupNormalization" : "LayerNormalization";
+                     : group ? "GroupNormalization"
+                     : simplified ? "SimplifiedLayerNormalization"
+                     : rms ? "RMSNormalization" : "LayerNormalization";
     const std::string context = std::string("ML Drift ") + op;
     if (!g || g->rows <= 0 || g->columns <= 0 || g->flags < 0 || g->flags > 7 ||
         g->storage < 0 || g->storage > 2 ||
         ((instance || group) && (g->flags != 1 || g->storage == 0)) ||
-        g->stash < 0 || g->stash > 2) {
+        g->stash < 0 || g->stash > 2 || g->scale_storage < 0 || g->scale_storage > 2 ||
+        (!rms && g->storage != g->scale_storage) ||
+        (kind == NormalizationKind::Rms && (g->flags != 0 || g->stat_storage != 0)) ||
+        (simplified && ((g->flags != 0 && g->flags != 4) || g->stash != 0 ||
+                        g->stat_storage != g->storage))) {
       throw std::invalid_argument(context + " has invalid geometry");
     }
     const float epsilon = std::bit_cast<float>(g->epsilon_bits);
@@ -9135,9 +9143,6 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
     if (int64_t(g->rows) * g->columns != count) {
       throw std::invalid_argument(context + " axis geometry disagrees with X");
     }
-    const bool packed = g->storage != 0;
-    const bool bfloat = g->storage == 2;
-    const auto port_type = packed ? DataType::kInt32 : DataType::kFloat32;
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     const auto &gpu = graph->backend->Info();
     GpuModelBuilder builder(gpu, ModelHints(), CalculationsPrecision::kF32,
@@ -9148,21 +9153,23 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
     const auto reshape = [&](const TensorHandle &value, const BHWC &shape) {
       return value.tensor_desc.GetBHWCShape() == shape ? value : builder.Reshape(value, shape);
     };
-    const auto bind = [&](const int32_t *dims) {
+    const auto bind = [&](const int32_t *dims, int storage) {
+      const bool packed = storage != 0;
+      const auto port_type = packed ? DataType::kInt32 : DataType::kFloat32;
       const int elements = Channels(dims, 4);
       const BHWC port_shape(1, 1, 1, packed ? (elements + 1) / 2 : elements);
       auto port = builder.AddTensor(port_shape, port_type);
       graph->inputs.push_back(port.id);
       graph->input_ports.push_back({port_shape, port_type});
-      return packed ? UnpackFloat16Words(builder, port, elements, bfloat) : port;
+      return packed ? UnpackFloat16Words(builder, port, elements, storage == 2) : port;
     };
-    const auto affine = [&](const int32_t *dims) {
+    const auto affine = [&](const int32_t *dims, int storage) {
       for (int i = 0; i < 4; ++i) {
         if (dims[i] != 1 && dims[i] != g->input[i]) {
           throw std::invalid_argument(context + " affine shape cannot broadcast to X");
         }
       }
-      return reshape(bind(dims), shape_of(dims));
+      return reshape(bind(dims, storage), shape_of(dims));
     };
     const BHWC matrix(1, 1, g->rows, g->columns);
     const BHWC scalar(1, 1, 1, 1);
@@ -9181,14 +9188,18 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
     const auto round_stash = [&](const TensorHandle &value) {
       return round_to(value, g->stash);
     };
-    const auto x = reshape(bind(g->input), matrix);
-    const auto compute = group && g->stash != g->storage ? round_stash(x) : x;
+    const auto x = reshape(bind(g->input, g->storage), matrix);
+    const auto compute = (group || rms) && g->stash != g->storage ? round_stash(x) : x;
     const auto reduce_mean = [&](const TensorHandle &value) {
       return round_stash(builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels}));
     };
-    const auto scale = affine(g->scale);
-    const auto mean = reduce_mean(compute);
-    auto centered = round_stash(LowerBinary(builder, compute, mean, NXRT_DRIFT_SUB));
+    const auto scale = affine(g->scale, g->scale_storage);
+    TensorHandle mean;
+    auto centered = compute;
+    if (!rms) {
+      mean = reduce_mean(compute);
+      centered = round_stash(LowerBinary(builder, compute, mean, NXRT_DRIFT_SUB));
+    }
     if (instance) {
       const auto residual = reduce_mean(centered);
       centered = LowerBinary(builder, centered, residual, NXRT_DRIFT_SUB);
@@ -9201,7 +9212,8 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
       const auto squared_mean = round_stash(LowerBinary(builder, mean, mean, NXRT_DRIFT_MUL));
       variance = round_stash(LowerBinary(builder, mean_squared, squared_mean, NXRT_DRIFT_SUB));
     } else {
-      variance = reduce_mean(LowerBinary(builder, centered, centered, NXRT_DRIFT_MUL));
+      const auto squared = round_stash(LowerBinary(builder, centered, centered, NXRT_DRIFT_MUL));
+      variance = reduce_mean(squared);
     }
     const auto eps = round_stash(builder.AddConstantTensor(
         nxrt_drift::InputTensor(scalar, &epsilon), DataType::kFloat32));
@@ -9209,32 +9221,40 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
     const auto stddev = round_stash(LowerUnary(builder, stable, NXRT_DRIFT_SQRT, gpu));
     TensorHandle inverse;
     TensorHandle normalized;
-    if (instance || group) {
-      normalized = round_stash(LowerBinary(builder, centered, stddev, NXRT_DRIFT_DIV));
-    } else {
+    if (kind == NormalizationKind::Layer || (g->flags & 4)) {
       inverse = LowerUnary(builder, stddev, NXRT_DRIFT_RECIPROCAL, gpu);
+    }
+    if (kind == NormalizationKind::Layer) {
       normalized = LowerBinary(builder, centered, inverse, NXRT_DRIFT_MUL);
+    } else {
+      normalized = round_stash(LowerBinary(builder, centered, stddev, NXRT_DRIFT_DIV));
     }
     const auto round_storage = [&](const TensorHandle &value) {
-      return instance ? value : round_to(value, g->storage);
+      return (instance || simplified) ? value : round_to(value, g->scale_storage);
     };
     // LayerNormalization stores each affine stage in T. InstanceNormalization
     // keeps the spatial reduction and affine work in FP32 until the final cast.
     auto y = LowerBinary(builder, round_storage(reshape(normalized, output_shape)),
                          scale, NXRT_DRIFT_MUL);
     if (g->flags & 1) {
-      const auto bias = affine(g->bias);
+      const auto bias = affine(g->bias, g->storage);
       y = LowerBinary(builder, round_storage(y), bias, NXRT_DRIFT_ADD);
     }
     y = reshape(y, flat);
-    if (packed) y = PackFloat16Words(builder, y, count, bfloat);
+    const int output_storage = simplified ? g->storage : g->scale_storage;
+    const bool packed_output = output_storage != 0;
+    if (packed_output) y = PackFloat16Words(builder, y, count, output_storage == 2);
     graph->outputs = {y.id};
-    graph->output_ports = {{y.tensor_desc.GetBHWCShape(), port_type}};
+    graph->output_ports = {{y.tensor_desc.GetBHWCShape(),
+                            packed_output ? DataType::kInt32 : DataType::kFloat32}};
     const auto add_statistic = [&](const TensorHandle &value) {
       const BHWC shape(1, 1, 1, g->rows);
-      const auto handle = reshape(value, shape);
+      auto handle = reshape(value, shape);
+      const bool packed = g->stat_storage != 0;
+      if (packed) handle = PackFloat16Words(builder, handle, g->rows, g->stat_storage == 2);
       graph->outputs.push_back(handle.id);
-      graph->output_ports.push_back({shape, DataType::kFloat32});
+      graph->output_ports.push_back({handle.tensor_desc.GetBHWCShape(),
+                                    packed ? DataType::kInt32 : DataType::kFloat32});
     };
     if (g->flags & 2) add_statistic(mean);
     if (g->flags & 4) add_statistic(inverse);
@@ -9265,6 +9285,16 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
 extern "C" NxrtDriftGraph *nxrt_drift_compile_group_normalization(
     const NxrtDriftNormalization *g, char *error, size_t error_size) {
   return CompileNormalization(g, NormalizationKind::Group, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_rms_normalization(
+    const NxrtDriftNormalization *g, char *error, size_t error_size) {
+  return CompileNormalization(g, NormalizationKind::Rms, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_simplified_rms_normalization(
+    const NxrtDriftNormalization *g, char *error, size_t error_size) {
+  return CompileNormalization(g, NormalizationKind::SimplifiedRms, error, error_size);
 }
 
 enum class PackedNormalization { Lp, Softmax, LogSoftmax };

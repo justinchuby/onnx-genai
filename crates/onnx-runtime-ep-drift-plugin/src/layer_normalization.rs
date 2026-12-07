@@ -1,4 +1,4 @@
-//! Layer, instance and group normalization with single-precision GPU statistics.
+//! Layer, instance, group and RMS normalization on the GPU.
 
 use std::{
     ffi::{c_char, c_void},
@@ -31,6 +31,8 @@ pub(super) struct Descriptor {
     flags: i32,
     epsilon_bits: u32,
     stash: i32,
+    scale_storage: i32,
+    stat_storage: i32,
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -52,6 +54,10 @@ fn storage(dtype: DataType) -> Option<i32> {
 
 enum Kind {
     Layer,
+    Rms {
+        simplified: bool,
+        stash: i32,
+    },
     Instance,
     Group {
         groups: usize,
@@ -118,6 +124,69 @@ impl Spec {
             None => Some(1e-5),
             Some(value) => value.as_float().filter(|v| v.is_finite() && *v >= 0.0),
         }
+    }
+
+    pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
+        let simplified = match node.op_type.as_str() {
+            "RMSNormalization" if node.is_default_domain() && opset >= 23 => false,
+            "SimplifiedLayerNormalization"
+                if opset >= 1 && (node.is_default_domain() || node.domain == "com.microsoft") =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        if node
+            .attributes
+            .keys()
+            .any(|key| !matches!(key.as_str(), "axis" | "epsilon" | "stash_type"))
+        {
+            return None;
+        }
+        let stash = match node.attr("stash_type").map(Attribute::as_int) {
+            None | Some(Some(1)) => 0,
+            Some(Some(10)) if !simplified => 1,
+            Some(Some(16)) if !simplified => 2,
+            _ => return None,
+        };
+        let ([Some(x), Some(scale)], [Some(y), stats @ ..]) =
+            (node.inputs.as_slice(), node.outputs.as_slice())
+        else {
+            return None;
+        };
+        if stats.len() > usize::from(simplified) {
+            return None;
+        }
+        let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
+        let x_storage = storage(x.dtype)?;
+        let scale_storage = storage(scale.dtype)?;
+        if x_storage == 0 && scale_storage == 0 && stash == 0 {
+            // Use the existing FP32 normalization and fusion lane.
+            return None;
+        }
+        let expected_y = if simplified { x.dtype } else { scale.dtype };
+        if y.dtype != expected_y
+            || !(1..=4).contains(&x.shape.len())
+            || !bias_broadcasts(&scale.shape, &x.shape, |dim| dim.as_static())
+            || stats
+                .iter()
+                .flatten()
+                .any(|&id| graph.value(id).dtype != x.dtype)
+        {
+            return None;
+        }
+        let axis = match node.attr("axis") {
+            Some(axis) => axis.as_int()?,
+            None => -1,
+        };
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], x.shape.len()).ok()?[0];
+        Some(Self {
+            kind: Kind::Rms { simplified, stash },
+            axis,
+            epsilon: Self::epsilon(node)?,
+            bias: false,
+            outputs: node.outputs.iter().map(Option::is_some).collect(),
+        })
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
@@ -218,6 +287,12 @@ impl Spec {
     fn op(&self) -> &'static str {
         match self.kind {
             Kind::Layer => "LayerNormalization",
+            Kind::Rms {
+                simplified: false, ..
+            } => "RMSNormalization",
+            Kind::Rms {
+                simplified: true, ..
+            } => "SimplifiedLayerNormalization",
             Kind::Instance => "InstanceNormalization",
             Kind::Group { .. } => "GroupNormalization",
         }
@@ -228,6 +303,9 @@ impl Spec {
     }
 
     fn flags(&self) -> i32 {
+        if matches!(self.kind, Kind::Rms { .. }) {
+            return i32::from(self.outputs.get(1) == Some(&true)) << 2;
+        }
         i32::from(self.bias)
             | i32::from(self.outputs.get(1) == Some(&true)) << 1
             | i32::from(self.outputs.get(2) == Some(&true)) << 2
@@ -284,8 +362,26 @@ impl Kernel for Normalization {
                 .spec
                 .failure("runtime B slot differs from the compiled signature"));
         }
+        let rms = matches!(self.spec.kind, Kind::Rms { .. });
+        let simplified = matches!(
+            self.spec.kind,
+            Kind::Rms {
+                simplified: true,
+                ..
+            }
+        );
+        let y_dtype = if simplified { x.dtype } else { scale.dtype };
+        let stats_dtype = if simplified {
+            x.dtype
+        } else {
+            DataType::Float32
+        };
+        let scale_storage = storage(scale.dtype).ok_or_else(|| {
+            self.spec
+                .failure("Scale requires FP32, FP16 or BF16 storage")
+        })?;
         let storage = storage(x.dtype)
-            .filter(|&storage| matches!(self.spec.kind, Kind::Layer) || storage != 0)
+            .filter(|&storage| rms || matches!(self.spec.kind, Kind::Layer) || storage != 0)
             .ok_or_else(|| {
                 self.spec
                     .failure("X dtype differs from the supported floating-point signature")
@@ -297,7 +393,7 @@ impl Kernel for Normalization {
         }
         let data_inputs = [Some(x), Some(scale), bias];
         for input in data_inputs.into_iter().flatten() {
-            if input.dtype != x.dtype
+            if (!rms && input.dtype != x.dtype)
                 || input.is_absent()
                 || !input.is_contiguous()
                 || !input.device.is_host_accessible()
@@ -323,9 +419,9 @@ impl Kernel for Normalization {
                 continue;
             }
             let (dtype, shape) = if slot == 0 {
-                (x.dtype, x.shape)
+                (y_dtype, x.shape)
             } else {
-                (DataType::Float32, stats_shape.as_slice())
+                (stats_dtype, stats_shape.as_slice())
             };
             if output.is_absent()
                 || output.dtype != dtype
@@ -354,7 +450,7 @@ impl Kernel for Normalization {
             }
             Ok(padded)
         };
-        if !matches!(self.spec.kind, Kind::Layer) {
+        if matches!(self.spec.kind, Kind::Instance | Kind::Group { .. }) {
             let [_, channels, spatial @ ..] = x.shape else {
                 return Err(self.spec.failure("bind X with batch and channel axes"));
             };
@@ -417,22 +513,40 @@ impl Kernel for Normalization {
             // Empty suffix reductions produce NaN per surviving row.
             for (output, &requested) in outputs.iter_mut().zip(&self.spec.outputs).skip(1) {
                 if requested && rows != 0 {
-                    let pointer = output.data_ptr_mut::<f32>();
-                    if !pointer.is_aligned() {
-                        return Err(self
-                            .spec
-                            .failure("statistic output is not aligned for FLOAT storage"));
+                    if simplified && stats_dtype != DataType::Float32 {
+                        let nan = if stats_dtype == DataType::Float16 {
+                            0x7e00_u16
+                        } else {
+                            0x7fc0
+                        };
+                        // SAFETY: the validated dense output contains rows live 16-bit words.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                output.data_ptr_mut::<u8>(),
+                                output.byte_size(),
+                            )
+                        };
+                        for word in bytes.chunks_exact_mut(2) {
+                            word.copy_from_slice(&nan.to_le_bytes());
+                        }
+                    } else {
+                        let pointer = output.data_ptr_mut::<f32>();
+                        if !pointer.is_aligned() {
+                            return Err(self
+                                .spec
+                                .failure("statistic output is not aligned for FLOAT storage"));
+                        }
+                        // SAFETY: the validated dense statistic output holds one FLOAT per row.
+                        unsafe {
+                            std::slice::from_raw_parts_mut(pointer, rows as usize).fill(f32::NAN)
+                        };
                     }
-                    // SAFETY: the validated dense statistic output holds one FLOAT per row.
-                    unsafe {
-                        std::slice::from_raw_parts_mut(pointer, rows as usize).fill(f32::NAN)
-                    };
                 }
             }
             return Ok(());
         }
         let (input, scale_dims, bias_dims) = match self.spec.kind {
-            Kind::Layer => (
+            Kind::Layer | Kind::Rms { .. } => (
                 concrete(x.shape)?,
                 concrete(scale.shape)?,
                 bias.map_or(Ok([1; 4]), |bias| concrete(bias.shape))?,
@@ -462,8 +576,11 @@ impl Kernel for Normalization {
             storage,
             flags: self.spec.flags(),
             epsilon_bits: self.spec.epsilon.to_bits(),
+            scale_storage,
+            stat_storage: if simplified { storage } else { 0 },
             stash: match self.spec.kind {
                 Kind::Group { stash, .. } => stash.unwrap_or(storage),
+                Kind::Rms { stash, .. } => stash,
                 _ => 0,
             },
         };
@@ -477,8 +594,13 @@ impl Kernel for Normalization {
         }
         let source: Vec<_> = sources.iter().map(|input| input.as_ptr().cast()).collect();
         let mut stats = Vec::with_capacity(2);
+        let mut packed_stat = None;
         for (output, &requested) in outputs.iter_mut().zip(&self.spec.outputs).skip(1) {
             if requested {
+                if stats_dtype != DataType::Float32 {
+                    packed_stat = Some((output.data_ptr_mut::<u8>(), output.byte_size()));
+                    continue;
+                }
                 let pointer = output.data_ptr_mut::<f32>();
                 if !pointer.is_aligned() {
                     return Err(self
@@ -501,6 +623,12 @@ impl Kernel for Normalization {
                     let compile = match self.spec.kind {
                         Kind::Layer => self.backend.compile_layer_normalization,
                         Kind::Instance => self.backend.compile_instance_normalization,
+                        Kind::Rms {
+                            simplified: false, ..
+                        } => self.backend.compile_rms_normalization,
+                        Kind::Rms {
+                            simplified: true, ..
+                        } => self.backend.compile_simplified_rms_normalization,
                         Kind::Group { .. } => self.backend.compile_group_normalization,
                     };
                     compile(&descriptor, error.as_mut_ptr(), error.len())
@@ -521,18 +649,28 @@ impl Kernel for Normalization {
         // SAFETY: all ports are disjoint validated views held for the synchronous call.
         unsafe {
             with_word_output(y.data_ptr_mut::<u8>(), y.byte_size(), |destination| {
-                let outputs: Vec<_> = std::iter::once(destination.cast()).chain(stats).collect();
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    source.as_ptr(),
-                    outputs.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
-                if status != 0 {
-                    return Err(diagnostic(self.spec.op(), &error));
+                let launch = |packed_stat: Option<*mut u32>| {
+                    let outputs: Vec<_> = std::iter::once(destination.cast())
+                        .chain(stats)
+                        .chain(packed_stat.map(|pointer| pointer.cast()))
+                        .collect();
+                    let status = (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        source.as_ptr(),
+                        outputs.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    );
+                    if status != 0 {
+                        return Err(diagnostic(self.spec.op(), &error));
+                    }
+                    Ok(())
+                };
+                if let Some((pointer, len)) = packed_stat {
+                    with_word_output(pointer, len, |output| launch(Some(output)))
+                } else {
+                    launch(None)
                 }
-                Ok(())
             })
         }
     }

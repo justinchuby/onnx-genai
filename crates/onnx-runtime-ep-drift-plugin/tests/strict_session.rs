@@ -2987,6 +2987,250 @@ fn check_packed_layer_normalization(
     Ok(())
 }
 
+fn check_packed_rms_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    const EPSILON: f32 = 0.0625;
+
+    fn graph(
+        name: &str,
+        domain: &str,
+        x_type: DataType,
+        scale_type: DataType,
+        shape: &[usize],
+        scale_shape: &[usize],
+        stash: i64,
+        stats: bool,
+    ) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        if !domain.is_empty() {
+            graph.opset_imports.insert(domain.into(), 1);
+        }
+        let x = graph.create_named_value("x", x_type, static_shape(shape.iter().copied()));
+        let y_type = if name == "RMSNormalization" {
+            scale_type
+        } else {
+            x_type
+        };
+        let y = graph.create_named_value("y", y_type, static_shape(shape.iter().copied()));
+        let scale = graph.create_named_value(
+            "scale",
+            scale_type,
+            static_shape(scale_shape.iter().copied()),
+        );
+        graph.add_input(x);
+        graph.add_input(scale);
+        graph.add_output(y);
+        let mut outputs = vec![y];
+        if stats {
+            let inv = graph.create_named_value("inv", x_type, static_shape([shape[0], 1, 1]));
+            graph.add_output(inv);
+            outputs.push(inv);
+        }
+        let mut node = Node::new(NodeId(0), name, vec![Some(x), Some(scale)], outputs);
+        node.domain = domain.into();
+        node.attributes.insert("axis".into(), Attribute::Int(-2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(EPSILON));
+        node.attributes
+            .insert("stash_type".into(), Attribute::Int(stash));
+        graph.insert_node(node);
+        graph
+    }
+
+    let encode = |dtype, values: &[f32]| {
+        let mut bytes = Vec::new();
+        for &value in values {
+            match dtype {
+                DataType::Float16 => {
+                    bytes.extend(half::f16::from_f32(value).to_bits().to_le_bytes())
+                }
+                DataType::BFloat16 => {
+                    bytes.extend(half::bf16::from_f32(value).to_bits().to_le_bytes())
+                }
+                DataType::Float32 => bytes.extend(value.to_le_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    };
+    let cast = |dtype, value| match dtype {
+        DataType::Float16 => half::f16::from_f32(value).to_f32(),
+        DataType::BFloat16 => half::bf16::from_f32(value).to_f32(),
+        _ => value,
+    };
+    let data = [0.25, -1.5, 2.5, 0.75, -2., 3.];
+    let gains = [1.234, 0.859, -0.71];
+    let cases = [
+        (
+            "RMSNormalization",
+            "",
+            DataType::Float16,
+            DataType::Float16,
+            1,
+            false,
+        ),
+        (
+            "RMSNormalization",
+            "",
+            DataType::BFloat16,
+            DataType::BFloat16,
+            1,
+            false,
+        ),
+        (
+            "RMSNormalization",
+            "",
+            DataType::Float16,
+            DataType::BFloat16,
+            1,
+            false,
+        ),
+        (
+            "RMSNormalization",
+            "",
+            DataType::BFloat16,
+            DataType::Float16,
+            10,
+            false,
+        ),
+        (
+            "RMSNormalization",
+            "",
+            DataType::Float32,
+            DataType::Float16,
+            16,
+            false,
+        ),
+        (
+            "SimplifiedLayerNormalization",
+            "",
+            DataType::BFloat16,
+            DataType::Float32,
+            1,
+            true,
+        ),
+        (
+            "SimplifiedLayerNormalization",
+            "com.microsoft",
+            DataType::Float16,
+            DataType::BFloat16,
+            1,
+            true,
+        ),
+    ];
+    for (name, domain, x_type, scale_type, stash, stats) in cases {
+        let dims = if stats { [1, 1, 3] } else { [2, 1, 3] };
+        let data = &data[..dims[0] * 3];
+        let simplified = name == "SimplifiedLayerNormalization";
+        let y_type = if simplified { x_type } else { scale_type };
+        let mut session = build(graph(
+            name,
+            domain,
+            x_type,
+            scale_type,
+            &dims,
+            &[3],
+            stash,
+            stats,
+        ))?;
+        let x = Tensor::from_raw(x_type, dims.to_vec(), &encode(x_type, data))?;
+        let scale = Tensor::from_raw(scale_type, vec![3], &encode(scale_type, &gains))?;
+        let outputs = session.run(&[("x", &x), ("scale", &scale)])?;
+        let stash_type = match stash {
+            10 => DataType::Float16,
+            16 => DataType::BFloat16,
+            _ => DataType::Float32,
+        };
+        let r = |value| cast(stash_type, value);
+        let mut expected = Vec::new();
+        let mut inverse = Vec::new();
+        for row in data.chunks_exact(3) {
+            let values = row.iter().map(|&x| r(cast(x_type, x))).collect::<Vec<_>>();
+            let mean_square = r(values.iter().map(|x| r(x * x)).sum::<f32>() / 3.);
+            let rms = r(r(mean_square + r(EPSILON)).sqrt());
+            inverse.push(rms.recip());
+            expected.extend(values.iter().zip(gains).map(|(&x, scale)| {
+                let normalized = if simplified {
+                    x / rms
+                } else {
+                    cast(scale_type, r(x / rms))
+                };
+                normalized * cast(scale_type, scale)
+            }));
+        }
+        assert_eq!(outputs[0].dtype, y_type);
+        assert_eq!(outputs[0].shape, dims);
+        if y_type == DataType::Float32 {
+            assert!(
+                outputs[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 2e-6)
+            );
+        } else {
+            assert_eq!(
+                outputs[0].as_bytes(),
+                encode(y_type, &expected),
+                "{name} {x_type:?}/{scale_type:?} stash {stash}"
+            );
+        }
+        if stats {
+            assert_eq!(outputs[1].dtype, x_type);
+            assert_eq!(outputs[1].shape, [dims[0], 1, 1]);
+            assert_eq!(outputs[1].as_bytes(), encode(x_type, &inverse));
+        }
+    }
+    let dtype = DataType::Float16;
+    let mut empty = build(graph(
+        "SimplifiedLayerNormalization",
+        "",
+        dtype,
+        dtype,
+        &[2, 0, 3],
+        &[3],
+        1,
+        true,
+    ))?;
+    let x = Tensor::from_raw(dtype, vec![2, 0, 3], &[])?;
+    let scale = Tensor::from_raw(dtype, vec![3], &encode(dtype, &gains))?;
+    let output = empty.run(&[("x", &x), ("scale", &scale)])?;
+    assert!(output[0].as_bytes().is_empty());
+    assert_eq!(output[1].as_bytes(), encode(dtype, &[f32::NAN; 2]));
+    assert!(
+        build(graph(
+            "RMSNormalization",
+            "",
+            dtype,
+            dtype,
+            &[2, 1, 3],
+            &[4],
+            1,
+            false
+        ))
+        .is_err()
+    );
+    assert!(
+        build(graph(
+            "RMSNormalization",
+            "",
+            dtype,
+            dtype,
+            &[2, 1, 3],
+            &[3],
+            11,
+            false
+        ))
+        .is_err()
+    );
+    println!(
+        "PASS: packed RMSNormalization and SimplifiedLayerNormalization use typed scale, stash and optional statistics"
+    );
+    Ok(())
+}
+
 fn check_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -17560,6 +17804,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_variadic(build)?;
     check_normalization(build)?;
     check_packed_layer_normalization(build)?;
+    check_packed_rms_normalization(build)?;
     check_packed_instance_normalization(build)?;
     check_packed_group_normalization(build)?;
     check_skip_normalization(build)?;

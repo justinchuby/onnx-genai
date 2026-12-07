@@ -199,6 +199,8 @@ struct Backend {
     compile_lp_normalization: axis_math::CompilePackedNormalization,
     compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
+    compile_rms_normalization: layer_normalization::Compile,
+    compile_simplified_rms_normalization: layer_normalization::Compile,
     compile_instance_normalization: layer_normalization::Compile,
     compile_group_normalization: layer_normalization::Compile,
     compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
@@ -375,6 +377,12 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_instance_normalization: *library
                     .get(b"nxrt_drift_compile_instance_normalization")
+                    .map_err(symbol_error)?,
+                compile_simplified_rms_normalization: *library
+                    .get(b"nxrt_drift_compile_simplified_rms_normalization")
+                    .map_err(symbol_error)?,
+                compile_rms_normalization: *library
+                    .get(b"nxrt_drift_compile_rms_normalization")
                     .map_err(symbol_error)?,
                 compile_layer_normalization: *library
                     .get(b"nxrt_drift_compile_layer_normalization")
@@ -1272,6 +1280,12 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     .is_some()
+                    || layer_normalization::Spec::claim_rms(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
+                    .is_some()
                     || layer_normalization::Spec::claim_channel(
                         node,
                         graph,
@@ -1319,6 +1333,10 @@ impl ExecutionProvider for DriftProvider {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
         }
         if let Some(spec) = elementary_contrib::Spec::claim(request.node, request.graph, opset) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(spec) = layer_normalization::Spec::claim_rms(request.node, request.graph, opset)
+        {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(spec) =

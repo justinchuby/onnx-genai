@@ -517,7 +517,15 @@ typedef struct NxrtDriftNormalization {
   int32_t flags;
   uint32_t epsilon_bits;
   int32_t stash;
+  int32_t scale_storage;
+  int32_t stat_storage;
 } NxrtDriftNormalization;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_simplified_rms_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_rms_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
     const NxrtDriftNormalization *geometry, char *error, size_t error_size);
