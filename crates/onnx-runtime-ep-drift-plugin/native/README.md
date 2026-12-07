@@ -32,8 +32,11 @@ The three portable targets receive their library prefix and extension from
 Bazel. The WebGPU adapter uses native Dawn's synchronous readback. Current Dawn
 headers use C++20. For direct Bazel invocations against these headers, pass
 `--cxxopt=-std=c++20` with Clang or GCC and `--cxxopt=/std:c++20` with MSVC.
-Browser WebGPU requires an async host integration and a browser-compatible
-nxrt build.
+The browser backend builds separately with Emscripten, using an imported
+WebGPU device and asynchronous GPU readback. The [browser integration
+test](../tests/browser/README.md) documents how to build the deployable
+backend and verify the GPU ABI in Chrome. Loading it through a browser
+Session also requires Asyncify across the host and plugin modules.
 
 ## Session integration
 
@@ -121,15 +124,15 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 298 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
-| macOS arm64, OpenCL | Physical M1 Max passed 293 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 293 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 293 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| iOS 17 target, arm64 | The iPhone 17 simulator passed 294 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | Physical M1 Max passed 299 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, OpenCL | Physical M1 Max passed 298 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 298 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 298 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 299 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
 | Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 293 strict Session checks on Mesa software OpenGL ES, including the four seeded random tensor generators. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
-| Browser | A `wasm32-unknown-emscripten` nxrt Session built, linked and ran a CPU Add graph under Node and Chrome with Emscripten 3.1.68. In a separate Chrome probe, the Drift C++ backend ran Add on the Apple GPU through imported Emdawn WebGPU bindings with asynchronous readback. Full browser Session integration remains pending. |
+| Browser | A `wasm32-unknown-emscripten` nxrt Session built, linked and ran a CPU Add graph under Node and Chrome with Emscripten 3.1.68. The Emscripten 7.0.3 browser backend passed the native ABI Add integration test on Chrome with the Apple Metal GPU, two queue submissions and one asynchronous GPU readback. Full browser Session integration remains pending. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
