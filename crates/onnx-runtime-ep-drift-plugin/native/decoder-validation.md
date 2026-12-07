@@ -503,10 +503,11 @@ A separate run with `NXRT_DRIFT_METAL_TIMING=1` measured 7.079 and
 8.255 ms of GPU time for the main command buffer in cached decode 1 and 2.
 Each main buffer used one dispatch to pack 60 input KV tensors and one to
 unpack the outputs. CPU readback of the main buffer took under 0.01 ms
-at the median. Four smaller command buffers also ran per decode within the
-same nxrt partition. In this instrumented run, cached decode 1 finished
-before cached decode 2. The timing varies enough to distinguish the
-command-buffer breakdown from the cross-EP latency figures above.
+at the median. A trace with native graph labels identified four smaller
+command buffers per decode in the same nxrt partition: embedding Gather,
+two INT64-to-FP32 casts, and a Tile graph. In the timed trace, cached decode
+1 finished before cached decode 2. The trace measures the Drift
+command-buffer breakdown separately from the cross-EP latency above.
 
 ### Native GenAI validation after the matrix operator batch
 

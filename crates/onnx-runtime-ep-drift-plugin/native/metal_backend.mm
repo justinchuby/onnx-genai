@@ -13,6 +13,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 #include "ml_drift/metal/environment.h"
@@ -22,6 +23,11 @@
 
 namespace nxrt_drift {
 namespace {
+
+bool MetalTimingEnabled() {
+  static const bool enabled = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
+  return enabled;
+}
 
 constexpr const char *kSharedCopySource = R"(
 #include <metal_stdlib>
@@ -428,6 +434,13 @@ public:
   void Compile(const ml_drift::CreateGpuModelInfo &options,
                ml_drift::GpuModel &model) override {
     @autoreleasepool {
+      if (MetalTimingEnabled()) {
+        timing_graph_nodes_ = model.nodes.size();
+        if (!model.nodes.empty()) {
+          const auto &first = model.nodes.front();
+          timing_first_op_ = first.op_name.empty() ? first.name : first.op_name;
+        }
+      }
       Check("Compile ML Drift Metal graph",
             inference_.InitFromGpuModel(options, &model, &environment_));
     }
@@ -439,8 +452,7 @@ public:
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
-      static const bool trace =
-          std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
+      const bool trace = MetalTimingEnabled();
       using Clock = std::chrono::steady_clock;
       const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
@@ -617,14 +629,15 @@ public:
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
                      "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
-                     "in_copies=%zu/%zu out_copies=%zu/%zu\n",
+                     "in_copies=%zu/%zu out_copies=%zu/%zu graph_nodes=%zu first_op=%s\n",
                      input_ids.size(), output_ids.size(),
                      milliseconds(encoded - begin),
                      milliseconds(complete - encoded),
                      (commands.GPUEndTime - commands.GPUStartTime) * 1000.0,
                      milliseconds(Clock::now() - complete),
                      input_copy_dispatches, shared_inputs.size(),
-                     output_copy_dispatches, shared_outputs.size());
+                     output_copy_dispatches, shared_outputs.size(),
+                     timing_graph_nodes_, timing_first_op_.c_str());
       }
     }
   }
@@ -643,6 +656,8 @@ private:
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
+  size_t timing_graph_nodes_ = 0;
+  std::string timing_first_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
   std::vector<std::shared_ptr<MetalSharedTensor>> output_staging_;
 };
