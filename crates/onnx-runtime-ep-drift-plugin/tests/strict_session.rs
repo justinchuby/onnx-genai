@@ -16931,6 +16931,72 @@ fn strict_session() -> anyhow::Result<()> {
         println!("PASS: strict {op}");
     }
 
+    for expose_power in [false, true] {
+        let mut model = Graph::new();
+        model.opset_imports.insert(String::new(), 14);
+        let source = model.create_named_value("base", DataType::Float32, static_shape([2, 2]));
+        let exponent = model.create_named_value("exponent", DataType::Float32, static_shape([]));
+        let ids = model.create_named_value("ids", DataType::Int64, static_shape([2]));
+        let powers = model.create_named_value("powers", DataType::Float32, static_shape([2, 2]));
+        let converted = model.create_named_value("converted", DataType::Float32, static_shape([2]));
+        let mean = model.create_named_value("mean", DataType::Float32, static_shape([2, 1]));
+        let root = model.create_named_value("root", DataType::Float32, static_shape([2, 1]));
+        for input in [source, exponent, ids] {
+            model.add_input(input);
+        }
+        model.add_output(root);
+        model.add_output(converted);
+        if expose_power {
+            model.add_output(powers);
+        }
+        model.insert_node(Node::new(
+            NodeId(0),
+            "Pow",
+            vec![Some(source), Some(exponent)],
+            vec![powers],
+        ));
+        let mut cast = Node::new(NodeId(1), "Cast", vec![Some(ids)], vec![converted]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        model.insert_node(cast);
+        let mut reduce = Node::new(NodeId(2), "ReduceMean", vec![Some(powers)], vec![mean]);
+        reduce
+            .attributes
+            .insert("axes".into(), Attribute::Ints(vec![-1]));
+        model.insert_node(reduce);
+        model.insert_node(Node::new(NodeId(3), "Sqrt", vec![Some(mean)], vec![root]));
+        let base = Tensor::from_f32(&[2, 2], &[1., 3., 5., 7.])?;
+        let exponent = Tensor::from_f32(&[], &[2.])?;
+        let ids = Tensor::from_i64(&[2], &[i64::MIN, 16_777_217])?;
+        let before = unsafe { (region_count(), regions()) };
+        let outputs =
+            build(model)?.run(&[("base", &base), ("exponent", &exponent), ("ids", &ids)])?;
+        let delta = if expose_power { 2 } else { 3 };
+        anyhow::ensure!(
+            unsafe { (region_count(), regions()) } == (before.0 + 1, before.1 + delta),
+            "strict FP32 region absorbed an exposed Pow or left a private Pow separate (exposed={expose_power})"
+        );
+        anyhow::ensure!(
+            outputs[0].shape == [2, 1]
+                && outputs[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip([5.0f32.sqrt(), 37.0f32.sqrt()])
+                    .all(|(actual, expected)| (actual - expected).abs() < 5e-6)
+                && outputs[1].to_vec_f32() == [i64::MIN as f32, 16_777_217i64 as f32]
+                && (!expose_power
+                    || (outputs[2].shape == [2, 2]
+                        && outputs[2]
+                            .to_vec_f32()
+                            .iter()
+                            .zip([1., 9., 25., 49.])
+                            .all(|(actual, expected)| (actual - expected).abs() < 2e-5))),
+            "strict FP32 Pow and ReduceMean produced incorrect outputs (exposed={expose_power})"
+        );
+    }
+    println!(
+        "PASS: strict FP32 Pow crosses an independent Cast into its reduction region when private"
+    );
+
     let mut unsqueeze = Graph::new();
     unsqueeze.opset_imports.insert(String::new(), 14);
     let data = unsqueeze.create_named_value("data", DataType::Int64, static_shape([3]));

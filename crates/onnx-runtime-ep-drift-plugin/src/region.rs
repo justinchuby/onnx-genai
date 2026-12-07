@@ -1,6 +1,6 @@
-//! Compile topologically contiguous static FP32 regions into one ML Drift graph.
+//! Compile static FP32 regions into one ML Drift graph.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,15 +512,25 @@ impl OptimizationPass for FuseRegions {
         // Contiguous topological intervals are convex. The rewrite cannot
         // create a dependency cycle through an external operation.
         let mut groups = Vec::new();
-        for members in order.split(|id| !supported.contains_key(id)) {
+        let mut standalone_powers = HashMap::new();
+        for (position, members) in order.split(|id| !supported.contains_key(id)).enumerate() {
             let Some(&last) = members.last() else {
                 continue;
             };
-            if members.len() == 1 && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE) {
+            let mut absorbed = absorb_mean_powers(graph, members, &standalone_powers, &captured);
+            if members.len() == 1
+                && absorbed.is_empty()
+                && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE)
+            {
+                if graph.node(last).op_type == "Pow" {
+                    standalone_powers.insert(last, position);
+                }
                 continue;
             }
-            if let Some((replacement, imports)) = make_node(graph, &supported, members, &captured) {
-                let group = imports.into_iter().chain(members.iter().copied()).collect();
+            absorbed.extend_from_slice(members);
+            if let Some((replacement, imports)) = make_node(graph, &supported, &absorbed, &captured)
+            {
+                let group = imports.into_iter().chain(absorbed).collect();
                 groups.push((group, replacement));
             }
         }
@@ -528,6 +538,44 @@ impl OptimizationPass for FuseRegions {
         graph.replace_node_groups(groups, &outputs);
         Ok(())
     }
+}
+
+/// A private singleton Pow used by a region's reduction can cross an
+/// unrelated topological separator. Every predecessor comes before Pow in
+/// the original order and every successor remains within the region, so
+/// adding Pow to the interval preserves convexity even across the separator.
+fn absorb_mean_powers(
+    graph: &Graph,
+    members: &[NodeId],
+    standalone_powers: &HashMap<NodeId, usize>,
+    captured: &HashSet<ValueId>,
+) -> Vec<NodeId> {
+    if standalone_powers.is_empty() {
+        return Vec::new();
+    }
+    let internal: HashSet<_> = members.iter().copied().collect();
+    members
+        .iter()
+        .map(|&id| graph.node(id))
+        .filter(|node| node.op_type == "ReduceMean" && node.is_default_domain())
+        .flat_map(Node::input_values)
+        .filter_map(|operand| {
+            let value = graph.value(operand);
+            let producer = value.producer?;
+            let &position = standalone_powers.get(&producer)?;
+            (!value.is_graph_output
+                && !captured.contains(&operand)
+                && graph.node(producer).outputs.as_slice() == [Some(operand)]
+                && graph
+                    .consumers(operand)
+                    .iter()
+                    .all(|id| internal.contains(id)))
+            .then_some((position, producer))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect()
 }
 
 /// Absorb an internal CastView used by a region MatMul even when the cast
