@@ -96,6 +96,11 @@ jobs:
             --test strict_session -- strict_session --exact --ignored --nocapture \
             | tee drift-artifacts/strict-session.log
           grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+      - name: Compile the native GenAI Engine integration
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked --release -p onnx-genai-engine \
+            --no-default-features --features native-backend --lib
       - name: Check macOS Metal and plugin exports
         if: runner.os == 'macOS'
         shell: bash
