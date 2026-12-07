@@ -73,16 +73,16 @@ fn spatial_out(ctx: &mut InferenceContext, dim: &DimExpr, p: &SpatialParams) -> 
     DimExpr::constant(out.max(0))
 }
 
-/// Shared Conv/Pool spatial-shape computation.
+/// Shared forward convolution spatial-shape computation.
 fn conv_pool(
     ctx: &mut InferenceContext,
     channels: DimExpr,
-    is_conv: bool,
+    weight_index: usize,
+    dtype: DataType,
 ) -> Result<(), ShapeInferError> {
     let Some(x) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
-    let dtype = ctx.input_dtype(0).unwrap_or(DataType::Float32);
     if x.len() < 3 {
         return Err(ShapeInferError::InvalidRank {
             op: ctx.op().to_string(),
@@ -97,13 +97,12 @@ fn conv_pool(
     // kernel_shape: attribute, or (for Conv) the trailing dims of W.
     let kernel: Vec<i64> = match ctx.node.attr("kernel_shape").and_then(Attribute::as_ints) {
         Some(k) => k.to_vec(),
-        None if is_conv => match ctx.input_shape(1) {
+        None => match ctx.input_shape(weight_index) {
             Some(w) if w.len() == n_spatial + 2 => {
                 w[2..].iter().map(|d| d.as_const().unwrap_or(1)).collect()
             }
             _ => vec![1; n_spatial],
         },
-        None => vec![1; n_spatial],
     };
     let strides = int_list(ctx, "strides", n_spatial, 1);
     let dilations = int_list(ctx, "dilations", n_spatial, 1);
@@ -140,8 +139,11 @@ fn conv_pool(
 /// `Conv`: output channels come from `W`'s first dim.
 // Presence is distinct from facts: an actual W with unknown shape is legal,
 // but an omitted mandatory operand must not become a fresh symbolic weight.
-fn require_convolution_inputs(ctx: &InferenceContext) -> Result<(), ShapeInferError> {
-    for (index, name) in [(0, "X"), (1, "W")] {
+fn require_convolution_inputs(
+    ctx: &InferenceContext,
+    weight_index: usize,
+) -> Result<(), ShapeInferError> {
+    for (index, name) in [(0, "X"), (weight_index, "W")] {
         if ctx.node.inputs.get(index).is_none_or(Option::is_none) {
             return Err(ShapeInferError::Invalid {
                 op: ctx.op().into(),
@@ -155,12 +157,28 @@ fn require_convolution_inputs(ctx: &InferenceContext) -> Result<(), ShapeInferEr
 }
 
 pub fn conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    require_convolution_inputs(ctx)?;
+    forward_conv(ctx, 1, ctx.input_dtype(0).unwrap_or(DataType::Float32))
+}
+
+fn conv_integer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    forward_conv(ctx, 1, DataType::Int32)
+}
+
+fn qlinear_conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    forward_conv(ctx, 3, ctx.input_dtype(7).unwrap_or(DataType::Undefined))
+}
+
+fn forward_conv(
+    ctx: &mut InferenceContext,
+    weight_index: usize,
+    dtype: DataType,
+) -> Result<(), ShapeInferError> {
+    require_convolution_inputs(ctx, weight_index)?;
     let channels = ctx
-        .input_shape(1)
+        .input_shape(weight_index)
         .and_then(|w| w.first().cloned())
         .unwrap_or_else(|| ctx.fresh_dim());
-    conv_pool(ctx, channels, true)
+    conv_pool(ctx, channels, weight_index, dtype)
 }
 
 fn pool_list(
@@ -638,6 +656,8 @@ pub fn max_unpool(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// Register the spatial family.
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Conv", 1, conv);
+    reg.register("", "ConvInteger", 10, conv_integer);
+    reg.register("", "QLinearConv", 10, qlinear_conv);
     reg.register("", "ConvTranspose", 1, conv_transpose);
     reg.register("", "DeformConv", 19, deform_conv);
     reg.register("", "DeformConv", 22, deform_conv);
@@ -814,7 +834,7 @@ fn conv_transpose_dim(ctx: &mut InferenceContext, input: &DimExpr, p: &SpatialPa
 /// Output channels are `W.shape[1] * group`; each spatial extent follows the
 /// deconvolution formula, or the explicit `output_shape` attribute when given.
 pub fn conv_transpose(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    require_convolution_inputs(ctx)?;
+    require_convolution_inputs(ctx, 1)?;
     let Some(x) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };

@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
+use anyhow::Context as _;
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
@@ -2584,6 +2585,198 @@ fn check_qlinear_matmul(
         );
         println!("PASS: strict QLinearMatMul with {y_dtype:?} output");
     }
+    Ok(())
+}
+
+fn check_quantized_conv(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (output_type, output_zero, bounds) in [
+        (DataType::Int32, 0i32, (0, 0)),
+        (DataType::Int8, -3, (-128, 127)),
+        (DataType::Uint8, 147, (0, 255)),
+    ] {
+        let linear = output_type != DataType::Int32;
+        let use_bias = output_type == DataType::Int8;
+        let x = (0..48).map(|i| 6 + (i % 11) as u8).collect::<Vec<_>>();
+        let w = [0u8, 1, 2, 255, 3, 254, 0, 1, 255, 3, 5, 2, 2, 0, 1, 253];
+        let zeros = [1u8, 255, 2, 0];
+        let scales = [0.25f32, 0.5, 1.0, 2.0];
+        let bias = [3i32, -5, 200, -200];
+        let mut accumulators = Vec::new();
+        let mut quantized = Vec::new();
+        for n in 0..2 {
+            for channel in 0..4 {
+                for oh in 0..3 {
+                    for ow in 0..2 {
+                        let mut total = 0i32;
+                        for kh in 0..2 {
+                            for kw in 0..2 {
+                                let ih = oh as i32 + 2 * kh as i32 - 1;
+                                let iw = 2 * ow + kw;
+                                if (0..3).contains(&ih) && iw < 4 {
+                                    let x_i = ((n * 2 + channel / 2) * 3 + ih as usize) * 4 + iw;
+                                    let w_i = (channel * 2 + kh) * 2 + kw;
+                                    total += (i32::from(x[x_i]) - 10)
+                                        * (i32::from(w[w_i] as i8)
+                                            - i32::from(zeros[channel] as i8));
+                                }
+                            }
+                        }
+                        accumulators.extend(total.to_le_bytes());
+                        let total = if use_bias {
+                            total + bias[channel]
+                        } else {
+                            total
+                        };
+                        let quotient = total as f32 * scales[channel];
+                        let code = (quotient.round_ties_even() as i32 + output_zero)
+                            .clamp(bounds.0, bounds.1);
+                        quantized.push(code as u8);
+                    }
+                }
+            }
+        }
+        let input = Tensor::from_raw(DataType::Uint8, vec![2, 2, 3, 4], &x)?;
+        let weights = Tensor::from_raw(DataType::Int8, vec![4, 1, 2, 2], &w)?;
+        let x_zero = Tensor::from_raw(DataType::Uint8, vec![], &[10])?;
+        let w_zero = Tensor::from_raw(DataType::Int8, vec![4], &zeros)?;
+        let x_scale = Tensor::from_f32(&[], &[0.5])?;
+        let w_scale = Tensor::from_f32(&[4], &scales)?;
+        let y_scale = Tensor::from_f32(&[], &[0.5])?;
+        let y_zero = Tensor::from_raw(
+            if linear { output_type } else { DataType::Int8 },
+            vec![],
+            &[output_zero as u8],
+        )?;
+        let bias_bytes = bias
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let bias = Tensor::from_raw(DataType::Int32, vec![4], &bias_bytes)?;
+        let mut feeds = if linear {
+            vec![
+                ("x", &input),
+                ("xs", &x_scale),
+                ("xz", &x_zero),
+                ("w", &weights),
+                ("ws", &w_scale),
+                ("wz", &w_zero),
+                ("ys", &y_scale),
+                ("yz", &y_zero),
+            ]
+        } else {
+            vec![
+                ("x", &input),
+                ("w", &weights),
+                ("xz", &x_zero),
+                ("wz", &w_zero),
+            ]
+        };
+        if use_bias {
+            feeds.push(("bias", &bias));
+        }
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let slots = feeds
+            .iter()
+            .map(|(name, tensor)| {
+                let id = graph.create_named_value(
+                    *name,
+                    tensor.dtype,
+                    static_shape(tensor.shape.clone()),
+                );
+                graph.add_input(id);
+                Some(id)
+            })
+            .collect();
+        let (name, expected) = if linear {
+            ("QLinearConv", quantized)
+        } else {
+            ("ConvInteger", accumulators)
+        };
+        let output_shape = vec![2, 4, 3, 2];
+        let y = graph.create_named_value("y", output_type, static_shape(output_shape.clone()));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), name, slots, vec![y]);
+        node.attributes.insert("group".into(), Attribute::Int(2));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 0, 1, 1]));
+        node.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![2, 1]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, 2]));
+        if output_type == DataType::Int32 {
+            let mut invalid_graph = graph.clone();
+            let mut invalid_node = node.clone();
+            invalid_node
+                .attributes
+                .insert("strides".into(), Attribute::Ints(vec![0, 2]));
+            invalid_graph.insert_node(invalid_node);
+            anyhow::ensure!(
+                build(invalid_graph).is_err(),
+                "strict {name} admitted a zero stride"
+            );
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let actual = session.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].shape == output_shape
+                && actual[0].dtype == output_type
+                && actual[0].as_bytes() == expected,
+            "strict {name}: got {:?}, expected {expected:?}",
+            actual[0].as_bytes()
+        );
+        if linear {
+            let invalid = Tensor::from_f32(&[4], &[0.25, 0.5, 0.0, 1.0])?;
+            let mut feeds = feeds.clone();
+            feeds[4].1 = &invalid;
+            let error = session
+                .run(&feeds)
+                .err()
+                .context("QLinearConv accepted zero scale")?;
+            anyhow::ensure!(
+                format!("{error:#}").contains("finite positive scales"),
+                "{error:#}"
+            );
+        }
+        println!(
+            "PASS: strict {name} {output_type:?} output, groups, asymmetric padding, stride, dilation, and channel zero points"
+        );
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let x_shape = vec![1, 40_000, 3];
+    let w_shape = vec![1, 40_000, 2];
+    let x = graph.create_named_value("x", DataType::Uint8, static_shape(x_shape.clone()));
+    let w = graph.create_named_value("w", DataType::Uint8, static_shape(w_shape.clone()));
+    let y = graph.create_named_value("y", DataType::Int32, static_shape([1, 1, 2]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "ConvInteger", vec![Some(x), Some(w)], vec![y]);
+    node.attributes
+        .insert("auto_pad".into(), Attribute::String("SAME_LOWER".into()));
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2]));
+    graph.insert_node(node);
+    let x_values = [255, 1, 2].repeat(40_000);
+    let x = Tensor::from_raw(DataType::Uint8, x_shape, &x_values)?;
+    let w = Tensor::from_raw(DataType::Uint8, w_shape, &vec![255; 80_000])?;
+    let expect = [65_025i32.wrapping_mul(40_000), 3 * 255 * 40_000]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let result = build(graph)?.run(&[("x", &x), ("w", &w)])?;
+    anyhow::ensure!(
+        result[0].as_bytes() == expect,
+        "strict ConvInteger overflow {:?}, expected {expect:?}",
+        result[0].as_bytes()
+    );
+    println!(
+        "PASS: strict ConvInteger one-dimensional input, omitted zero points, and wrapping accumulation"
+    );
     Ok(())
 }
 
@@ -9509,6 +9702,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_quantized_conv(build)?;
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
     check_rotary(build)?;

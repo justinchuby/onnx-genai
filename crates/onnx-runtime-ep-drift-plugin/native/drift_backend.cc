@@ -3500,6 +3500,176 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_quantized_conv(const int32_t dimensions[9], const int32_t *axes,
+                                 size_t bias, int32_t lower, int32_t upper,
+                                 char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    const bool linear = lower < upper;
+    if (!dimensions || !axes || bias > 1 || (!linear && bias) ||
+        !((lower == 0 && upper == 0) || (lower == -128 && upper == 127) ||
+          (lower == 0 && upper == 255))) {
+      throw std::invalid_argument("ML Drift quantized convolution requires valid geometry and output bounds");
+    }
+    const int x_rows = dimensions[0], w_rows = dimensions[1], y_rows = dimensions[2];
+    const int channels = dimensions[3], filters = dimensions[4], group_channels = dimensions[5];
+    const int group_filters = dimensions[6], parameter_count = dimensions[7], rank = dimensions[8];
+    if (x_rows <= 0 || w_rows <= 0 || y_rows <= 0 || channels <= 0 || filters <= 0 ||
+        group_channels <= 0 || group_filters <= 0 || rank <= 0 ||
+        (parameter_count != 1 && parameter_count != filters) ||
+        channels % group_channels || filters % group_filters ||
+        channels / group_channels != filters / group_filters ||
+        x_rows % channels || y_rows % filters ||
+        x_rows / channels != y_rows / filters ||
+        int64_t(filters) * group_channels != w_rows) {
+      throw std::invalid_argument("ML Drift quantized convolution has inconsistent channel geometry");
+    }
+    // One BHWC row per ONNX batch/channel or filter/input-channel pair. Its width
+    // holds the row-major spatial dimensions, preserving NCHW byte order.
+    int spatial[3] = {1, 1, 1};
+    for (size_t axis = 0; axis < static_cast<size_t>(rank); ++axis) {
+      const int32_t *a = axes + axis * 6;
+      if (a[0] <= 0 || a[1] <= 0 || a[2] <= 0 || a[3] <= 0 || a[4] <= 0 || a[5] < 0 ||
+          int64_t(a[2] - 1) * a[3] + int64_t(a[1] - 1) * a[4] > INT32_MAX) {
+        throw std::invalid_argument("ML Drift quantized convolution has invalid spatial axis");
+      }
+      for (size_t i = 0; i < 3; ++i) {
+        if (spatial[i] > INT32_MAX / a[i]) {
+          throw std::invalid_argument("ML Drift quantized convolution exceeds spatial indexing capacity");
+        }
+        spatial[i] *= a[i];
+      }
+    }
+    const int32_t input_dims[] = {1, x_rows, spatial[0], 1};
+    const int32_t weight_dims[] = {1, w_rows, spatial[1], 1};
+    const int32_t output_dims[] = {1, y_rows, spatial[2], 1};
+    Channels(input_dims, 4);
+    Channels(weight_dims, 4);
+    Channels(output_dims, 4);
+
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    auto op = std::make_unique<GPUOperation>();
+    std::vector<TensorHandle> sources;
+    const auto add_source = [&](const char *name, const BHWC &shape, DataType type) {
+      const auto tensor = builder.AddTensor(shape, type);
+      sources.push_back(tensor);
+      graph->input_ports.push_back({shape, type});
+      op->AddSrcTensor(name, tensor.tensor_desc);
+    };
+    const BHWC scalar(1, 1, 1, 1);
+    const BHWC weight_params(1, 1, parameter_count, 1);
+    const BHWC output_shape(1, y_rows, spatial[2], 1);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    add_source("input", BHWC(1, x_rows, spatial[0], 1), DataType::kInt32);
+    add_source("weights", BHWC(1, w_rows, spatial[1], 1), DataType::kInt32);
+    add_source("xz", scalar, DataType::kInt32);
+    add_source("wz", weight_params, DataType::kInt32);
+    if (linear) {
+      add_source("xs", scalar, DataType::kFloat32);
+      add_source("ws", weight_params, DataType::kFloat32);
+      add_source("ys", scalar, DataType::kFloat32);
+      add_source("yz", scalar, DataType::kInt32);
+      if (bias) add_source("bias", BHWC(1, 1, filters, 1), DataType::kInt32);
+      op->args_.AddInt("lower", lower);
+      op->args_.AddInt("upper", upper);
+    }
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    auto &code = op->code_;
+    code = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  if (x >= args.dst.Width() || row >= args.dst.Height()) return;
+)";
+    code += "  int out_channel = row % " + std::to_string(filters) + ";\n";
+    code += "  int input_row = (row / " + std::to_string(filters) + ") * " +
+            std::to_string(channels) + " + (out_channel / " + std::to_string(group_filters) +
+            ") * " + std::to_string(group_channels) + ";\n";
+    code += parameter_count == 1 ? "  int param = 0;\n" : "  int param = out_channel;\n";
+    code += R"(
+  int x_zero = args.xz.Read(0, 0, 0, 0).x;
+  int w_zero = args.wz.Read(param, 0, 0, 0).x;
+  uint acc = 0u;
+  int remaining_output = x;
+)";
+    for (size_t axis = rank; axis-- > 0;) {
+      const int32_t *a = axes + axis * 6;
+      const auto suffix = std::to_string(axis);
+      code += "  int out" + suffix + " = remaining_output % " + std::to_string(a[2]) + ";\n";
+      code += "  remaining_output /= " + std::to_string(a[2]) + ";\n";
+    }
+    code += "  for (int window = 0; window < " + std::to_string(spatial[1]) + "; ++window) {\n";
+    code += "    int remaining_window = window;\n";
+    for (size_t axis = rank; axis-- > 0;) {
+      const int32_t *a = axes + axis * 6;
+      const auto suffix = std::to_string(axis);
+      code += "    int coord" + suffix + " = out" + suffix + " * " + std::to_string(a[3]) +
+              " + (remaining_window % " + std::to_string(a[1]) + ") * " +
+              std::to_string(a[4]) + " - " + std::to_string(a[5]) + ";\n";
+      code += "    if (coord" + suffix + " < 0 || coord" + suffix + " >= " +
+              std::to_string(a[0]) + ") continue;\n";
+      code += "    remaining_window /= " + std::to_string(a[1]) + ";\n";
+    }
+    code += "    int spatial_index = 0;\n";
+    for (int axis = 0; axis < rank; ++axis) {
+      code += "    spatial_index = spatial_index * " +
+              std::to_string(axes[static_cast<size_t>(axis) * 6]) +
+              " + coord" + std::to_string(axis) + ";\n";
+    }
+    const auto group = std::to_string(group_channels);
+    code += "    for (int channel = 0; channel < " + group + "; ++channel) {\n";
+    code += "      int weight_row = out_channel * " + group + " + channel;\n";
+    code += R"(
+      int a = args.input.Read(spatial_index, input_row + channel, 0, 0).x - x_zero;
+      int b = args.weights.Read(window, weight_row, 0, 0).x - w_zero;
+      acc += ucl::Reinterpret<int, uint>(a * b);
+    }
+  }
+)";
+    if (linear) {
+      if (bias) {
+        code += "  acc += ucl::Reinterpret<int, uint>(args.bias.Read(out_channel, 0, 0, 0).x);\n";
+      }
+      code += R"(
+  float ratio = (args.xs.Read(0, 0, 0, 0).x * args.ws.Read(param, 0, 0, 0).x) /
+                args.ys.Read(0, 0, 0, 0).x;
+  float quotient = ucl::Convert<float>(ucl::Reinterpret<uint, int>(acc)) * ratio;
+  int offset = args.yz.Read(0, 0, 0, 0).x;
+  int result;
+)";
+      code += QuantizedCode("args.lower", "args.upper", "offset", "result");
+    } else {
+      code += "  int result = ucl::Reinterpret<uint, int>(acc);\n";
+    }
+    code += R"(
+  args.dst::type packed = ucl::Init<int4>(0);
+  packed.x = result;
+  args.dst.Write(packed, x, row, 0, 0);
+}
+)";
+    builder.AddGpuOperation(sources, output, std::move(op),
+                            linear ? "onnx_qlinear_conv" : "onnx_conv_integer");
+    for (const auto &source : sources) graph->inputs.push_back(source.id);
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift quantized convolution",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
                                size_t error_size) {
   try {

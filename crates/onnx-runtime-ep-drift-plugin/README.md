@@ -263,6 +263,14 @@ scalar, shared row or column vectors, or one such vector per operand batch.
 QLinearMatMul shares that integer kernel and requantizes inside the same GPU
 dispatch. It accepts FP32 scales with matching scalar or row/column input zero
 points, scalar output parameters, and INT8 or UINT8 output.
+ConvInteger and QLinearConv use a shared N-D GPU convolution for INT8 and UINT8
+operands with concrete, nonempty inputs and outputs that fit signed 32-bit
+shader indexing. It supports grouped filters, dilation, explicit or automatic
+padding, and scalar
+or per-output-channel weight zero points. ConvInteger returns wrapping INT32
+accumulators. QLinearConv accepts matching weight scales, an optional INT32
+bias, and scalar input/output parameters. The same GPU dispatch requantizes
+with ties-to-even rounding and saturation to INT8 or UINT8.
 MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported

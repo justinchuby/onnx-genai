@@ -5167,6 +5167,39 @@ fn conv_spatial_formula() {
 }
 
 #[test]
+fn quantized_conv_infers_weight_geometry_and_result_dtype() {
+    let x = || tin(DataType::Uint8, vec![sym(0), c(2), c(3), c(4)]);
+    let w = || tin(DataType::Int8, vec![c(4), c(1), c(2), c(2)]);
+    let node = |op, inputs| {
+        with_attr(
+            with_attr(node(op, inputs, 1), "strides", Attribute::Ints(vec![1, 2])),
+            "auto_pad",
+            Attribute::String("SAME_LOWER".into()),
+        )
+    };
+    let i32_out = run(&node("ConvInteger", 2), vec![x(), w()], 10);
+    let i8_out = run(
+        &node("QLinearConv", 8),
+        vec![
+            x(),
+            f32in(vec![]),
+            tin(DataType::Uint8, vec![]),
+            w(),
+            f32in(vec![c(4)]),
+            tin(DataType::Int8, vec![c(4)]),
+            f32in(vec![]),
+            tin(DataType::Int8, vec![]),
+        ],
+        10,
+    );
+    assert_eq!(out_dtype(&i32_out), DataType::Int32);
+    assert_eq!(out_dtype(&i8_out), DataType::Int8);
+    for out in [i32_out, i8_out] {
+        assert_eq!(out_shape(&out), vec![sym(0), c(4), c(3), c(2)]);
+    }
+}
+
+#[test]
 fn maxpool_spatial_formula() {
     // X [N, 64, 112, 112], kernel 3, stride 2, pad 1 -> [N, 64, 56, 56]
     let n = {

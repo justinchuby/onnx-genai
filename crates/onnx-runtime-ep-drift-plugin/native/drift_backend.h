@@ -233,6 +233,11 @@ nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
                                  const int32_t *batch_map, int32_t lower, int32_t upper,
                                  char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_quantized_conv(const int32_t dimensions[9], const int32_t *axes,
+                                 size_t bias, int32_t lower, int32_t upper,
+                                 char *error, size_t error_size);
+
 // MatMulNBits consumes packed little-endian words, FP32 scales, and optional
 // packed zero points, INT32 group indices and FP32 bias in that order.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

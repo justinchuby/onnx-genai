@@ -40,6 +40,7 @@ mod multi_head_attention;
 mod non_max_suppression;
 mod nonzero;
 mod one_hot;
+mod quantized_conv;
 mod random;
 mod range;
 mod recurrent;
@@ -126,6 +127,7 @@ struct Backend {
     compile_region: CompileRegion,
     compile_matmul: CompileMatMul,
     compile_matmul_integer: matmul_integer::Compile,
+    compile_quantized_conv: quantized_conv::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_rotary: rotary::Compile,
     compile_attention: attention::Compile,
@@ -223,6 +225,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_matmul_integer: *library
                     .get(b"nxrt_drift_compile_matmul_integer")
+                    .map_err(symbol_error)?,
+                compile_quantized_conv: *library
+                    .get(b"nxrt_drift_compile_quantized_conv")
                     .map_err(symbol_error)?,
                 compile_matmul: *library
                     .get(b"nxrt_drift_compile_matmul")
@@ -1583,6 +1588,10 @@ impl ExecutionProvider for DriftProvider {
                 return matmul_integer::MatMulInteger::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
+            if matches!(node.op_type.as_str(), "ConvInteger" | "QLinearConv") {
+                return quantized_conv::QuantizedConv::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "DynamicQuantizeLinear" {
                 return dtypes == [DataType::Float32]
                     && affine_quantization::DynamicQuantize::parse(node, opset, shapes).is_some();
@@ -2008,6 +2017,9 @@ impl ExecutionProvider for DriftProvider {
             return spec.compile(Arc::clone(&self.backend));
         }
         if let Some(spec) = matmul_integer::MatMulInteger::parse(node, opset, shapes) {
+            return spec.compile(Arc::clone(&self.backend));
+        }
+        if let Some(spec) = quantized_conv::QuantizedConv::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
         }
         if let Some(spec) = affine_quantization::DynamicQuantize::parse(node, opset, shapes) {
