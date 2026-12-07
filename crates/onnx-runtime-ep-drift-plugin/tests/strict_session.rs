@@ -4470,6 +4470,23 @@ fn strict_session() -> anyhow::Result<()> {
     let weights = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
     };
+    // SAFETY: the test supplies the built plugin image used by the Session below.
+    let allocator = unsafe {
+        onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
+            &path,
+            Some(&format!("ml_drift:{device}")),
+        )
+    }?;
+    assert_eq!(allocator.is_some(), is_metal);
+    if let Some(allocator) = allocator {
+        let tensor = allocator.allocate(DataType::Float32, &[3])?;
+        assert_eq!(tensor.byte_len(), 12);
+        assert!(tensor.address().as_ptr().cast::<f32>().is_aligned());
+        // The tensor pins the allocator and its library independently of this handle.
+        drop(allocator);
+        drop(tensor);
+    }
+    println!("PASS: shared tensor capability matches {device}");
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(

@@ -311,3 +311,19 @@ the first request took 19.75 s and the repeat took 185.7 ms. Both matched
 `4093,198,1780` and reported zero reused prompt tokens. These request timings
 include Engine overhead and are Debug measurements. New shapes still need
 their own exact profiles.
+
+Three separate Release runs on the M1 Max used the same eight-token prompt
+and a three-profile cache. The timed interval starts after Engine package
+load and covers the complete `Engine::generate` request. The second request
+in each process starts with an empty KV prefix.
+
+| Request | Median | Observed range |
+| --- | ---: | ---: |
+| First request, empty profile cache | 8.325 s | 7.894–8.530 s |
+| Second request, three resident profiles | 75.878 ms | 63.473–80.292 ms |
+
+Both requests matched CPU tokens `4093,198,1780` in every run. The second
+request's median prefill time was 21.836 ms and its median combined time
+for two decode forwards was 53.022 ms. The tested MLX build did not admit
+the dynamic Engine graph under strict placement, so the fixed-shape
+MLX numbers above use a different timing boundary.
