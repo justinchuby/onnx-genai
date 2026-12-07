@@ -1069,6 +1069,7 @@ impl ExecutionProvider for DriftProvider {
                 node.op_type.as_str(),
                 "LayerNormalization"
                     | "RMSNormalization"
+                    | "SimplifiedLayerNormalization"
                     | "BatchNormalization"
                     | "InstanceNormalization"
                     | "GroupNormalization"
@@ -1380,7 +1381,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(DriftKernel {
                 handle: NonNull::new(handle)
                     .ok_or_else(|| diagnostic("compile space/depth permutation", &error))?,
-                output_shape,
+                output_shapes: vec![Some(output_shape)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
@@ -1433,7 +1434,7 @@ impl ExecutionProvider for DriftProvider {
             };
             return Ok(Box::new(DriftKernel {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Concat", &error))?,
-                output_shape: shape.output,
+                output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
@@ -1459,7 +1460,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(DriftKernel {
                 handle: NonNull::new(handle)
                     .ok_or_else(|| diagnostic("compile layout operation", &error))?,
-                output_shape: shape.output,
+                output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
@@ -1499,7 +1500,7 @@ impl ExecutionProvider for DriftProvider {
             };
             return Ok(Box::new(DriftKernel {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile MatMul", &error))?,
-                output_shape: shape.output,
+                output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
@@ -1525,7 +1526,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(DriftKernel {
                 handle: NonNull::new(handle)
                     .ok_or_else(|| diagnostic("compile broadcast", &error))?,
-                output_shape: shape.output,
+                output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
             }));
@@ -1559,7 +1560,7 @@ impl ExecutionProvider for DriftProvider {
         };
         Ok(Box::new(DriftKernel {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
-            output_shape: shapes[0].clone(),
+            output_shapes: vec![Some(shapes[0].clone())],
             input_shapes: shapes.to_vec(),
             backend: Arc::clone(&self.backend),
         }))
@@ -2033,10 +2034,9 @@ impl Kernel for RepeatKernel {
             .compiled
             .lock()
             .map_err(|_| EpError::KernelFailed("ML Drift Expand graph lock was poisoned".into()))?;
-        if let Some(kernel) = cache
-            .as_ref()
-            .filter(|kernel| kernel.output_shape == output_shape)
-        {
+        if let Some(kernel) = cache.as_ref().filter(|kernel| {
+            kernel.output_shapes.first().and_then(Option::as_ref) == Some(&output_shape)
+        }) {
             return kernel.execute(&inputs[..1], outputs);
         }
         let mut error = [0; 1024];
@@ -2070,7 +2070,7 @@ impl Kernel for RepeatKernel {
                     &error,
                 )
             })?,
-            output_shape,
+            output_shapes: vec![Some(output_shape)],
             input_shapes: vec![self.input_shape.clone()],
             backend: Arc::clone(&self.backend),
         });
@@ -2722,7 +2722,7 @@ impl Kernel for WordLayoutKernel {
 
 struct DriftKernel {
     handle: NonNull<c_void>,
-    output_shape: Vec<usize>,
+    output_shapes: Vec<Option<Vec<usize>>>,
     input_shapes: Vec<Vec<usize>>,
     backend: Arc<Backend>,
 }
@@ -3186,24 +3186,30 @@ impl Kernel for DriftKernel {
                 inputs.len()
             )));
         }
-        let [output] = outputs else {
-            return Err(EpError::KernelFailed("ML Drift expected one output".into()));
-        };
         if inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
             input.dtype != DataType::Float32
                 || input.shape != shape
                 || !input.device.device_type.is_host_accessible()
                 || !input.is_contiguous()
                 || input.is_absent()
-        }) || output.dtype != DataType::Float32
-            || output.shape != self.output_shape
-            || !output.device.device_type.is_host_accessible()
-            || !output.is_contiguous()
-            || output.is_absent()
+        }) || outputs.len() != self.output_shapes.len()
+            || outputs
+                .iter()
+                .zip(&self.output_shapes)
+                .any(|(output, shape)| match shape {
+                    None => !output.is_absent(),
+                    Some(shape) => {
+                        output.dtype != DataType::Float32
+                            || output.shape != shape
+                            || !output.device.device_type.is_host_accessible()
+                            || !output.is_contiguous()
+                            || output.is_absent()
+                    }
+                })
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift expected dense host tensors with input shapes {:?} and FP32 output shape {:?}",
-                self.input_shapes, self.output_shape
+                "ML Drift expected dense host tensors with input shapes {:?} and FP32 output shapes {:?}",
+                self.input_shapes, self.output_shapes
             )));
         }
         let mut source = Vec::<*const c_void>::with_capacity(inputs.len());
@@ -3219,13 +3225,19 @@ impl Kernel for DriftKernel {
             }
             source.push(data.cast());
         }
-        let destination = output.data_ptr_mut::<f32>();
-        if destination.is_null() || !destination.is_aligned() {
-            return Err(EpError::KernelFailed(
-                "ML Drift FP32 output is null or unaligned".into(),
-            ));
+        let mut destination = Vec::<*mut c_void>::with_capacity(outputs.len());
+        for (output, shape) in outputs.iter_mut().zip(&self.output_shapes) {
+            if shape.is_none() {
+                continue;
+            }
+            let data = output.data_ptr_mut::<f32>();
+            if data.is_null() || !data.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift FP32 output is null or unaligned".into(),
+                ));
+            }
+            destination.push(data.cast());
         }
-        let destination = [destination.cast::<c_void>()];
         let mut error = [0; 1024];
         // SAFETY: the checked live contiguous views cover the compiled shape;
         // the backend neither retains these pointers nor writes to the inputs.

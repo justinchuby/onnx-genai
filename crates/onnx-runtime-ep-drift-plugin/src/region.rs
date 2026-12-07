@@ -856,7 +856,7 @@ impl RegionProgram {
         let handle = self.compile_handle(backend, &[result], action)?;
         Ok(Box::new(super::DriftKernel {
             handle,
-            output_shape: output,
+            output_shapes: vec![Some(output)],
             input_shapes: shapes.to_vec(),
             backend: Arc::clone(backend),
         }))
@@ -1103,21 +1103,28 @@ pub(super) struct Normalization {
     matrix: [i32; 4],
     channel_shape: [i32; 4],
     grouped_affine: Option<[i32; 4]>,
+    stats_shape: Option<Vec<usize>>,
+    output_count: usize,
     epsilon: f32,
 }
 
 impl Normalization {
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let simplified = node.op_type == "SimplifiedLayerNormalization";
         let kind = match node.op_type.as_str() {
             "LayerNormalization" if opset >= 17 => NormKind::Layer,
             "RMSNormalization" if opset >= 23 => NormKind::Rms,
+            "SimplifiedLayerNormalization" if opset >= 1 => NormKind::Rms,
             "InstanceNormalization" if opset >= 6 => NormKind::Instance,
             "GroupNormalization" if opset >= 18 => NormKind::Group,
             "BatchNormalization" if opset >= 7 => NormKind::Batch,
             _ => return None,
         };
-        if !node.is_default_domain()
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        let domain_ok = node.is_default_domain() || (simplified && node.domain == "com.microsoft");
+        let output_ok = matches!(node.outputs.as_slice(), [Some(_)])
+            || (simplified && matches!(node.outputs.as_slice(), [Some(_), _]));
+        if !domain_ok
+            || !output_ok
             || shapes.len() != node.inputs.len()
             || node.inputs.iter().any(Option::is_none)
         {
@@ -1171,6 +1178,7 @@ impl Normalization {
         use onnx_runtime_ir::gemm::{checked_elements, validate_bias};
         let mut channel_shape = [1; 4];
         let mut grouped_affine = None;
+        let mut stats_shape = None;
         let matrix = if kind == NormKind::Group {
             let [batch, channels, spatial @ ..] = input.as_slice() else {
                 return None;
@@ -1205,6 +1213,11 @@ impl Normalization {
         } else {
             let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], input.len()).ok()?[0];
             let (outer, inner) = input.split_at(axis);
+            if simplified && node.outputs.get(1).is_some_and(Option::is_some) {
+                let mut reduced = input.clone();
+                reduced[axis..].fill(1);
+                stats_shape = Some(reduced);
+            }
             for param in params {
                 validate_bias(param, input).ok()?;
             }
@@ -1216,6 +1229,8 @@ impl Normalization {
             matrix,
             channel_shape,
             grouped_affine,
+            stats_shape,
+            output_count: node.outputs.len(),
             inputs,
             output: input.clone(),
         })
@@ -1230,6 +1245,7 @@ impl Normalization {
         let affine_shape = self.grouped_affine.unwrap_or(out);
         let mut program = RegionProgram::new(self.inputs);
         let epsilon = program.constant(self.epsilon);
+        let mut stats = None;
         let normalized = if self.kind == NormKind::Batch {
             let mean = program.pointwise(RESHAPE, 3, 0, self.channel_shape);
             let variance = program.pointwise(RESHAPE, 4, 0, self.channel_shape);
@@ -1257,6 +1273,14 @@ impl Normalization {
             let stable = program.pointwise(0, variance, epsilon, reduced);
             let stdev = program.pointwise(8, stable, 0, reduced);
             let reciprocal = program.pointwise(2, numerator, stdev, reduced);
+            if let Some(shape) = &self.stats_shape {
+                let stats_dims = bhwc(shape).ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift normalization statistic shape exceeds backend capacity".into(),
+                    )
+                })?;
+                stats = Some(program.pointwise(RESHAPE, reciprocal, 0, stats_dims));
+            }
             let normalized = program.pointwise(1, centered, reciprocal, self.matrix);
             program.pointwise(RESHAPE, normalized, 0, affine_shape)
         };
@@ -1285,13 +1309,23 @@ impl Normalization {
         } else {
             result
         };
-        program.compile(
-            backend,
-            shapes,
-            self.output,
-            result,
-            "compile normalization",
-        )
+        if self.output_count == 1 {
+            return program.compile(
+                backend,
+                shapes,
+                self.output,
+                result,
+                "compile normalization",
+            );
+        }
+        let results: Vec<_> = std::iter::once(result).chain(stats).collect();
+        let handle = program.compile_handle(backend, &results, "compile normalization")?;
+        Ok(Box::new(super::DriftKernel {
+            handle,
+            output_shapes: vec![Some(self.output), self.stats_shape],
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
     }
 }
 

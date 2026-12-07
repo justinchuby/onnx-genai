@@ -1083,14 +1083,32 @@ fn check_normalization(
     let data = Tensor::from_f32(&shape, &values)?;
     let weights = Tensor::from_f32(&[2, 2], &gains)?;
     let bias = Tensor::from_f32(&[2], &offsets)?;
-    for (name, rms, axis) in [
-        ("LayerNormalization", false, Some(1)),
-        ("RMSNormalization", true, Some(1)),
-        ("LayerNormalization", false, None),
-        ("RMSNormalization", true, None),
+    for (name, domain, rms, axis, stats) in [
+        ("LayerNormalization", "", false, Some(1), false),
+        ("RMSNormalization", "", true, Some(1), false),
+        ("LayerNormalization", "", false, None, false),
+        ("RMSNormalization", "", true, None, false),
+        ("SimplifiedLayerNormalization", "", true, Some(1), true),
+        (
+            "SimplifiedLayerNormalization",
+            "com.microsoft",
+            true,
+            None,
+            true,
+        ),
+        (
+            "SimplifiedLayerNormalization",
+            "com.microsoft",
+            true,
+            Some(1),
+            false,
+        ),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 23);
+        if !domain.is_empty() {
+            graph.opset_imports.insert(domain.into(), 1);
+        }
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2, 2]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
@@ -1105,7 +1123,19 @@ fn check_normalization(
             inputs.push(Some(id));
             feeds.push(("bias", &bias));
         }
-        let mut node = Node::new(NodeId(0), name, inputs, vec![y]);
+        let mut outputs = vec![y];
+        if stats {
+            let stats_shape = if axis.is_some() { [2, 1, 1] } else { [2, 2, 1] };
+            let inverse =
+                graph.create_named_value("inv_rms", DataType::Float32, static_shape(stats_shape));
+            graph.add_output(inverse);
+            outputs.push(inverse);
+        }
+        let mut node = Node::new(NodeId(0), name, inputs, outputs);
+        node.domain = domain.into();
+        if !stats && name == "SimplifiedLayerNormalization" {
+            node.outputs.push(None);
+        }
         if let Some(axis) = axis {
             node.attributes.insert("axis".into(), Attribute::Int(axis));
         }
@@ -1115,6 +1145,14 @@ fn check_normalization(
         let actual = build(graph)?.run(&feeds)?;
         let output = actual[0].to_vec_f32();
         let width = if axis.is_some() { 4 } else { 2 };
+        let inverse = stats.then(|| actual[1].to_vec_f32());
+        anyhow::ensure!(output.len() == values.len(), "strict {name} output length");
+        if let Some(inverse) = &inverse {
+            anyhow::ensure!(
+                inverse.len() == values.len() / width,
+                "strict {name} statistic length"
+            );
+        }
         for (row, (input, output)) in values
             .chunks_exact(width)
             .zip(output.chunks_exact(width))
@@ -1131,6 +1169,12 @@ fn check_normalization(
                 .sum::<f32>()
                 / width as f32;
             let divisor = (variance + epsilon).sqrt();
+            if let Some(inverse) = &inverse {
+                anyhow::ensure!(
+                    (inverse[row] - 1.0 / divisor).abs() < 1e-6,
+                    "strict {name} inverse RMS differs at {row}"
+                );
+            }
             for (index, (&value, &actual)) in input.iter().zip(output).enumerate() {
                 let gain = gains[(row * width + index) % gains.len()];
                 let offset = if rms { 0. } else { offsets[index % 2] };
@@ -1141,7 +1185,7 @@ fn check_normalization(
                 );
             }
         }
-        println!("PASS: strict FP32 {name} axis={axis:?}");
+        println!("PASS: strict FP32 {domain} {name} axis={axis:?} stats={stats}");
     }
     Ok(())
 }
