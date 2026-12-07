@@ -486,6 +486,28 @@ KV bindings and MLX used ordinary KV bindings.
 | Cached decode 1 | 9.540–10.371 ms | 9.287–9.362 ms |
 | Cached decode 2 | 9.807–10.593 ms | 9.341–10.169 ms |
 
+### 128-token comparison on `75eee4ac8`
+
+The 128-token prompt repeated the recorded 32-token prompt four times.
+Two nine-run medians per phase reversed the order of the EPs. Both
+ran one GPU partition with zero host nodes and matched the CPU greedy
+tokens 1, 42 and 314.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 23.377–24.675 ms | 23.824–23.833 ms |
+| Cached decode 1 | 11.197–12.266 ms | 9.572–9.756 ms |
+| Cached decode 2 | 10.361–10.725 ms | 10.373–11.136 ms |
+
+A separate run with `NXRT_DRIFT_METAL_TIMING=1` measured 7.079 and
+8.255 ms of GPU time for the main command buffer in cached decode 1 and 2.
+Each main buffer used one dispatch to pack 60 input KV tensors and one to
+unpack the outputs. CPU readback of the main buffer took under 0.01 ms
+at the median. Four smaller command buffers also ran per decode within the
+same nxrt partition. In this instrumented run, cached decode 1 finished
+before cached decode 2. The timing varies enough to distinguish the
+command-buffer breakdown from the cross-EP latency figures above.
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
