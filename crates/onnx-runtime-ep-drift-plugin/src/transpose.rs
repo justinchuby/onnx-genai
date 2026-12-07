@@ -10,7 +10,7 @@ use onnx_runtime_ir::{
     space_depth::{Direction, Order, SpaceDepth},
 };
 
-use super::{Backend, DeviceGraph, DriftKernel, diagnostic, word_buffer::with_word_buffers};
+use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
 
 pub(super) type Compile = unsafe extern "C" fn(
     *const i32,
@@ -42,9 +42,6 @@ impl FlatTranspose {
             return None;
         }
         let [input] = shapes else { return None };
-        if input.len() <= 4 {
-            return None;
-        }
         let rank = input.len();
         let perm = match node.attr("perm") {
             Some(value) => value
@@ -81,15 +78,6 @@ impl FlatTranspose {
         let spec = SpaceDepth::parse(node, opset).ok()?;
         let block = usize::try_from(spec.blocksize()).ok()?;
         let output = spec.output_shape(shape).ok()?;
-        if shape.contains(&0) {
-            return Some(Self {
-                input: shape.clone(),
-                output: output.to_vec(),
-                extents: Vec::new(),
-                steps: Vec::new(),
-                elements: 0,
-            });
-        }
         let (expanded, perm) = match (spec.direction, spec.order) {
             (Direction::SpaceToDepth, Order::Dcr) => (
                 [n, c, output[2], block, output[3], block],
@@ -115,21 +103,32 @@ impl FlatTranspose {
         expanded: &[usize],
         perm: &[usize],
     ) -> Option<Self> {
+        let mut seen = vec![false; expanded.len()];
+        for &axis in perm {
+            if std::mem::replace(seen.get_mut(axis)?, true) {
+                return None;
+            }
+        }
+        if expanded.contains(&0) {
+            return Some(Self {
+                input: input.to_vec(),
+                output,
+                extents: Vec::new(),
+                steps: Vec::new(),
+                elements: 0,
+            });
+        }
         let expanded = super::checked_dims(expanded)?;
         let rank = expanded.len();
         let mut input_steps = vec![1; rank];
         for axis in (1..rank).rev() {
             input_steps[axis - 1] = input_steps[axis] * expanded[axis];
         }
-        let elements = input_steps[0] * expanded[0];
-        let mut seen = vec![false; rank];
+        let elements = expanded.first().map_or(1, |extent| input_steps[0] * extent);
         let mut extents = Vec::new();
         let mut steps = Vec::new();
         for &axis in perm {
             let extent = *expanded.get(axis)?;
-            if std::mem::replace(&mut seen[axis], true) {
-                return None;
-            }
             if extent > 1 {
                 extents.push(extent);
                 steps.push(input_steps[axis]);
@@ -153,27 +152,17 @@ impl FlatTranspose {
         (bytes.div_ceil(4) <= (i32::MAX - 3) as usize).then_some(bytes)
     }
 
-    pub(super) fn admits_space_depth(&self, dtypes: &[DataType]) -> bool {
+    pub(super) fn admits(&self, dtypes: &[DataType]) -> bool {
         let [dtype] = dtypes else { return false };
         self.storage_bytes(*dtype).is_some()
     }
 
-    pub(super) fn prepare_space_depth(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         Box::new(WordPermutation {
             spec: self,
             backend,
             graph: Mutex::new(None),
         })
-    }
-
-    pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        let handle = self.compile_handle(backend, 4)?;
-        Ok(Box::new(DriftKernel {
-            handle,
-            output_shapes: vec![Some(self.output)],
-            input_shapes: vec![self.input],
-            backend: Arc::clone(backend),
-        }))
     }
 
     fn compile_handle(&self, backend: &Backend, width: i32) -> Result<NonNull<c_void>> {
@@ -204,12 +193,12 @@ impl Kernel for WordPermutation {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([input], [output]) = (inputs, outputs) else {
             return Err(EpError::KernelFailed(
-                "ML Drift space/depth requires one input and output".into(),
+                "ML Drift word permutation requires one input and output".into(),
             ));
         };
         let bytes = self.spec.storage_bytes(input.dtype).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift space/depth cannot move {:?} with shape {:?}",
+                "ML Drift word permutation cannot move {:?} with shape {:?}",
                 input.dtype, input.shape
             ))
         })?;
@@ -224,7 +213,7 @@ impl Kernel for WordPermutation {
             || !output.device.is_host_accessible()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift space/depth needs dense host-accessible tensors of one dtype and shapes {:?} to {:?}",
+                "ML Drift word permutation needs dense host-accessible tensors of one dtype and shapes {:?} to {:?}",
                 self.spec.input, self.spec.output
             )));
         }
@@ -235,7 +224,7 @@ impl Kernel for WordPermutation {
         }
         let width = input.dtype.byte_size() as i32;
         let mut cache = self.graph.lock().map_err(|_| {
-            EpError::KernelFailed("ML Drift space/depth graph cache was poisoned".into())
+            EpError::KernelFailed("ML Drift word permutation graph cache was poisoned".into())
         })?;
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == width => graph,
@@ -267,7 +256,10 @@ impl Kernel for WordPermutation {
                 if status == 0 {
                     Ok(())
                 } else {
-                    Err(diagnostic("execute GPU space/depth permutation", &error))
+                    Err(diagnostic(
+                        "execute GPU word permutation permutation",
+                        &error,
+                    ))
                 }
             })
         }

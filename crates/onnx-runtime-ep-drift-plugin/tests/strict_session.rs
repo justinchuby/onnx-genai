@@ -1411,6 +1411,43 @@ fn check_high_rank_transpose(
             "PASS: strict FP32 rank-six Transpose preserves bits with explicit_perm={explicit}"
         );
     }
+    for dtype in [
+        DataType::Uint8,
+        DataType::BFloat16,
+        DataType::Int32,
+        DataType::Float64,
+    ] {
+        for (input_shape, output_shape, permutation) in [
+            (vec![2, 3], vec![3, 2], vec![1, 0]),
+            (
+                vec![2, 1, 1, 1, 3],
+                vec![3, 1, 1, 1, 2],
+                vec![4, 1, 2, 3, 0],
+            ),
+        ] {
+            let width = dtype.byte_size();
+            let payload: Vec<u8> = (0..6 * width).map(|i| (i * 137 + 125) as u8).collect();
+            let expected: Vec<u8> = [0, 3, 1, 4, 2, 5]
+                .into_iter()
+                .flat_map(|i| payload[i * width..(i + 1) * width].iter().copied())
+                .collect();
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 21);
+            let x = graph.create_named_value("x", dtype, static_shape(input_shape.clone()));
+            let y = graph.create_named_value("y", dtype, static_shape(output_shape.clone()));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]);
+            node.attributes
+                .insert("perm".into(), Attribute::Ints(permutation));
+            graph.insert_node(node);
+            let input = Tensor::from_raw(dtype, input_shape, &payload)?;
+            let output = build(graph)?.run(&[("x", &input)])?;
+            assert_eq!(output[0].shape, output_shape);
+            assert_eq!(output[0].as_bytes(), expected, "Transpose {dtype:?}");
+        }
+    }
+    println!("PASS: strict rank-two and rank-five Transpose preserve raw words");
     Ok(())
 }
 

@@ -2098,7 +2098,7 @@ impl ExecutionProvider for DriftProvider {
             }
             if matches!(node.op_type.as_str(), "DepthToSpace" | "SpaceToDepth") {
                 return transpose::FlatTranspose::space_depth(node, opset, shapes)
-                    .is_some_and(|spec| spec.admits_space_depth(dtypes));
+                    .is_some_and(|spec| spec.admits(dtypes));
             }
             if node.op_type == "GatherElements" {
                 return GatherElements::new(node, opset, shapes)
@@ -2128,8 +2128,9 @@ impl ExecutionProvider for DriftProvider {
             if node.op_type == "ConvTranspose" {
                 return float_inputs && region::Deconvolution::new(node, shapes).is_some();
             }
-            if transpose::FlatTranspose::parse(node, opset, shapes).is_some() {
-                return float_inputs;
+            if node.op_type == "Transpose" {
+                return transpose::FlatTranspose::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.admits(dtypes));
             }
             if let Some(gather) = GatherShape::parse(node, opset, shapes) {
                 return gather.supports(dtypes);
@@ -2601,7 +2602,7 @@ impl ExecutionProvider for DriftProvider {
             return convolution.compile(&self.backend, shapes);
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
-            return Ok(permutation.prepare_space_depth(Arc::clone(&self.backend)));
+            return Ok(permutation.prepare(Arc::clone(&self.backend)));
         }
         if let Some(elements) = GatherElements::new(node, opset, shapes) {
             return elements.compile(&self.backend, shapes);
@@ -2666,7 +2667,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(transpose) = transpose::FlatTranspose::parse(node, opset, shapes) {
-            return transpose.compile(&self.backend);
+            return Ok(transpose.prepare(Arc::clone(&self.backend)));
         }
         if let Lowering::Layout(op) = lowering {
             let shape = layout_shape(op, node, opset, shapes).ok_or_else(|| {
