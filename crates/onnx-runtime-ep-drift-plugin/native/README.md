@@ -126,7 +126,8 @@ native CPU reference for prefill and two cached decode steps.
 | macOS arm64, OpenGL ES | ANGLE SwiftShader passed 284 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 284 strict Session checks and the SmolLM2 fixed-shape decoder test. |
 | iOS 17 target, arm64 | The iPhone 17 simulator passed 285 strict Session checks, including shared tensor allocator discovery, allocation ownership, and an allocation handed between separate Sessions. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
-| Linux, Windows and Android | Native device validation pending. The macOS-to-Windows check stopped before the plugin because the host lacks MSVC-compatible SDK headers and toolchain. |
+| Android ARM64 | Android NDK r27c cross-builds the nxrt plugin and both OpenCL and OpenGL ES backends. Physical-device execution remains pending. |
+| Linux and Windows | Physical GPU validation pending. The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) builds the native libraries, runs strict Session on Mesa software OpenGL ES on Linux, and checks the Windows DLL exports. |
 | Browser | The bare `wasm32-unknown-unknown` Session build reaches the tracer and requires a platform clock. ML Drift provides an Emscripten WebGPU path that accepts an externally created device. The browser integration still needs a linked Session host, device initialization and suspendable readback. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
@@ -163,4 +164,23 @@ SIMCTL_CHILD_NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal_si
   SIMCTL_CHILD_NXRT_ML_DRIFT_TEST_DEVICE=metal \
   xcrun simctl spawn booted /absolute/path/strict_session-test-executable \
   --ignored --nocapture
+```
+
+## Android strict Session deployment
+
+The Drift EP workflow's `drift-android-arm64` artifact contains both native
+backends, the nxrt plugin, the strict Session executable and the NDK C++
+runtime required by the plugin. Use the backend supported by the device's
+driver. The command below selects OpenCL. For OpenGL ES 3.1+, set the test
+device to `opengl_es` and use `libnxrt_drift_opengl_es.so`.
+
+```sh
+adb shell mkdir -p /data/local/tmp/nxrt-drift
+adb push /path/to/drift-android-arm64/. /data/local/tmp/nxrt-drift/
+adb shell 'cd /data/local/tmp/nxrt-drift && chmod +x strict_session && \
+  LD_LIBRARY_PATH="$PWD" \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_opencl.so" \
+  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/libonnx_runtime_ep_drift_plugin.so" \
+  NXRT_ML_DRIFT_TEST_DEVICE=opencl \
+  ./strict_session strict_session --exact --ignored --nocapture'
 ```
