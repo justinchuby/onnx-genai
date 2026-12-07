@@ -2582,6 +2582,131 @@ fn check_skip_normalization(
     Ok(())
 }
 
+fn check_packed_group_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    const EPSILON: f32 = 0.0625;
+
+    fn graph(
+        dtype: DataType,
+        opset: u64,
+        shape: &[usize],
+        affine: usize,
+        groups: i64,
+        stash: Option<i64>,
+    ) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        let scale = graph.create_named_value("scale", dtype, static_shape([affine]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([affine]));
+        for id in [x, scale, bias] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(groups));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(EPSILON));
+        if let Some(stash) = stash {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(stash));
+        }
+        graph.insert_node(node);
+        graph
+    }
+
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let input_stash = if dtype == DataType::Float16 { 10 } else { 16 };
+        let round = |value, dtype| match dtype {
+            10 => half::f16::from_f32(value).to_f32(),
+            16 => half::bf16::from_f32(value).to_f32(),
+            _ => value,
+        };
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&v| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(v).to_bits()
+                    } else {
+                        half::bf16::from_f32(v).to_bits()
+                    }
+                    .to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        };
+        let data = [
+            0.25, -1.5, 2.5, -0.75, 1.25, 0.8, 1.125, 2.01, -0.6, 2.3, -1.1, 1.9, 1.3, -1.6, -0.75,
+            0.75, 1.25, 0.11, -1.34, 2.2, 0.6, 2.2, -0.17, 1.2,
+        ]
+        .map(|x| round(x, input_stash));
+        let scale = [1.234, 0.859, -0.71, 2.1].map(|x| round(x, input_stash));
+        let bias = [0.11, -0.3, 0.15, -0.7].map(|x| round(x, input_stash));
+        for (opset, stash, shape) in [
+            (18, None, &[2, 4, 1, 1, 3][..]),
+            (21, None, &[2, 4, 1, 1, 3]),
+            (21, Some(10), &[2, 4, 1, 1, 3]),
+            (21, Some(16), &[2, 4, 1, 1, 3]),
+            (21, None, &[2, 4]),
+            (21, None, &[2, 4, 0]),
+        ] {
+            let count: usize = shape.iter().product();
+            let affine = if opset < 21 { 2 } else { 4 };
+            let spatial: usize = shape[2..].iter().product();
+            let stat_dtype = stash.unwrap_or(if opset < 21 { input_stash } else { 1 });
+            let rs = |x| round(x, stat_dtype);
+            let rt = |x| round(x, input_stash);
+            let mut expected = Vec::new();
+            if spatial != 0 {
+                for (row, chunk) in data[..count].chunks_exact(2 * spatial).enumerate() {
+                    let width = chunk.len() as f32;
+                    let mean = rs(chunk.iter().map(|&x| rs(x)).sum::<f32>() / width);
+                    let squares = rs(chunk.iter().map(|&x| rs(rs(x) * rs(x))).sum::<f32>() / width);
+                    let variance = rs(squares - rs(mean * mean));
+                    let stddev = rs(rs(variance + rs(EPSILON)).sqrt());
+                    for (i, &x) in chunk.iter().enumerate() {
+                        let group = row % 2;
+                        let index = if opset < 21 {
+                            group
+                        } else {
+                            group * 2 + i / spatial
+                        };
+                        let normalized = rt(rs(rs(rs(x) - mean) / stddev));
+                        expected.push(rt(rt(normalized * scale[index]) + bias[index]));
+                    }
+                }
+            }
+            let mut session = build(graph(dtype, opset, shape, affine, 2, stash))?;
+            let x = Tensor::from_raw(dtype, shape.to_vec(), &encode(&data[..count]))?;
+            let scale = Tensor::from_raw(dtype, vec![affine], &encode(&scale[..affine]))?;
+            let bias = Tensor::from_raw(dtype, vec![affine], &encode(&bias[..affine]))?;
+            let outputs = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+            assert_eq!(outputs[0].dtype, dtype);
+            assert_eq!(outputs[0].shape, shape);
+            assert_eq!(
+                outputs[0].as_bytes(),
+                encode(&expected),
+                "{dtype:?} opset {opset} stash {stash:?} shape {shape:?}"
+            );
+        }
+        assert!(build(graph(dtype, 18, &[1, 4, 3], 4, 2, None)).is_err());
+        assert!(build(graph(dtype, 21, &[1, 4, 3], 2, 2, None)).is_err());
+        assert!(build(graph(dtype, 21, &[1, 4, 3], 4, 3, None)).is_err());
+        assert!(build(graph(dtype, 18, &[1, 4, 3], 2, 2, Some(1))).is_err());
+        assert!(build(graph(dtype, 21, &[1, 4, 3], 4, 2, Some(11))).is_err());
+    }
+    println!("PASS: FP16/BF16 GroupNormalization uses versioned affine and stash precision");
+    Ok(())
+}
+
 fn check_packed_instance_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -16530,6 +16655,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_normalization(build)?;
     check_packed_layer_normalization(build)?;
     check_packed_instance_normalization(build)?;
+    check_packed_group_normalization(build)?;
     check_skip_normalization(build)?;
     check_lp_normalization(build)?;
     check_mean_variance_normalization(build)?;

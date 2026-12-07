@@ -490,7 +490,7 @@ nxrt_drift_compile_fused_matmul(const NxrtDriftFusedMatMul *plan, char *error,
                               size_t error_size);
 
 // Stable unary storage: 0 = FP32, 1 = packed FP16, 2 = packed BF16.
-typedef struct NxrtDriftLayerNormalization {
+typedef struct NxrtDriftNormalization {
   int32_t input[4];
   int32_t scale[4];
   int32_t bias[4];
@@ -499,13 +499,17 @@ typedef struct NxrtDriftLayerNormalization {
   int32_t storage;
   int32_t flags;
   uint32_t epsilon_bits;
-} NxrtDriftLayerNormalization;
+  int32_t stash;
+} NxrtDriftNormalization;
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
-    const NxrtDriftLayerNormalization *geometry, char *error, size_t error_size);
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
-    const NxrtDriftLayerNormalization *geometry, char *error, size_t error_size);
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_group_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,

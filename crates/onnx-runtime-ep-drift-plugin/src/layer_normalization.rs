@@ -1,4 +1,4 @@
-//! Layer and instance normalization with single-precision GPU statistics.
+//! Layer, instance and group normalization with single-precision GPU statistics.
 
 use std::{
     ffi::{c_char, c_void},
@@ -7,7 +7,9 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Graph, Node, Shape, checked_numel, gemm::bias_broadcasts};
+use onnx_runtime_ir::{
+    Attribute, DataType, Graph, Node, Shape, checked_numel, gemm::bias_broadcasts,
+};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
@@ -28,6 +30,7 @@ pub(super) struct Descriptor {
     storage: i32,
     flags: i32,
     epsilon_bits: u32,
+    stash: i32,
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -47,8 +50,18 @@ fn storage(dtype: DataType) -> Option<i32> {
     }
 }
 
+enum Kind {
+    Layer,
+    Instance,
+    Group {
+        groups: usize,
+        per_channel: bool,
+        stash: Option<i32>,
+    },
+}
+
 pub(super) struct Spec {
-    instance: bool,
+    kind: Kind,
     axis: usize,
     epsilon: f32,
     bias: bool,
@@ -92,7 +105,7 @@ impl Spec {
         let epsilon = Self::epsilon(node)
             .ok_or_else(|| failure("epsilon must be a finite nonnegative FLOAT"))?;
         Ok(Self {
-            instance: false,
+            kind: Kind::Layer,
             axis,
             epsilon,
             bias: node.inputs.get(2).is_some_and(Option::is_some),
@@ -107,14 +120,50 @@ impl Spec {
         }
     }
 
-    pub(super) fn claim_instance(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        if !node.is_default_domain()
-            || node.op_type != "InstanceNormalization"
-            || opset < 6
-            || node.attributes.keys().any(|key| key != "epsilon")
-        {
+    pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
+        if !node.is_default_domain() {
             return None;
         }
+        let (kind, affine_extent) = match node.op_type.as_str() {
+            "InstanceNormalization" if opset >= 6 => {
+                if node.attributes.keys().any(|key| key != "epsilon") {
+                    return None;
+                }
+                (Kind::Instance, None)
+            }
+            "GroupNormalization" if opset >= 18 => {
+                let per_channel = opset >= 21;
+                if node.attributes.keys().any(|key| {
+                    !matches!(key.as_str(), "epsilon" | "num_groups")
+                        && !(per_channel && key == "stash_type")
+                }) {
+                    return None;
+                }
+                let groups = usize::try_from(node.attr("num_groups")?.as_int()?).ok()?;
+                if groups == 0 || groups > i32::MAX as usize {
+                    return None;
+                }
+                let stash = if per_channel {
+                    Some(match node.attr("stash_type").map(Attribute::as_int) {
+                        None | Some(Some(1)) => 0,
+                        Some(Some(10)) => 1,
+                        Some(Some(16)) => 2,
+                        _ => return None,
+                    })
+                } else {
+                    None
+                };
+                (
+                    Kind::Group {
+                        groups,
+                        per_channel,
+                        stash,
+                    },
+                    (!per_channel).then_some(groups),
+                )
+            }
+            _ => return None,
+        };
         let ([Some(x), Some(scale), Some(bias)], [Some(y)]) =
             (node.inputs.as_slice(), node.outputs.as_slice())
         else {
@@ -122,23 +171,35 @@ impl Spec {
         };
         let [x, scale, bias, y] = [x, scale, bias, y].map(|&id| graph.value(id));
         if !matches!(storage(x.dtype), Some(1 | 2))
-            || (x.dtype == DataType::BFloat16 && opset < 22)
             || [scale, bias, y].iter().any(|value| value.dtype != x.dtype)
         {
             return None;
         }
-        let [_, channels, _, ..] = x.shape.as_slice() else {
+        let [_, channels, spatial @ ..] = x.shape.as_slice() else {
             return None;
         };
+        let channels = channels.as_static();
+        match kind {
+            Kind::Instance
+                if spatial.is_empty() || (x.dtype == DataType::BFloat16 && opset < 22) =>
+            {
+                return None;
+            }
+            Kind::Group { groups, .. } if channels.is_some_and(|c| !c.is_multiple_of(groups)) => {
+                return None;
+            }
+            _ => {}
+        }
+        let expected = affine_extent.or(channels);
         let affine_matches = |shape: &Shape| {
             matches!(shape.as_slice(), [n]
-                if !matches!((n.as_static(), channels.as_static()), (Some(a), Some(b)) if a != b))
+                if !matches!((n.as_static(), expected), (Some(a), Some(b)) if a != b))
         };
         if !affine_matches(&scale.shape) || !affine_matches(&bias.shape) {
             return None;
         }
         Some(Self {
-            instance: true,
+            kind,
             axis: 2,
             epsilon: Self::epsilon(node)?,
             bias: true,
@@ -155,10 +216,10 @@ impl Spec {
     }
 
     fn op(&self) -> &'static str {
-        if self.instance {
-            "InstanceNormalization"
-        } else {
-            "LayerNormalization"
+        match self.kind {
+            Kind::Layer => "LayerNormalization",
+            Kind::Instance => "InstanceNormalization",
+            Kind::Group { .. } => "GroupNormalization",
         }
     }
 
@@ -224,7 +285,7 @@ impl Kernel for Normalization {
                 .failure("runtime B slot differs from the compiled signature"));
         }
         let storage = storage(x.dtype)
-            .filter(|&storage| !self.spec.instance || storage != 0)
+            .filter(|&storage| matches!(self.spec.kind, Kind::Layer) || storage != 0)
             .ok_or_else(|| {
                 self.spec
                     .failure("X dtype differs from the supported floating-point signature")
@@ -293,26 +354,45 @@ impl Kernel for Normalization {
             }
             Ok(padded)
         };
-        if self.spec.instance {
-            let [_, channels, _, ..] = x.shape else {
-                return Err(self.spec.failure("bind X with rank at least 3"));
+        if !matches!(self.spec.kind, Kind::Layer) {
+            let [_, channels, spatial @ ..] = x.shape else {
+                return Err(self.spec.failure("bind X with batch and channel axes"));
             };
-            if scale.shape != [*channels] || bias.is_none_or(|bias| bias.shape != [*channels]) {
-                return Err(self
-                    .spec
-                    .failure(format_args!("Scale and B must have shape [{channels}]")));
+            let affine_extent = match self.spec.kind {
+                Kind::Group {
+                    groups,
+                    per_channel,
+                    ..
+                } => {
+                    if !channels.is_multiple_of(groups) {
+                        return Err(self.spec.failure(format_args!(
+                            "num_groups {groups} must divide channel count {channels}"
+                        )));
+                    }
+                    if per_channel { *channels } else { groups }
+                }
+                Kind::Instance if spatial.is_empty() => {
+                    return Err(self.spec.failure("bind X with at least one spatial axis"));
+                }
+                _ => *channels,
+            };
+            if scale.shape != [affine_extent]
+                || bias.is_none_or(|bias| bias.shape != [affine_extent])
+            {
+                return Err(self.spec.failure(format_args!(
+                    "Scale and B must have shape [{affine_extent}]"
+                )));
+            }
+            if x.shape.contains(&0) {
+                return Ok(());
             }
         } else if !bias_broadcasts(scale.shape, x.shape, |d| Some(*d))
             || bias.is_some_and(|bias| !bias_broadcasts(bias.shape, x.shape, |d| Some(*d)))
         {
             return Err(self.spec.failure("Scale and B must broadcast to X"));
         }
-        if self.spec.instance && x.shape.contains(&0) {
-            // The instance operator has no statistics to publish for an empty tensor.
-            return Ok(());
-        }
         let (outer, inner) = x.shape.split_at(self.spec.axis);
-        let count = |shape| {
+        let count = |shape: &[usize]| {
             checked_numel(shape)
                 .and_then(|count| i32::try_from(count).ok())
                 .filter(|&count| count <= i32::MAX - 3)
@@ -321,8 +401,18 @@ impl Kernel for Normalization {
                         .failure("tensor exceeds signed GPU indexing limits")
                 })
         };
-        let rows = count(outer)?;
-        let columns = count(inner)?;
+        let (rows, columns) = if let Kind::Group { groups, .. } = self.spec.kind {
+            let rows = count(&[outer[0], groups][..])?;
+            let columns = count(inner)?
+                .checked_mul(count(&[outer[1] / groups][..])?)
+                .ok_or_else(|| {
+                    self.spec
+                        .failure("group width exceeds signed GPU indexing limits")
+                })?;
+            (rows, columns)
+        } else {
+            (count(outer)?, count(inner)?)
+        };
         if rows == 0 || columns == 0 {
             // Empty suffix reductions produce NaN per surviving row.
             for (output, &requested) in outputs.iter_mut().zip(&self.spec.outputs).skip(1) {
@@ -341,20 +431,27 @@ impl Kernel for Normalization {
             }
             return Ok(());
         }
-        let (input, scale_dims, bias_dims) = if self.spec.instance {
-            let batch = count(&x.shape[..1])?;
-            let channels = count(&x.shape[1..2])?;
-            (
-                [1, batch, channels, columns],
-                [1, 1, channels, 1],
-                [1, 1, channels, 1],
-            )
-        } else {
-            (
+        let (input, scale_dims, bias_dims) = match self.spec.kind {
+            Kind::Layer => (
                 concrete(x.shape)?,
                 concrete(scale.shape)?,
                 bias.map_or(Ok([1; 4]), |bias| concrete(bias.shape))?,
-            )
+            ),
+            Kind::Group {
+                groups,
+                per_channel: false,
+                ..
+            } => {
+                let groups = groups as i32;
+                let affine = [1, 1, groups, 1];
+                ([1, rows / groups, groups, columns], affine, affine)
+            }
+            Kind::Instance | Kind::Group { .. } => {
+                let batch = count(&x.shape[..1])?;
+                let channels = count(&x.shape[1..2])?;
+                let affine = [1, 1, channels, 1];
+                ([1, batch, channels, count(inner)?], affine, affine)
+            }
         };
         let descriptor = Descriptor {
             input,
@@ -365,6 +462,10 @@ impl Kernel for Normalization {
             storage,
             flags: self.spec.flags(),
             epsilon_bits: self.spec.epsilon.to_bits(),
+            stash: match self.spec.kind {
+                Kind::Group { stash, .. } => stash.unwrap_or(storage),
+                _ => 0,
+            },
         };
         let mut sources = Vec::with_capacity(3);
         for input in data_inputs.into_iter().flatten() {
@@ -397,10 +498,10 @@ impl Kernel for Normalization {
             _ => {
                 // SAFETY: descriptor and diagnostic writes are live for native compilation.
                 let handle = unsafe {
-                    let compile = if self.spec.instance {
-                        self.backend.compile_instance_normalization
-                    } else {
-                        self.backend.compile_layer_normalization
+                    let compile = match self.spec.kind {
+                        Kind::Layer => self.backend.compile_layer_normalization,
+                        Kind::Instance => self.backend.compile_instance_normalization,
+                        Kind::Group { .. } => self.backend.compile_group_normalization,
                     };
                     compile(&descriptor, error.as_mut_ptr(), error.len())
                 };

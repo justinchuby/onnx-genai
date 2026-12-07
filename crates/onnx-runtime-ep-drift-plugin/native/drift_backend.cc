@@ -8758,22 +8758,31 @@ nxrt_drift_compile_grouped_matmul(const int32_t g[8], char *error, size_t error_
   }
 }
 
-static NxrtDriftGraph *CompileNormalization(const NxrtDriftLayerNormalization *g,
-                                           bool instance, char *error, size_t error_size) {
+enum class NormalizationKind { Layer, Instance, Group };
+
+static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
+                                           NormalizationKind kind, char *error,
+                                           size_t error_size) {
   try {
     using namespace ml_drift;
+    const bool instance = kind == NormalizationKind::Instance;
+    const bool group = kind == NormalizationKind::Group;
+    const char *op = instance ? "InstanceNormalization"
+                             : group ? "GroupNormalization" : "LayerNormalization";
+    const std::string context = std::string("ML Drift ") + op;
     if (!g || g->rows <= 0 || g->columns <= 0 || g->flags < 0 || g->flags > 7 ||
         g->storage < 0 || g->storage > 2 ||
-        (instance && (g->flags != 1 || g->storage == 0))) {
-      throw std::invalid_argument("ML Drift LayerNormalization has invalid geometry");
+        ((instance || group) && (g->flags != 1 || g->storage == 0)) ||
+        g->stash < 0 || g->stash > 2) {
+      throw std::invalid_argument(context + " has invalid geometry");
     }
     const float epsilon = std::bit_cast<float>(g->epsilon_bits);
     if (!std::isfinite(epsilon) || epsilon < 0.0f) {
-      throw std::invalid_argument("ML Drift LayerNormalization requires finite nonnegative epsilon");
+      throw std::invalid_argument(context + " requires finite nonnegative epsilon");
     }
     const int count = Channels(g->input, 4);
     if (int64_t(g->rows) * g->columns != count) {
-      throw std::invalid_argument("ML Drift LayerNormalization axis geometry disagrees with X");
+      throw std::invalid_argument(context + " axis geometry disagrees with X");
     }
     const bool packed = g->storage != 0;
     const bool bfloat = g->storage == 2;
@@ -8799,7 +8808,7 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftLayerNormalization *g
     const auto affine = [&](const int32_t *dims) {
       for (int i = 0; i < 4; ++i) {
         if (dims[i] != 1 && dims[i] != g->input[i]) {
-          throw std::invalid_argument("ML Drift LayerNormalization affine shape cannot broadcast to X");
+          throw std::invalid_argument(context + " affine shape cannot broadcast to X");
         }
       }
       return reshape(bind(dims), shape_of(dims));
@@ -8808,32 +8817,55 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftLayerNormalization *g
     const BHWC scalar(1, 1, 1, 1);
     const BHWC output_shape = shape_of(g->input);
     const BHWC flat(1, 1, 1, count);
+    const auto round_to = [&](const TensorHandle &value, int storage) {
+      if (storage == 0) return value;
+      const auto shape = value.tensor_desc.GetBHWCShape();
+      const int elements = shape.DimensionsProduct();
+      const BHWC packed_flat(1, 1, 1, elements);
+      const bool bfloat = storage == 2;
+      const auto words = PackFloat16Words(builder, reshape(value, packed_flat),
+                                         elements, bfloat);
+      return reshape(UnpackFloat16Words(builder, words, elements, bfloat), shape);
+    };
+    const auto round_stash = [&](const TensorHandle &value) {
+      return round_to(value, g->stash);
+    };
     const auto x = reshape(bind(g->input), matrix);
+    const auto compute = group && g->stash != g->storage ? round_stash(x) : x;
+    const auto reduce_mean = [&](const TensorHandle &value) {
+      return round_stash(builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels}));
+    };
     const auto scale = affine(g->scale);
-    const auto mean = builder.Reduce(x, Reduce::Type::kMean, {Axis::kChannels});
-    auto centered = LowerBinary(builder, x, mean, NXRT_DRIFT_SUB);
+    const auto mean = reduce_mean(compute);
+    auto centered = round_stash(LowerBinary(builder, compute, mean, NXRT_DRIFT_SUB));
     if (instance) {
-      const auto residual = builder.Reduce(centered, Reduce::Type::kMean, {Axis::kChannels});
+      const auto residual = reduce_mean(centered);
       centered = LowerBinary(builder, centered, residual, NXRT_DRIFT_SUB);
     }
-    const auto squared = LowerBinary(builder, centered, centered, NXRT_DRIFT_MUL);
-    const auto variance = builder.Reduce(squared, Reduce::Type::kMean, {Axis::kChannels});
-    const auto eps = builder.AddConstantTensor(nxrt_drift::InputTensor(scalar, &epsilon),
-                                               DataType::kFloat32);
-    const auto stable = LowerBinary(builder, variance, eps, NXRT_DRIFT_ADD);
-    const auto stddev = LowerUnary(builder, stable, NXRT_DRIFT_SQRT, gpu);
+    TensorHandle variance;
+    if (group) {
+      // Both ONNX versions express variance as E[X²] - E[X]².
+      const auto squared = round_stash(LowerBinary(builder, compute, compute, NXRT_DRIFT_MUL));
+      const auto mean_squared = reduce_mean(squared);
+      const auto squared_mean = round_stash(LowerBinary(builder, mean, mean, NXRT_DRIFT_MUL));
+      variance = round_stash(LowerBinary(builder, mean_squared, squared_mean, NXRT_DRIFT_SUB));
+    } else {
+      variance = reduce_mean(LowerBinary(builder, centered, centered, NXRT_DRIFT_MUL));
+    }
+    const auto eps = round_stash(builder.AddConstantTensor(
+        nxrt_drift::InputTensor(scalar, &epsilon), DataType::kFloat32));
+    const auto stable = round_stash(LowerBinary(builder, variance, eps, NXRT_DRIFT_ADD));
+    const auto stddev = round_stash(LowerUnary(builder, stable, NXRT_DRIFT_SQRT, gpu));
     TensorHandle inverse;
     TensorHandle normalized;
-    if (instance) {
-      normalized = LowerBinary(builder, centered, stddev, NXRT_DRIFT_DIV);
+    if (instance || group) {
+      normalized = round_stash(LowerBinary(builder, centered, stddev, NXRT_DRIFT_DIV));
     } else {
       inverse = LowerUnary(builder, stddev, NXRT_DRIFT_RECIPROCAL, gpu);
       normalized = LowerBinary(builder, centered, inverse, NXRT_DRIFT_MUL);
     }
     const auto round_storage = [&](const TensorHandle &value) {
-      if (!packed || instance) return value;
-      const auto words = PackFloat16Words(builder, reshape(value, flat), count, bfloat);
-      return reshape(UnpackFloat16Words(builder, words, count, bfloat), output_shape);
+      return instance ? value : round_to(value, g->storage);
     };
     // LayerNormalization stores each affine stage in T. InstanceNormalization
     // keeps the spatial reduction and affine work in FP32 until the final cast.
@@ -8856,8 +8888,7 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftLayerNormalization *g
     if (g->flags & 2) add_statistic(mean);
     if (g->flags & 4) add_statistic(inverse);
     GpuModel model;
-    nxrt_drift::Check(instance ? "Finalize ML Drift InstanceNormalization"
-                              : "Finalize ML Drift LayerNormalization",
+    nxrt_drift::Check(("Finalize " + context).c_str(),
                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -8871,13 +8902,18 @@ static NxrtDriftGraph *CompileNormalization(const NxrtDriftLayerNormalization *g
 }
 
 extern "C" NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
-    const NxrtDriftLayerNormalization *g, char *error, size_t error_size) {
-  return CompileNormalization(g, false, error, error_size);
+    const NxrtDriftNormalization *g, char *error, size_t error_size) {
+  return CompileNormalization(g, NormalizationKind::Layer, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
-    const NxrtDriftLayerNormalization *g, char *error, size_t error_size) {
-  return CompileNormalization(g, true, error, error_size);
+    const NxrtDriftNormalization *g, char *error, size_t error_size) {
+  return CompileNormalization(g, NormalizationKind::Instance, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_group_normalization(
+    const NxrtDriftNormalization *g, char *error, size_t error_size) {
+  return CompileNormalization(g, NormalizationKind::Group, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *
