@@ -9414,10 +9414,10 @@ nxrt_drift_compile_attention_vjp(const int32_t *dims, char *error, size_t error_
         unpack->args_.AddInt("masked", std::bit_cast<int32_t>(0xff800000u));
         unpack->code_ += R"(
   int4 words = args.bits.Read(0, 0, slice / 4);
-  uint packed = ucl::Reinterpret<int, uint>(words[slice % 4]);
+  uint mask_word = ucl::Reinterpret<int, uint>(words[slice % 4]);
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {
-    if (((packed >> ucl::Convert<uint>(lane * 8)) & 255u) == 0u) {
+    if (((mask_word >> ucl::Convert<uint>(lane * 8)) & 255u) == 0u) {
       result[lane] = ucl::Reinterpret<int, float>(args.masked);
     }
   }
