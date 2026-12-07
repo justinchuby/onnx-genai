@@ -152,12 +152,13 @@ impl NativeStateBindings {
                 }
             } else {
                 // Direct graph ABI pairs have zero initialization semantics.
-                // Resolve that existing default once, not at each decode/reset.
+                // A shape-specialized graph can expect a nonempty prefix, but
+                // the logical seed remains empty until that prefix is restored.
                 for (axis, dim) in meta.shape.iter().enumerate() {
                     seed_shape.push(match dim {
                     _ if Some(axis)==batch_axis=>1,
+                    _ if Some(axis)==sequence_axis && matches!(update, StateUpdate::Append)=>0,
                     Dim::Static(n)=>*n,
-                    _ if Some(axis)==sequence_axis=>0,
                     _=>bail!("state '{input}' has an unresolved non-batch/non-append dimension {axis}; supply an explicit workflow initializer"),
                 });
                 }

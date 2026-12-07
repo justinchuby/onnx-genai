@@ -17,7 +17,9 @@ same placement policy. Drift requires concrete shapes for its GPU kernels.
 For a fixed workload, native decoder callers can supply
 `dimension_overrides` as model port, axis and extent triples. Use
 `NativeDecodeSession::load_with_io` to pass explicit decoder port roles
-for an export whose ports cannot be distinguished by shape alone.
+for an export whose ports cannot be distinguished by shape alone. Drift
+declares its compiled plans stateless through the nxrt semantic-state ABI.
+Portable GenAI snapshots retain KV explicitly through model tensors.
 
 To exercise the physical GPU through the Session on macOS, first build the
 Metal backend using the pinned ML Drift checkout, then build the nxrt plugin

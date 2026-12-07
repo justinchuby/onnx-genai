@@ -28,6 +28,7 @@ mod region;
 mod reverse_sequence;
 mod rotary;
 mod scatter;
+mod semantic_state;
 mod slice;
 mod top_k;
 mod transpose;
