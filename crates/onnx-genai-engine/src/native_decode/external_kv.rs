@@ -49,6 +49,7 @@ struct KvTensor<B> {
 /// validation succeed.
 pub struct NativeExternalKvDecoder<B> {
     model: PreparedSessionModel,
+    model_path: PathBuf,
     provider: Arc<dyn ExecutionProvider>,
     cpu: Arc<dyn ExecutionProvider>,
     host_arenas: Option<(PathBuf, crate::NativePluginHostArenaCapacities)>,
@@ -122,6 +123,9 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             )
             .context("initialize strict external KV plugin")?,
         );
+        let model_path = model
+            .canonicalize()
+            .with_context(|| format!("resolve external KV ONNX model '{}'", model.display()))?;
         let mut builder = InferenceSession::builder()
             .model(&model)
             .execution_provider(Arc::clone(&provider));
@@ -133,6 +137,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .with_context(|| format!("admit external KV model '{}'", model.display()))?;
         Ok(Self {
             model,
+            model_path,
             provider,
             cpu,
             host_arenas,
@@ -144,6 +149,10 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             prefix_len: 0,
             binding_stats: Vec::new(),
         })
+    }
+
+    pub(crate) fn model_path(&self) -> &std::path::Path {
+        &self.model_path
     }
 
     pub fn prefix_len(&self) -> usize {
@@ -296,6 +305,41 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         self.past = next;
         self.prefix_len = total;
         Ok(result)
+    }
+}
+
+/// Borrow one request's working state while the declared generation workflow runs.
+pub(crate) struct ExternalKvLoop<'a, B, F> {
+    pub(crate) decoder: &'a mut NativeExternalKvDecoder<B>,
+    pub(crate) prompt: &'a [TokenId],
+    pub(crate) pending: Vec<TokenId>,
+    pub(crate) allocate: F,
+}
+
+impl<B, F> crate::decode_loop::DecodeLoopBackend for ExternalKvLoop<'_, B, F>
+where
+    B: NativeExternalKvBuffer,
+    F: FnMut(DataType, &[usize]) -> anyhow::Result<B>,
+{
+    fn context_len(&self) -> usize {
+        self.decoder.prefix_len().saturating_add(self.pending.len())
+    }
+
+    fn processor_prompt_tokens(&self) -> &[TokenId] {
+        self.prompt
+    }
+
+    fn next_logits(&mut self) -> anyhow::Result<crate::logits_batch::LogitsRow> {
+        self.decoder
+            .forward(&self.pending, &mut self.allocate)?
+            .pop()
+            .context("external KV decoder produced no logits for the current step")
+    }
+
+    fn commit_token(&mut self, token: TokenId) -> anyhow::Result<()> {
+        self.pending.clear();
+        self.pending.push(token);
+        Ok(())
     }
 }
 

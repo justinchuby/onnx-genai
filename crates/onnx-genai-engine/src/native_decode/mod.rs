@@ -28,6 +28,7 @@ mod cpu;
 mod csa;
 mod cuda;
 mod external_kv;
+pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvBuffer, NativeExternalKvDecoder};
 mod hidden;
 mod io;

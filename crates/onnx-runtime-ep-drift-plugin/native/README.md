@@ -54,7 +54,11 @@ an option to require every runtime node to execute through the EP.
 
 For Metal shared KV, construct `onnx_genai_engine::NativeExternalKvDecoder`
 with the strict plugin device, the model's decoder ABI and its varying port
-axes. Call `forward` with a device allocator for each prompt or token batch.
+axes. Call `Engine::generate_with_external_kv` with that decoder and a compatible
+device allocator to run a single request through the package workflow,
+scheduler, sampling and streaming. The Engine's loaded decoder must use the
+same file-backed ONNX artifact. For individual token batches, call `forward`
+on the decoder directly.
 For other backends, use `NativeDecodeSession` with the selected plugin and
 explicit shape overrides.
 

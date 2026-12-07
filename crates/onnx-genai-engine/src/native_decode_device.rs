@@ -363,13 +363,28 @@ mod tests {
                         abi.kv_inputs.as_ref().unwrap().len()
                     );
                 }
-                let logits = cursor.forward(&query, |dtype, shape| {
-                    anyhow::ensure!(
-                        dtype == DataType::Float32,
-                        "Drift shared Metal cache needs FP32, got {dtype:?}"
-                    );
-                    Ok(allocator.allocate(shape.to_vec())?)
-                })?;
+                let logits = {
+                    use crate::decode_loop::DecodeLoopBackend;
+                    let mut backend = crate::native_decode::ExternalKvLoop {
+                        decoder: cursor,
+                        prompt: &tokens,
+                        pending: query.clone(),
+                        allocate: |dtype, shape: &[usize]| {
+                            anyhow::ensure!(
+                                dtype == DataType::Float32,
+                                "Drift shared Metal cache needs FP32, got {dtype:?}"
+                            );
+                            Ok(allocator.allocate(shape.to_vec())?)
+                        },
+                    };
+                    assert_eq!(backend.context_len(), past + query.len());
+                    assert_eq!(backend.processor_prompt_tokens(), tokens);
+                    let row = backend.next_logits()?;
+                    let token = argmax(&row).expect("complete vocabulary row");
+                    backend.commit_token(u32::try_from(token)?)?;
+                    assert_eq!(backend.context_len(), past + query.len() + 1);
+                    crate::LogitsBatch::from_rows(vec![row])
+                };
                 assert_eq!(cursor.prefix_len(), past + query.len());
                 let graph = cursor
                     .compiled_graph()

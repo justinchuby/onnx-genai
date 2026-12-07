@@ -2723,6 +2723,110 @@ impl Engine {
         self.generate_with_callback(request, None)
     }
 
+    /// Run a single text generation request through the package workflow with
+    /// caller-owned device KV. Supply a fresh decoder for the same package and
+    /// allocator compatible with its plugin device. The request owns the decoder
+    /// until completion, including when generation returns an error.
+    #[cfg(feature = "native-backend")]
+    pub fn generate_with_external_kv<B: crate::NativeExternalKvBuffer>(
+        &mut self,
+        request: GenerateRequest,
+        mut decoder: crate::NativeExternalKvDecoder<B>,
+        allocate: impl FnMut(DataType, &[usize]) -> anyhow::Result<B>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.require_workflow_execution_admitted()?;
+        let Some(crate::native_model_source::NativeModelSource::File(path)) = self
+            ._prepared_model
+            .as_ref()
+            .map(|model| model.native_source())
+        else {
+            anyhow::bail!(
+                "external KV generation requires a package with a file-backed ONNX decoder"
+            );
+        };
+        let model_path = path
+            .canonicalize()
+            .with_context(|| format!("resolve the Engine decoder '{}'", path.display()))?;
+        anyhow::ensure!(
+            self.decode_backend == EngineDecodeBackend::Native
+                && model_path == decoder.model_path(),
+            "external KV decoder '{}' must match the Engine's native ONNX decoder '{}'",
+            decoder.model_path().display(),
+            model_path.display()
+        );
+        anyhow::ensure!(
+            request.options.adapter_selection.is_none() && self.native_adapters.is_none(),
+            "external KV generation does not bind adapter weights; use an unadapted package and request"
+        );
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            request.options.speculative_mode.is_none() && decoder.prefix_len() == 0,
+            "external KV generation requires a fresh decoder and ordinary token steps; clear the prefix and disable speculative generation"
+        );
+        let mut options = request.options;
+        options.validate()?;
+        self.apply_eos_defaults(&mut options)?;
+        let prompt = self.tokenize_prompt(&request.prompt)?;
+        anyhow::ensure!(
+            !prompt.is_empty(),
+            "external KV generation requires a nonempty token prompt"
+        );
+        options.max_context = self.max_context_for_request(&options);
+        self.apply_generation_context_limit(prompt.len(), &mut options)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+            &ToolCallPolicy::Disabled,
+        )?;
+        let tokenizer = self
+            .tokenizer
+            .clone()
+            .context("external KV generation requires the package tokenizer")?;
+        let session = self.next_native_session_id();
+        let scheduled = self.admit_generate_request_with_scheduler(
+            session,
+            prompt.len(),
+            options.max_new_tokens,
+            Priority::Normal,
+        )?;
+        options.max_new_tokens = scheduled.max_tokens;
+        let mut state = crate::decode_loop::DecodeLoopState::new(
+            0,
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
+        let mut backend = crate::native_decode::ExternalKvLoop {
+            decoder: &mut decoder,
+            prompt: &prompt,
+            pending: prompt.clone(),
+            allocate,
+        };
+        let result = crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
+            &self.workflow,
+            &mut backend,
+            &mut state,
+            &prompt,
+            crate::pipeline::generation::GenerationRequest {
+                control: None,
+                options: &options,
+                chain: &chain,
+                tokenizer: &tokenizer,
+                max_context: options.max_context,
+            },
+            None,
+            callback,
+            None,
+        );
+        self.scheduler.complete(session);
+        result.map(|mut result| {
+            result.budget_cap = scheduled.budget_cap.map(generation_budget_cap);
+            result
+        })
+    }
+
     /// Generate text using a caller-supplied [`Sampler`] for final token
     /// selection.
     ///
