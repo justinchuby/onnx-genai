@@ -796,6 +796,12 @@ pub fn block_fp4_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
 }
 
 fn cdist(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    onnx_runtime_ir::matrix_ops::MatrixOp::from_node(ctx.node).map_err(|detail| {
+        ShapeInferError::Invalid {
+            op: "CDist".into(),
+            detail: detail.into(),
+        }
+    })?;
     let (Some(a), Some(b), Some(dtype)) =
         (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
     else {
@@ -820,6 +826,12 @@ fn cdist(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    onnx_runtime_ir::matrix_ops::MatrixOp::from_node(ctx.node).map_err(|detail| {
+        ShapeInferError::Invalid {
+            op: "Inverse".into(),
+            detail: detail.into(),
+        }
+    })?;
     let (Some(x), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
         return Ok(());
     };

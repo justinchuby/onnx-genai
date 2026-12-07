@@ -6104,6 +6104,117 @@ fn check_cdist_and_inverse(
     Ok(())
 }
 
+fn check_matrix_fp64_cpu_fallback(
+    strict: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    library: &std::path::Path,
+    device: &str,
+) -> anyhow::Result<()> {
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let fallback = Arc::new(PluginExecutionProvider::new(
+        library.to_owned(),
+        Some(format!("ml_drift:{device}")),
+        "ml_drift",
+        device,
+        cpu,
+    )?);
+    let f64_tensor = |shape: &[usize], data: &[f64]| {
+        let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes)
+    };
+    for op in ["CDist", "Inverse"] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let mut values = Vec::new();
+        let mut feeds = Vec::new();
+        let fine = 1.0 + 2f64.powi(-35);
+        let expected = if op == "CDist" {
+            let large = 2f64.powi(40);
+            for (name, value) in [("a", large), ("b", large + 0.125)] {
+                let id = graph.create_named_value(name, DataType::Float64, static_shape([1, 1]));
+                values.push(Some(id));
+                graph.add_input(id);
+                feeds.push((name, f64_tensor(&[1, 1], &[value])?));
+            }
+            0.015625
+        } else {
+            let id = graph.create_named_value("x", DataType::Float64, static_shape([1, 1]));
+            values.push(Some(id));
+            graph.add_input(id);
+            feeds.push(("x", f64_tensor(&[1, 1], &[fine])?));
+            fine.recip()
+        };
+        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 1]));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, values, vec![y]);
+        node.domain = "com.microsoft".into();
+        graph.insert_node(node);
+        // The plugin bridge requires at least one accelerator claim in a
+        // mixed Session. Include an independent FP32 chain to exercise both.
+        graph.opset_imports.insert(String::new(), 18);
+        let a = graph.create_named_value("gpu_a", DataType::Float32, static_shape([2]));
+        let b = graph.create_named_value("gpu_b", DataType::Float32, static_shape([2]));
+        let sum = graph.create_named_value("gpu_sum", DataType::Float32, static_shape([2]));
+        let gpu = graph.create_named_value("gpu_y", DataType::Float32, static_shape([2]));
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(gpu);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(a), Some(b)],
+            vec![sum],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Mul",
+            vec![Some(sum), Some(b)],
+            vec![gpu],
+        ));
+        feeds.push(("gpu_a", Tensor::from_f32(&[2], &[1., 2.])?));
+        feeds.push(("gpu_b", Tensor::from_f32(&[2], &[3., 4.])?));
+        let error = strict(graph.clone())
+            .err()
+            .expect("FP64 matrix operator is never claimed as GPU");
+        assert!(
+            format!("{error:#}").contains("CPU fallback is disabled"),
+            "{error:#}"
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(fallback.clone())
+            .build()?;
+        assert_eq!(session.graph().nodes.len(), 2);
+        assert!(
+            session
+                .graph()
+                .nodes
+                .values()
+                .any(|node| node.op_type == "NativePluginFused")
+        );
+        let original = session
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.op_type == op)
+            .unwrap();
+        assert_eq!(original.op_type, op, "CPU work remains unfused by Drift");
+        assert!(
+            original
+                .device
+                .is_none_or(|device| device.device_type == onnx_runtime_ir::DeviceType::Cpu)
+        );
+        let inputs: Vec<_> = feeds.iter().map(|(name, tensor)| (*name, tensor)).collect();
+        let output = session.run(&inputs)?;
+        assert_eq!(output[0].dtype, DataType::Float64);
+        assert_eq!(output[0].as_bytes(), expected.to_le_bytes());
+        assert_eq!(output[1].to_vec_f32(), [12., 24.]);
+    }
+    println!(
+        "PASS: FP64 CDist and Inverse use the permitted CPU provider and strict Drift rejects both"
+    );
+    Ok(())
+}
+
 fn check_sum_to_shape(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -15614,6 +15725,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
     check_cdist_and_inverse(build)?;
+    check_matrix_fp64_cpu_fallback(build, &path, &device)?;
     check_sum_to_shape(build)?;
     check_attention_vjp(build)?;
     check_sum_to_shape_model_bytes(&path, &device)?;

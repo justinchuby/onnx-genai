@@ -41,34 +41,11 @@ impl Kind {
     }
 
     fn metric(self, node: &Node) -> Result<bool> {
-        match self {
-            Self::CDist => {
-                if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-                    || !matches!(node.outputs.as_slice(), [Some(_)])
-                    || node.attributes.keys().any(|name| name != "metric")
-                {
-                    return Err(
-                        self.error("requires two inputs, one output and only the metric attribute")
-                    );
-                }
-                match node.attr("metric") {
-                    None => Ok(false),
-                    Some(metric) => match metric.as_str() {
-                        Some("sqeuclidean") => Ok(false),
-                        Some("euclidean") => Ok(true),
-                        _ => Err(self.error("metric must be sqeuclidean or euclidean")),
-                    },
-                }
-            }
-            Self::Inverse => {
-                if !matches!(node.inputs.as_slice(), [Some(_)])
-                    || !matches!(node.outputs.as_slice(), [Some(_)])
-                    || !node.attributes.is_empty()
-                {
-                    return Err(self.error("requires one input and one output, with no attributes"));
-                }
-                Ok(false)
-            }
+        match onnx_runtime_ir::matrix_ops::MatrixOp::from_node(node)
+            .map_err(|reason| self.error(reason))?
+        {
+            onnx_runtime_ir::matrix_ops::MatrixOp::CDist { euclidean } => Ok(euclidean),
+            onnx_runtime_ir::matrix_ops::MatrixOp::Inverse => Ok(false),
         }
     }
 
