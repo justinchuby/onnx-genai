@@ -247,9 +247,11 @@ nxrt_drift_compile_resident_gather_block_quantized(
     char *error, size_t error_size);
 
 // QMoE routes tokens and projects selected symmetric packed integer experts.
+// Non-null entries bake FC1 packed weights, FC1 scales, FC2 packed weights, and
+// FC2 scales into the graph, in that order. Null entries remain runtime ports.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
-                       char *error, size_t error_size);
+                       const void *const immutable_banks[4], char *error, size_t error_size);
 
 // Block FP8 MatMul accepts packed 16-bit activations, raw E4M3FN weight words,
 // FP32 block scales, optional FP32 activation scale and optional packed bias.

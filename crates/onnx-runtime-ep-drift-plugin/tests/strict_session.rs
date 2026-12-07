@@ -7989,7 +7989,10 @@ fn check_one_hot_encoder(
     Ok(())
 }
 
-fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+fn check_qmoe(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    resident_initializers: impl Fn() -> usize,
+) -> anyhow::Result<()> {
     // Three experts, with two exactly tied at the k=1 boundary. Their
     // projections differ so including both or selecting the later one fails.
     for (bits, width, block, fusion, normalize, dtype) in [
@@ -8047,9 +8050,7 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
                 "router" => vec![tokens, experts.into()],
                 _ => static_shape(shape.iter().copied()),
             };
-            let id = graph.create_named_value(*name, *dt, shape);
-            graph.add_input(id);
-            id
+            graph.create_named_value(*name, *dt, shape)
         });
         let out = graph.create_named_value("y", dtype, vec![1.into(), tokens, width.into()]);
         let mut node = Node::new(
@@ -8084,9 +8085,12 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
             "activation_type".into(),
             Attribute::String(if fusion == 0 { "identity" } else { "swiglu" }.into()),
         );
+        if block != 0 {
+            node.attributes
+                .insert("prefill_min_tokens".into(), Attribute::Int(64));
+        }
         graph.insert_node(node);
         graph.add_output(out);
-        let mut session = build(graph)?;
         let floats = |shape: &[usize], data: &[f32]| -> anyhow::Result<Tensor> {
             if dtype == DataType::Float32 {
                 return Ok(Tensor::from_f32(shape, data)?);
@@ -8121,11 +8125,32 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
             floats(&specs[5].2, &vec![1.0; experts * width])?,
             floats(&specs[6].2, &bias)?,
         ];
-        let feeds: Vec<_> = specs
-            .iter()
-            .zip(&data)
-            .map(|((name, _, _), tensor)| (*name, tensor))
-            .collect();
+        // Cover fully dynamic banks, a mixed model with a runtime scale,
+        // and fully immutable narrow banks.
+        let immutable: &[usize] = match (dtype, block) {
+            (DataType::Float32, 0) => &[],
+            (DataType::Float32, _) => &[2, 3, 4],
+            _ => &[2, 3, 4, 5],
+        };
+        let runtime_scale = dtype == DataType::Float32 && block != 0;
+        let mut feeds = Vec::new();
+        for (slot, (id, tensor)) in ids.into_iter().zip(&data).enumerate() {
+            if immutable.contains(&slot) {
+                graph.set_initializer(
+                    id,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        tensor.dtype,
+                        tensor.shape.clone(),
+                        tensor.as_bytes().to_vec(),
+                    ))),
+                );
+            }
+            if !immutable.contains(&slot) {
+                graph.add_input(id);
+                feeds.push((specs[slot].0, tensor));
+            }
+        }
+        let mut session = build(graph)?;
         let decode = |tensor: &Tensor| {
             assert_eq!(tensor.dtype, dtype);
             if dtype == DataType::Float32 {
@@ -8144,8 +8169,14 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
                 })
                 .collect()
         };
+        let before = resident_initializers();
         let actual = decode(&session.run(&feeds)?[0]);
+        anyhow::ensure!(
+            resident_initializers() == before + immutable.len(),
+            "QMoE must upload only immutable weights and scales"
+        );
         let mut expected = Vec::new();
+        let mut expected_without_fc2_weights = Vec::new();
         for (row, logits) in logits.iter().enumerate() {
             let mut sorted = [0usize, 1, 2];
             sorted.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
@@ -8156,6 +8187,7 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
                 .sum::<f32>();
             for column in 0..width {
                 let mut value = 0.0;
+                let mut bias_only = 0.0;
                 for &expert in &sorted[..k] {
                     let factor = (expert + 1) as f32;
                     let h = x[row * width + column] * factor;
@@ -8164,10 +8196,13 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
                     } else {
                         h * h / (1.0 + (-h).exp())
                     };
-                    value += ((logits[expert] - maximum).exp() / denom)
-                        * (activated * factor + bias[expert * width + column]);
+                    let route = (logits[expert] - maximum).exp() / denom;
+                    let bias = bias[expert * width + column];
+                    value += route * (activated * factor + bias);
+                    bias_only += route * bias;
                 }
                 expected.push(value);
+                expected_without_fc2_weights.push(bias_only);
             }
         }
         let tolerance = if dtype == DataType::Float32 {
@@ -8182,6 +8217,30 @@ fn check_qmoe(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
                 "QMoE ({bits}, {block}, {fusion}, {normalize}, {dtype:?}): {a} != {e}"
             );
         }
+        let after = resident_initializers();
+        if runtime_scale {
+            let zero_scales = floats(&specs[5].2, &vec![0.0; experts * width])?;
+            let mut overridden = feeds.clone();
+            overridden
+                .iter_mut()
+                .find(|(name, _)| *name == "scale2")
+                .unwrap()
+                .1 = &zero_scales;
+            let values = decode(&session.run(&overridden)?[0]);
+            anyhow::ensure!(
+                values.len() == expected_without_fc2_weights.len()
+                    && values
+                        .iter()
+                        .zip(&expected_without_fc2_weights)
+                        .all(|(a, e)| (*a - *e).abs() <= tolerance),
+                "QMoE must use the supplied runtime scale each run"
+            );
+        }
+        let repeated = decode(&session.run(&feeds)?[0]);
+        anyhow::ensure!(
+            repeated == actual && resident_initializers() == after,
+            "QMoE must reuse immutable banks and preserve values across repeated execution"
+        );
         for count in [1, 0] {
             let x_actual = floats(&[1, count, width], &x[..count * width])?;
             let route_actual = floats(&[count, experts], &logits_flat[..count * experts])?;
@@ -9272,7 +9331,26 @@ fn check_control_flow(
             }
             result
         };
-        body.add_output(result);
+        let wrapped = body.create_value(DataType::Undefined, vec![]);
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Optional",
+            vec![Some(result)],
+            vec![wrapped],
+        ));
+        let unwrapped = value(
+            &mut body,
+            "unwrapped",
+            DataType::Float32,
+            &[if is_then { 2 } else { 4 }],
+        );
+        body.insert_node(Node::new(
+            NodeId(0),
+            "OptionalGetElement",
+            vec![Some(wrapped)],
+            vec![unwrapped],
+        ));
+        body.add_output(unwrapped);
         graph.subgraphs.insert(
             (
                 branch,
@@ -12749,7 +12827,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_ml_features(build)?;
     check_label_encoder(build)?;
     check_one_hot_encoder(build)?;
-    check_qmoe(build)?;
+    check_qmoe(build, || unsafe { weights() })?;
     check_linear_regressor(build)?;
     check_linear_classifier(build)?;
     check_svm_regressor(build)?;

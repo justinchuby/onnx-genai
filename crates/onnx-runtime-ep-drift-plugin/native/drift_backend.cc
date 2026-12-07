@@ -7438,10 +7438,12 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
-                        char *error, size_t error_size) {
+                        const void *const immutable_banks[4], char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!dims || !activation) throw std::invalid_argument("missing QMoE geometry");
+    if (!dims || !activation || !immutable_banks) {
+      throw std::invalid_argument("ML Drift QMoE requires geometry, activation attributes and four bank bindings");
+    }
     const int rows = dims[0], hidden = dims[1], fc1 = dims[2], inter = dims[3];
     const int experts = dims[4], k = dims[5], bits = dims[6], block = dims[7];
     const int normalize = dims[8], function = dims[9], fusion = dims[10];
@@ -7466,26 +7468,37 @@ nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto port = [&](int count, bool packed) {
+    const auto port = [&](int count, bool packed, const void *constant) -> TensorHandle {
       const auto shape = flat(count);
       const auto dtype = packed ? DataType::kInt32 : DataType::kFloat32;
+      if (constant) {
+        if (packed) {
+          return nxrt_drift::AddBufferConstant(
+              builder, graph->backend->Info(), shape, static_cast<const int32_t *>(constant));
+        }
+        return nxrt_drift::AddBufferConstant(
+            builder, graph->backend->Info(), shape, static_cast<const float *>(constant));
+      }
       auto tensor = builder.AddTensor(shape, dtype);
       graph->inputs.push_back(tensor.id);
       graph->input_ports.push_back({shape, dtype});
       return tensor;
     };
-    const auto floats = [&](int count) {
-      if (!storage) return port(count, false);
-      return UnpackFloat16Words(builder, port((count + 1) / 2, true), count, storage == 2);
+    const auto floats = [&](int count, const void *constant = nullptr) {
+      if (!storage) return port(count, false, constant);
+      return UnpackFloat16Words(builder, port((count - 1) / 2 + 1, true, constant),
+                                count, storage == 2);
     };
     const auto values = floats(elements({rows, hidden}));
     const auto router = floats(elements({rows, experts}));
-    const auto w1 = port((elements({experts, fc1, packed1}) + 3) / 4, true);
-    const auto s1 = floats(elements({experts, fc1, g1}));
+    const auto w1 = port((elements({experts, fc1, packed1}) - 1) / 4 + 1,
+                         true, immutable_banks[0]);
+    const auto s1 = floats(elements({experts, fc1, g1}), immutable_banks[1]);
     std::optional<TensorHandle> b1, b2;
     if (biases & 1) b1 = floats(elements({experts, fc1}));
-    const auto w2 = port((elements({experts, hidden, packed2}) + 3) / 4, true);
-    const auto s2 = floats(elements({experts, hidden, g2}));
+    const auto w2 = port((elements({experts, hidden, packed2}) - 1) / 4 + 1,
+                         true, immutable_banks[2]);
+    const auto s2 = floats(elements({experts, hidden, g2}), immutable_banks[3]);
     if (biases & 2) b2 = floats(elements({experts, hidden}));
 
     // One invocation selects a token's routes in descending total float order.

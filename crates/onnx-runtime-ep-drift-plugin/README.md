@@ -152,8 +152,9 @@ If, Loop and Scan use the native Session graph compiler for control decisions.
 With fallback disabled, their subgraphs use Drift for admitted tensor
 kernels. Values crossing the graph-kernel ABI boundary must be fixed-width
 tensors. Scan-8 and unbound external initializers are outside that ABI path.
-Optional and Sequence operators use native Session container handling, while
-adjacent tensor arithmetic uses the same strict Drift placement policy.
+Optional and Sequence operators use native Session container handling,
+including inside native control-flow bodies. Tensor arithmetic at those
+boundaries uses the same strict Drift placement policy.
 ONNX ML Binarizer, Normalizer and Scaler support FP32, INT32 and INT64 inputs.
 Binarizer preserves the input type and compares integral thresholds exactly
 for integer data. Normalizer supports MAX, L1 and L2 row normalization, and
@@ -310,7 +311,10 @@ packed coefficients in the dot product. Intermediate activation storage is
 proportional to token count times top-k rather than the total expert count.
 The fused path covers ReLU, tanh GELU, SiLU, identity and both fused SwiGLU
 layouts. Expert banks and feature widths require static shapes. Symbolic
-token counts and empty token batches are supported.
+token counts and empty token batches are supported. Immutable packed banks and
+scale initializers are uploaded when a shape-specialized GPU graph is compiled
+and reused on subsequent runs of that graph. Runtime banks and scales
+remain execution inputs.
 CausalConvWithState runs a channels-first, depthwise convolution on FP32,
 FP16, and BF16 activations. Bias and past state are optional. The GPU
 returns the trailing history for use by the next chunk and copies packed

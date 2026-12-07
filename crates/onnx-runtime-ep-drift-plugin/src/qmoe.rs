@@ -1,6 +1,6 @@
 use std::{
     ffi::{c_char, c_void},
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{Arc, Mutex},
 };
 
@@ -15,8 +15,15 @@ use super::{
     word_buffer::{WordInput, with_word_output},
 };
 
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const f32, *mut c_char, usize) -> *mut c_void;
+const BANK_SLOTS: [usize; 4] = [2, 3, 5, 6];
+
+pub(super) type Compile = unsafe extern "C" fn(
+    *const i32,
+    *const f32,
+    *const *const c_void,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "QMoE" && opset == 1
@@ -60,6 +67,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(QMoe {
         node: node.clone(),
         backend,
+        constants: [false; 4],
         graphs: Mutex::new([None, None, None]),
     })
 }
@@ -94,6 +102,9 @@ impl Spec {
                 "activation_alpha" => alpha = value.as_float()?,
                 "activation_beta" => beta = value.as_float()?,
                 "swiglu_limit" => limit = value.as_float()?,
+                // The CUDA EP uses this nxrt scheduling hint to select GEMV or
+                // GEMM. Drift uses the same projection kernel for both regimes.
+                "prefill_min_tokens" if value.as_int()? >= 2 => {}
                 "quant_type" if value.as_str()? == "int" => {}
                 "weights_prepacked" | "use_sparse_mixer" if value.as_int()? == 0 => {}
                 _ => return None,
@@ -226,10 +237,16 @@ impl Spec {
 struct QMoe {
     node: Node,
     backend: Arc<Backend>,
+    constants: [bool; 4],
     graphs: Mutex<[Option<([i32; 13], DeviceGraph)>; 3]>,
 }
 
 impl Kernel for QMoe {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.constants = BANK_SLOTS.map(|slot| constants.get(slot) == Some(&true));
+        self.graphs = Mutex::new([None, None, None]);
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let invalid = || {
             EpError::KernelFailed(
@@ -258,7 +275,6 @@ impl Kernel for QMoe {
             return Err(invalid());
         }
         output.validate()?;
-        let mut words = Vec::new();
         for (slot, (view, shape)) in inputs.iter().zip(&spec.shapes).enumerate() {
             let Some(shape) = shape else {
                 if !view.is_absent() {
@@ -280,12 +296,6 @@ impl Kernel for QMoe {
                 return Err(invalid());
             }
             view.validate()?;
-            if spec.geometry[0] != 0 {
-                // SAFETY: the checked binding is nonempty and contiguous host data.
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
-                words.push(WordInput::new(bytes));
-            }
         }
         if spec.geometry[0] == 0 {
             return Ok(());
@@ -298,17 +308,48 @@ impl Kernel for QMoe {
         let mut geometry = spec.geometry;
         geometry[12] = storage as i32;
         let cache = &mut graphs[storage];
-        if !cache.as_ref().is_some_and(|(key, _)| *key == geometry) {
-            // SAFETY: these arrays match the native compiler protocol.
+        let compile = !cache.as_ref().is_some_and(|(key, _)| *key == geometry);
+        let is_constant = |slot| {
+            BANK_SLOTS
+                .iter()
+                .position(|&bank| bank == slot)
+                .is_some_and(|index| self.constants[index])
+        };
+        let buffers: [Option<WordInput<'_>>; 8] = std::array::from_fn(|slot| {
+            let view = inputs.get(slot)?;
+            if view.is_absent() || (!compile && is_constant(slot)) {
+                return None;
+            }
+            // SAFETY: the checked binding is nonempty and contiguous host data.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
+            Some(WordInput::new(bytes))
+        });
+        if compile {
+            let immutable_banks = std::array::from_fn::<_, 4, _>(|index| {
+                if self.constants[index] {
+                    buffers[BANK_SLOTS[index]]
+                        .as_ref()
+                        .map_or(ptr::null(), |data| data.as_ptr().cast())
+                } else {
+                    ptr::null()
+                }
+            });
+            // SAFETY: the descriptor and optional bank buffers match the native
+            // compiler protocol. Compilation copies bank data before returning.
             let handle = unsafe {
                 (self.backend.compile_qmoe)(
                     geometry.as_ptr(),
                     spec.activation.as_ptr(),
+                    immutable_banks.as_ptr(),
                     error.as_mut_ptr(),
                     error.len(),
                 )
             };
             let handle = NonNull::new(handle).ok_or_else(|| diagnostic("compile QMoE", &error))?;
+            super::region::record_resident_initializers(
+                self.constants.iter().filter(|&&value| value).count(),
+            );
             *cache = Some((
                 geometry,
                 DeviceGraph {
@@ -318,7 +359,12 @@ impl Kernel for QMoe {
             ));
         }
         let (_, graph) = cache.as_ref().ok_or_else(invalid)?;
-        let ports: Vec<*const c_void> = words.iter().map(|port| port.as_ptr().cast()).collect();
+        let ports: Vec<*const c_void> = buffers
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !is_constant(*slot))
+            .filter_map(|(_, port)| port.as_ref().map(|data| data.as_ptr().cast()))
+            .collect();
         // SAFETY: the validated bindings and port buffers stay live until synchronous completion.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), output.byte_size(), |dst| {

@@ -445,6 +445,20 @@ bracketed the batched runs. Both modes matched CPU tokens 44, 18 and 23.
 Timing traces for the eight-token prompt showed that batching reduced
 shared-buffer copy dispatches in each cached step from 121 to 3.
 
+### Release comparison on `ea0e32cdb`
+
+On M1 Max, the FP32 export and 32-token prompt above produced greedy tokens
+44, 18, and 23 on both providers. Each phase ran as one GPU partition with
+CPU fallback disabled. Drift used shared Metal KV bindings. MLX used ordinary
+bindings and the Metal library from MLX 0.32.4. The medians cover nine timed
+runs per phase after warmup.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 16.684 ms | 17.380 ms |
+| Cached decode 1 | 9.367 ms | 9.603 ms |
+| Cached decode 2 | 9.772 ms | 9.678 ms |
+
 ### Browser WebGPU decoder
 
 Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with

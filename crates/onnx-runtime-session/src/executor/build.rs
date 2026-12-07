@@ -3845,7 +3845,7 @@ impl Executor {
         self.plan.iter().find_map(|planned| {
             let node = self.graph.node(planned.node_id);
             (planned.managed_strings
-                || is_sequence_op(&node.op_type, &node.domain)
+                || is_container_op(&node.op_type, &node.domain)
                 || (!planned.graph_kernel && is_control_flow_op(&node.op_type, &node.domain)))
             .then_some(node)
         })

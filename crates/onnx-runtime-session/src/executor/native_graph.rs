@@ -197,7 +197,7 @@ impl NativeGraphCompiler {
                         ));
                     }
                 }
-            } else if !is_sequence_op(&node.op_type, &node.domain) {
+            } else if !is_container_op(&node.op_type, &node.domain) {
                 let shapes: Vec<_> = node
                     .inputs
                     .iter()
