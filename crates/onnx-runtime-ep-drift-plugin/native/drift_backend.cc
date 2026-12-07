@@ -3778,12 +3778,20 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+struct AttentionPadding {
+  ml_drift::TensorHandle tensor;
+  int mode;  // 1: lengths, 2: lengths and starts, 3: [B,T], 4: [B,S,T]
+  int words_per_index;
+  float filter;
+};
+
 static ml_drift::TensorHandle AttentionScores(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &query,
     const ml_drift::TensorHandle &key, const ml_drift::TensorHandle *mask,
     const ml_drift::TensorHandle *lengths, int32_t query_heads,
     const int32_t *mask_shape, bool scalar_mask, bool causal, int32_t causal_offset,
-    float scale, float softcap, bool split_scale, int32_t local_window) {
+    float scale, float softcap, bool split_scale, int32_t local_window,
+    const AttentionPadding *padding = nullptr, bool finite_causal_fill = false) {
   using namespace ml_drift;
   const auto qs = query.tensor_desc.GetBHWCShape();
   const auto ks = key.tensor_desc.GetBHWCShape();
@@ -3803,12 +3811,22 @@ static ml_drift::TensorHandle AttentionScores(
     op->AddSrcTensor("lengths", lengths->tensor_desc);
     inputs.push_back(*lengths);
   }
+  if (padding) {
+    op->AddSrcTensor("padding", padding->tensor.tensor_desc);
+    inputs.push_back(padding->tensor);
+    op->args_.AddInt("padding_mode", padding->mode);
+    op->args_.AddInt("padding_words", padding->words_per_index);
+    op->args_.AddFloat("padding_filter", padding->filter);
+  }
   op->AddDstTensor("dst", output.tensor_desc);
   op->args_.AddInt("head_group", qs.h / ks.h);
   op->args_.AddInt("query_heads", query_heads);
   op->args_.AddInt("causal_offset", causal_offset);
   op->args_.AddInt("causal", causal);
   op->args_.AddInt("masked_bits", std::bit_cast<int32_t>(0xff800000u));
+  op->args_.AddInt("blocked_bits", finite_causal_fill ?
+      std::bit_cast<int32_t>(-std::numeric_limits<float>::max()) :
+      std::bit_cast<int32_t>(0xff800000u));
   op->args_.AddFloat("root_scale", split_scale ? std::sqrt(scale) : 1.0f);
   if (!split_scale) op->args_.AddFloat("score_scale", scale);
   if (local_window > 0) op->args_.AddInt("window", local_window);
@@ -3846,7 +3864,7 @@ MAIN_FUNCTION($0) {
 )";
   op->code_ += R"(
       if (blocked) {
-        result[lane] = negative_infinity;
+        result[lane] = ucl::Reinterpret<int, float>(args.blocked_bits);
       } else {
         float score = 0.0f;
         for (int d = 0; d < args.query.Slices(); ++d) {
@@ -3880,6 +3898,47 @@ MAIN_FUNCTION($0) {
           float4 bias = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
           score += bias[mk % 4];
         }
+)";
+  if (padding) op->code_ += R"(
+        bool keep;
+        if (args.padding_mode <= 2) {
+          int limit = args.dst.Channels();
+          int start = 0;
+          int end = 0;
+          int batches = args.dst.Height() / args.query_heads;
+          for (int bound = 0; bound < args.padding_mode; ++bound) {
+            int index = (batch + bound * batches) * args.padding_words;
+            int4 words = args.padding.Read(0, 0, index / 4, 0);
+            int lane = index % 4;
+            int low = words[lane];
+            int high = low < 0 ? -1 : 0;
+            if (args.padding_words == 2) {
+              high = words[lane + 1];
+            }
+            int clamped = 0;
+            if (high >= 0) {
+              clamped = high > 0 || low < 0 ? limit : min(low, limit);
+            }
+            if (bound == 0) {
+              end = clamped;
+            } else {
+              start = clamped;
+            }
+          }
+          keep = kpos >= start && kpos < end;
+        } else {
+          int row = args.padding_mode == 3 ? batch : batch * args.dst.Width() + qpos;
+          int index = (row * args.dst.Channels() + kpos) * args.padding_words;
+          int4 words = args.padding.Read(0, 0, index / 4, 0);
+          int lane = index % 4;
+          int low = words[lane];
+          keep = low > 0;
+          if (args.padding_words == 2) {
+            int high = words[lane + 1];
+            keep = high > 0 || (high == 0 && low != 0);
+          }
+        }
+        if (!keep) score += args.padding_filter;
 )";
   op->code_ += R"(
         result[lane] = score;
@@ -4137,6 +4196,151 @@ nxrt_drift_compile_attention(const int32_t geometry[16], const int32_t mask_shap
     }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Attention",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_multi_head_attention(const int32_t geometry[16], const int32_t mask_shape[4],
+                                       char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift MultiHeadAttention requires geometry");
+    const int batch = geometry[0], heads = geometry[1], queries = geometry[2];
+    const int keys = geometry[3], past = geometry[4], depth = geometry[5];
+    const int value_depth = geometry[6], outputs = geometry[7], flags = geometry[8];
+    const float scale = std::bit_cast<float>(geometry[9]);
+    const int padding_mode = geometry[10], padding_words = geometry[11];
+    const float filter = std::bit_cast<float>(geometry[12]);
+    if (batch <= 0 || heads <= 0 || queries <= 0 || keys <= 0 || past < 0 ||
+        past > INT32_MAX - keys || depth <= 0 || value_depth <= 0 || outputs < 1 ||
+        outputs > 15 || (outputs & 1) == 0 || flags < 0 || flags > 7 ||
+        !std::isfinite(scale) || !(scale > 0.0f) || !std::isfinite(filter) ||
+        padding_mode < 0 || padding_mode > 4 ||
+        (padding_mode == 0 ? padding_words != 0 : (padding_words != 1 && padding_words != 2))) {
+      throw std::invalid_argument("ML Drift MultiHeadAttention has invalid geometry, scale, or mask");
+    }
+    const int total = keys + past;
+    const int32_t q_dims[] = {batch, heads, queries, depth};
+    const int32_t k_dims[] = {batch, heads, total, depth};
+    const int32_t v_dims[] = {batch, heads, total, value_depth};
+    const int32_t y_dims[] = {batch, heads, queries, value_depth};
+    const int32_t logits_dims[] = {batch, heads, queries, total};
+    Channels(q_dims, 4);
+    Channels(k_dims, 4);
+    Channels(v_dims, 4);
+    Channels(y_dims, 4);
+    Channels(logits_dims, 4);
+    if (mask_shape) {
+      Channels(mask_shape, 4);
+      if ((mask_shape[0] != 1 && mask_shape[0] != batch) ||
+          (mask_shape[1] != 1 && mask_shape[1] != heads) ||
+          mask_shape[2] != queries || mask_shape[3] != total) {
+        throw std::invalid_argument("ML Drift MultiHeadAttention attention_bias has invalid shape");
+      }
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](const BHWC &shape, DataType dtype = DataType::kFloat32) {
+      const auto tensor = builder.AddTensor(shape, dtype);
+      graph->inputs.push_back(tensor.id);
+      graph->input_ports.push_back({shape, dtype});
+      return tensor;
+    };
+    const bool pretransposed = (flags & 1) != 0;
+    const auto query = bind(BHWC(batch, queries, 1, heads * depth));
+    const auto key = bind(pretransposed ? BHWC(1, batch * heads, keys, depth)
+                                        : BHWC(batch, keys, 1, heads * depth));
+    const auto value = bind(pretransposed ? BHWC(1, batch * heads, keys, value_depth)
+                                          : BHWC(batch, keys, 1, heads * value_depth));
+    std::optional<TensorHandle> bias;
+    if (flags & 2) {
+      const int64_t width = int64_t{heads} * (2LL * depth + value_depth);
+      if (width > INT32_MAX - 3) {
+        throw std::invalid_argument("ML Drift MultiHeadAttention projection bias is too large");
+      }
+      bias = bind(BHWC(1, 1, 1, static_cast<int32_t>(width)));
+    }
+    const auto normalize = [&](TensorHandle input, int seq, int channels, int offset) {
+      if (bias) {
+        const int32_t starts[] = {0, 0, 0, offset};
+        const int32_t steps[] = {1, 1, 1, 1};
+        const int32_t counts[] = {1, 1, 1, heads * channels};
+        const auto b = LowerSlice(builder, *bias, starts, steps, counts);
+        input = builder.Add(input, b);
+      }
+      const auto split = builder.Reshape(input, BHWC(batch, seq, heads, channels));
+      return builder.Reshape(builder.Transpose(split, BHWC(0, 2, 1, 3)),
+                             BHWC(1, batch * heads, seq, channels));
+    };
+    const auto q = normalize(query, queries, depth, 0);
+    auto k = pretransposed ? key : normalize(key, keys, depth, heads * depth);
+    auto v = pretransposed ? value :
+        normalize(value, keys, value_depth, bias ? 2 * heads * depth : 0);
+    std::optional<AttentionPadding> padding;
+    if (padding_mode) {
+      const int32_t padding_dims[] = {
+          padding_mode == 2 ? 1 : batch,
+          padding_mode == 4 ? queries : 1,
+          padding_mode >= 3 ? total : 1,
+          padding_words,
+      };
+      int word_count = Channels(padding_dims, 4);
+      if (padding_mode == 2) {
+        const int64_t size = (3LL * batch + 2) * padding_words;
+        if (size > INT32_MAX - 3) {
+          throw std::invalid_argument("ML Drift MultiHeadAttention padding mask is too large");
+        }
+        word_count = static_cast<int>(size);
+      }
+      padding = AttentionPadding{
+          bind(BHWC(1, 1, 1, word_count), DataType::kInt32), padding_mode, padding_words, filter};
+    }
+    std::optional<TensorHandle> mask;
+    if (mask_shape) mask = bind(BHWC(1, mask_shape[0] * mask_shape[1], queries, total));
+    if (past > 0) {
+      const auto past_k = bind(BHWC(1, batch * heads, past, depth));
+      const auto past_v = bind(BHWC(1, batch * heads, past, value_depth));
+      k = builder.Concat(past_k, k, Axis::kWidth);
+      v = builder.Concat(past_v, v, Axis::kWidth);
+    }
+    const auto logits = AttentionScores(builder, q, k, mask ? &*mask : nullptr, nullptr,
+                                        heads, mask_shape, false, (flags & 4) && queries > 1,
+                                        past, scale, 0.0f, false, -1,
+                                        padding ? &*padding : nullptr, true);
+    const auto probabilities = AttentionSoftmax(builder, logits);
+    const auto joined = AttentionValues(builder, probabilities, v);
+    const auto output = builder.Transpose(
+        builder.Reshape(joined, BHWC(batch, heads, queries, value_depth)), BHWC(0, 2, 1, 3));
+    const auto publish = [&](const TensorHandle &tensor) {
+      graph->outputs.push_back(tensor.id);
+      graph->output_ports.push_back({tensor.tensor_desc.GetBHWCShape()});
+    };
+    const auto publish_cache = [&](const TensorHandle &tensor) {
+      if (past > 0 || !pretransposed) {
+        publish(tensor);
+      } else {
+        const auto copy = builder.AddTensor(tensor.tensor_desc.GetBHWCShape(), DataType::kFloat32);
+        builder.Copy(tensor, copy);
+        publish(copy);
+      }
+    };
+    publish(output);
+    if (outputs & 2) publish_cache(k);
+    if (outputs & 4) publish_cache(v);
+    if (outputs & 8) publish(logits);
+
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MultiHeadAttention",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

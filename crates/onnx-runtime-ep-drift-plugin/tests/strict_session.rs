@@ -2936,6 +2936,244 @@ fn check_attention(
     Ok(())
 }
 
+fn check_multi_head_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for mode in 0..=4 {
+        let pretransposed = mode % 2 == 0;
+        let has_past = mode != 0;
+        let total = if has_past { 4 } else { 3 };
+        let (key_shape, value_shape) = if pretransposed {
+            (vec![1, 2, 3, 1], vec![1, 2, 3, 2])
+        } else {
+            (vec![1, 3, 2], vec![1, 3, 4])
+        };
+        let mask_shape = match mode {
+            1 => vec![1],
+            2 => vec![5],
+            3 => vec![1, total],
+            4 => vec![1, 2, total],
+            _ => vec![],
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let dtype = DataType::Float32;
+        let mut input = |name, dtype, dims: &[usize]| {
+            let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
+            graph.add_input(id);
+            Some(id)
+        };
+        let mask_dtype = if mode == 3 {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        let inputs = vec![
+            input("q", dtype, &[1, 2, 2]),
+            input("k", dtype, &key_shape),
+            input("v", dtype, &value_shape),
+            input("bias", dtype, &[8]),
+            (mode != 0)
+                .then(|| input("padding", mask_dtype, &mask_shape))
+                .flatten(),
+            input("attention_bias", dtype, &[1, 1, 2, total]),
+            has_past
+                .then(|| input("past_key", dtype, &[1, 2, 1, 1]))
+                .flatten(),
+            has_past
+                .then(|| input("past_value", dtype, &[1, 2, 1, 2]))
+                .flatten(),
+        ];
+        let mut output = |name, dims: &[usize]| {
+            let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
+            graph.add_output(id);
+            id
+        };
+        let y = output("y", &[1, 2, 4]);
+        let pk = output("present_key", &[1, 2, total, 1]);
+        let pv = output("present_value", &[1, 2, total, 2]);
+        let qk = output("qk", &[1, 2, 2, total]);
+        let mut node = Node::new(NodeId(0), "MultiHeadAttention", inputs, vec![y, pk, pv, qk]);
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(2));
+        node.attributes
+            .insert("unidirectional".into(), Attribute::Int(1));
+        node.attributes
+            .insert("mask_filter_value".into(), Attribute::Float(-2.0));
+        graph.insert_node(node);
+
+        let q = Tensor::from_f32(&[1, 2, 2], &[0.; 4])?;
+        let k_data = if pretransposed {
+            [1., 2., 3., 4., 5., 6.]
+        } else {
+            [1., 4., 2., 5., 3., 6.]
+        };
+        let v_data = if pretransposed {
+            [1., 2., 2., 3., 3., 4., 4., 5., 5., 6., 6., 7.]
+        } else {
+            [1., 2., 4., 5., 2., 3., 5., 6., 3., 4., 6., 7.]
+        };
+        let k = Tensor::from_f32(&key_shape, &k_data)?;
+        let v = Tensor::from_f32(&value_shape, &v_data)?;
+        let b = Tensor::from_f32(&[8], &[1., 1., 1., 1., 1., 2., 3., 4.])?;
+        let attention_bias: Vec<_> = (0..2 * total).map(|i| (i % total) as f32 * 0.25).collect();
+        let a = Tensor::from_f32(&[1, 1, 2, total], &attention_bias)?;
+        let past_k = Tensor::from_f32(&[1, 2, 1, 1], &[0., 3.])?;
+        let past_v = Tensor::from_f32(&[1, 2, 1, 2], &[7., 8., 9., 10.])?;
+        let mask = match mode {
+            1 => Some(Tensor::from_i64(&mask_shape, &[i64::MAX])?),
+            2 => Some(Tensor::from_i64(&mask_shape, &[3, 1, 0, 0, 0])?),
+            3 => Some(Tensor::from_raw(
+                mask_dtype,
+                mask_shape.clone(),
+                &[0i32, 1, -1, 0]
+                    .into_iter()
+                    .flat_map(i32::to_ne_bytes)
+                    .collect::<Vec<_>>(),
+            )?),
+            4 => Some(Tensor::from_i64(
+                &mask_shape,
+                &[i64::MIN, 1 << 32, 1, 1, 1, 0, 1, 0],
+            )?),
+            _ => None,
+        };
+        let mut feeds = vec![
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("bias", &b),
+            ("attention_bias", &a),
+        ];
+        if let Some(mask) = &mask {
+            feeds.push(("padding", mask));
+        }
+        if has_past {
+            feeds.extend([("past_key", &past_k), ("past_value", &past_v)]);
+        }
+        let actual = build(graph)?.run(&feeds)?;
+
+        let mut want_key = Vec::new();
+        let mut want_value = Vec::new();
+        let mut want_logits = Vec::new();
+        let mut want_y = vec![0.0; 8];
+        for head in 0..2 {
+            let mut key = Vec::new();
+            let mut value = Vec::new();
+            if has_past {
+                key.push((3 * head) as f32);
+                value.push([7. + (2 * head) as f32, 8. + (2 * head) as f32]);
+            }
+            for i in 0..3 {
+                let x = (1 + 3 * head + i) as f32;
+                key.push(x + if pretransposed { 0. } else { 1. });
+                let offset = if pretransposed {
+                    0.
+                } else {
+                    (1 + 2 * head) as f32
+                };
+                value.push([
+                    x + offset,
+                    x + 1. + offset + if pretransposed { 0. } else { 1. },
+                ]);
+            }
+            want_key.extend(&key);
+            want_value.extend(value.iter().flatten().copied());
+            for q in 0..2 {
+                let scores: Vec<_> = key
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &x)| {
+                        let keep = match mode {
+                            2 => k == 1 || k == 2,
+                            3 => k == 1,
+                            4 => {
+                                if q == 0 {
+                                    k != 0
+                                } else {
+                                    k.is_multiple_of(2)
+                                }
+                            }
+                            _ => true,
+                        };
+                        if k > q + usize::from(has_past) {
+                            f32::MIN
+                        } else {
+                            x + attention_bias[q * total + k] + if keep { 0. } else { -2. }
+                        }
+                    })
+                    .collect();
+                let exps: Vec<_> = scores.iter().map(|x| x.exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for (v, exp) in value.iter().zip(exps) {
+                    for i in 0..2 {
+                        want_y[q * 4 + head * 2 + i] += v[i] * exp / sum;
+                    }
+                }
+                want_logits.extend(scores);
+            }
+        }
+        for (slot, wanted) in [want_y, want_key, want_value, want_logits]
+            .into_iter()
+            .enumerate()
+        {
+            let actual = actual[slot].to_vec_f32();
+            anyhow::ensure!(
+                actual.len() == wanted.len()
+                    && actual
+                        .iter()
+                        .zip(&wanted)
+                        .all(|(a, b)| (a - b).abs() < 2e-5),
+                "strict MultiHeadAttention padding mode {mode}, output {slot}: got {actual:?}, expected {wanted:?}"
+            );
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let mut value = |name, dims: &[usize]| {
+        graph.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()))
+    };
+    let q = value("q", &[1, 1, 1]);
+    let k = value("k", &[1, 1, 2, 1]);
+    let v = value("v", &[1, 1, 2, 1]);
+    let y = value("y", &[1, 1, 1]);
+    let qk = value("qk", &[1, 1, 1, 2]);
+    for input in [q, k, v] {
+        graph.add_input(input);
+    }
+    for output in [y, qk] {
+        graph.add_output(output);
+    }
+    let mut node = Node::new(
+        NodeId(0),
+        "MultiHeadAttention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![y, qk],
+    );
+    node.outputs = vec![Some(y), None, None, Some(qk)];
+    node.domain = "com.microsoft".into();
+    node.attributes
+        .insert("num_heads".into(), Attribute::Int(1));
+    node.attributes
+        .insert("unidirectional".into(), Attribute::Int(1));
+    graph.insert_node(node);
+
+    // A single decode query attends every supplied token even in causal mode.
+    let q = Tensor::from_f32(&[1, 1, 1], &[0.0])?;
+    let k = Tensor::from_f32(&[1, 1, 2, 1], &[1.0, 2.0])?;
+    let v = Tensor::from_f32(&[1, 1, 2, 1], &[4.0, 8.0])?;
+    let actual = build(graph)?.run(&[("q", &q), ("k", &k), ("v", &v)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [6.0] && actual[1].to_vec_f32() == [0.0, 0.0],
+        "strict MultiHeadAttention decode with absent cache outputs did not return context and logits"
+    );
+    println!(
+        "PASS: strict MultiHeadAttention projection and additive bias, four padding layouts, causal cache and logits"
+    );
+    Ok(())
+}
+
 fn check_external_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -9107,6 +9345,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_matmul_nbits(build)?;
     check_rotary(build)?;
     check_attention(build)?;
+    check_multi_head_attention(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_global_pooling(build)?;

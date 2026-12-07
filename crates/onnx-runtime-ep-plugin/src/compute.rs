@@ -183,11 +183,6 @@ pub enum ShapeInference {
         out_channels: usize,
         per_axis: Vec<ConvSpatialAxis>,
     },
-    /// MultiHeadAttention: [B,S,hidden], optional present_key/value.
-    MultiHeadAttention {
-        num_heads: usize,
-        num_outputs: usize,
-    },
     /// GroupQueryAttention.
     GroupQueryAttention {
         num_heads: usize,
@@ -844,13 +839,6 @@ impl ShapeInference {
             }
 
             // ── Attention family (com.microsoft) ──────────────────────────
-            "MultiHeadAttention" => {
-                let num_heads = int_attr("num_heads").unwrap_or(0) as usize;
-                Self::MultiHeadAttention {
-                    num_heads,
-                    num_outputs,
-                }
-            }
             "GroupQueryAttention" => {
                 let num_heads = int_attr("num_heads").unwrap_or(0) as usize;
                 let kv_num_heads = int_attr("kv_num_heads").unwrap_or(num_heads as i64) as usize;
@@ -6233,46 +6221,6 @@ fn infer_shapes(
             let mut out = vec![n, *out_channels];
             out.extend(spatial);
             Ok(vec![out])
-        }
-
-        ShapeInference::MultiHeadAttention {
-            num_heads,
-            num_outputs,
-        } => {
-            // query: [B, S, hidden]
-            // output[0]: same as query
-            // output[1] present_key:   [B, num_heads, P+S, head_size]  (if present)
-            // output[2] present_value: same as output[1]
-            if inputs.is_empty() {
-                return Err("MultiHeadAttention: no inputs".into());
-            }
-            let q = inputs[0].shape;
-            if q.len() < 2 {
-                return Err("MultiHeadAttention: query rank must be ≥2".into());
-            }
-            let attn_out = q.to_vec();
-            let mut outputs = vec![attn_out];
-
-            if *num_outputs > 1 && *num_heads > 0 {
-                let b = q[0];
-                let s = q[1];
-                let hidden = if q.len() > 2 { q[2] } else { 0 };
-                let head_size = if *num_heads > 0 {
-                    hidden / num_heads
-                } else {
-                    0
-                };
-                // past_key is input[6] when present.
-                let past_seq = inputs
-                    .get(6)
-                    .map(|v| if v.shape.len() >= 3 { v.shape[2] } else { 0 })
-                    .unwrap_or(0);
-                let present_shape = vec![b, *num_heads, past_seq + s, head_size];
-                for _ in 1..*num_outputs {
-                    outputs.push(present_shape.clone());
-                }
-            }
-            Ok(outputs)
         }
 
         ShapeInference::GroupQueryAttention {

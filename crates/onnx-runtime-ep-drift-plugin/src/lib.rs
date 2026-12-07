@@ -16,6 +16,7 @@ mod affine_grid;
 mod affine_quantization;
 mod arg_reduce;
 mod attention;
+mod multi_head_attention;
 mod bit_cast;
 mod bitwise;
 mod col2im;
@@ -127,6 +128,7 @@ struct Backend {
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_rotary: rotary::Compile,
     compile_attention: attention::Compile,
+    compile_multi_head_attention: attention::Compile,
     compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
@@ -207,6 +209,9 @@ impl Backend {
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
+                    .map_err(symbol_error)?,
+                compile_multi_head_attention: *library
+                    .get(b"nxrt_drift_compile_multi_head_attention")
                     .map_err(symbol_error)?,
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
@@ -1529,6 +1534,9 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if multi_head_attention::matches(node, opset) {
+                return multi_head_attention::MultiHeadAttention::parse(node, opset, shapes, dtypes).is_some();
+            }
             if node.op_type == "GroupQueryAttention" {
                 return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -1951,6 +1959,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if multi_head_attention::matches(node, opset) {
+            return Ok(multi_head_attention::prepare(node, Arc::clone(&self.backend)));
         }
         if let Some(spec) = group_query_attention::GroupQueryAttention::parse(node, opset, shapes) {
             return Ok(spec.prepare(Arc::clone(&self.backend)));

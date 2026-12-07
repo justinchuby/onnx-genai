@@ -410,3 +410,18 @@ packing gave first-request samples of 3.193 s and 2.889 s, with a 3.452 s
 control run between them using direct packing alone. All requests matched the
 same CPU tokens. Warm timings varied from 65.851 to 101.026 ms across the
 three runs.
+
+### Browser WebGPU decoder
+
+Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export after
+externalizing its initializers into a separate weights file. With fixed
+model-port extents for the eight-token prefill and one-token cached decode,
+both stages compiled to one Drift partition with CPU fallback disabled.
+Prefill selected token 4093 and decode selected token 198, matching the
+native Metal run. Each stage returned the 60 KV tensors through ordinary
+Session host bindings. Chrome recorded 181 GPU queue submissions and 132
+asynchronous buffer maps across both stages.
+
+The embedded-weight protobuf failed while reading the original 514 MiB
+file into the Wasm heap. The verified browser host used external weights
+and a 4 GiB maximum Wasm heap.

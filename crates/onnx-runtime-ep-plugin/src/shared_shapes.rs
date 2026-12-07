@@ -94,6 +94,9 @@ pub(crate) fn infer_shared_node(node: &Node, inputs: &[TensorView<'_>]) -> Share
 pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     let opset = node.local_opset()?;
     let op = node.op_type.as_str();
+    if node.domain == "com.microsoft" && op == "MultiHeadAttention" && opset == 1 {
+        return Some(&[]);
+    }
     if node.is_default_domain() {
         // Constant axes remain metadata-only in the legacy rule. Dynamic axes
         // use the canonical native validator through the host-value adapter.

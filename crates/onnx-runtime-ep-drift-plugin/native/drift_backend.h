@@ -253,6 +253,10 @@ nxrt_drift_compile_attention(const int32_t geometry[16], const int32_t mask_shap
                             char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_multi_head_attention(const int32_t geometry[16], const int32_t mask_shape[4],
+                                       char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
 
