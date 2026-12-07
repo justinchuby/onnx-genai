@@ -37,9 +37,11 @@ package_dir=$(mktemp -d "$drift_dir/nxrt_drift_backend.XXXXXX")
 backend_files=(BUILD backend_internal.h drift_backend.cc drift_backend.h
              gl_backend.cc metal_backend.mm opencl_backend.cc webgpu_backend.cc)
 staged_library=
+header_dir=
 cleanup() {
   if [[ -n $staged_library ]]; then rm -f "$staged_library"; fi
   for file in "${backend_files[@]}"; do rm -f "$package_dir/$file"; done
+  if [[ -n $header_dir ]]; then rm -rf "$header_dir"; fi
   rmdir "$package_dir"
 }
 trap cleanup EXIT
@@ -58,6 +60,37 @@ case "$platform" in
     ;;
   *) bazel_flags+=(--cxxopt=-std=c++20) ;;
 esac
+if [[ $backend == opengl_es ]]; then
+  # Resolve the pinned Khronos headers without relying on GitHub's archive
+  # redirect. Keep overrides outside the upstream checkout.
+  header_dir=$(mktemp -d)
+  stage_headers() {
+    local repository=$1 registry=$2 revision=$3 checksum=$4
+    local source="$header_dir/$repository.tar.gz" output="$header_dir/$repository"
+    curl --fail --location --silent --show-error --retry 3 \
+      "https://codeload.github.com/KhronosGroup/$registry/tar.gz/$revision" -o "$source"
+    local digest
+    if command -v sha256sum >/dev/null; then
+      digest=$(sha256sum "$source")
+    else
+      digest=$(shasum -a 256 "$source")
+    fi
+    if [[ ${digest%% *} != "$checksum" ]]; then
+      printf 'Unexpected SHA-256 for %s at %s; check the archive source before building.\n' \
+        "$registry" "$revision" >&2
+      return 1
+    fi
+    mkdir "$output"
+    tar -xzf "$source" --strip-components=2 -C "$output" "$registry-$revision/api"
+    cp "$drift_dir/third_party/$repository/$repository.BUILD" "$output/BUILD.bazel"
+    touch "$output/REPO.bazel"
+    bazel_flags+=("--override_repository=$repository=$output")
+  }
+  stage_headers egl_headers EGL-Registry db3425b8246136faccb5e2782b5694960bd6edf1 \
+    3d6b42b23da8030f5b29ade07d7384c5f885e713f17f04650f6cd4b8329b88e8
+  stage_headers opengl_headers OpenGL-Registry 1cdd228e34966dd6b95bd203e9f84faba0f371a1 \
+    d8ac2e70b4a8173d4e30ceb726eb8b3137883d459e4666983eb1d2444483c62c
+fi
 bazel_flags+=("$@")
 package="//${package_dir##*/}"
 "${BAZEL:-bazel}" build "${bazel_flags[@]}" "$package:$library_target"
