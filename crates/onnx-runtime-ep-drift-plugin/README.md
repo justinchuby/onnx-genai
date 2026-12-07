@@ -393,7 +393,8 @@ LATENT uses one cache, with keys read from the entire head and values read
 from its leading `v_head_size` channels. An asymmetric LATENT configuration
 requires an explicit scale. Drift validates writable aliases before running
 and commits staged cache updates after device completion. Optional slot
-mapping is supported. Cache quantization and fused rotary are outside this
+mapping, fused rotary with an offset, head sinks and paired Q/K RMS weights
+are supported. Cache quantization, local windows and softcap are outside this
 kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis

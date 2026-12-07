@@ -36,6 +36,16 @@ struct Attributes {
     value_head: usize,
     scale: Option<f32>,
     slot_mapping: bool,
+    rotary: Option<Rotary>,
+    rotary_inputs: bool,
+    sink: bool,
+    norm: Option<f32>,
+    metadata: bool,
+}
+
+struct Rotary {
+    offset: usize,
+    interleaved: bool,
 }
 
 impl Attributes {
@@ -74,21 +84,14 @@ impl Attributes {
                 "LATENT requires a writable key cache output and absent value, value_cache, and value_cache_out"
             }));
         }
-        if node
-            .inputs
-            .iter()
-            .enumerate()
-            .skip(8)
-            .any(|(i, v)| i != 10 && v.is_some())
-        {
-            return Err(failure(
-                "only slot_mapping is supported beyond the eight required inputs",
-            ));
-        }
         let mut heads = 0;
         let mut kv_heads = 0;
         let mut value_head = 0;
         let mut scale = None;
+        let mut do_rotary = false;
+        let mut rotary_offset = 0;
+        let mut interleaved = false;
+        let mut norm_epsilon = 1e-6;
         for (name, attribute) in &node.attributes {
             let valid_size = || attribute.as_int().and_then(|v| usize::try_from(v).ok());
             match name.as_str() {
@@ -107,8 +110,28 @@ impl Attributes {
                     );
                 }
                 "kv_cache_layout" => {}
-                "do_rotary" | "rotary_interleaved" | "rotary_offset"
-                    if attribute.as_int() == Some(0) => {}
+                "do_rotary" | "rotary_interleaved" => {
+                    let enabled = match attribute.as_int() {
+                        Some(0) => false,
+                        Some(1) => true,
+                        _ => return Err(failure(format_args!("{name} must be 0 or 1"))),
+                    };
+                    if name == "do_rotary" {
+                        do_rotary = enabled;
+                    } else {
+                        interleaved = enabled;
+                    }
+                }
+                "rotary_offset" => {
+                    rotary_offset =
+                        valid_size().ok_or_else(|| failure("rotary_offset must be nonnegative"))?;
+                }
+                "qk_norm_epsilon" => {
+                    norm_epsilon = attribute
+                        .as_float()
+                        .filter(|&epsilon| epsilon > 0.0 && epsilon.is_finite())
+                        .ok_or_else(|| failure("qk_norm_epsilon must be positive and finite"))?;
+                }
                 "local_window_size" if attribute.as_int() == Some(-1) => {}
                 "softcap" if attribute.as_float() == Some(0.0) => {}
                 "k_quant_type" | "v_quant_type" if attribute.as_str() == Some("NONE") => {}
@@ -119,6 +142,23 @@ impl Attributes {
                     )));
                 }
             }
+        }
+        let has_input = |slot: usize| node.inputs.get(slot).is_some_and(Option::is_some);
+        if has_input(8) != has_input(9) || (do_rotary && !has_input(8)) {
+            return Err(failure(
+                "cos_cache and sin_cache must be supplied together and are required when do_rotary=1",
+            ));
+        }
+        if rotary_offset % 8 != 0 {
+            return Err(failure("rotary_offset must be a multiple of eight"));
+        }
+        if has_input(12) != has_input(13) {
+            return Err(failure(
+                "q_norm_weight and k_norm_weight must be supplied together",
+            ));
+        }
+        if has_input(14) || has_input(15) {
+            return Err(failure("cache quantization inputs are unsupported"));
         }
         if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 {
             return Err(failure(
@@ -134,12 +174,32 @@ impl Attributes {
             kv_heads,
             value_head,
             scale,
-            slot_mapping: node.inputs.get(10).is_some_and(Option::is_some),
+            slot_mapping: has_input(10),
+            rotary: do_rotary.then_some(Rotary {
+                offset: rotary_offset,
+                interleaved,
+            }),
+            rotary_inputs: has_input(8),
+            sink: has_input(11),
+            norm: has_input(12).then_some(norm_epsilon),
+            metadata: has_input(16),
         })
     }
 
     fn data_slots(&self) -> impl Iterator<Item = usize> + '_ {
         (0..5).filter(|&slot| self.layout == Layout::Separate || !matches!(slot, 2 | 4))
+    }
+
+    fn float_options(&self) -> impl Iterator<Item = usize> + '_ {
+        (8..10)
+            .filter(|_| self.rotary_inputs)
+            .chain(self.sink.then_some(11))
+            .chain((12..14).filter(|_| self.norm.is_some()))
+    }
+
+    fn active_float_options(&self) -> impl Iterator<Item = usize> + '_ {
+        self.float_options()
+            .filter(|&slot| slot >= 11 || self.rotary.is_some())
     }
 
     fn storage(&self, types: &[DataType]) -> Result<i32> {
@@ -153,9 +213,11 @@ impl Attributes {
         };
         if self
             .data_slots()
+            .chain(self.float_options())
             .any(|slot| types.get(slot) != types.first())
             || types.get(5..8) != Some(&[DataType::Int32; 3])
-            || (self.slot_mapping && types.get(10) != Some(&DataType::Int32))
+            || ((self.slot_mapping && types.get(10) != Some(&DataType::Int32))
+                || (self.metadata && types.get(16) != Some(&DataType::Int32)))
         {
             return Err(failure(
                 "activations and caches must share FP16/BF16 and position metadata must be INT32",
@@ -199,10 +261,21 @@ impl Attributes {
         }
         match self.layout {
             Layout::Separate => {
-                if value_depth != depth || shapes[2] != [tokens, kv_width] || shapes[4] != shapes[3]
+                let Some(value_width) = kv_heads.checked_mul(value_depth) else {
+                    return Err(failure("value width overflows"));
+                };
+                if shapes[2] != [tokens, value_width]
+                    || shapes[4] != [blocks, block_size, kv_heads, value_depth]
+                {
+                    return Err(failure("value and value cache do not match v_head_size"));
+                }
+                if checked_dims(&shapes[4]).is_none()
+                    || (tokens != 0
+                        && (checked_dims(&shapes[2]).is_none()
+                            || checked_dims(&[tokens, self.heads, value_depth]).is_none()))
                 {
                     return Err(failure(
-                        "SEPARATE cache requires equal key and value widths",
+                        "value cache or context dimensions exceed GPU indexing limits",
                     ));
                 }
             }
@@ -239,6 +312,52 @@ impl Attributes {
                 "packing metadata and activation shapes do not match the batch",
             ));
         }
+        if self.sink && shapes.get(11).is_none_or(|shape| shape != &[self.heads]) {
+            return Err(failure("head_sink must have shape [num_heads]"));
+        }
+        if self.norm.is_some()
+            && (12..14).any(|slot| shapes.get(slot).is_none_or(|shape| shape != &[depth]))
+        {
+            return Err(failure(
+                "Q/K normalization weights must have shape [head_size]",
+            ));
+        }
+        if self.metadata && shapes.get(16).is_none_or(|shape| shape != &[2]) {
+            return Err(failure("attention_metadata must have shape [2]"));
+        }
+        let (rotary_rows, rotary_half, rotary_offset, interleaved) = if self.rotary_inputs {
+            let offset = self.rotary.as_ref().map_or(0, |rotary| rotary.offset);
+            let [rows, half] = *shapes
+                .get(8)
+                .ok_or_else(|| failure("missing cos_cache shape"))?
+                .as_slice()
+            else {
+                return Err(failure(
+                    "cos_cache must have shape [positions,rotary_dim/2]",
+                ));
+            };
+            if checked_dims(&[rows, half]).is_none()
+                || shapes.get(9).is_none_or(|sin| sin != &[rows, half])
+                || half
+                    .checked_mul(2)
+                    .and_then(|width| width.checked_add(offset))
+                    .is_none_or(|end| end > depth)
+            {
+                return Err(failure(
+                    "sine and cosine cache shapes must agree and rotary_offset + rotary_dim must fit in the head",
+                ));
+            }
+            self.rotary.as_ref().map_or((0, 0, 0, 0), |rotary| {
+                (
+                    rows as i32,
+                    half as i32,
+                    offset as i32,
+                    i32::from(rotary.interleaved),
+                )
+            })
+        } else {
+            (0, 0, 0, 0)
+        };
         let scale = self
             .scale
             .filter(|&scale| scale != 0.0)
@@ -256,6 +375,12 @@ impl Attributes {
                 storage,
                 scale.to_bits() as i32,
                 i32::from(self.layout == Layout::Latent),
+                rotary_rows,
+                rotary_half,
+                rotary_offset,
+                interleaved,
+                i32::from(self.sink),
+                self.norm.unwrap_or(0.0).to_bits() as i32,
             ],
             table_width,
             output_shape: [tokens, self.heads * value_depth],
@@ -265,7 +390,7 @@ impl Attributes {
 
 #[derive(PartialEq, Eq)]
 struct Geometry {
-    descriptor: [i32; 11],
+    descriptor: [i32; 17],
     table_width: usize,
     output_shape: [usize; 2],
 }
@@ -281,6 +406,11 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
                 (attrs.layout == Layout::Separate || !matches!(slot, 2 | 4))
                     && shapes[slot].len() != rank
             })
+        || attrs.float_options().any(|slot| {
+            let rank = if slot < 10 { 2 } else { 1 };
+            shapes.get(slot).is_none_or(|s| s.len() != rank)
+        })
+        || (attrs.metadata && shapes.get(16).is_none_or(|s| s.len() != 1))
         || (attrs.slot_mapping && shapes.get(10).is_none_or(|s| s.len() != 1))
     {
         return Err(failure(
@@ -331,6 +461,7 @@ struct Schedule {
     history: Vec<i32>,
     read: Vec<i32>,
     write: Vec<i32>,
+    positions: Vec<i32>,
 }
 
 impl Schedule {
@@ -357,6 +488,7 @@ impl Schedule {
             history: Vec::with_capacity(batch as usize),
             read: Vec::new(),
             write: Vec::new(),
+            positions: Vec::new(),
         };
         schedule
             .write
@@ -367,6 +499,16 @@ impl Schedule {
                 ))
             })?;
         schedule.write.resize(slots as usize, -1);
+        if attrs.rotary.is_some() {
+            schedule
+                .positions
+                .try_reserve_exact(tokens as usize)
+                .map_err(|error| {
+                    failure(format_args!(
+                        "cannot allocate rotary position schedule: {error}"
+                    ))
+                })?;
+        }
         let mut retained = HashSet::new();
         for (seq, range) in cumulative.windows(2).enumerate() {
             let start = range[0];
@@ -386,6 +528,16 @@ impl Schedule {
                         "batch row {seq} needs more cache rows than available"
                     ))
                 })?;
+            if attrs.rotary.is_some() && query != 0 {
+                if total > geometry.descriptor[11] as usize {
+                    return Err(failure(format_args!(
+                        "batch row {seq} requires rotary positions through {}, but cos_cache and sin_cache have {} rows",
+                        total - 1,
+                        geometry.descriptor[11]
+                    )));
+                }
+                schedule.positions.extend(past..total as i32);
+            }
             if total.div_ceil(block_size) > geometry.table_width {
                 return Err(failure(format_args!(
                     "block_table row {seq} does not cover {total} positions"
@@ -475,7 +627,9 @@ impl Kernel for PagedAttention {
             .attrs
             .data_slots()
             .chain(5..8)
+            .chain(self.attrs.float_options())
             .chain(self.attrs.slot_mapping.then_some(10))
+            .chain(self.attrs.metadata.then_some(16))
         {
             let input = &inputs[slot];
             if input.is_absent() || !input.is_contiguous() || !input.device.is_host_accessible() {
@@ -610,6 +764,7 @@ impl Kernel for PagedAttention {
         let input_storage = self
             .attrs
             .data_slots()
+            .chain(self.attrs.active_float_options())
             .map(|slot| {
                 let input = &inputs[slot];
                 // SAFETY: the checked views are nonempty dense host buffers.
@@ -625,6 +780,9 @@ impl Kernel for PagedAttention {
             .collect::<Vec<_>>();
         sources.push(schedule.write.as_ptr().cast());
         sources.push(schedule.read.as_ptr().cast());
+        if self.attrs.rotary.is_some() {
+            sources.push(schedule.positions.as_ptr().cast());
+        }
         // SAFETY: every source and private destination spans its compiled port.
         let status = unsafe {
             (graph.backend.run)(

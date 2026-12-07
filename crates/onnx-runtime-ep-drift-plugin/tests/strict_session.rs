@@ -4669,6 +4669,284 @@ fn check_paged_latent_attention_binding(
     Ok(())
 }
 
+fn check_paged_attention_options(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    const DEPTH: usize = 13;
+    const OFFSET: usize = 8;
+    const EPSILON: f32 = 0.125;
+    let int = DataType::Int32;
+    for (dtype, interleaved, norm, latent) in [
+        (DataType::Float16, false, false, true),
+        (DataType::BFloat16, true, true, false),
+    ] {
+        let narrow = |x: f32| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(x).to_bits()
+            } else {
+                half::bf16::from_f32(x).to_bits()
+            }
+        };
+        let widen = |bits| {
+            if dtype == DataType::Float16 {
+                half::f16::from_bits(bits).to_f32()
+            } else {
+                half::bf16::from_bits(bits).to_f32()
+            }
+        };
+        let encode = |xs: &[f32]| {
+            xs.iter()
+                .flat_map(|&x| narrow(x).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let floats =
+            |shape: Vec<usize>, values: &[f32]| Tensor::from_raw(dtype, shape, &encode(values));
+        let ints = |shape: Vec<usize>, values: &[i32]| {
+            Tensor::from_raw(
+                int,
+                shape,
+                &values
+                    .iter()
+                    .flat_map(|&v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let token = Dim::Symbolic(graph.intern_symbol("tokens"));
+        let pages = Dim::Symbolic(graph.intern_symbol("pages"));
+        let key_cache_shape = vec![pages, 16.into(), 1.into(), DEPTH.into()];
+        let value_cache_shape = vec![pages, 16.into(), 1.into(), 2.into()];
+        let mut input = |name, dtype, shape| {
+            let id = graph.create_named_value(name, dtype, shape);
+            graph.add_input(id);
+            Some(id)
+        };
+        let q = input("q", dtype, vec![token, DEPTH.into()]);
+        let k = input("k", dtype, vec![token, DEPTH.into()]);
+        let cache = input("cache", dtype, key_cache_shape.clone());
+        let v = (!latent)
+            .then(|| input("v", dtype, vec![token, 2.into()]))
+            .flatten();
+        let v_cache = (!latent)
+            .then(|| input("v_cache", dtype, value_cache_shape.clone()))
+            .flatten();
+        let cumulative = input("cumulative", int, static_shape([2]));
+        let past = input("past", int, static_shape([1]));
+        let blocks = input("blocks", int, static_shape([1, 1]));
+        let cos = input("cos", dtype, static_shape([2, 2]));
+        let sin = input("sin", dtype, static_shape([2, 2]));
+        let sink = input("sink", dtype, static_shape([1]));
+        let q_norm = norm
+            .then(|| input("q_norm", dtype, static_shape([DEPTH])))
+            .flatten();
+        let k_norm = norm
+            .then(|| input("k_norm", dtype, static_shape([DEPTH])))
+            .flatten();
+        let metadata = input("metadata", int, static_shape([2]));
+
+        let y = graph.create_named_value("y", dtype, vec![token, 2.into()]);
+        let next = graph.create_named_value("next", dtype, key_cache_shape);
+        graph.add_output(y);
+        graph.add_output(next);
+        let mut outputs = vec![y, next];
+        if !latent {
+            let next_v = graph.create_named_value("next_v", dtype, value_cache_shape);
+            outputs.push(next_v);
+            graph.add_output(next_v);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            "PagedAttention",
+            vec![
+                q, k, v, cache, v_cache, cumulative, past, blocks, cos, sin, None, sink, q_norm,
+                k_norm, None, None, metadata,
+            ],
+            outputs,
+        );
+        node.domain = "com.microsoft".into();
+        for (key, value) in [
+            (
+                "kv_cache_layout",
+                Attribute::String(if latent { "LATENT" } else { "SEPARATE" }.into()),
+            ),
+            ("num_heads", Attribute::Int(1)),
+            ("kv_num_heads", Attribute::Int(1)),
+            ("v_head_size", Attribute::Int(2)),
+            ("do_rotary", Attribute::Int(1)),
+            ("rotary_offset", Attribute::Int(OFFSET as i64)),
+            ("rotary_interleaved", Attribute::Int(i64::from(interleaved))),
+            ("qk_norm_epsilon", Attribute::Float(EPSILON)),
+            ("scale", Attribute::Float(0.5)),
+        ] {
+            node.attributes.insert(key.into(), value);
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for page_count in [1, 2] {
+            let cache_shape = vec![page_count, 16, 1, DEPTH];
+            let mut bindings = vec![session.allocate_device_binding(
+                "cache",
+                Some("next"),
+                dtype,
+                cache_shape.clone(),
+                cache_shape.clone(),
+            )?];
+            if !latent {
+                let value_cache_shape = vec![page_count, 16, 1, 2];
+                bindings.push(session.allocate_device_binding(
+                    "v_cache",
+                    Some("next_v"),
+                    dtype,
+                    value_cache_shape.clone(),
+                    value_cache_shape,
+                )?);
+            }
+            let physical_block = page_count - 1;
+            let mut values = vec![[0.0f32; 2]; page_count * 16];
+            values[physical_block * 16] = [3.0, 4.0];
+            let new_value = [-3.0, 2.0];
+            if !latent {
+                bindings[1].write_bytes(0, &encode(values.as_flattened()))?;
+            }
+            let mut cache = vec![[0.0f32; DEPTH]; page_count * 16];
+            let prefix = &mut cache[physical_block * 16];
+            prefix[0] = 2.0;
+            prefix[1] = -1.0;
+            prefix[OFFSET] = -1.0;
+            prefix[OFFSET + 1] = 1.0;
+            let mut cache_bytes = encode(cache.as_flattened());
+            bindings[0].write_bytes(0, &cache_bytes)?;
+            let mut q = [0.0f32; DEPTH];
+            q[OFFSET] = 1.0;
+            q[OFFSET + 1] = 2.0;
+            let mut k = [0.0f32; DEPTH];
+            k[0] = 1.0;
+            k[1] = 3.0;
+            k[OFFSET] = 1.0;
+            k[OFFSET + 1] = 2.0;
+            k[OFFSET + 2] = -1.0;
+            k[DEPTH - 1] = -0.0;
+            let normalize = |mut row: [f32; DEPTH], weight: &[f32; DEPTH]| {
+                if norm {
+                    let rms =
+                        (row.iter().map(|x| x * x).sum::<f32>() / DEPTH as f32 + EPSILON).sqrt();
+                    for (x, w) in row.iter_mut().zip(weight) {
+                        *x = *x / rms * w;
+                    }
+                }
+                row
+            };
+            let rotate = |mut row: [f32; DEPTH]| {
+                // Absolute position 1 rotates the first pair by 90° and leaves the second unchanged.
+                let partner = OFFSET + if interleaved { 1 } else { 2 };
+                (row[OFFSET], row[partner]) = (-row[partner], row[OFFSET]);
+                row
+            };
+            let mut q_weights = [1.0; DEPTH];
+            q_weights[OFFSET] = 2.0;
+            let mut k_weights = [1.0; DEPTH];
+            k_weights[1] = 0.5;
+            let rotated_q = rotate(normalize(q, &q_weights));
+            let rotated_k = rotate(normalize(k, &k_weights)).map(|x| widen(narrow(x)));
+            let preserved_prefix = cache[physical_block * 16];
+            let score = |row: [f32; DEPTH]| {
+                rotated_q.iter().zip(row).map(|(q, k)| q * k).sum::<f32>() * 0.5
+            };
+            let w0 = score(preserved_prefix).exp();
+            let w1 = score(rotated_k).exp();
+            let ws = 0.5f32.exp();
+            let expected = [0, 1].map(|i| {
+                let previous = if latent {
+                    preserved_prefix[i]
+                } else {
+                    values[physical_block * 16][i]
+                };
+                let current = if latent { rotated_k[i] } else { new_value[i] };
+                (w0 * previous + w1 * current) / (w0 + w1 + ws)
+            });
+
+            let q = floats(vec![1, DEPTH], &q)?;
+            let k = floats(vec![1, DEPTH], &k)?;
+            let v = floats(vec![1, 2], &new_value)?;
+            let cumulative = ints(vec![2], &[0, 1])?;
+            let past = ints(vec![1], &[1])?;
+            let blocks = ints(vec![1, 1], &[physical_block as i32])?;
+            let cos = floats(vec![2, 2], &[1.0, 1.0, 0.0, 1.0])?;
+            let sin = floats(vec![2, 2], &[0.0, 0.0, 1.0, 0.0])?;
+            let sink = floats(vec![1], &[0.5])?;
+            let q_norm = floats(vec![DEPTH], &q_weights)?;
+            let k_norm = floats(vec![DEPTH], &k_weights)?;
+            let metadata = ints(vec![2], &[1, 2])?;
+            let mut feeds = vec![
+                ("q", &q),
+                ("k", &k),
+                ("cumulative", &cumulative),
+                ("past", &past),
+                ("blocks", &blocks),
+                ("cos", &cos),
+                ("sin", &sin),
+                ("sink", &sink),
+                ("metadata", &metadata),
+            ];
+            if norm {
+                feeds.extend([("q_norm", &q_norm), ("k_norm", &k_norm)]);
+            }
+            if !latent {
+                feeds.push(("v", &v));
+            }
+            let outputs = session.run_with_device_bindings(&feeds, &mut bindings)?;
+            let context = outputs[0]
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing rotary/sink context"))?;
+            assert_eq!(context.shape, [1, 2]);
+            let actual = context
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|bytes| widen(u16::from_le_bytes([bytes[0], bytes[1]])))
+                .collect::<Vec<_>>();
+            let tolerance = if norm { 0.012 } else { 0.002 };
+            anyhow::ensure!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, e)| (*a - e).abs() < tolerance),
+                "{dtype:?} rotary, norm, and sink attention expected {expected:?}; got {actual:?}"
+            );
+            cache[physical_block * 16 + 1] = rotated_k;
+            cache_bytes = encode(cache.as_flattened());
+            assert_eq!(
+                bindings[0].read_bytes()?,
+                cache_bytes,
+                "{dtype:?} rotary cache bytes"
+            );
+
+            if !latent {
+                values[physical_block * 16 + 1] = new_value;
+                assert_eq!(bindings[1].read_bytes()?, encode(values.as_flattened()));
+            }
+            // A plugin lane retires after a validation failure.
+            if page_count == 2 {
+                let invalid_past = ints(vec![1], &[2])?;
+                feeds[3].1 = &invalid_past;
+                let error = session
+                    .run_with_device_bindings(&feeds, &mut bindings)
+                    .unwrap_err();
+                anyhow::ensure!(error.to_string().contains("requires rotary positions"));
+                assert_eq!(bindings[0].read_bytes()?, cache_bytes);
+                if !latent {
+                    assert_eq!(bindings[1].read_bytes()?, encode(values.as_flattened()));
+                }
+            }
+        }
+    }
+    println!(
+        "PASS: strict PagedAttention offset rotary, head sinks, Q/K normalization, and symbolic cache pages"
+    );
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -13082,6 +13360,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
     check_paged_latent_attention_binding(build)?;
+    check_paged_attention_options(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_gated_operations(build)?;

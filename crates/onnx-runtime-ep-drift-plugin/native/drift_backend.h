@@ -300,7 +300,7 @@ nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *se
 // Computes context and complete replacement cache images in private storage.
 // The caller publishes the cache images only after successful GPU completion.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[17],
                                         const int32_t *sequence_lengths,
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size);

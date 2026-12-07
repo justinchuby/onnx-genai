@@ -3933,7 +3933,7 @@ ml_drift::TensorHandle UnpackFloat16Words(ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &source, int elements, bool bfloat);
 ml_drift::TensorHandle PackFloat16Words(ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &source, int elements, bool bfloat,
-    const ml_drift::TensorHandle *unrotated = nullptr, int head_width = 0, int rotary = 0);
+    const ml_drift::TensorHandle *unrotated = nullptr, int head_width = 0, int rotary = 0, int rotary_offset = 0);
 } // namespace
 
 static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal, int32_t storage,
@@ -4510,12 +4510,14 @@ MAIN_FUNCTION($0) {
 }
 
 static ml_drift::TensorHandle AttentionSoftmax(
-    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &scores) {
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &scores,
+    const ml_drift::TensorHandle *sink = nullptr) {
   using namespace ml_drift;
   const auto shape = scores.tensor_desc.GetBHWCShape();
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
   auto op = std::make_unique<FixedGridOperation>(int3(shape.w, shape.h, 1));
   op->AddSrcTensor("scores", scores.tensor_desc);
+  if (sink) op->AddSrcTensor("sink", sink->tensor_desc);
   op->AddDstTensor("dst", output.tensor_desc);
   op->code_ = R"(
 MAIN_FUNCTION($0) {
@@ -4527,6 +4529,19 @@ MAIN_FUNCTION($0) {
   bool any = false;
   bool nonfinite = false;
   float nan_value = 0.0f;
+)";
+  if (sink) op->code_ += R"(
+  float sink_score = args.sink.Read(0, 0, y / 4, 0)[y % 4];
+  uint sink_bits = ucl::Reinterpret<float, uint>(sink_score);
+  nonfinite = (sink_bits & 0x7fffffffu) > 0x7f800000u;
+  if (nonfinite) {
+    nan_value = sink_score;
+  } else if (sink_bits != 0xff800000u) {
+    maximum = sink_score;
+    any = true;
+  }
+)";
+  op->code_ += R"(
   for (int slice = 0; slice < args.scores.Slices(); ++slice) {
     float4 scores = args.scores.Read(x, y, slice, 0);
     for (int lane = 0; lane < 4; ++lane) {
@@ -4546,6 +4561,15 @@ MAIN_FUNCTION($0) {
   bool maximum_infinite = ucl::Reinterpret<float, uint>(maximum) == 0x7f800000u;
   float total = 0.0f;
   if (any && !nonfinite) {
+)";
+  if (sink) op->code_ += R"(
+    if (maximum_infinite) {
+      if (sink_score == maximum) total = 1.0f;
+    } else {
+      total = exp(sink_score - maximum);
+    }
+)";
+  op->code_ += R"(
     for (int slice = 0; slice < args.scores.Slices(); ++slice) {
       float4 scores = args.scores.Read(x, y, slice, 0);
       for (int lane = 0; lane < 4; ++lane) {
@@ -4579,7 +4603,9 @@ MAIN_FUNCTION($0) {
   }
 }
 )";
-  builder.AddGpuOperation({scores}, output, std::move(op), "onnx_attention_softmax");
+  std::vector<TensorHandle> inputs{scores};
+  if (sink) inputs.push_back(*sink);
+  builder.AddGpuOperation(inputs, output, std::move(op), "onnx_attention_softmax");
   return output;
 }
 
@@ -5209,10 +5235,67 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+ml_drift::TensorHandle ApplyPagedRotary(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const ml_drift::TensorHandle &cos, const ml_drift::TensorHandle &sin,
+    const ml_drift::TensorHandle &positions, int heads, int depth,
+    int offset, int half, bool interleaved) {
+  using namespace ml_drift;
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->AddSrcTensor("cosine", cos.tensor_desc);
+  op->AddSrcTensor("sine", sin.tensor_desc);
+  op->AddSrcTensor("positions", positions.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddInt("depth", depth);
+  op->args_.AddInt("heads", heads);
+  op->args_.AddInt("offset", offset);
+  op->args_.AddInt("half", half);
+  op->args_.AddInt("interleaved", interleaved);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  float4 result = args.src.Read(0, 0, slice, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int channel = index % args.depth - args.offset;
+    if (channel < 0 || channel >= 2 * args.half) continue;
+    int token = index / args.depth / args.heads;
+    int position = args.positions.Read(0, 0, token / 4, 0)[token % 4];
+    bool upper = channel >= args.half;
+    int pair = channel % args.half;
+    int adjacent = channel + args.half;
+    if (upper) adjacent = channel - args.half;
+    if (args.interleaved != 0) {
+      upper = (channel % 2) != 0;
+      pair = channel / 2;
+      adjacent = channel ^ 1;
+    }
+    int partner = index - channel + adjacent;
+    int angle = position * args.half + pair;
+    float other = args.src.Read(0, 0, partner / 4, 0)[partner % 4];
+    float c = args.cosine.Read(0, 0, angle / 4, 0)[angle % 4];
+    float s = args.sine.Read(0, 0, angle / 4, 0)[angle % 4];
+    if (!upper) other = -other;
+    result[lane] = result[lane] * c + other * s;
+  }
+  args.dst.Write(result, 0, 0, slice, 0);
+}
+)";
+  builder.AddGpuOperation({source, cos, sin, positions}, output, std::move(op),
+                          "onnx_paged_rotary");
+  return output;
+}
+
 } // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[17],
                                         const int32_t *sequence_lengths,
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size) {
@@ -5226,10 +5309,17 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
     const int blocks = geometry[6], block_size = geometry[7], storage = geometry[8];
     const float scale = std::bit_cast<float>(geometry[9]);
     const int latent = geometry[10];
+    const int rotary_rows = geometry[11], half = geometry[12], offset = geometry[13];
+    const int interleaved = geometry[14], has_sink = geometry[15];
+    const float norm_epsilon = std::bit_cast<float>(geometry[16]);
     if (tokens <= 0 || sequences <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
         depth <= 0 || value_depth <= 0 || blocks <= 0 || block_size <= 0 ||
         (storage != 1 && storage != 2) || scale <= 0.0f || !std::isfinite(scale) ||
-        (latent != 0 && latent != 1) || (latent && (kv_heads != 1 || value_depth > depth))) {
+        (latent != 0 && latent != 1) || (latent && (kv_heads != 1 || value_depth > depth)) ||
+        (has_sink != 0 && has_sink != 1) || norm_epsilon < 0 || !std::isfinite(norm_epsilon) ||
+        rotary_rows < 0 || (rotary_rows != 0 &&
+          (half <= 0 || offset < 0 || offset > depth || half > (depth - offset) / 2 ||
+           (interleaved != 0 && interleaved != 1)))) {
       throw std::invalid_argument("ML Drift PagedAttention matrix, cache or storage geometry is invalid");
     }
     const bool bfloat = storage == 2;
@@ -5272,10 +5362,56 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
     const auto k_cache = bind((row_elements(slots, kv_heads, depth) + 1) / 2);
     const auto v_cache = latent ? std::nullopt : std::optional(
         bind((row_elements(slots, kv_heads, value_depth) + 1) / 2));
+    std::optional<TensorHandle> cos, sin;
+    int angle_count = 0;
+    if (rotary_rows) {
+      const int32_t shape[] = {rotary_rows, half};
+      angle_count = Channels(shape, 2);
+      cos = bind((angle_count - 1) / 2 + 1);
+      sin = bind((angle_count - 1) / 2 + 1);
+    }
+    std::optional<TensorHandle> sink, q_norm, k_norm;
+    if (has_sink) sink = bind((heads - 1) / 2 + 1);
+    if (norm_epsilon > 0) {
+      q_norm = bind((depth - 1) / 2 + 1);
+      k_norm = bind((depth - 1) / 2 + 1);
+    }
     const auto write = bind(slots);
     const auto read = bind(static_cast<int>(active_total));
+    std::optional<TensorHandle> positions;
+    if (rotary_rows) positions = bind(tokens);
+
+    const int q_count = row_elements(tokens, heads, depth);
+    const int k_count = row_elements(tokens, kv_heads, depth);
+    auto query = UnpackFloat16Words(builder, q_port, q_count, bfloat);
+    auto key = k_port;
+    if (rotary_rows || q_norm) {
+      auto key_float = UnpackFloat16Words(builder, k_port, k_count, bfloat);
+      if (q_norm) {
+        const auto normalize = [&](const TensorHandle &flat, int count, const TensorHandle &weights) {
+          auto rows = builder.Reshape(flat, BHWC(1, 1, count / depth, depth));
+          auto scale = UnpackFloat16Words(builder, weights, depth, bfloat);
+          rows = builder.Elementwise(builder.RMSNormalization(rows, norm_epsilon), scale,
+                                     OperationType::kMul);
+          return builder.Reshape(rows, BHWC(1, 1, 1, count));
+        };
+        query = normalize(query, q_count, *q_norm);
+        key_float = normalize(key_float, k_count, *k_norm);
+      }
+      if (rotary_rows) {
+        const auto c = UnpackFloat16Words(builder, *cos, angle_count, bfloat);
+        const auto s = UnpackFloat16Words(builder, *sin, angle_count, bfloat);
+        query = ApplyPagedRotary(builder, query, c, s, *positions, heads, depth,
+                                offset, half, interleaved != 0);
+        key_float = ApplyPagedRotary(builder, key_float, c, s, *positions, kv_heads, depth,
+                                    offset, half, interleaved != 0);
+      }
+      key = PackFloat16Words(builder, key_float, k_count, bfloat, q_norm ? nullptr : &k_port,
+                             depth, 2 * half, offset);
+    }
+    if (sink) sink = UnpackFloat16Words(builder, *sink, heads, bfloat);
     const auto next_k = CopyPagedCacheRows(builder, k_cache, write, kv_heads * depth,
-                                          slots, slots, 0, &k_port, tokens);
+                                          slots, slots, 0, &key, tokens);
     const auto next_v = latent ? std::nullopt : std::optional(CopyPagedCacheRows(
         builder, *v_cache, write, kv_heads * value_depth, slots, slots, 0, &*v_port, tokens));
 
@@ -5283,7 +5419,7 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
       const auto flat = UnpackFloat16Words(builder, packed, row_elements(rows, count_heads, head_size), bfloat);
       return builder.Reshape(flat, BHWC(1, 1, rows, count_heads * head_size));
     };
-    const auto q_all = unpack_rows(q_port, tokens, heads, depth);
+    const auto q_all = builder.Reshape(query, BHWC(1, 1, tokens, heads * depth));
     const int32_t strides[] = {1, 1, 1, 1};
     const auto heads_first = [&](const TensorHandle &matrix, int start, int rows, int count_heads, int head_size) {
       auto sliced = matrix;
@@ -5322,7 +5458,8 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[11],
       const auto scores = AttentionScores(builder, qr, kr, nullptr, nullptr,
                                           heads, nullptr, false, true, past, scale,
                                           0.0f, false, -1, nullptr, false, bfloat);
-      const auto result = AttentionValues(builder, AttentionSoftmax(builder, scores), vr, bfloat);
+      const auto result = AttentionValues(
+          builder, AttentionSoftmax(builder, scores, sink ? &*sink : nullptr), vr, bfloat);
       const auto rows = builder.Transpose(result, BHWC(0, 2, 1, 3));
       parts.push_back(builder.Reshape(rows, BHWC(1, 1, q, heads * value_depth)));
       query_start += q;
@@ -7370,7 +7507,7 @@ TensorHandle UnpackFloat16Words(GpuModelBuilder &builder,
 TensorHandle PackFloat16Words(GpuModelBuilder &builder,
                               const TensorHandle &source, int elements,
                               bool bfloat, const TensorHandle *unrotated,
-                              int head_width, int rotary) {
+                              int head_width, int rotary, int rotary_offset) {
   const auto output = builder.AddTensor(BHWC(1, 1, 1, (elements + 1) / 2),
                                         DataType::kInt32);
   auto op = FlatOutputProgram(output);
@@ -7378,7 +7515,8 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
   if (unrotated) {
     op->AddSrcTensor("unrotated", unrotated->tensor_desc);
     op->args_.AddInt("head_width", head_width);
-    op->args_.AddInt("rotary", rotary);
+    op->args_.AddInt("rotary_start", rotary_offset);
+    op->args_.AddInt("rotary_end", rotary_offset + rotary);
   }
   op->code_ += R"(
   int4 result = ucl::Init<int4>(0);
@@ -7391,7 +7529,8 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
       if (index >= args.src.Channels()) continue;
 )";
   if (unrotated) op->code_ += R"(
-      if (index % args.head_width >= args.rotary) {
+      int channel = index % args.head_width;
+      if (channel < args.rotary_start || channel >= args.rotary_end) {
         uint original = ucl::Reinterpret<int, uint>(args.unrotated.Read(0, 0, word / 4)[word % 4]);
         uint shift = ucl::Convert<uint>(16 * part);
         packed_bits |= original & (0xffffu << shift);
