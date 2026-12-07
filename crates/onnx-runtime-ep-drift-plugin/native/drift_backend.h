@@ -296,8 +296,9 @@ nxrt_drift_compile_flat_transpose(const int32_t *extents, const int32_t *steps,
                                   size_t rank, int32_t elements, char *error,
                                   size_t error_size);
 
+// Range mode: 0 = FP32, 1 = INT32, 2 = INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_range(int32_t count, int32_t width, char *error,
+nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
                          size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

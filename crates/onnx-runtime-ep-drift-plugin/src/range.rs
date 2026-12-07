@@ -1,4 +1,4 @@
-//! GPU construction of a Range with a runtime integer extent.
+//! GPU construction of a Range with a runtime scalar extent.
 
 use std::{
     ffi::{c_char, c_void},
@@ -7,7 +7,10 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node, range::integer_len};
+use onnx_runtime_ir::{
+    DataType, Node,
+    range::{float32_len, integer_len},
+};
 
 use super::{Backend, DeviceGraph, diagnostic};
 
@@ -28,7 +31,7 @@ pub(super) fn matches(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> bool {
 
 pub(super) fn supports(dtypes: &[DataType]) -> bool {
     cfg!(target_endian = "little")
-        && matches!(dtypes, [start @ (DataType::Int32 | DataType::Int64), limit, delta]
+        && matches!(dtypes, [start @ (DataType::Float32 | DataType::Int32 | DataType::Int64), limit, delta]
         if start == limit && limit == delta)
 }
 
@@ -60,26 +63,51 @@ impl Kernel for RangeKernel {
             || output.is_absent()
         {
             return Err(failure(
-                "expected matching host INT32 or INT64 scalars and a dense output",
+                "expected matching host FP32, INT32 or INT64 scalars and a dense output",
             ));
         }
         for input in inputs {
             input.validate()?;
         }
-        let wide = start.dtype == DataType::Int64;
-        let read = |input: &TensorView| {
-            // SAFETY: each validated host scalar has its full element backing.
-            unsafe {
-                if wide {
-                    input.data_ptr::<i64>().read_unaligned()
-                } else {
-                    i64::from(input.data_ptr::<i32>().read_unaligned())
-                }
+        let (count, mode, parameters) = if start.dtype == DataType::Float32 {
+            let read = |input: &TensorView| {
+                // SAFETY: each validated host scalar has its full element backing.
+                unsafe { input.data_ptr::<f32>().read_unaligned() }
+            };
+            let (start, limit, delta) = (read(start), read(limit), read(delta));
+            if !start.is_finite() || !limit.is_finite() || !delta.is_finite() {
+                return Err(failure("start, limit and delta must be finite FP32 values"));
             }
+            (
+                float32_len(start, limit, delta),
+                0,
+                [start.to_bits(), 0, delta.to_bits(), 0],
+            )
+        } else {
+            let wide = start.dtype == DataType::Int64;
+            let read = |input: &TensorView| {
+                // SAFETY: each validated host scalar has its full element backing.
+                unsafe {
+                    if wide {
+                        input.data_ptr::<i64>().read_unaligned()
+                    } else {
+                        i64::from(input.data_ptr::<i32>().read_unaligned())
+                    }
+                }
+            };
+            let (start, limit, delta) = (read(start), read(limit), read(delta));
+            (
+                integer_len(start, limit, delta),
+                if wide { 2 } else { 1 },
+                [
+                    start as u32,
+                    (start >> 32) as u32,
+                    delta as u32,
+                    (delta >> 32) as u32,
+                ],
+            )
         };
-        let (start, limit, delta) = (read(start), read(limit), read(delta));
-        let count = integer_len(start, limit, delta)
-            .map_err(|reason| EpError::KernelFailed(reason.into()))?;
+        let count = count.map_err(|reason| EpError::KernelFailed(reason.into()))?;
         if output.shape != [count] {
             return Err(failure(&format!(
                 "expected output shape [{count}], got {:?}",
@@ -90,12 +118,11 @@ impl Kernel for RangeKernel {
         if count == 0 {
             return Ok(());
         }
-        let width = if wide { 2 } else { 1 };
         let count = i32::try_from(count)
             .ok()
-            .filter(|&count| count <= (i32::MAX - 3) / width)
+            .filter(|&count| count <= (i32::MAX - 3) / mode.max(1))
             .ok_or_else(|| failure("output exceeds GPU word capacity; use a shorter range"))?;
-        let geometry = [count, width];
+        let geometry = [count, mode];
         let mut cache = self
             .compiled
             .lock()
@@ -106,7 +133,7 @@ impl Kernel for RangeKernel {
             _ => {
                 // SAFETY: the word count fits the backend's signed indexing range.
                 let handle = unsafe {
-                    (self.backend.compile_range)(count, width, error.as_mut_ptr(), error.len())
+                    (self.backend.compile_range)(count, mode, error.as_mut_ptr(), error.len())
                 };
                 &cache
                     .insert((
@@ -120,12 +147,6 @@ impl Kernel for RangeKernel {
                     .1
             }
         };
-        let parameters = [
-            start as u32,
-            (start >> 32) as u32,
-            delta as u32,
-            (delta >> 32) as u32,
-        ];
         // SAFETY: parameters and output match the compiled word layout.
         let status = unsafe {
             (graph.backend.run)(

@@ -68,8 +68,9 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
-Range supports integer scalars at runtime. The Session resolves the length,
-and the GPU produces exact INT32 or INT64 elements using 32-bit words.
+Range supports runtime FP32, INT32 and INT64 scalars. The Session resolves
+the length using the CPU kernel's arithmetic. The GPU generates exact integer
+words and rounds the FP32 product before adding the start value.
 Shape and Size use the Session host metadata path for runtime dimensions
 and element counts, without reading or uploading tensor contents.
 Dropout uses a bit-preserving GPU copy in evaluation mode and in training

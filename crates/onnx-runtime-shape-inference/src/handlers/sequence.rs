@@ -97,16 +97,16 @@ fn range_len_f32(start: f64, limit: f64, delta: f64) -> RangeLength {
     let start = start as f32;
     let limit = limit as f32;
     let delta = delta as f32;
-    if delta == 0.0 || !start.is_finite() || !limit.is_finite() || !delta.is_finite() {
+    if delta == 0.0 {
+        return RangeLength::ZeroDelta;
+    }
+    if !start.is_finite() || !limit.is_finite() || !delta.is_finite() {
         return RangeLength::Unknown;
     }
-    let count = ((limit - start) / delta).ceil().max(0.0);
-    // `isize::MAX` rounds up to the next power of two in f32. Equality is
-    // therefore already outside the representable positive-isize range.
-    if !count.is_finite() || count >= isize::MAX as f32 {
-        return RangeLength::TooLarge;
+    match onnx_runtime_ir::range::float32_len(start, limit, delta) {
+        Ok(count) if count <= isize::MAX as usize => RangeLength::Known(count as i64),
+        _ => RangeLength::TooLarge,
     }
-    RangeLength::Known(count as i64)
 }
 
 /// Compute a Float64 `Range` length. Handles negative `delta` (descending

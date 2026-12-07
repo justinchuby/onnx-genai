@@ -4688,11 +4688,12 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_range(int32_t count, int32_t width, char *error,
+nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
                          size_t error_size) {
   try {
     using namespace ml_drift;
-    if ((width != 1 && width != 2) || count <= 0 ||
+    const int32_t width = std::max(mode, 1);
+    if (mode < 0 || mode > 2 || count <= 0 ||
         count > (INT32_MAX - 3) / width) {
       throw std::invalid_argument("ML Drift Range exceeds GPU word capacity");
     }
@@ -4701,13 +4702,53 @@ nxrt_drift_compile_range(int32_t count, int32_t width, char *error,
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     const auto input = builder.AddTensor(parameters, DataType::kInt32);
-    const auto output = builder.AddTensor(shape, DataType::kInt32);
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("params", input.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->args_.AddInt("words", width);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
+    const auto output_type = mode == 0 ? DataType::kFloat32 : DataType::kInt32;
+    const auto output = builder.AddTensor(shape, output_type);
+    if (mode == 0) {
+      // Materialize the rounded product before adding start, matching the
+      // CPU float arithmetic even on drivers that contract multiply-add.
+      const auto product = builder.AddTensor(shape, DataType::kFloat32);
+      auto multiply = std::make_unique<GPUOperation>();
+      multiply->AddSrcTensor("params", input.tensor_desc);
+      multiply->AddDstTensor("dst", product.tensor_desc);
+      multiply->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+      multiply->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  float step = ucl::Reinterpret<int, float>(args.params.Read(0, 0, 0).z);
+  float4 value = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    value[lane] = ucl::Convert<float>(index) * step;
+  }
+  args.dst.Write(value, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({input}, product, std::move(multiply), "onnx_range_product");
+
+      auto add = std::make_unique<GPUOperation>();
+      add->AddSrcTensor("params", input.tensor_desc);
+      add->AddSrcTensor("product", product.tensor_desc);
+      add->AddDstTensor("dst", output.tensor_desc);
+      add->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+      add->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  float start = ucl::Reinterpret<int, float>(args.params.Read(0, 0, 0).x);
+  float4 value = args.product.Read(0, 0, slice) + ucl::Init<float4>(start);
+  args.dst.Write(value, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({input, product}, output, std::move(add), "onnx_range_add");
+    } else {
+      auto op = std::make_unique<GPUOperation>();
+      op->AddSrcTensor("params", input.tensor_desc);
+      op->AddDstTensor("dst", output.tensor_desc);
+      op->args_.AddInt("words", width);
+      op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+      op->code_ = R"(
 MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (slice >= args.dst.Slices()) return;
@@ -4741,11 +4782,12 @@ MAIN_FUNCTION($0) {
   args.dst.Write(result, 0, 0, slice);
 }
 )";
-    builder.AddGpuOperation({input}, output, std::move(op), "onnx_integer_range");
+      builder.AddGpuOperation({input}, output, std::move(op), "onnx_integer_range");
+    }
     graph->inputs = {input.id};
     graph->input_ports = {{parameters, DataType::kInt32}};
     graph->outputs = {output.id};
-    graph->output_ports = {{shape, DataType::kInt32}};
+    graph->output_ports = {{shape, output_type}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Range",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));

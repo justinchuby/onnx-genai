@@ -3804,6 +3804,70 @@ fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     Ok(())
 }
 
+fn check_float_range(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 11);
+    let start = graph.create_named_value("start", DataType::Float32, vec![]);
+    let limit = graph.create_named_value("limit", DataType::Float32, vec![]);
+    let delta = graph.create_named_value("delta", DataType::Float32, vec![]);
+    let count = graph.intern_symbol("count");
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![onnx_runtime_ir::Dim::Symbolic(count)],
+    );
+    for input in [start, limit, delta] {
+        graph.add_input(input);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Range",
+        vec![Some(start), Some(limit), Some(delta)],
+        vec![output],
+    ));
+    let mut reference = InferenceSession::from_graph(graph.clone())?;
+    let mut session = build(graph)?;
+    for ([start, limit, step], count) in [
+        ([0.0f32, 1.0, 0.04], 25),
+        ([1.0, 2.0, 0.04], 25),
+        ([10.0, 2.0, -2.5], 4),
+        ([1.0, 1.0, 0.5], 0),
+        ([-(3.0 * 0.3), 0.8, 0.3], 6),
+    ] {
+        let start_tensor = Tensor::from_f32(&[], &[start])?;
+        let limit_tensor = Tensor::from_f32(&[], &[limit])?;
+        let delta_tensor = Tensor::from_f32(&[], &[step])?;
+        let inputs = [
+            ("start", &start_tensor),
+            ("limit", &limit_tensor),
+            ("delta", &delta_tensor),
+        ];
+        let expected = reference.run(&inputs)?;
+        let actual = session.run(&inputs)?;
+        anyhow::ensure!(
+            actual[0].shape == [count] && actual[0].as_bytes() == expected[0].as_bytes(),
+            "strict FP32 Range {start}:{limit}:{step} expected {:?}, got {:?}",
+            expected[0].to_vec_f32(),
+            actual[0].to_vec_f32()
+        );
+    }
+    let start = Tensor::from_f32(&[], &[0.0])?;
+    let limit = Tensor::from_f32(&[], &[1.0])?;
+    let delta = Tensor::from_f32(&[], &[-0.0])?;
+    let error = session
+        .run(&[("start", &start), ("limit", &limit), ("delta", &delta)])
+        .unwrap_err();
+    anyhow::ensure!(
+        error.to_string().contains("delta must not be zero"),
+        "unexpected FP32 Range error: {error}"
+    );
+    println!("PASS: strict FP32 Range with CPU-exact extent, product rounding and output bits");
+    Ok(())
+}
+
 fn check_trigonometry(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5269,6 +5333,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_conv2d(build)?;
     check_space_depth(build)?;
     check_range(build)?;
+    check_float_range(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;

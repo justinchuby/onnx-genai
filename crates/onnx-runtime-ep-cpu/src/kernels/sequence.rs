@@ -500,13 +500,8 @@ fn scan_product<T: NumericElem>(
 }
 
 fn float_range_count(start: f32, limit: f32, delta: f32) -> Result<usize> {
-    let count = ((limit - start) / delta).ceil().max(0.0);
-    if !count.is_finite() || count >= usize::MAX as f32 {
-        return Err(EpError::KernelFailed(
-            "Range: element count exceeds addressable memory".into(),
-        ));
-    }
-    Ok(count as usize)
+    onnx_runtime_ir::range::float32_len(start, limit, delta)
+        .map_err(|reason| EpError::KernelFailed(reason.into()))
 }
 
 fn double_range_count(start: f64, limit: f64, delta: f64) -> Result<usize> {
