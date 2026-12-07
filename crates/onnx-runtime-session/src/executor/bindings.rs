@@ -1645,6 +1645,18 @@ impl Executor {
         result
     }
 
+    fn validate_binding_dtype(&self, name: &str, value: ValueId, dtype: DataType) -> Result<()> {
+        let expected = self.value_dtypes[&value];
+        if dtype != expected {
+            return Err(SessionError::DtypeMismatch {
+                name: name.to_string(),
+                expected: format!("{expected:?}"),
+                got: format!("{dtype:?}"),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_input_shape(
         &self,
         name: &str,
@@ -1653,14 +1665,7 @@ impl Executor {
         shape: &[usize],
         bindings: &mut HashMap<SymbolId, usize>,
     ) -> Result<()> {
-        let want_dtype = self.value_dtypes[&vid];
-        if dtype != want_dtype {
-            return Err(SessionError::DtypeMismatch {
-                name: name.to_string(),
-                expected: format!("{want_dtype:?}"),
-                got: format!("{dtype:?}"),
-            });
-        }
+        self.validate_binding_dtype(name, vid, dtype)?;
         let Some(decl) = &self.value_shapes[&vid] else {
             return Ok(());
         };
@@ -1812,6 +1817,23 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
+        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Persistent)
+    }
+
+    pub(crate) fn run_with_scoped_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<crate::DeviceBindingOutputs> {
+        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
+    }
+
+    fn run_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+        lifetime: RunBindingLifetime,
+    ) -> Result<crate::DeviceBindingOutputs> {
         if self.heterogeneous.is_some() {
             return Err(heterogeneous_api_error(
                 "execution with persistent device bindings/state",
@@ -1819,7 +1841,8 @@ impl Executor {
         }
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
-        let external = self.prepare_external_bindings(bindings)?;
+        let mut external = self.prepare_external_bindings(bindings)?;
+        external.lifetime = lifetime;
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
@@ -2393,12 +2416,9 @@ impl Executor {
             }
             let physical_shape = binding.physical_shape();
             let fixed_physical_strides = binding.fixed_physical_strides();
-            let required = required_binding_bytes(dtype, physical_shape, input_name)?;
-            if required > len {
-                return Err(SessionError::Internal(format!(
-                    "device binding '{input_name}' needs {required} bytes for {physical_shape:?}, allocation has {len}"
-                )));
-            }
+            let name = crate::tensor::binding_name(bind_input, input_name, output_name)?;
+            let required = crate::tensor::required_binding_bytes(dtype, physical_shape, name)?;
+            crate::tensor::validate_binding_capacity(name, dtype, physical_shape, required, len)?;
             if bind_input {
                 let input_vid = *self.input_index.get(input_name).ok_or_else(|| {
                     SessionError::InputNotFound {
@@ -2473,13 +2493,7 @@ impl Executor {
                         ),
                     });
                 }
-                if self.value_dtypes[&output_vid] != dtype {
-                    return Err(SessionError::DtypeMismatch {
-                        name: output_name.to_string(),
-                        expected: format!("{:?}", self.value_dtypes[&output_vid]),
-                        got: format!("{dtype:?}"),
-                    });
-                }
+                self.validate_binding_dtype(output_name, output_vid, dtype)?;
                 let value = external
                     .outputs
                     .entry(output_vid)
@@ -2521,19 +2535,6 @@ impl Executor {
         external.device_bindings = bindings;
         Ok(external)
     }
-}
-
-pub(super) fn required_binding_bytes(
-    dtype: DataType,
-    physical_shape: &[usize],
-    input_name: &str,
-) -> Result<usize> {
-    onnx_runtime_ir::checked_expected_bytes(dtype, physical_shape).ok_or_else(|| {
-        SessionError::ShapeOverflow {
-            value: format!("device binding '{input_name}'"),
-            dims: physical_shape.to_vec(),
-        }
-    })
 }
 
 #[cfg(test)]

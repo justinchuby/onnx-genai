@@ -36,17 +36,17 @@ unsafe impl Sync for PluginRuntime {}
 
 impl PluginRuntime {
     pub(super) fn load(library_path: &Path, registration_name: Option<&CStr>) -> Result<Self> {
-        // SAFETY: The caller explicitly selected this ORT plugin library. The
-        // handle is stored in PluginRuntime and outlives every resolved symbol.
-        let lib = unsafe { libloading::Library::new(library_path) }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "failed to open plugin dynamic library ({err}); fix by building the plugin dylib and passing the correct absolute path"
-                ),
-            }
-        })?;
-        let lib = super::code::NativeCodeImage::new(lib);
+        // SAFETY: the caller explicitly selected this trusted native plugin.
+        let library = unsafe { super::PluginLibrary::open(library_path) }?;
+        Self::load_from_library(&library, registration_name)
+    }
+
+    pub(super) fn load_from_library(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        let library_path = &library.path;
+        let lib = Arc::clone(&library.image);
         type CreateEpFactories = unsafe extern "C" fn(
             *const c_char,
             *const ort::OrtApiBase,

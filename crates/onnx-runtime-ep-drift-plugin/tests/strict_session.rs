@@ -40,7 +40,7 @@ fn check_metal_shared_tensor_handoff(
     backend_path: &std::path::Path,
 ) -> anyhow::Result<()> {
     use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
-    use onnx_runtime_session::ExternalMemorySpec;
+    use onnx_runtime_session::ExternalTensorBinding;
 
     // SAFETY: this is the same explicitly selected library used by the Session plugin.
     let backend = unsafe { SharedBackend::load(backend_path) }?;
@@ -51,53 +51,53 @@ fn check_metal_shared_tensor_handoff(
     let right = Tensor::from_f32(&shape, &[2., 2., 2., 2., 2.])?;
     let mut prefill = build(graph(5, "Mul"))?;
     {
-        // SAFETY: previous uniquely owns this writable allocation. The run is
-        // synchronous and the binding drops before the tensor is borrowed again.
-        let mut binding = unsafe {
-            prefill.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
-                "result",
-                DataType::Float32,
-                &shape,
-                &mut previous,
-            ))
+        let mut bindings = [ExternalTensorBinding::output(
+            "result",
+            DataType::Float32,
+            &shape,
+            &mut previous,
+        )];
+        // SAFETY: the Metal backend belongs to the selected device and
+        // completes its writes before returning.
+        let (output, stats) = unsafe {
+            prefill.run_with_external_tensor_bindings(
+                &[("left", &left), ("right", &right)],
+                &mut bindings,
+            )
         }?;
-        let output = prefill.run_with_device_bindings(
-            &[("left", &left), ("right", &right)],
-            std::slice::from_mut(&mut binding),
-        )?;
         anyhow::ensure!(matches!(output.as_slice(), [None]));
-        anyhow::ensure!(binding.transfer_stats() == Default::default());
+        anyhow::ensure!(stats == [Default::default()]);
     }
     drop(prefill);
 
     let mut decode = build(graph(5, "Mul"))?;
     {
-        // SAFETY: previous and present are distinct owners, live through the
-        // synchronous call and the lifetimes of both bindings.
-        let input = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::dense_input(
-                "left",
-                DataType::Float32,
-                &shape,
-                &previous,
-            ))
+        let mut invalid = [ExternalTensorBinding::output(
+            "absent",
+            DataType::Float32,
+            &shape,
+            &mut present,
+        )];
+        // SAFETY: this still uses the selected synchronous Metal device.
+        let error = unsafe {
+            decode.run_with_external_tensor_bindings(
+                &[("left", &left), ("right", &right)],
+                &mut invalid,
+            )
+        };
+        anyhow::ensure!(error.is_err(), "unknown external output was accepted");
+    }
+    {
+        let mut bindings = [
+            ExternalTensorBinding::input("left", DataType::Float32, &shape, &previous),
+            ExternalTensorBinding::output("result", DataType::Float32, &shape, &mut present),
+        ];
+        // SAFETY: both allocations belong to the selected synchronous Metal device.
+        let (result, stats) = unsafe {
+            decode.run_with_external_tensor_bindings(&[("right", &right)], &mut bindings)
         }?;
-        let output = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
-                "result",
-                DataType::Float32,
-                &shape,
-                &mut present,
-            ))
-        }?;
-        let mut bindings = [input, output];
-        let result = decode.run_with_device_bindings(&[("right", &right)], &mut bindings)?;
         anyhow::ensure!(matches!(result.as_slice(), [None]));
-        anyhow::ensure!(
-            bindings
-                .iter()
-                .all(|binding| binding.transfer_stats() == Default::default())
-        );
+        anyhow::ensure!(stats == [Default::default(); 2]);
     }
 
     anyhow::ensure!(
@@ -16643,23 +16643,6 @@ fn strict_session() -> anyhow::Result<()> {
     let weights = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
     };
-    // SAFETY: the test supplies the built plugin image used by the Session below.
-    let allocator = unsafe {
-        onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
-            &path,
-            Some(&format!("ml_drift:{device}")),
-        )
-    }?;
-    assert_eq!(allocator.is_some(), is_metal);
-    if let Some(allocator) = allocator {
-        let tensor = allocator.allocate(DataType::Float32, &[3])?;
-        assert_eq!(tensor.byte_len(), 12);
-        assert!(tensor.address().as_ptr().cast::<f32>().is_aligned());
-        // The tensor pins the allocator and its library independently of this handle.
-        drop(allocator);
-        drop(tensor);
-    }
-    println!("PASS: shared tensor capability matches {device}");
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
@@ -16671,6 +16654,17 @@ fn strict_session() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
+    let allocator = provider.shared_tensor_allocator()?;
+    assert_eq!(allocator.is_some(), is_metal);
+    if let Some(allocator) = allocator {
+        let tensor = allocator.allocate(DataType::Float32, &[3])?;
+        assert_eq!(tensor.byte_len(), 12);
+        assert!(tensor.address().as_ptr().cast::<f32>().is_aligned());
+        // The tensor pins the allocator and its library independently of this handle.
+        drop(allocator);
+        drop(tensor);
+    }
+    println!("PASS: shared tensor capability matches {device}");
     let build = |graph| {
         InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))

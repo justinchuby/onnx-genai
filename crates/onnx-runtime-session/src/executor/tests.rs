@@ -12542,7 +12542,7 @@ fn sub_byte_view_bounds_respects_signed_element_strides() {
 #[test]
 fn device_binding_validation_rejects_geometry_overflow() {
     let element_count = usize::MAX / 4;
-    let error = bindings::required_binding_bytes(DataType::Float64, &[element_count], "huge");
+    let error = crate::tensor::required_binding_bytes(DataType::Float64, &[element_count], "huge");
     assert!(matches!(error, Err(SessionError::ShapeOverflow { .. })));
 }
 
@@ -15213,6 +15213,19 @@ fn an_undersized_external_buffer_is_refused_with_the_size_it_needed() {
         message.contains('8'),
         "the error must state the byte count supplied, got: {message}"
     );
+
+    let committed_error = exec
+        .allocate_device_binding_committed(
+            "kv".into(),
+            Some("kvout".into()),
+            DataType::Float32,
+            vec![4],
+            vec![4],
+            8,
+            Vec::new(),
+        )
+        .expect_err("an undersized committed device binding must be refused");
+    assert_eq!(committed_error.to_string(), message);
 }
 
 /// A null pointer is refused rather than turned into a binding that faults on

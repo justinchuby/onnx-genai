@@ -87,10 +87,12 @@ allocation and keeps the backend library loaded until release. Callers must
 retain the tensor through synchronous execution and exclusively borrow
 writable outputs. This API currently allocates dense FP32 tensors on Metal. Drift shared tensors and
 plugin-provided allocations implement the nxrt EP API
-`ExternalDeviceAllocation` contract. Use `ExternalMemorySpec::dense_input`
-and `dense_output` to describe the corresponding Session bindings. The
-Session binding call requires the owner to remain alive on the selected
-provider device until GPU work and the binding are finished.
+`ExternalDeviceAllocation` contract. For synchronous runs, use
+`ExternalTensorBinding::input` and `output` with
+`InferenceSession::run_with_external_tensor_bindings`. The descriptor borrows
+input memory immutably and output memory exclusively. The caller still
+verifies device affinity and synchronous completion. Use persistent Session
+bindings for capture and asynchronous use.
 The [decoder validation](native/decoder-validation.md) measures this path
 with real ONNX prefill and decode.
 

@@ -436,6 +436,70 @@ pub(crate) struct DeviceBindingSpec {
     pub(crate) committed_ranges: Option<Vec<std::ops::Range<usize>>>,
 }
 
+impl DeviceBindingSpec {
+    fn validate_geometry(&self) -> Result<(&str, usize)> {
+        let name = binding_name(
+            self.bind_input,
+            &self.input_name,
+            self.output_name.as_deref(),
+        )?;
+        validate_logical_shape(name, &self.physical_shape, &self.logical_shape)?;
+        let required = required_binding_bytes(self.dtype, &self.physical_shape, name)?.max(1);
+        Ok((name, required))
+    }
+}
+
+/// The graph port used in diagnostics for this binding.
+pub(crate) fn binding_name<'a>(
+    bind_input: bool,
+    input: &'a str,
+    output: Option<&'a str>,
+) -> Result<&'a str> {
+    if bind_input {
+        return Ok(input);
+    }
+    output.ok_or_else(|| SessionError::ExternalBuffer {
+        binding: input.to_string(),
+        reason:
+            "it binds neither an input nor an output; select a graph port for this device binding"
+                .into(),
+    })
+}
+
+pub(crate) fn required_binding_bytes(
+    dtype: DataType,
+    physical_shape: &[usize],
+    binding: &str,
+) -> Result<usize> {
+    if dtype == DataType::String {
+        return Err(SessionError::Internal(format!(
+            "device binding '{binding}' cannot represent tensor(string); pass a Tensor::from_strings host input or collect a host output"
+        )));
+    }
+    checked_expected_bytes(dtype, physical_shape).ok_or_else(|| SessionError::ShapeOverflow {
+        value: format!("device binding '{binding}'"),
+        dims: physical_shape.to_vec(),
+    })
+}
+
+pub(crate) fn validate_binding_capacity(
+    binding: &str,
+    dtype: DataType,
+    physical_shape: &[usize],
+    required: usize,
+    available: usize,
+) -> Result<()> {
+    if available < required {
+        return Err(SessionError::ExternalBuffer {
+            binding: binding.to_string(),
+            reason: format!(
+                "{physical_shape:?} of {dtype:?} needs {required} bytes but the allocation has {available}; pass a larger buffer or reduce the physical shape"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The parameters for [`DeviceIoBinding::from_external_memory`], grouped the
 /// same way [`DeviceBindingSpec`] groups the allocating constructor's.
 ///
@@ -467,7 +531,7 @@ impl ExternalMemorySpec {
         input_name: impl Into<String>,
         dtype: DataType,
         shape: &[usize],
-        allocation: &impl ExternalDeviceAllocation,
+        allocation: &(impl ExternalDeviceAllocation + ?Sized),
     ) -> Self {
         Self::input(
             input_name,
@@ -488,7 +552,7 @@ impl ExternalMemorySpec {
         output_name: impl Into<String>,
         dtype: DataType,
         shape: &[usize],
-        allocation: &mut impl ExternalDeviceAllocation,
+        allocation: &mut (impl ExternalDeviceAllocation + ?Sized),
     ) -> Self {
         Self::output(
             output_name,
@@ -579,6 +643,15 @@ impl DeviceIoBinding {
         allocator: Arc<dyn ExecutionProvider>,
         spec: DeviceBindingSpec,
     ) -> Result<Self> {
+        let (binding, required) = spec.validate_geometry()?;
+        let allocation_bytes = spec.allocation_bytes.unwrap_or(required).max(1);
+        validate_binding_capacity(
+            binding,
+            spec.dtype,
+            &spec.physical_shape,
+            required,
+            allocation_bytes,
+        )?;
         let DeviceBindingSpec {
             input_name,
             bind_input,
@@ -589,30 +662,9 @@ impl DeviceIoBinding {
             expose_logical_input_shape,
             decode_freeze_safe_mask,
             fixed_physical_strides,
-            allocation_bytes,
+            allocation_bytes: _,
             committed_ranges,
         } = spec;
-        if dtype == DataType::String {
-            return Err(SessionError::Internal(format!(
-                "device binding '{input_name}' cannot represent tensor(string); pass a Tensor::from_strings host input or collect a host output"
-            )));
-        }
-        validate_logical_shape(&physical_shape, &logical_shape)?;
-        let bytes = checked_expected_bytes(dtype, &physical_shape)
-            .ok_or_else(|| SessionError::ShapeOverflow {
-                value: format!("device binding '{input_name}'"),
-                dims: physical_shape.clone(),
-            })?
-            .max(1);
-        let allocation_bytes = allocation_bytes.unwrap_or(bytes).max(1);
-        if allocation_bytes < bytes {
-            return Err(SessionError::ExternalBuffer {
-                binding: input_name,
-                reason: format!(
-                    "allocation is {allocation_bytes} bytes but physical shape {physical_shape:?} needs {bytes}"
-                ),
-            });
-        }
         let allocator_for_buffer = allocator.clone();
         let default_range;
         let ranges = match committed_ranges.as_deref() {
@@ -692,6 +744,39 @@ impl DeviceIoBinding {
         ptr: *mut core::ffi::c_void,
         len_bytes: usize,
     ) -> Result<Self> {
+        let (binding, required) = spec.validate_geometry()?;
+        validate_binding_capacity(
+            binding,
+            spec.dtype,
+            &spec.physical_shape,
+            required,
+            len_bytes,
+        )?;
+        // Borrowed memory only has to satisfy the dtype's alignment. The EP's
+        // 64-byte figure is an *allocation* requirement it imposes on memory it
+        // hands out, not a precondition for reading memory someone else owns —
+        // the same distinction the zero-copy initializer path already makes.
+        let alignment = crate::executor::host_dtype_alignment(spec.dtype);
+        if !ptr.is_null() && !ptr.addr().is_multiple_of(alignment) {
+            return Err(SessionError::ExternalBuffer {
+                binding: binding.to_string(),
+                reason: format!(
+                    "it is at address {:#x}, which is not a multiple of the {alignment}-byte \
+                     alignment {:?} requires; allocate it with at least that alignment",
+                    ptr.addr(),
+                    spec.dtype
+                ),
+            });
+        }
+        // SAFETY: delegated to this function's own contract; the size check
+        // above is the part that can be verified here.
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_mut_parts(ptr, allocator.device_id(), required, alignment)
+        }
+        .ok_or_else(|| SessionError::ExternalBuffer {
+            binding: binding.to_string(),
+            reason: "it is null; pass the address of a real allocation".to_string(),
+        })?;
         let DeviceBindingSpec {
             input_name,
             bind_input,
@@ -705,51 +790,6 @@ impl DeviceIoBinding {
             allocation_bytes: _,
             committed_ranges: _,
         } = spec;
-        if dtype == DataType::String {
-            return Err(SessionError::Internal(format!(
-                "external binding '{input_name}' cannot represent tensor(string); pass a Tensor::from_strings host input or collect a host output"
-            )));
-        }
-        validate_logical_shape(&physical_shape, &logical_shape)?;
-        let required = checked_expected_bytes(dtype, &physical_shape)
-            .ok_or_else(|| SessionError::ShapeOverflow {
-                value: format!("device binding '{input_name}'"),
-                dims: physical_shape.clone(),
-            })?
-            .max(1);
-        if len_bytes < required {
-            return Err(SessionError::ExternalBuffer {
-                binding: input_name,
-                reason: format!(
-                    "it is {len_bytes} bytes but {physical_shape:?} of {dtype:?} needs \
-                     {required}; pass a buffer at least that large or reduce the physical shape"
-                ),
-            });
-        }
-        // Borrowed memory only has to satisfy the dtype's alignment. The EP's
-        // 64-byte figure is an *allocation* requirement it imposes on memory it
-        // hands out, not a precondition for reading memory someone else owns —
-        // the same distinction the zero-copy initializer path already makes.
-        let alignment = crate::executor::host_dtype_alignment(dtype);
-        if !ptr.is_null() && !ptr.addr().is_multiple_of(alignment) {
-            return Err(SessionError::ExternalBuffer {
-                binding: input_name,
-                reason: format!(
-                    "it is at address {:#x}, which is not a multiple of the {alignment}-byte \
-                     alignment {dtype:?} requires; allocate it with at least that alignment",
-                    ptr.addr()
-                ),
-            });
-        }
-        // SAFETY: delegated to this function's own contract; the size check
-        // above is the part that can be verified here.
-        let buffer = unsafe {
-            DeviceBuffer::from_borrowed_mut_parts(ptr, allocator.device_id(), required, alignment)
-        }
-        .ok_or_else(|| SessionError::ExternalBuffer {
-            binding: input_name.clone(),
-            reason: "it is null; pass the address of a real allocation".to_string(),
-        })?;
         let validation_registration = allocator.register_device_validation_owner()?;
         Ok(Self {
             input_name,
@@ -1002,7 +1042,12 @@ impl DeviceIoBinding {
     }
 
     pub fn set_logical_shape(&mut self, shape: Vec<usize>) -> Result<()> {
-        validate_logical_shape(&self.physical_shape, &shape)?;
+        let name = binding_name(
+            self.bind_input,
+            &self.input_name,
+            self.output_name.as_deref(),
+        )?;
+        validate_logical_shape(name, &self.physical_shape, &shape)?;
         self.logical_shape = shape;
         Ok(())
     }
@@ -1012,22 +1057,20 @@ impl DeviceIoBinding {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<()> {
-        validate_logical_shape(&physical_shape, &logical_shape)?;
-        let required = checked_expected_bytes(self.dtype, &physical_shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
-                value: format!("device binding '{}'", self.input_name),
-                dims: physical_shape.clone(),
-            }
-        })?;
-        if required > self.buffer().len() {
-            return Err(SessionError::ExternalBuffer {
-                binding: self.input_name.clone(),
-                reason: format!(
-                    "shape {physical_shape:?} needs {required} bytes but allocation has {}",
-                    self.buffer().len()
-                ),
-            });
-        }
+        let name = binding_name(
+            self.bind_input,
+            &self.input_name,
+            self.output_name.as_deref(),
+        )?;
+        validate_logical_shape(name, &physical_shape, &logical_shape)?;
+        let required = required_binding_bytes(self.dtype, &physical_shape, name)?;
+        validate_binding_capacity(
+            name,
+            self.dtype,
+            &physical_shape,
+            required,
+            self.buffer().len(),
+        )?;
         self.physical_shape = physical_shape;
         self.logical_shape = logical_shape;
         Ok(())
@@ -1398,7 +1441,7 @@ impl DeviceIoBinding {
     }
 }
 
-fn validate_logical_shape(physical: &[usize], logical: &[usize]) -> Result<()> {
+fn validate_logical_shape(binding: &str, physical: &[usize], logical: &[usize]) -> Result<()> {
     if physical.len() != logical.len()
         || physical
             .iter()
@@ -1406,7 +1449,7 @@ fn validate_logical_shape(physical: &[usize], logical: &[usize]) -> Result<()> {
             .any(|(&capacity, &valid)| valid > capacity)
     {
         return Err(SessionError::Internal(format!(
-            "device binding logical shape {logical:?} exceeds physical capacity {physical:?}"
+            "device binding '{binding}' logical shape {logical:?} exceeds physical capacity {physical:?}; supply a logical shape within capacity"
         )));
     }
     Ok(())

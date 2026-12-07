@@ -2,8 +2,7 @@
 
 use crate::{EpError, Result};
 use onnx_runtime_ir::{DataType, checked_expected_bytes};
-use std::ffi::{CString, c_char, c_void};
-use std::path::Path;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
@@ -49,7 +48,7 @@ pub struct PluginSharedTensorAllocator {
     allocate: Allocate,
     release_tensor: Release,
     release_allocator: Release,
-    _library: libloading::Library,
+    _image: Arc<super::code::NativeCodeImage>,
 }
 
 // SAFETY: the ABI allows its context to move between threads. Allocation is serialized.
@@ -58,23 +57,16 @@ unsafe impl Send for PluginSharedTensorAllocator {}
 unsafe impl Sync for PluginSharedTensorAllocator {}
 
 impl PluginSharedTensorAllocator {
-    /// Discover the allocator for the same plugin registration used by the Session.
-    ///
-    /// # Safety
-    /// The image and its dependency libraries must be trusted and implement this ABI.
-    pub unsafe fn load(path: &Path, registration: Option<&str>) -> Result<Option<Arc<Self>>> {
-        let registration = CString::new(registration.unwrap_or_default()).map_err(|_| {
-            EpError::KernelFailed("shared tensor plugin registration contains a NUL byte".into())
-        })?;
-        // SAFETY: native code trust is required by the caller.
-        let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
-            EpError::KernelFailed(format!(
-                "load shared tensor plugin '{}': {error}",
-                path.display()
-            ))
-        })?;
-        // SAFETY: a trusted image exposes the versioned symbol with this signature.
-        let Ok(get) = (unsafe { library.get::<Get>(b"nxrt_get_shared_tensor_allocator\0") }) else {
+    pub(super) fn from_image(
+        image: &Arc<super::code::NativeCodeImage>,
+        registration: Option<&CStr>,
+    ) -> Result<Option<Arc<Self>>> {
+        // SAFETY: a configured plugin image exposes the versioned symbol with this signature.
+        let Ok(get) = (unsafe {
+            image
+                .library()
+                .get::<Get>(b"nxrt_get_shared_tensor_allocator\0")
+        }) else {
             return Ok(None);
         };
         let mut api = SharedTensorApi::default();
@@ -83,7 +75,7 @@ impl PluginSharedTensorAllocator {
         let status = unsafe {
             get(
                 VERSION,
-                registration.as_ptr(),
+                registration.unwrap_or(c"").as_ptr(),
                 &mut api,
                 error.as_mut_ptr(),
                 error.len(),
@@ -113,7 +105,7 @@ impl PluginSharedTensorAllocator {
             allocate,
             release_tensor,
             release_allocator,
-            _library: library,
+            _image: Arc::clone(image),
         })))
     }
 

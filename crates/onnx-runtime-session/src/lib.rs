@@ -54,6 +54,7 @@ mod node_execution_state;
 pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
 mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
+pub use external_tensor_binding::ExternalTensorBinding;
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
@@ -85,6 +86,7 @@ pub struct SessionBufferAllocation<'a> {
 
 mod epcontext;
 mod executor;
+mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
 mod input;
