@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        248,
+        251,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        311,
+        316,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8062,6 +8062,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Constant", 1),
     ("", "ConstantOfShape", 1),
     ("", "Conv", 1),
+    ("", "ConvInteger", 10),
     ("", "ConvTranspose", 1),
     ("", "Cos", 7),
     ("", "Cosh", 9),
@@ -8177,6 +8178,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Pack", 29),
     ("", "Pad", 1),
     ("", "Pow", 1),
+    ("", "QLinearConv", 10),
     ("", "QLinearMatMul", 10),
     ("", "QuantizeLinear", 10),
     ("", "QuantizeLinear", 13),
@@ -8277,6 +8279,9 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Unpack", 29),
     ("", "Unsqueeze", 1),
     ("", "Unsqueeze", 13),
+    ("", "Upsample", 1),
+    ("", "Upsample", 7),
+    ("", "Upsample", 9),
     ("", "Where", 1),
     ("", "Xor", 1),
     ("ai.onnx.ml", "ArrayFeatureExtractor", 1),
