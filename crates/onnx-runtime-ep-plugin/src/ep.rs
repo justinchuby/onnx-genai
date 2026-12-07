@@ -1030,8 +1030,6 @@ pub(super) fn shape_inference_reads_runtime_values(
             node.inputs.get(1).is_some_and(Option::is_some)
                 || node.inputs.get(2).is_some_and(Option::is_some)
         }
-        // Every other shared rule in the current census consumes shape-data:
-        // ConstantOfShape, Expand, STFT, and Tile.
         ShapeInference::ReductionFromInput { .. } | ShapeInference::SqueezeFromInput => {
             node.inputs.get(1).is_some_and(Option::is_some)
         }
@@ -2207,9 +2205,11 @@ mod tests {
                     .collect(),
                 vec![ValueId(100)],
             );
-            if op == "Unsqueeze" {
-                node.version = Some(13);
-            }
+            node.version = match op {
+                "STFT" => Some(17),
+                "Unsqueeze" => Some(13),
+                _ => None,
+            };
             let shapes = vec![vec![Some(1)]; inputs];
             let strategy = crate::compute::ShapeInference::for_node(&node, &shapes, 1);
             assert!(
