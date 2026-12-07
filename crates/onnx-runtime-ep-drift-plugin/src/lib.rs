@@ -1104,8 +1104,8 @@ impl ExecutionProvider for DriftProvider {
                     [DataType::Float32, DataType::Int32 | DataType::Int64]
                 ) && GatherElements::new(node, opset, shapes).is_some();
             }
-            if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool") {
-                return float_inputs && region::WindowPool::new(node, shapes).is_some();
+            if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool" | "LpPool") {
+                return float_inputs && region::WindowPool::new(node, opset, shapes).is_some();
             }
             if node.op_type == "GatherND" {
                 return dtypes == [DataType::Float32, DataType::Int64]
@@ -1383,7 +1383,7 @@ impl ExecutionProvider for DriftProvider {
         if let Some(elements) = GatherElements::new(node, opset, shapes) {
             return elements.compile(&self.backend, shapes);
         }
-        if let Some(pool) = region::WindowPool::new(node, shapes) {
+        if let Some(pool) = region::WindowPool::new(node, opset, shapes) {
             return pool.compile(&self.backend, shapes);
         }
         if let Some(gather_nd) = GatherNd::new(node, opset, shapes) {

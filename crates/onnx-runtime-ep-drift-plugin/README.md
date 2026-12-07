@@ -70,6 +70,9 @@ support their scalar attributes and run inside a single Drift graph. FP32
 `com.microsoft::BiasGelu` broadcasts a runtime bias over the last axis and
 applies the standard GELU in that graph.
 
+FP32 LpPool supports NCHW rank-four inputs, positive powers, strides and
+explicit floor-mode padding with unit dilation.
+
 The FP32 spatial kernels include NCHW Conv with explicit padding, grouped
 runtime weights, stride, dilation and optional bias. Windowed AveragePool
 and MaxPool support floor-mode two-dimensional kernels with explicit

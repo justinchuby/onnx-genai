@@ -151,6 +151,60 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_lp_pool(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let data = [
+        -2_f32, 1., 0., 3., -4., 2., 1., -3., 2., 0., 4., -2., 5., 0., -1.,
+    ];
+    let x = Tensor::from_f32(&[1, 1, 3, 5], &data)?;
+    for power in [1i32, 2, 3] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let a = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 5]));
+        let b = graph.create_named_value("out", DataType::Float32, static_shape([1, 1, 4, 3]));
+        graph.add_input(a);
+        graph.add_output(b);
+        let mut node = Node::new(NodeId(0), "LpPool", vec![Some(a)], vec![b]);
+        node.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![2, 3]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, 2]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![2, 1, 0, 1]));
+        if power != 2 {
+            node.attributes
+                .insert("p".into(), Attribute::Int(i64::from(power)));
+        }
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        let mut expected = Vec::new();
+        for y in 0..4_i32 {
+            for x in 0..3_i32 {
+                let mut sum = 0.0f32;
+                for h in y - 2..y {
+                    for w in 2 * x - 1..2 * x + 2 {
+                        if (0..3).contains(&h) && (0..5).contains(&w) {
+                            sum += data[(h * 5 + w) as usize].abs().powi(power);
+                        }
+                    }
+                }
+                expected.push(sum.powf(1.0 / power as f32));
+            }
+        }
+        let values = actual[0].to_vec_f32();
+        anyhow::ensure!(
+            actual[0].shape == [1, 1, 4, 3]
+                && values.len() == expected.len()
+                && values
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 2e-5),
+            "strict LpPool p={power} expected {expected:?}, got {values:?}"
+        );
+        println!("PASS: strict FP32 LpPool p={power} with strided asymmetric padding");
+    }
+    Ok(())
+}
+
 fn check_reverse_sequence(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3895,6 +3949,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_cast_like(build)?;
     check_bit_cast(build)?;
     check_reverse_sequence(build)?;
+    check_lp_pool(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

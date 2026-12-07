@@ -1229,6 +1229,79 @@ static ml_drift::TensorHandle MeanVarianceNormalization(
       centered, builder.Tile(denominator, shape), OperationType::kDiv);
 }
 
+static ml_drift::TensorHandle LpPool(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input,
+    const ml_drift::BHWC &shape, const int32_t *parameters) {
+  using namespace ml_drift;
+  const auto src = input.tensor_desc.GetBHWCShape();
+  if (shape.b != src.b || shape.h != src.h ||
+      std::any_of(parameters, parameters + 4, [](int v) { return v <= 0; }) ||
+      parameters[4] < 0 || parameters[5] < 0 || parameters[6] <= 0 ||
+      int64_t(shape.w - 1) * parameters[2] + parameters[0] > INT32_MAX ||
+      int64_t(shape.c - 1) * parameters[3] + parameters[1] > INT32_MAX) {
+    throw std::invalid_argument("ML Drift LpPool has invalid or unrepresentable window geometry");
+  }
+  const int power = parameters[6];
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("src", input.tensor_desc);
+  op->AddDstTensor("dst", output.tensor_desc);
+  op->args_.AddInt("kh", parameters[0]);
+  op->args_.AddInt("kw", parameters[1]);
+  op->args_.AddInt("sh", parameters[2]);
+  op->args_.AddInt("sw", parameters[3]);
+  op->args_.AddInt("pt", parameters[4]);
+  op->args_.AddInt("pl", parameters[5]);
+  if (power > 2) {
+    op->args_.AddFloat("power", float(power));
+    op->args_.AddFloat("root", 1.0f / float(power));
+  }
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int y = linear / args.dst.Batch();
+  int c = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (y >= args.dst.Width() || c >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  int top = y * args.sh - args.pt;
+  float4 values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int x = s * 4 + lane;
+    if (x < args.dst.Channels()) {
+      int left = x * args.sw - args.pl;
+      float sum = 0.0f;
+      for (int h = max(0, top); h < min(args.src.Width(), top + args.kh); ++h) {
+        for (int w = max(0, left); w < min(args.src.Channels(), left + args.kw); ++w) {
+          float4 packed = args.src.Read(h, c, w / 4, b);
+          float value = packed[w % 4];
+)";
+  if (power == 1) {
+    op->code_ += "          sum += fabs(value);\n";
+  } else if (power == 2) {
+    op->code_ += "          sum += value * value;\n";
+  } else {
+    op->code_ += "          if (value != 0.0f) { sum += pow(fabs(value), args.power); }\n";
+  }
+  op->code_ += "        }\n      }\n";
+  if (power == 2) {
+    op->code_ += "      sum = sqrt(sum);\n";
+  } else if (power > 2) {
+    op->code_ += "      if (sum != 0.0f) { sum = pow(sum, args.root); }\n";
+  }
+  op->code_ += R"(
+      values[lane] = sum;
+    }
+  }
+  args.dst.Write(values, y, c, s, b);
+}
+)";
+  builder.AddGpuOperation({input}, output, std::move(op), "onnx_lp_pool");
+  return output;
+}
+
 static ml_drift::TensorHandle Shrink(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
     const int32_t *parameters) {
@@ -1346,6 +1419,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION &&
           node.op != NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION &&
           node.op != NXRT_DRIFT_REGION_SHRINK &&
+          node.op != NXRT_DRIFT_REGION_LP_POOL &&
           (node.op < NXRT_DRIFT_REGION_LRN_HEIGHT ||
            node.op > NXRT_DRIFT_REGION_LRN_CHANNELS)) {
         throw std::invalid_argument(
@@ -1784,6 +1858,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         values.push_back(LpNormalization(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION) {
         values.push_back(MeanVarianceNormalization(builder, left, instruction.geometry));
+      } else if (node.op == NXRT_DRIFT_REGION_LP_POOL) {
+        values.push_back(LpPool(builder, left, output_shape, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_SHRINK) {
         values.push_back(Shrink(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {

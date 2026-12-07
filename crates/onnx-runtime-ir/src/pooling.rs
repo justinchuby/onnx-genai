@@ -27,19 +27,21 @@ pub struct Window2d {
     pub pads: [i32; 4],
     pub include_pad: bool,
     pub max: bool,
+    pub lp_power: Option<i32>,
 }
 
 impl Window2d {
     pub fn parse(node: &Node) -> Result<Self, &'static str> {
         let max = match node.op_type.as_str() {
-            "AveragePool" => false,
+            "AveragePool" | "LpPool" => false,
             "MaxPool" => true,
-            _ => return Err("expected AveragePool or MaxPool"),
+            _ => return Err("expected AveragePool, MaxPool, or LpPool"),
         };
         let mut kernel = None;
         let mut strides = [1, 1];
         let mut pads = [0; 4];
         let mut include_pad = false;
+        let mut lp_power = (node.op_type == "LpPool").then_some(2);
         for (name, attr) in &node.attributes {
             match name.as_str() {
                 "kernel_shape" => kernel = positive_pool_values(attr, 1),
@@ -51,7 +53,15 @@ impl Window2d {
                 "dilations" if attr.as_ints() == Some(&[1, 1]) => {}
                 "ceil_mode" if attr.as_int() == Some(0) => {}
                 "storage_order" if max && attr.as_int() == Some(0) => {}
-                "count_include_pad" if !max => {
+                "p" if lp_power.is_some() => {
+                    lp_power = Some(
+                        attr.as_int()
+                            .and_then(|p| i32::try_from(p).ok())
+                            .filter(|&p| p > 0)
+                            .ok_or("LpPool requires positive i32 p")?,
+                    );
+                }
+                "count_include_pad" if !max && lp_power.is_none() => {
                     include_pad = match attr.as_int() {
                         Some(0) => false,
                         Some(1) => true,
@@ -72,6 +82,7 @@ impl Window2d {
             pads,
             include_pad,
             max,
+            lp_power,
         })
     }
 

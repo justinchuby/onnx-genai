@@ -1691,8 +1691,9 @@ pub(super) struct WindowPool {
 }
 
 impl WindowPool {
-    pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if !node.is_default_domain()
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if (node.op_type == "LpPool" && opset < 18)
+            || !node.is_default_domain()
             || !matches!(node.inputs.as_slice(), [Some(_)])
             || !matches!(node.outputs.as_slice(), [Some(_)])
         {
@@ -1702,6 +1703,15 @@ impl WindowPool {
         let spec = onnx_runtime_ir::pooling::Window2d::parse(node).ok()?;
         let output = spec.output_shape(shape).ok()?;
         bhwc(&output)?;
+        if spec.lp_power.is_some()
+            && (0..2).any(|axis| {
+                (output[axis + 2] as i64 - 1) * i64::from(spec.strides[axis])
+                    + i64::from(spec.kernel[axis])
+                    > i64::from(i32::MAX)
+            })
+        {
+            return None;
+        }
         Some(Self {
             spec,
             input: bhwc(shape)?,
@@ -1721,14 +1731,19 @@ impl WindowPool {
         let [kh, kw] = self.spec.kernel;
         let [sh, sw] = self.spec.strides;
         let [pt, pl, pb, pr] = self.spec.pads;
-        let op = if self.spec.max {
-            43
-        } else if self.spec.include_pad {
-            45
+        let (op, geometry) = if let Some(power) = self.spec.lp_power {
+            (70, [kh, kw, sh, sw, pt, pl, power, 0])
         } else {
-            44
+            let op = if self.spec.max {
+                43
+            } else if self.spec.include_pad {
+                45
+            } else {
+                44
+            };
+            (op, [kh, kw, sh, sw, pt, pl, pb, pr])
         };
-        let result = program.emit(op, 0, 0, output, [kh, kw, sh, sw, pt, pl, pb, pr]);
+        let result = program.emit(op, 0, 0, output, geometry);
         program.compile(backend, shapes, self.output, result, "compile Pool")
     }
 }

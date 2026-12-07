@@ -781,7 +781,7 @@ impl ShapeInference {
             }
 
 
-            "AveragePool" | "MaxPool" if num_outputs == 1 => {
+            "AveragePool" | "MaxPool" | "LpPool" if num_outputs == 1 => {
                 match onnx_runtime_ir::pooling::Window2d::parse(node) {
                     Ok(spec) => Self::WindowPool(spec),
                     Err(reason) => Self::Declined {
