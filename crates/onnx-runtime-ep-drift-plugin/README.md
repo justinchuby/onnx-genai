@@ -145,6 +145,10 @@ planner supplies per-axis sampling tables for GPU interpolation.
 Legacy FP32 Upsample uses the same GPU interpolation with asymmetric
 coordinates, including NCHW height and width attributes, per-axis scale
 attributes, and runtime scales through opset 9.
+If, Loop and Scan use the native Session graph compiler for control decisions.
+With fallback disabled, their subgraphs use Drift for admitted tensor
+kernels. Values crossing the graph-kernel ABI boundary must be fixed-width
+tensors. Scan-8 and unbound external initializers are outside that ABI path.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.
