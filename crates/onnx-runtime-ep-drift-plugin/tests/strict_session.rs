@@ -3972,6 +3972,86 @@ fn check_gated_operations(
     Ok(())
 }
 
+fn check_linear_attention_gate(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [1, 2, 2];
+    let activations = [-100.0f32, 100.0, -1.0, 0.5];
+    let beta_input = [-4.0f32, -0.5, 0.0, 3.0];
+    let bias = [0.5f32, -1.0];
+    let scales = [-2.0f32, -0.25];
+    let a = Tensor::from_f32(&shape, &activations)?;
+    let b = Tensor::from_f32(&shape, &beta_input)?;
+    let bias_tensor = Tensor::from_f32(&[2], &bias)?;
+    let scale_tensor = Tensor::from_f32(&[2], &scales)?;
+    for (provide_b, beta, keep_output_slot) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let mut feeds = vec![("a", &a), ("bias", &bias_tensor), ("scale", &scale_tensor)];
+        if provide_b {
+            feeds.push(("b", &b));
+        }
+        let mut ports: Vec<_> = feeds
+            .iter()
+            .map(|(name, tensor)| {
+                let port = graph.create_named_value(
+                    *name,
+                    DataType::Float32,
+                    static_shape(tensor.shape.iter().copied()),
+                );
+                graph.add_input(port);
+                Some(port)
+            })
+            .collect();
+        if keep_output_slot && !provide_b {
+            ports.push(None);
+        }
+        let decay = graph.create_named_value("decay", DataType::Float32, static_shape(shape));
+        graph.add_output(decay);
+        let mut outputs = vec![Some(decay)];
+        if keep_output_slot {
+            outputs.push(beta.then(|| {
+                let port = graph.create_named_value("beta", DataType::Float32, static_shape(shape));
+                graph.add_output(port);
+                port
+            }));
+        }
+        let mut node =
+            Node::new_with_output_slots(NodeId(0), "LinearAttentionGate", ports, outputs);
+        node.domain = "com.microsoft".into();
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let result = session.run(&feeds)?;
+        assert_eq!(result.len(), if beta { 2 } else { 1 });
+        assert_eq!(result[0].shape, shape);
+        for (i, actual) in result[0].to_vec_f32().into_iter().enumerate() {
+            let z = activations[i] + bias[i % 2];
+            let expected = (z.max(0.0) + (-z.abs()).exp().ln_1p()) * scales[i % 2];
+            assert!(
+                (actual - expected).abs() < 2e-5,
+                "gate decay [{i}]: {actual} != {expected}"
+            );
+        }
+        if beta {
+            for (input, actual) in beta_input.into_iter().zip(result[1].to_vec_f32()) {
+                let expected = 1.0 / (1.0 + (-input).exp());
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "gate beta: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    println!("PASS: strict FP32 LinearAttentionGate stabilizes Softplus and handles optional beta");
+    Ok(())
+}
+
 fn check_group_query_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -10318,6 +10398,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_gated_operations(build)?;
+    check_linear_attention_gate(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

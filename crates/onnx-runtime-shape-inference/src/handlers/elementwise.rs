@@ -18,6 +18,22 @@ pub fn unary(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn linear_attention_gate(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    unary(ctx)?;
+    if ctx.node.outputs.get(1).is_some_and(Option::is_some) {
+        if !ctx.has_input(3) {
+            return Err(ShapeInferError::Invalid {
+                op: "LinearAttentionGate".into(),
+                detail: "input b is required when beta is requested".into(),
+            });
+        }
+        if let Some(beta) = ctx.input_type(3).cloned() {
+            ctx.set_output_type(1, beta);
+        }
+    }
+    Ok(())
+}
+
 fn trig(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let node = ctx.node;
     let opset = ctx.opset(&node.domain);
@@ -368,6 +384,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     ] {
         reg.register("com.microsoft", op, 1, unary);
     }
+    reg.register(
+        "com.microsoft",
+        "LinearAttentionGate",
+        1,
+        linear_attention_gate,
+    );
 }
 
 #[cfg(test)]

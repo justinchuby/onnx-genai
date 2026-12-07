@@ -920,6 +920,96 @@ impl GatedOperation {
     }
 }
 
+pub(super) struct LinearAttentionGate {
+    activation: [i32; 4],
+    param: [i32; 4],
+    with_beta: bool,
+    output_slots: usize,
+}
+
+impl LinearAttentionGate {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain != "com.microsoft"
+            || node.op_type != "LinearAttentionGate"
+            || opset != 1
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), ..] if node.inputs.len() <= 4)
+            || !matches!(node.outputs.as_slice(), [Some(_)] | [Some(_), _])
+            || shapes.len() != node.inputs.len()
+        {
+            return None;
+        }
+        let [_, _, heads] = shapes[0].as_slice() else {
+            return None;
+        };
+        if shapes[1] != [*heads] || shapes[2] != [*heads] {
+            return None;
+        }
+        let with_beta = node.outputs.get(1).is_some_and(Option::is_some);
+        let has_b = node.inputs.get(3).is_some_and(Option::is_some);
+        if (with_beta && !has_b) || (has_b && shapes[3] != shapes[0]) {
+            return None;
+        }
+        Some(Self {
+            activation: bhwc(&shapes[0])?,
+            param: bhwc(&shapes[1])?,
+            with_beta,
+            output_slots: node.outputs.len(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut inputs = vec![self.activation, self.param, self.param];
+        if self.with_beta {
+            inputs.push(self.activation);
+        }
+        let mut program = RegionProgram::new(inputs);
+        let shifted = program.pointwise(0, 0, 1, self.activation);
+        let positive = program.pointwise(51, shifted, 0, self.activation);
+        let decay = program.pointwise(1, positive, 2, self.activation);
+        let mut results = vec![decay];
+        let mut output_shapes = vec![Some(shapes[0].clone())];
+        if self.with_beta {
+            results.push(program.pointwise(7, 3, 0, self.activation));
+            output_shapes.push(Some(shapes[0].clone()));
+        }
+        output_shapes.resize(self.output_slots, None);
+        let handle = program.compile_handle(backend, &results, "compile LinearAttentionGate")?;
+        Ok(Box::new(LinearAttentionGateKernel {
+            bound_inputs: shapes.len(),
+            inner: super::DriftKernel {
+                handle,
+                output_shapes,
+                input_shapes: shapes[..if self.with_beta { 4 } else { 3 }].to_vec(),
+                backend: Arc::clone(backend),
+            },
+        }))
+    }
+}
+
+struct LinearAttentionGateKernel {
+    bound_inputs: usize,
+    inner: super::DriftKernel,
+}
+
+impl Kernel for LinearAttentionGateKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.bound_inputs {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift LinearAttentionGate expected {} input slots, got {}",
+                self.bound_inputs,
+                inputs.len()
+            )));
+        }
+        self.inner
+            .execute(&inputs[..self.inner.input_shapes.len()], outputs)
+    }
+}
+
 struct RegionProgram {
     inputs: Vec<[i32; 4]>,
     constants: Vec<Option<f32>>,

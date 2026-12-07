@@ -688,7 +688,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        255,
+        256,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -697,7 +697,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        320,
+        321,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8341,6 +8341,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "GroupQueryAttention", 1),
     ("com.microsoft", "LayerNormalization", 1),
     ("com.microsoft", "LinearAttention", 1),
+    ("com.microsoft", "LinearAttentionGate", 1),
     ("com.microsoft", "MRotaryEmbedding", 1),
     ("com.microsoft", "MatMulNBits", 1),
     ("com.microsoft", "MoE", 1),

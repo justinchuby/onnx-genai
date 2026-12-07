@@ -97,7 +97,11 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if node.domain == "com.microsoft"
         && matches!(
             op,
-            "MultiHeadAttention" | "MRotaryEmbedding" | "GatedAdd" | "GatedRMSNorm"
+            "MultiHeadAttention"
+                | "MRotaryEmbedding"
+                | "GatedAdd"
+                | "GatedRMSNorm"
+                | "LinearAttentionGate"
         )
         && opset == 1
     {

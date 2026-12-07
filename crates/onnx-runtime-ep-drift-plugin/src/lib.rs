@@ -1533,6 +1533,13 @@ impl ExecutionProvider for DriftProvider {
             if region::GatedOperation::parse(node, opset, shapes).is_some() {
                 return float_inputs;
             }
+            if region::LinearAttentionGate::parse(node, opset, shapes).is_some() {
+                return dtypes.len() == node.inputs.len()
+                    && dtypes
+                        .iter()
+                        .zip(&node.inputs)
+                        .all(|(dtype, slot)| slot.is_none() || *dtype == DataType::Float32);
+            }
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
@@ -2057,6 +2064,9 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(gate) = region::GatedOperation::parse(node, opset, shapes) {
+            return gate.compile(&self.backend, shapes);
+        }
+        if let Some(gate) = region::LinearAttentionGate::parse(node, opset, shapes) {
             return gate.compile(&self.backend, shapes);
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
