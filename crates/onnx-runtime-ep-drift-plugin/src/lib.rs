@@ -17,6 +17,7 @@ mod arg_reduce;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod eye_like;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
@@ -98,6 +99,7 @@ struct Backend {
     compile_gather_elements: CompileGatherElements,
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
+    compile_eye_like: eye_like::Compile,
     compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
@@ -166,6 +168,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_reverse_sequence: *library
                     .get(b"nxrt_drift_compile_reverse_sequence")
+                    .map_err(symbol_error)?,
+                compile_eye_like: *library
+                    .get(b"nxrt_drift_compile_eye_like")
                     .map_err(symbol_error)?,
                 compile_select: *library
                     .get(b"nxrt_drift_compile_select")
@@ -972,6 +977,9 @@ impl ExecutionProvider for DriftProvider {
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
+            if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
+                return eye.supports(dtypes);
+            }
             if let Some(reverse) = reverse_sequence::ReverseSequence::parse(node, opset, shapes) {
                 return reverse.supports(dtypes);
             }
@@ -1190,6 +1198,9 @@ impl ExecutionProvider for DriftProvider {
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
+            return Ok(eye.prepare(Arc::clone(&self.backend)));
         }
         if let Some(reverse) = reverse_sequence::ReverseSequence::parse(node, opset, shapes) {
             return Ok(reverse.prepare(Arc::clone(&self.backend)));

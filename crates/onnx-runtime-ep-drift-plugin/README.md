@@ -44,6 +44,8 @@ ReverseSequence reverses each runtime-length prefix in batch-first or
 time-first order and preserves the underlying tensor bytes.
 FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
+EyeLike generates rectangular numeric or boolean matrices on the GPU,
+including explicit output dtype and diagonals outside the matrix.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

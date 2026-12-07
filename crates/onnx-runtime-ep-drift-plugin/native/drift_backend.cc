@@ -4437,6 +4437,102 @@ nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
   }
 }
 
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
+                            uint32_t one_high, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift EyeLike geometry is missing");
+    const auto [rows, cols, diagonal, width] =
+        std::array<int32_t, 4>{geometry[0], geometry[1], geometry[2], geometry[3]};
+    Channels(geometry, 2);
+    if (width != 1 && width != 2 && width != 4 && width != 8) {
+      throw std::invalid_argument("ML Drift EyeLike needs 1-, 2-, 4-, or 8-byte elements");
+    }
+    const int64_t words = (int64_t(rows) * cols * width + 3) / 4;
+    if (words > INT32_MAX - 3) {
+      throw std::invalid_argument("ML Drift EyeLike exceeds backend word capacity");
+    }
+    const BHWC shape(1, 1, 1, int(words));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    // GLES requires a bound runtime source even for a generated tensor.
+    const BHWC scalar_shape(1, 1, 1, 1);
+    const auto zero = builder.AddTensor(scalar_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("zero", zero.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("columns", cols);
+    op->args_.AddInt("diagonal", diagonal);
+    op->args_.AddInt("elements", rows * cols);
+    op->args_.AddUint("one_low", one_low);
+    if (width == 8) {
+      op->args_.AddUint("one_high", one_high);
+    } else {
+      op->args_.AddInt("per_word", 4 / width);
+      op->args_.AddUint("bits_per_element", 8 * width);
+    }
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.dst.Slices()) return;
+  int4 packed = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word_index = s * 4 + lane;
+    if (word_index < args.dst.Channels()) {
+      uint word = ucl::Reinterpret<int, uint>(args.zero.Read(0, 0, 0).x);
+)";
+    if (width == 8) {
+      op->code_ += R"(
+      int index = word_index / 2;
+      if (index % args.columns - index / args.columns == args.diagonal) {
+        if (word_index % 2 == 0) {
+          word = args.one_low;
+        } else {
+          word = args.one_high;
+        }
+      }
+)";
+    } else {
+      op->code_ += R"(
+      for (int i = 0; i < args.per_word; ++i) {
+        int index = word_index * args.per_word + i;
+        if (index < args.elements &&
+            index % args.columns - index / args.columns == args.diagonal) {
+          word |= args.one_low << (ucl::Convert<uint>(i) * args.bits_per_element);
+        }
+      }
+)";
+    }
+    op->code_ += R"(
+      packed[lane] = ucl::Reinterpret<uint, int>(word);
+    }
+  }
+  args.dst.Write(packed, 0, 0, s);
+}
+)";
+    builder.AddGpuOperation({zero}, output, std::move(op), "onnx_eye_like");
+    graph->inputs = {zero.id};
+    graph->input_ports = {{scalar_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift EyeLike",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
                               void *const *outputs, char *error,
                               size_t error_size) {

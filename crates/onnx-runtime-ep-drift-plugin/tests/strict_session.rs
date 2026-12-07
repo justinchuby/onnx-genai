@@ -151,6 +151,58 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_eye_like(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let shape = [3, 5];
+    let matrix = Tensor::from_f32(&shape, &[f32::NAN; 15])?;
+    for (dtype, diagonal, pattern) in [
+        (None, 0, u64::from(1.0_f32.to_bits())),
+        (Some(DataType::Bool), -1, 1),
+        (Some(DataType::Float16), 1, 0x3c00),
+        (Some(DataType::BFloat16), 2, 0x3f80),
+        (Some(DataType::Int32), i64::MIN, 1),
+        (Some(DataType::Float64), 0, 1.0_f64.to_bits()),
+        (Some(DataType::Uint64), i64::MAX, 1),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let output_type = dtype.unwrap_or(DataType::Float32);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let y = graph.create_named_value("y", output_type, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "EyeLike", vec![Some(x)], vec![y]);
+        if let Some(dtype) = dtype {
+            node.attributes
+                .insert("dtype".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        }
+        if diagonal != 0 {
+            node.attributes.insert("k".into(), Attribute::Int(diagonal));
+        }
+        graph.insert_node(node);
+        let result = build(graph)?.run(&[("x", &matrix)])?;
+        let width = output_type.byte_size();
+        let expected: Vec<_> = (0..15_i64)
+            .flat_map(|i| {
+                let bits = if i % 5 - i / 5 == diagonal {
+                    pattern
+                } else {
+                    0
+                };
+                bits.to_le_bytes().into_iter().take(width)
+            })
+            .collect();
+        anyhow::ensure!(
+            result[0].dtype == output_type
+                && result[0].shape == shape
+                && result[0].as_bytes() == expected,
+            "strict EyeLike {output_type:?}, diagonal={diagonal}, returned {:?}",
+            result[0].as_bytes()
+        );
+        println!("PASS: strict EyeLike {output_type:?} diagonal={diagonal}");
+    }
+    Ok(())
+}
+
 fn check_high_rank_transpose(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4298,6 +4350,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_center_crop_pad(build)?;
     check_group_normalization(build)?;
     check_high_rank_transpose(build)?;
+    check_eye_like(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;
