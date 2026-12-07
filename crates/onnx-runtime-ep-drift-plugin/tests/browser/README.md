@@ -69,10 +69,10 @@ signed-zero tie. It runs GroupedMatMul twice with different INT64 routes and
 checks the exact output order. It loads a serialized ONNX model with a
 canonical SumToShape function and verifies the retained GPU partition. It
 checks value gradients of real exported ONNX attention models, including
-NaN propagation through the causal additive mask and dynamic BOOL masks, then
-decodes PPM and CMYK JPEG 2000 through ImageDecoder and checks the runtime
-HWC shapes and exact RGB pixels. The GPU graphs submit hardware
-WebGPU work and map output buffers asynchronously.
+NaN propagation through the causal additive mask and dynamic BOOL masks.
+It verifies packed BF16 TopK values and tie order, then decodes PPM and CMYK
+JPEG 2000 and checks the runtime HWC shapes and exact RGB pixels. The GPU
+graphs submit hardware WebGPU work and map output buffers asynchronously.
 
 Application hosts can link `native/emscripten/preload.c`, export
 `_nxrt_drift_browser_open_library` and the `ccall` and `FS` runtime methods,
