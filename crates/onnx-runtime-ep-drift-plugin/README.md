@@ -397,6 +397,10 @@ Standard LayerNormalization (opset 17+, rank 1–4) supports FLOAT, FLOAT16
 and BFLOAT16 with FLOAT stash precision and any subset of its optional
 FLOAT mean and inverse standard deviation outputs. Packed inputs retain
 normalized and affine intermediate rounding on the GPU.
+Standard InstanceNormalization also supports FLOAT16 from opset 6 and
+BFLOAT16 from opset 22. It accepts rank 3 and higher with one-dimensional
+channel scale and bias, computes spatial statistics and the affine transform
+in FP32, then rounds the result to the output dtype.
 
 Opset-29 LogCumSumExp runs inclusive GPU prefixes along any valid
 axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates

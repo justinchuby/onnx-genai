@@ -504,6 +504,9 @@ typedef struct NxrtDriftLayerNormalization {
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
     const NxrtDriftLayerNormalization *geometry, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
+    const NxrtDriftLayerNormalization *geometry, char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
                                   int32_t storage, char *error, size_t error_size);

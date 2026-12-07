@@ -197,6 +197,7 @@ struct Backend {
     compile_stable_unary: stable_unary::Compile,
     compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
     compile_layer_normalization: layer_normalization::Compile,
+    compile_instance_normalization: layer_normalization::Compile,
     compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
     compile_sum_to_shape: sum_to_shape::Compile,
     compile_det: det::Compile,
@@ -365,6 +366,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
+                    .map_err(symbol_error)?,
+                compile_instance_normalization: *library
+                    .get(b"nxrt_drift_compile_instance_normalization")
                     .map_err(symbol_error)?,
                 compile_layer_normalization: *library
                     .get(b"nxrt_drift_compile_layer_normalization")
@@ -1249,6 +1253,12 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     .is_some()
+                    || layer_normalization::Spec::claim_instance(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
+                    .is_some()
                     || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
                         .is_some()
             })
@@ -1284,6 +1294,11 @@ impl ExecutionProvider for DriftProvider {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
         }
         if let Some(spec) = elementary_contrib::Spec::claim(request.node, request.graph, opset) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(spec) =
+            layer_normalization::Spec::claim_instance(request.node, request.graph, opset)
+        {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {

@@ -2582,6 +2582,85 @@ fn check_skip_normalization(
     Ok(())
 }
 
+fn check_packed_instance_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    fn graph(dtype: DataType, opset: u64, shape: &[usize], affine: &[usize]) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        let scale = graph.create_named_value("scale", dtype, static_shape(affine.iter().copied()));
+        let bias = graph.create_named_value("bias", dtype, static_shape(affine.iter().copied()));
+        for id in [x, scale, bias] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "InstanceNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        ));
+        graph
+    }
+
+    for (dtype, opset) in [(DataType::Float16, 6), (DataType::BFloat16, 22)] {
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&v| {
+                    match dtype {
+                        DataType::Float16 => half::f16::from_f32(v).to_bits(),
+                        _ => half::bf16::from_f32(v).to_bits(),
+                    }
+                    .to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        };
+        let round = |v| match dtype {
+            DataType::Float16 => half::f16::from_f32(v).to_f32(),
+            _ => half::bf16::from_f32(v).to_f32(),
+        };
+        let data = [0.25, -1.5, 2.5, 510., -112., 38., 1., 4., -2., 2., 2.5, -1.].map(round);
+        let scale = [1.234, 0.859, -0.71].map(round);
+        let bias = [0.11, -0.3, 0.15].map(round);
+        for shape in [&[1, 3, 3][..], &[2, 2, 1, 1, 3], &[2, 2, 0]] {
+            let count: usize = shape.iter().product();
+            let c = shape[1];
+            let mut session = build(graph(dtype, opset, shape, &[c]))?;
+            let mut expected = Vec::new();
+            for (row, values) in data[..count].chunks_exact(3).enumerate() {
+                let mean = values.iter().sum::<f32>() / 3.;
+                let centered = values.iter().map(|&v| v - mean).collect::<Vec<_>>();
+                let residual = centered.iter().sum::<f32>() / 3.;
+                let centered = centered.iter().map(|v| v - residual).collect::<Vec<_>>();
+                let variance = centered.iter().map(|v| v * v).sum::<f32>() / 3.;
+                let deviation = (variance + 1e-5).sqrt();
+                expected.extend(
+                    centered
+                        .iter()
+                        .map(|&v| v / deviation * scale[row % c] + bias[row % c]),
+                );
+            }
+            let x = Tensor::from_raw(dtype, shape.to_vec(), &encode(&data[..count]))?;
+            let scale = Tensor::from_raw(dtype, vec![c], &encode(&scale[..c]))?;
+            let bias = Tensor::from_raw(dtype, vec![c], &encode(&bias[..c]))?;
+            let outputs = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+            assert_eq!(outputs[0].dtype, dtype);
+            assert_eq!(outputs[0].shape, shape);
+            assert_eq!(outputs[0].as_bytes(), encode(&expected));
+        }
+        assert!(build(graph(dtype, opset, &[1, 2, 3], &[1, 2])).is_err());
+        assert!(build(graph(dtype, opset, &[1, 2, 3], &[3])).is_err());
+    }
+    assert!(build(graph(DataType::BFloat16, 21, &[1, 2, 3], &[2])).is_err());
+    println!(
+        "PASS: FP16/BF16 InstanceNormalization uses FP32 GPU statistics and exact channel affine shapes"
+    );
+    Ok(())
+}
+
 fn check_packed_layer_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -16450,6 +16529,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_variadic(build)?;
     check_normalization(build)?;
     check_packed_layer_normalization(build)?;
+    check_packed_instance_normalization(build)?;
     check_skip_normalization(build)?;
     check_lp_normalization(build)?;
     check_mean_variance_normalization(build)?;
