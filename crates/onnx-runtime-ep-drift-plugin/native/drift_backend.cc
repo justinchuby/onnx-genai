@@ -4643,6 +4643,181 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_grid_sample(const int32_t shape[5], int32_t points,
+                              int32_t rank, int32_t mode, int32_t padding,
+                              int32_t align_corners, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if ((rank != 2 && rank != 3) || mode < 0 || mode > 2 ||
+        (mode == 2 && rank != 2) || padding < 0 || padding > 2 ||
+        (align_corners != 0 && align_corners != 1) || (rank == 2 && shape[2] != 1)) {
+      throw std::invalid_argument("ML Drift GridSample has unsupported rank or sampling attributes");
+    }
+    const int32_t grid_factors[] = {shape[0], points, rank};
+    const int32_t result_factors[] = {shape[0], shape[1], points};
+    const BHWC input_shape(1, 1, 1, Channels(shape, 5));
+    const BHWC grid_shape(1, 1, 1, Channels(grid_factors, 3));
+    const BHWC result_shape(1, 1, 1, Channels(result_factors, 3));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto data = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto coordinates = builder.AddTensor(grid_shape, DataType::kFloat32);
+    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
+    const int slices = (result_shape.c + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("data", data.tensor_desc);
+    op->AddSrcTensor("coordinates", coordinates.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("channels", shape[1]);
+    op->args_.AddInt("depth", shape[2]);
+    op->args_.AddInt("height", shape[3]);
+    op->args_.AddInt("width", shape[4]);
+    op->args_.AddInt("points", points);
+    op->args_.AddInt("rank", rank);
+    op->args_.AddInt("mode", mode);
+    op->args_.AddInt("padding", padding);
+    op->args_.AddInt("align", align_corners);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  int4 extent = ucl::Init<int4>(1);
+  extent.x = args.width;
+  extent.y = args.height;
+  extent.z = args.depth;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int location = index % args.points;
+    int batch_channel = index / args.points;
+    int batch = batch_channel / args.channels;
+    int grid_index = (batch * args.points + location) * args.rank;
+    float4 position = ucl::Init<float4>(0.0f);
+    bool in_range = true;
+    for (int axis = 0; axis < args.rank; ++axis) {
+      int offset = grid_index + axis;
+      float coordinate = args.coordinates.Read(0, 0, offset / 4)[offset % 4];
+      if (!(fabs(coordinate) <= 3.402823466e38f)) {
+        in_range = false;
+        break;
+      }
+      float size = ucl::Convert<float>(extent[axis]);
+      if (args.padding == 2 && (coordinate < -1.0f || coordinate > 1.0f)) {
+        // Reflect in normalized space to avoid overflow from scaling a distant coordinate.
+        float cycle = coordinate + 1.0f;
+        cycle -= 4.0f * floor(cycle * 0.25f);
+        coordinate = min(cycle, 4.0f - cycle) - 1.0f;
+      }
+      if (args.padding == 1) coordinate = clamp(coordinate, -1.0f, 1.0f);
+      float scale = 0.5f * (size - ucl::Convert<float>(args.align));
+      float pixel = coordinate * scale + (size - 1.0f) * 0.5f;
+      if (args.padding != 0) pixel = clamp(pixel, 0.0f, size - 1.0f);
+      if (pixel < -2.0f || pixel > size + 1.0f) {
+        in_range = false;
+        break;
+      }
+      position[axis] = pixel;
+    }
+    if (!in_range) continue;
+    int taps = 1;
+    int first = 0;
+    if (args.mode == 1) taps = 2;
+    if (args.mode == 2) { taps = 4; first = -1; }
+    int tap_count = taps * taps;
+    if (args.rank == 3) tap_count *= taps;
+    int base = batch_channel * args.depth * args.height * args.width;
+    float sum = 0.0f;
+    for (int tap = 0; tap < tap_count; ++tap) {
+      int remaining = tap;
+      int4 pixel_index = ucl::Init<int4>(0);
+      float weight = 1.0f;
+      bool valid = true;
+      for (int axis = 0; axis < args.rank; ++axis) {
+        float lower = floor(position[axis]);
+        float fraction = position[axis] - lower;
+        float pixel = lower;
+        if (args.mode == 0) {
+          float even = 2.0f * floor(0.5f * lower);
+          if (fraction > 0.5f || (fraction == 0.5f && lower != even)) pixel += 1.0f;
+        } else {
+          int displacement = first + remaining % taps;
+          remaining /= taps;
+          pixel += ucl::Convert<float>(displacement);
+          float distance = fabs(fraction - ucl::Convert<float>(displacement));
+          if (args.mode == 1) {
+            weight *= 1.0f - distance;
+          } else if (distance <= 1.0f) {
+            weight *= ((1.25f * distance - 2.25f) * distance) * distance + 1.0f;
+          } else if (distance < 2.0f) {
+            weight *= ((-0.75f * distance + 3.75f) * distance - 6.0f) * distance + 3.0f;
+          } else {
+            weight = 0.0f;
+          }
+        }
+        float size = ucl::Convert<float>(extent[axis]);
+        if (args.padding == 2 && extent[axis] > 1) {
+          float low = -0.5f * ucl::Convert<float>(1 - args.align);
+          float span = size - ucl::Convert<float>(args.align);
+          float cycle = pixel - low;
+          cycle -= (2.0f * span) * floor(cycle / (2.0f * span));
+          pixel = low + min(cycle, 2.0f * span - cycle);
+        }
+        if (args.padding != 0) pixel = clamp(pixel, 0.0f, size - 1.0f);
+        // Bound the conversion independently of rounded-up FP32 extents.
+        if (pixel < 0.0f || pixel >= 2147483648.0f) { valid = false; break; }
+        int coordinate = ucl::Convert<int>(pixel);
+        if (coordinate >= extent[axis]) {
+          if (args.padding == 0) { valid = false; break; }
+          coordinate = extent[axis] - 1;
+        }
+        pixel_index[axis] = coordinate;
+      }
+      if (valid) {
+        int source = base + (pixel_index.z * args.height + pixel_index.y) * args.width + pixel_index.x;
+        float sampled_value = args.data.Read(0, 0, source / 4)[source % 4];
+        if (args.mode == 0) {
+          sum = sampled_value;
+        } else {
+          sum += weight * sampled_value;
+        }
+      }
+    }
+    result[lane] = sum;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({data, coordinates}, output, std::move(op), "onnx_grid_sample");
+    graph->inputs = {data.id, coordinates.id};
+    graph->input_ports = {{input_shape}, {grid_shape}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{result_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift GridSample",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
                          char *error, size_t error_size) {
   try {

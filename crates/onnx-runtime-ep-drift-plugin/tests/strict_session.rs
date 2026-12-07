@@ -3868,6 +3868,143 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_grid_sample(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let samples = [
+        -2.5, -1.25, -1.0, -1.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 3.5, 4.25,
+    ];
+    for (opset, shape, modes) in [
+        (
+            16,
+            &[2, 2, 3, 4][..],
+            &["nearest", "bilinear", "bicubic"][..],
+        ),
+        (20, &[2, 2, 2, 3, 4][..], &["nearest", "linear"][..]),
+    ] {
+        let rank = shape.len() - 2;
+        for &mode in modes {
+            for padding in ["zeros", "border", "reflection"] {
+                for align in [0, 1] {
+                    let mut graph = Graph::new();
+                    graph.opset_imports.insert(String::new(), opset);
+                    let x = graph.create_named_value(
+                        "x",
+                        DataType::Float32,
+                        static_shape(shape.iter().copied()),
+                    );
+                    graph.add_input(x);
+                    let mut spatial: Vec<_> = (0..rank)
+                        .map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("grid_{axis}"))))
+                        .collect();
+                    let grid_shape =
+                        [&[Dim::Static(2)][..], &spatial, &[Dim::Static(rank)]].concat();
+                    let grid = graph.create_named_value("grid", DataType::Float32, grid_shape);
+                    graph.add_input(grid);
+                    spatial.splice(..0, [Dim::Static(2), Dim::Static(2)]);
+                    let output = graph.create_named_value("output", DataType::Float32, spatial);
+                    graph.add_output(output);
+                    let mut node = Node::new(
+                        NodeId(0),
+                        "GridSample",
+                        vec![Some(x), Some(grid)],
+                        vec![output],
+                    );
+                    node.attributes
+                        .insert("mode".into(), Attribute::String(mode.into()));
+                    node.attributes
+                        .insert("padding_mode".into(), Attribute::String(padding.into()));
+                    node.attributes
+                        .insert("align_corners".into(), Attribute::Int(align));
+                    graph.insert_node(node);
+                    let mut reference = InferenceSession::from_graph(graph.clone())?;
+                    let mut session = build(graph)?;
+                    let values: Vec<_> = (0..shape.iter().product::<usize>())
+                        .map(|i| ((i * 7 % 29) as f32 - 14.0) * 0.25)
+                        .collect();
+                    let input = Tensor::from_f32(shape, &values)?;
+                    for width in [3, 2, 0, 3] {
+                        let mut geometry = vec![1; rank + 2];
+                        geometry[0] = 2;
+                        geometry[rank - 1] = 2;
+                        geometry[rank] = width;
+                        geometry[rank + 1] = rank;
+                        let coords: Vec<_> = (0..geometry.iter().product::<usize>())
+                            .map(|i| samples[(i + i / 12) % samples.len()])
+                            .collect();
+                        let grid = Tensor::from_f32(&geometry, &coords)?;
+                        let feeds = [("x", &input), ("grid", &grid)];
+                        let expected = reference.run(&feeds)?;
+                        let actual = session.run(&feeds)?;
+                        assert_eq!(actual[0].shape, expected[0].shape);
+                        let tolerance = if mode == "nearest" { 0.0 } else { 2e-5 };
+                        for (actual, expected) in actual[0]
+                            .to_vec_f32()
+                            .into_iter()
+                            .zip(expected[0].to_vec_f32())
+                        {
+                            assert!(
+                                (actual - expected).abs() <= tolerance,
+                                "{mode} {padding} align={align}, rank={rank}: {actual} != {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Exercise the producer and consumer through the plugin boundary with a dynamic grid.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 20);
+    let theta = graph.create_named_value("theta", DataType::Float32, static_shape([1, 2, 3]));
+    let size = graph.create_named_value("size", DataType::Int64, static_shape([4]));
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
+    for port in [theta, size, input] {
+        graph.add_input(port);
+    }
+    let height = Dim::Symbolic(graph.intern_symbol("sample_height"));
+    let width = Dim::Symbolic(graph.intern_symbol("sample_width"));
+    let grid = graph.create_named_value(
+        "grid",
+        DataType::Float32,
+        vec![Dim::Static(1), height, width, Dim::Static(2)],
+    );
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![Dim::Static(1), Dim::Static(1), height, width],
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "AffineGrid",
+        vec![Some(theta), Some(size)],
+        vec![grid],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "GridSample",
+        vec![Some(input), Some(grid)],
+        vec![output],
+    ));
+    graph.add_output(output);
+    let mut session = build(graph)?;
+    let theta = Tensor::from_f32(&[1, 2, 3], &[1., 0., 0., 0., 1., 0.])?;
+    let input = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
+    for (size, expected) in [
+        ([1, 1, 2, 2], &[1., 2., 3., 4.][..]),
+        ([1, 1, 1, 1], &[2.5][..]),
+    ] {
+        let size = Tensor::from_i64(&[4], &size)?;
+        let actual = session.run(&[("theta", &theta), ("size", &size), ("x", &input)])?;
+        assert_eq!(actual[0].to_vec_f32(), expected);
+    }
+    println!(
+        "PASS: strict GridSample CPU parity across sampling modes and padding, dynamic AffineGrid producer"
+    );
+    Ok(())
+}
+
 fn check_col2im(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (rank, input_shape, geometries) in [
         (
@@ -5824,6 +5961,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_grid_sample(build)?;
     check_col2im(build)?;
     check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;

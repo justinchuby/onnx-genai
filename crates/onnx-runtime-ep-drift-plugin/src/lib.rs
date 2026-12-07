@@ -22,6 +22,7 @@ mod col2im;
 mod compress;
 mod dropout;
 mod eye_like;
+mod grid_sample;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
@@ -116,6 +117,7 @@ struct Backend {
     compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
     compile_col2im: col2im::Compile,
+    compile_grid_sample: grid_sample::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -201,6 +203,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_grid_sample: *library
+                    .get(b"nxrt_drift_compile_grid_sample")
                     .map_err(symbol_error)?,
                 compile_col2im: *library
                     .get(b"nxrt_drift_compile_col2im")
@@ -1052,6 +1057,22 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "GridSample" {
+            let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
+            if dtypes != [DataType::Float32, DataType::Float32]
+                || grid_sample::GridSample::parse(node, opset, &ranks).is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift GridSample needs two FP32 tensors with compatible spatial ranks and sampling attributes",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         let shapes = shapes
             .iter()
             .map(|shape| as_static_shape(shape))
@@ -1320,6 +1341,13 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "GridSample" {
+            let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
+            let grid = grid_sample::GridSample::parse(node, opset, &ranks).ok_or_else(|| {
+                EpError::KernelFailed("ML Drift GridSample requires supported sampling attributes and matching 2-D or 3-D tensors".into())
+            })?;
+            return Ok(grid.prepare(Arc::clone(&self.backend)));
         }
         if let Some(col2im) = col2im::Col2Im::parse(node, opset, shapes) {
             return Ok(col2im.prepare(Arc::clone(&self.backend)));

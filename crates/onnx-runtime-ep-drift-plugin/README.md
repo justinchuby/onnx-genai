@@ -81,6 +81,9 @@ Col2Im folds FP32 columns into N-dimensional images on the GPU, with
 runtime image and block shapes, per-axis strides and dilations, and asymmetric padding.
 AffineGrid generates 2-D and 3-D FP32 sampling grids on the GPU from
 affine matrices and a runtime INT64 size, with either corner alignment mode.
+GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
+outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
+and zeros, border or reflection padding.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.
