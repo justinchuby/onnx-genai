@@ -327,6 +327,43 @@ fn run_packed_top_k(
     Ok(())
 }
 
+fn run_packed_log_softmax(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 13);
+    let dtype = DataType::Float16;
+    let x = graph.create_named_value("x", dtype, static_shape([2, 2]));
+    let y = graph.create_named_value("y", dtype, static_shape([2, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "LogSoftmax", vec![Some(x)], vec![y]));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    let bytes: Vec<_> = [0u16, 0xcc40, 0xfc00, 0xfc00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let input = Tensor::from_raw(dtype, vec![2, 2], &bytes)?;
+    let outputs = session.run(&[("x", &input)])?;
+    let words: Vec<_> = outputs[0]
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|word| u16::from_le_bytes([word[0], word[1]]))
+        .collect();
+    if outputs[0].dtype != dtype
+        || outputs[0].shape != [2, 2]
+        || !matches!(&words[..], [0x8001, 0xcc40, left, right]
+            if left & 0x7fff > 0x7c00 && right & 0x7fff > 0x7c00)
+    {
+        return Err(format!("strict browser FP16 LogSoftmax returned {words:#06x?}").into());
+    }
+    println!("PASS strict browser FP16 LogSoftmax for a tiny tail and an invalid row");
+    Ok(())
+}
+
 fn run_image_decoder(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -432,6 +469,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_sum_to_shape(provider.clone())?;
     run_onnax_attention_dv(provider.clone())?;
     run_packed_top_k(provider.clone())?;
+    run_packed_log_softmax(provider.clone())?;
     run_image_decoder(provider)
 }
 
