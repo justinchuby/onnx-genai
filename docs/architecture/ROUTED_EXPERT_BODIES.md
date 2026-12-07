@@ -88,6 +88,71 @@ to estimate costs. This synchronous choice adds neither selective paging nor
 asynchronous overlap. Explicit estimates need separate calibration and matched
 measurements before making a performance claim.
 
+## Bounded hybrid expert cache
+
+`ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(encoded_bytes,
+cpu_miss_share, max_batch_rows)?)` opts into a bounded LRU of complete target
+programs per routed operator. Configure it through the same placement fork above. Eligibility still
+comes from explicit expert IDs. This follows the hot-expert / CPU-miss split in
+[llama.cpp's MoE cache](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md).
+
+Small batches warm the cache on the target until it is full. Hits always use
+the target. After filling, a fixed-point accumulator applies the configured CPU
+share to eligible misses across requests. Selected hits and target misses are
+protected for the entire route snapshot; additional misses use CPU when they
+cannot fit. Eviction never exceeds the configured entry capacity. Large batches
+use the existing uncached target path. A budget smaller than one complete expert
+selects CPU. No measured latency improvement is implied by this policy.
+
+Capacity is computed from original encoded operands, including scales and zero
+points. It bounds retained programs by encoded weight size, rather than claiming
+a hard VRAM or process RSS ceiling. Target-derived allocations remain governed
+by the provider allocator and existing execution resource context. There is no
+per-expert resource admission.
+
+Cached programs receive activation inputs and immutable original expert slices
+as initializers. Retained inline owners or certified mapping leases establish
+identity and lifetime; a changed mapping generation invalidates programs.
+Mutable or uncertified source operands, including allocator copies that no longer
+alias an original inline owner, clear the cache and execute on CPU using
+the current bytes. No whole-bank decoding, repacking or copied source cache is
+introduced. The exporter still supports only the encodings listed above, and
+the target must actually support the complete exported graph and Host output
+boundary. This does not enable the CUDA fused MoE path's separate compiler.
+
+Execution remains synchronous. Cached placement explicitly declines device graph
+capture because a request can compile, evict or execute CPU experts. Target
+failure propagates without fallback and caller Y remains unpublished. A cached
+program's live scratch requirement must fit the operation's admitted bound;
+its metadata reply is queried afresh rather than reused from a different kernel.
+
+CPU CI compares nonzero cached experts with the original unfused Native graph,
+covering warming, hits, fractional CPU misses, capacity, large batches, eviction,
+mutable source changes and retry after a target failure. Its reference adapter
+uses the existing Native owned-output compiler and copies into the test output;
+it does not change production compiler boundaries or establish GPU residency.
+The ignored `hybrid_cache_gpu_retains_nonzero_experts_and_splits_cpu_misses`
+test requires `NXRT_HYBRID_MOE_TEST_PLUGIN`, with optional
+`NXRT_HYBRID_MOE_TEST_PROVIDER` (default `ml_drift`) and
+`NXRT_HYBRID_MOE_TEST_DEVICE` (default `metal`). It requests strict target claims
+and treats missing libraries, unsupported graphs and numerical mismatches as
+failures. A resource-enabled plugin with a Native arena factory is required
+for this loaded-model test; ship its matching device runtime assets as well.
+
+On M1 Max, the loaded affine UINT4 test passed four changing route snapshots
+against the unfused Native oracle: six actual MLX body calls and three total
+body compilations (one unbound body plus two retained experts). The cache held
+two experts, and CPU executed the full-cache misses with CPU miss share 1.0.
+The test ran with ORT unavailable. This proves mixed numerical execution and
+program reuse on this device, rather than a VRAM or latency measurement.
+
+Targeted Native validation passed eight Session tests (seven hardware-only tests
+were excluded), three placement API tests, seven CPU dispatch placement/scratch
+tests and strict Clippy for EP API, CPU EP
+and Session across all targets. The five cache tests include nonzero arithmetic
+and a changed mutable operand. The hardware-only cache test was then run
+explicitly and passed with no skips or CPU fallback for target bodies.
+
 ## Execution and ownership
 
 The selected versioned factory exports a complete tensor graph and finishes the
@@ -117,11 +182,11 @@ body declares metadata-ready, step-scoped scratch through the existing kernel
 workspace API. Preparation caches a prefix maximum over every possible group
 row count, including alignment, because smaller groups can require more scratch
 than larger ones. Minimum capacity suffices; preference alone does not force
-growth. No metadata query or checkout occurs in the expert loop. The prefix
+growth. For static and estimated-cost placement, no metadata query or checkout occurs in the expert loop. The prefix
 cache is scoped to the target provider's execution context, with transactional replacement
 on context changes. The outer wrapper reports Deferred metadata and resolves
 its bound at live preparation, before parent admission; it cannot assume the
-outer CPU context covers a different provider's requirements. Each body receives
+outer CPU context covers a different provider's requirements. Each uncached body receives
 its original cached metadata reply through live Ready/Bind preparation, resolved
 inside the borrowed lane. HostAdmission is rejected, preserving operation-level
 admission. Deferred body metadata or persistent requirements fail before

@@ -1410,3 +1410,6 @@ mod loaded_source_tests;
 
 #[path = "expert_dispatch_tests/dynamic_selection.rs"]
 mod dynamic_selection;
+
+#[path = "expert_dispatch_tests/cache_selection.rs"]
+mod cache_selection;

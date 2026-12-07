@@ -20,14 +20,29 @@ use std::{
 };
 
 pub(super) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgramBuilder>> {
+    let source = SelectedExpertBody::from_source(graph, node).map_err(error)?;
+    let cold_sources = source
+        .operands()
+        .iter()
+        .map(|operand| {
+            node.inputs[operand.source().get()]
+                .filter(|&id| graph.is_constant_initializer(id))
+                .and_then(|id| match graph.initializers.get(&id) {
+                    Some(onnx_runtime_ir::WeightRef::Inline(tensor)) => Some(tensor.data.clone()),
+                    _ => None,
+                })
+        })
+        .collect();
     Ok(Box::new(Builder {
         config: RoutedMoe::parse(node)?,
-        source: SelectedExpertBody::from_source(graph, node).map_err(error)?,
+        source,
+        cold_sources,
     }))
 }
 struct Builder {
     config: RoutedMoe,
     source: SelectedExpertBody,
+    cold_sources: Vec<Option<onnx_runtime_ir::TensorBytes>>,
 }
 impl ExpertProgramBuilder for Builder {
     fn graph(&self) -> &Graph {
@@ -42,6 +57,7 @@ impl ExpertProgramBuilder for Builder {
         target: Arc<dyn ExecutionProvider>,
         eligible_experts: &[usize],
         placement: ExpertPlacementPolicy,
+        context: onnx_runtime_ep_api::ExpertProgramContext,
     ) -> Result<Box<dyn Kernel>> {
         if eligible_experts.is_empty()
             || eligible_experts.windows(2).any(|p| p[0] >= p[1])
@@ -70,6 +86,12 @@ impl ExpertProgramBuilder for Builder {
             }
             strides.push(current);
         }
+        let cache = match placement {
+            ExpertPlacementPolicy::Cached(policy) => Some(RefCell::new(
+                super::cache::ExpertCache::new(policy, &self.source, self.cold_sources)?,
+            )),
+            _ => None,
+        };
         Ok(Box::new(Dispatched {
             config: self.config,
             source: self.source,
@@ -79,6 +101,8 @@ impl ExpertProgramBuilder for Builder {
             strides,
             scratch: RefCell::new(ScratchPlans::default()),
             context: target.workspace_preparation_context(),
+            cache,
+            compile_context: context,
             _target: target,
         }))
     }
@@ -89,6 +113,8 @@ struct Dispatched {
     body: Box<dyn Kernel>,
     eligible: Vec<bool>,
     placement: ExpertPlacementPolicy,
+    cache: Option<RefCell<super::cache::ExpertCache>>,
+    compile_context: onnx_runtime_ep_api::ExpertProgramContext,
     strides: Vec<Vec<i64>>,
     scratch: RefCell<ScratchPlans>,
     context: WorkspaceContextReader,
@@ -246,7 +272,7 @@ impl Dispatched {
             self.config.k,
             1,
             scratch.entries[0].layout,
-            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+            self.placement != ExpertPlacementPolicy::StaticEligible,
         )?;
         let available = workspace.map_or(0, WorkspaceView::bytes);
         let plan = super::super::typed_workspace::largest_fitting_tile(
@@ -258,7 +284,7 @@ impl Dispatched {
                     self.config.k,
                     rows,
                     scratch.entries[rows - 1].layout,
-                    matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+                    self.placement != ExpertPlacementPolicy::StaticEligible,
                 )
             },
             |plan| plan.layout.bytes(),
@@ -368,19 +394,41 @@ impl Dispatched {
         // Decide each complete expert group once from this immutable snapshot,
         // before the driver or any body may execute. The default static policy
         // borrows its cold eligibility mask without scanning routed tasks.
-        let selected_targets = select_targets(
-            &self.eligible,
-            self.placement,
-            &routes,
-            tile_rows,
-            target_decisions,
-        )?;
+        let use_cache = self
+            .cache
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .borrow_mut()
+                    .prepare(&self.source, inputs, kernel_execution_context, g.tokens)
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let selected_targets = if use_cache {
+            self.cache
+                .as_ref()
+                .expect("cached policy")
+                .borrow_mut()
+                .select(&self.eligible, &routes, target_decisions)?;
+            &*target_decisions
+        } else if matches!(self.placement, ExpertPlacementPolicy::Cached(_)) {
+            &self.eligible
+        } else {
+            select_targets(
+                &self.eligible,
+                self.placement,
+                &routes,
+                tile_rows,
+                target_decisions,
+            )?
+        };
         #[cfg(feature = "tracing")]
         let calibration = crate::trace::expert_calibration_context();
         #[cfg(feature = "tracing")]
         if let Some(context) = &calibration {
             let policy = match self.placement {
                 ExpertPlacementPolicy::StaticEligible => "static_eligible",
+                ExpertPlacementPolicy::Cached(_) => "cached_miss_share",
                 ExpertPlacementPolicy::EstimatedCosts { .. } => "estimated_costs",
             };
             for group in routes.groups() {
@@ -444,6 +492,7 @@ impl Dispatched {
                                 body_y,
                                 scratch,
                                 preparations.entries[group.len() - 1].preparation,
+                                use_cache,
                                 kernel_execution_context,
                             )?;
                             for (local, task) in group.iter().enumerate() {
@@ -516,6 +565,7 @@ impl Dispatched {
         output: &mut [f32],
         scratch: WorkspaceView,
         cached: WorkspacePreparation,
+        use_cache: bool,
         kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         for (local, task) in group.iter().enumerate() {
@@ -552,6 +602,23 @@ impl Dispatched {
                 .with_retained_backing(source.retained_backing()),
             );
         }
+        let mut cache = self
+            .cache
+            .as_ref()
+            .filter(|_| use_cache)
+            .map(|cache| cache.borrow_mut());
+        let body: &dyn Kernel = if let Some(cache) = cache.as_mut() {
+            let body = cache.program(
+                &self.source,
+                group.expert(),
+                self._target.as_ref(),
+                &self.compile_context,
+            )?;
+            views.truncate(1);
+            body
+        } else {
+            self.body.as_ref()
+        };
         let destination = TensorMut::new(
             DevicePtrMut(output.as_mut_ptr().cast()),
             DataType::Float32,
@@ -564,18 +631,18 @@ impl Dispatched {
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();
-        let preparation = self.body.workspace_requirement_for_execution(
+        let preparation = body.workspace_requirement_for_execution(
             &views,
             &destinations,
             &metadata,
             &[OutputMetadata::tensor(DataType::Float32, &shape)],
-            Some(cached),
+            if use_cache { None } else { Some(cached) },
         )?;
         // Resolve actual-view and optional Bind preparation inside the existing
         // lane. HostAdmission is explicitly unsupported: no expert-level loans.
         let bound = cached.require_ready()?;
         let resolved = preparation.resolve_execution::<EpError>(
-            self.body.as_ref(), &views, None, WorkspaceTightFloor::Unresolved,
+            body, &views, None, WorkspaceTightFloor::Unresolved,
             |request| {
                 let WorkspaceAdmissionRequest::Fit(requirement) = request else {
                     return Err(error("expert body requested Host admission; declare bounded Ready/Bind scratch to reuse the operation loan"));
@@ -589,7 +656,7 @@ impl Dispatched {
         // failures. Even zero demand gets an explicit lane, never hidden grants.
         let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
         let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-        self.body.execute_in_context(
+        body.execute_in_context(
             &views,
             &mut destinations,
             kernel_execution_context.for_workspace(Some(used)),
@@ -597,6 +664,15 @@ impl Dispatched {
     }
 }
 impl Kernel for Dispatched {
+    fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
+        if self.cache.is_some() {
+            onnx_runtime_ep_api::CaptureSupport::unsupported(
+                "cached hybrid experts may compile/evict target programs and execute CPU misses; use eager routed execution or disable Cached placement for device-graph capture",
+            )
+        } else {
+            onnx_runtime_ep_api::CaptureSupport::Supported
+        }
+    }
     fn supports_strided_input(&self, index: usize) -> bool {
         // Inspect bank strides ourselves and reject them before reading; never
         // ask the executor to materialize an entire strided expert bank.
@@ -637,14 +713,14 @@ impl Kernel for Dispatched {
             self.config.k,
             1,
             scratch.entries[0].layout,
-            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+            self.placement != ExpertPlacementPolicy::StaticEligible,
         )?;
         let preferred = Plan::new(
             &g,
             self.config.k,
             rows,
             scratch.entries[rows - 1].layout,
-            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+            self.placement != ExpertPlacementPolicy::StaticEligible,
         )?;
         Ok(WorkspaceExecutionPreparation::Ready(WorkspaceRequirement {
             capacity: onnx_runtime_ep_api::CapacityRange::new(

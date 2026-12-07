@@ -102,9 +102,11 @@ pub use provider::{
     WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 mod expert_placement;
-pub use expert_placement::{ExpertCostEstimate, ExpertPlacementPolicy};
+pub use expert_placement::{ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy};
 
-pub use registry::{EpRegistry, ExpertProgramBuilder, KernelFactory, OpKey, OpRegistry};
+pub use registry::{
+    EpRegistry, ExpertProgramBuilder, ExpertProgramContext, KernelFactory, OpKey, OpRegistry,
+};
 pub use tensor::{
     DevicePtr, DevicePtrMut, ExternalMmapRegion, RetainedInputBacking, TensorBacking, TensorMut,
     TensorView,
