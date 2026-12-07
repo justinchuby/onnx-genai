@@ -233,6 +233,33 @@ fn run_onnax_attention_dv(
             }
         }
     }
+    let masked = include_bytes!("../fixtures/onnax-attention-dv-bool-dynamic-op25.onnx");
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_bytes(masked.to_vec())
+        .execution_provider(provider)
+        .build()?;
+    for (mask_bits, expected) in [(&[][..], [0.0; 3]), (&[1, 0, 0, 1][..], [2.0, 2.0, 0.0])] {
+        let mask = Tensor::from_raw(DataType::Bool, vec![2, mask_bits.len() / 2], mask_bits)?;
+        let outputs = session.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("g", &g),
+            ("y", &q),
+            ("mask", &mask),
+        ])?;
+        let mut gradient = [0.0; 96];
+        for (key, weight) in expected.into_iter().enumerate() {
+            gradient[key * 32] = weight;
+        }
+        if outputs[0].shape != [1, 1, 3, 32] || outputs[0].to_vec_f32() != gradient {
+            return Err(format!(
+                "incorrect browser attention value gradient for BOOL mask {mask_bits:?}"
+            )
+            .into());
+        }
+    }
     println!("PASS strict browser Session for exported ONNX attention value gradients");
     Ok(())
 }
