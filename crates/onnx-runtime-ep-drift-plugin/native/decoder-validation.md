@@ -523,6 +523,17 @@ The maximum absolute logit errors were 0.000122, 0.000071 and 0.000055.
 The instrumented replay establishes the submission count. The cross-EP
 latencies above are from the earlier revision.
 
+### Metal command-buffer count after Pow fusion
+
+On `75dcbe3a6`, a private FP32 Pow feeding ReduceMean can join the
+consuming region across an independent node. The instrumented 128-token
+run reduced each phase from four to three submissions, or 48 to 36 across
+12 invocations. The standalone Pow command buffer disappeared. Each phase
+kept one GPU partition with zero host nodes. Greedy tokens matched nxrt
+CPU at `1, 42, 314` with maximum absolute logit errors of 0.000118,
+0.000074 and 0.000055. The remaining small submissions are embedding Gather
+and a separate INT64-to-FP32 conversion.
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
