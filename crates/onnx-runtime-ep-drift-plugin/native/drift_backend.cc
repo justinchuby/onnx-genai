@@ -4643,6 +4643,263 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_dft(const int32_t geometry[8], int32_t inverse,
+                       int32_t real_inverse, const float *twiddles,
+                       const float *chirp, const float *spectrum,
+                       char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift DFT requires a geometry descriptor");
+    const auto [outer, inner, signal_len, components, length, output_len,
+                output_components, fft_len] = std::array<int32_t, 8>{
+        geometry[0], geometry[1], geometry[2], geometry[3], geometry[4],
+        geometry[5], geometry[6], geometry[7]};
+    const bool convolution = fft_len != length;
+    if (fft_len <= 0 || (fft_len & (fft_len - 1)) != 0 || length <= 0 ||
+        signal_len < 0 || (components != 1 && components != 2) ||
+        (output_components != 1 && output_components != 2) ||
+        (convolution && fft_len < int64_t{length} * 2 - 1) ||
+        !twiddles || (convolution && (!chirp || !spectrum))) {
+      throw std::invalid_argument("ML Drift DFT has invalid FFT workspace geometry");
+    }
+    const int32_t signal_factors[] = {outer, inner, signal_len, components};
+    const int32_t work_factors[] = {outer, inner, fft_len, 2};
+    const int32_t result_factors[] = {outer, inner, output_len, output_components};
+    const BHWC signal_shape(1, 1, 1, signal_len == 0 ? 1 : Channels(signal_factors, 4));
+    const BHWC work_shape(1, 1, 1, Channels(work_factors, 4));
+    const BHWC result_shape(1, 1, 1, Channels(result_factors, 4));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    const auto &info = graph->backend->Info();
+    GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto signal = builder.AddTensor(signal_shape, DataType::kFloat32);
+    const auto twiddle = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, std::max(2, fft_len)),
+                                            twiddles);
+    int stages = 0;
+    for (int span = fft_len; span > 1; span /= 2) ++stages;
+
+    // Fixed grids for contiguous four-word slices. Each
+    // butterfly invocation writes two complete complex numbers.
+    auto program = [](const TensorHandle &dst, int channels) {
+      const int slices = (channels + 3) / 4;
+      const int grid_x = std::min(slices, 1024);
+      const int rows = (slices + grid_x - 1) / grid_x;
+      const int grid_y = std::min(rows, 1024);
+      auto op = std::make_unique<FixedGridOperation>(
+          int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+      op->AddDstTensor("dst", dst.tensor_desc);
+      op->args_.AddInt("grid_x", grid_x);
+      op->args_.AddInt("grid_y", grid_y);
+      op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+)";
+      return op;
+    };
+    auto finish = [&](std::unique_ptr<FixedGridOperation> op, std::vector<TensorHandle> sources,
+                      const TensorHandle &target, const char *label) {
+      op->code_ += "  args.dst.Write(result, 0, 0, slice);\n}\n";
+      builder.AddGpuOperation(sources, target, std::move(op), label);
+    };
+
+    auto work = builder.AddTensor(work_shape, DataType::kFloat32);
+    TensorHandle chirp_table, convolution_spectrum;
+    auto load = program(work, work_shape.c);
+    std::vector<TensorHandle> load_inputs = {signal};
+    load->AddSrcTensor("signal", signal.tensor_desc);
+    if (convolution) {
+      chirp_table = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 2 * length), chirp);
+      convolution_spectrum = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 2 * fft_len),
+                                               spectrum);
+      load->AddSrcTensor("chirp", chirp_table.tensor_desc);
+      load_inputs.push_back(chirp_table);
+    }
+    load->args_.AddInt("inner", inner);
+    load->args_.AddInt("signal_len", signal_len);
+    load->args_.AddInt("components", components);
+    load->args_.AddInt("length", length);
+    load->args_.AddInt("fft_len", fft_len);
+    load->args_.AddInt("stages", stages);
+    load->args_.AddInt("real_inverse", real_inverse);
+    load->code_ += R"(
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    int complex_index = word / 2;
+    int batch = complex_index / args.fft_len;
+    int bits = complex_index % args.fft_len;
+    int j = 0;
+    for (int stage = 0; stage < args.stages; ++stage) {
+      j = j * 2 + bits % 2;
+      bits /= 2;
+    }
+    if (j >= args.length) continue;
+    int k = j;
+    float conjugate = 1.0f;
+    if (args.real_inverse != 0 && j > args.length / 2) {
+      k = args.length - j;
+      conjugate = -1.0f;
+    }
+    if (k >= args.signal_len) continue;
+    int source = ((batch / args.inner * args.signal_len + k) * args.inner +
+                  batch % args.inner) * args.components;
+    float4 data = args.signal.Read(0, 0, source / 4);
+    float re = data[source % 4];
+    float im = 0.0f;
+    if (args.components == 2) {
+      im = data[source % 4 + 1] * conjugate;
+      if (args.real_inverse != 0 && (k == 0 || k * 2 == args.length)) im = 0.0f;
+    }
+)";
+    if (convolution) {
+      load->code_ += R"(
+    float4 phase = args.chirp.Read(0, 0, j / 2);
+    float c = phase[(j % 2) * 2];
+    float s = phase[(j % 2) * 2 + 1];
+    result[lane] = re * c - im * s;
+    result[lane + 1] = re * s + im * c;
+)";
+    } else {
+      load->code_ += "    result[lane] = re; result[lane + 1] = im;\n";
+    }
+    load->code_ += "  }\n";
+    finish(std::move(load), std::move(load_inputs), work, "onnx_dft_prepare");
+
+    auto transform = [&](TensorHandle source, bool backward) {
+      for (int half = 1; half < fft_len; half *= 2) {
+        const auto target = builder.AddTensor(work_shape, DataType::kFloat32);
+        auto op = program(target, work_shape.c);
+        op->AddSrcTensor("input", source.tensor_desc);
+        op->AddSrcTensor("twiddle", twiddle.tensor_desc);
+        op->args_.AddInt("half_span", half);
+        op->args_.AddInt("step", fft_len / (2 * half));
+        op->args_.AddFloat("sign", backward ? 1.0f : -1.0f);
+        op->code_ += R"(
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    int index = word / 2;
+    int local_index = index % args.half_span;
+    int a = index / (2 * args.half_span) * (2 * args.half_span) + local_index;
+    int b = a + args.half_span;
+    int k = local_index * args.step;
+    float4 x = args.input.Read(0, 0, a / 2);
+    float4 y = args.input.Read(0, 0, b / 2);
+    float4 tw = args.twiddle.Read(0, 0, k / 2);
+    float c = tw[(k % 2) * 2];
+    float s = tw[(k % 2) * 2 + 1] * args.sign;
+    float br = y[(b % 2) * 2];
+    float bi = y[(b % 2) * 2 + 1];
+    float direction = 1.0f;
+    if (index % (2 * args.half_span) >= args.half_span) direction = -1.0f;
+    result[lane] = x[(a % 2) * 2] + direction * (br * c - bi * s);
+    result[lane + 1] = x[(a % 2) * 2 + 1] + direction * (br * s + bi * c);
+  }
+)";
+        finish(std::move(op), {source, twiddle}, target, "onnx_dft_butterfly");
+        source = target;
+      }
+      return source;
+    };
+    work = transform(work, !convolution && inverse != 0);
+    if (convolution) {
+      const auto product = builder.AddTensor(work_shape, DataType::kFloat32);
+      auto op = program(product, work_shape.c);
+      op->AddSrcTensor("input", work.tensor_desc);
+      op->AddSrcTensor("spectrum", convolution_spectrum.tensor_desc);
+      op->args_.AddInt("fft_len", fft_len);
+      op->args_.AddInt("stages", stages);
+      op->code_ += R"(
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    int index = word / 2;
+    int bits = index % args.fft_len;
+    int k = 0;
+    for (int stage = 0; stage < args.stages; ++stage) {
+      k = k * 2 + bits % 2;
+      bits /= 2;
+    }
+    int source = index / args.fft_len * args.fft_len + k;
+    float4 data = args.input.Read(0, 0, source / 2);
+    float4 weights = args.spectrum.Read(0, 0, k / 2);
+    float re = data[(source % 2) * 2];
+    float im = data[(source % 2) * 2 + 1];
+    float c = weights[(k % 2) * 2];
+    float s = weights[(k % 2) * 2 + 1];
+    result[lane] = re * c - im * s;
+    result[lane + 1] = re * s + im * c;
+  }
+)";
+      finish(std::move(op), {work, convolution_spectrum}, product, "onnx_dft_convolution");
+      work = transform(product, true);
+    }
+
+    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
+    auto store = program(output, result_shape.c);
+    store->AddSrcTensor("input", work.tensor_desc);
+    std::vector<TensorHandle> store_inputs = {work};
+    if (convolution) {
+      store->AddSrcTensor("chirp", chirp_table.tensor_desc);
+      store_inputs.push_back(chirp_table);
+    }
+    store->args_.AddInt("inner", inner);
+    store->args_.AddInt("output_len", output_len);
+    store->args_.AddInt("output_components", output_components);
+    store->args_.AddInt("fft_len", fft_len);
+    const double divisor = (convolution ? double(fft_len) : 1.0) * (inverse ? double(length) : 1.0);
+    store->args_.AddFloat("scale", static_cast<float>(1.0 / divisor));
+    store->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    int element = word / args.output_components;
+    int k = (element / args.inner) % args.output_len;
+    int batch = (element / args.inner / args.output_len) * args.inner + element % args.inner;
+    int source = batch * args.fft_len + k;
+    float4 data = args.input.Read(0, 0, source / 2);
+    int part = word % args.output_components;
+)";
+    if (convolution) {
+      store->code_ += R"(
+    float4 phase = args.chirp.Read(0, 0, k / 2);
+    float c = phase[(k % 2) * 2];
+    float s = phase[(k % 2) * 2 + 1];
+    float re = data[(source % 2) * 2];
+    float im = data[(source % 2) * 2 + 1];
+    float value = re * c - im * s;
+    if (part != 0) value = re * s + im * c;
+    result[lane] = value * args.scale;
+)";
+    } else {
+      store->code_ += "    result[lane] = data[(source % 2) * 2 + part] * args.scale;\n";
+    }
+    store->code_ += "  }\n";
+    finish(std::move(store), std::move(store_inputs), output, "onnx_dft_output");
+
+    graph->inputs = {signal.id};
+    graph->input_ports = {{signal_shape}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{result_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift DFT", builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size) {
   try {

@@ -84,6 +84,9 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+DFT runs FP32 real and complex transforms on the GPU with radix-2 FFT for
+power-of-two lengths and Bluestein convolution for other lengths. It accepts
+runtime axis and length controls and supports one-sided forward and inverse modes.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects

@@ -20,6 +20,7 @@ mod bit_cast;
 mod bitwise;
 mod col2im;
 mod compress;
+mod dft;
 mod dropout;
 mod eye_like;
 mod grid_sample;
@@ -131,6 +132,7 @@ struct Backend {
     compile_word_gather: word_gather::Compile,
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
+    compile_dft: dft::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -216,6 +218,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_dft: *library
+                    .get(b"nxrt_drift_compile_dft")
                     .map_err(symbol_error)?,
                 compile_nms: *library
                     .get(b"nxrt_drift_compile_nms")
@@ -1092,6 +1097,24 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "DFT" {
+            if !dft::Dft::supports(node, dtypes)
+                || shapes
+                    .first()
+                    .and_then(|shape| dft::Dft::parse(node, opset, shape.len()))
+                    .is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift DFT needs FP32 signal with rank at least 2 and valid integer controls",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "Unique" {
             if !unique::supports(node, opset, dtypes) {
                 return KernelMatch::unsupported(
@@ -1477,6 +1500,15 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "DFT" {
+            let spec = dft::Dft::parse(node, opset, shapes.first().map_or(0, Vec::len))
+                .ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift DFT needs valid attributes and signal rank".into(),
+                    )
+                })?;
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "Unique" {
             return unique::prepare(node, opset, Arc::clone(&self.backend));

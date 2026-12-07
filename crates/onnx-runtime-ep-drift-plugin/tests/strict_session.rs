@@ -3868,6 +3868,103 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (opset, inverse, onesided, shape, runs) in [
+        (17, false, false, [2, 4, 3, 1], &[(1, 4), (1, 5)][..]),
+        (
+            20,
+            false,
+            false,
+            [2, 4, 3, 2],
+            &[(1, 8), (-2, 7), (1, 1), (1, 8)][..],
+        ),
+        (
+            20,
+            true,
+            false,
+            [2, 4, 3, 2],
+            &[(1, 4), (-2, 5), (1, 257)][..],
+        ),
+        (
+            20,
+            false,
+            true,
+            [2, 4, 3, 1],
+            &[(1, 8), (-2, 5), (1, 64)][..],
+        ),
+        (
+            20,
+            true,
+            true,
+            [2, 4, 3, 2],
+            &[(1, 6), (1, 7), (-2, 4), (1, 8)][..],
+        ),
+        (20, false, false, [2, 0, 3, 1], &[(1, 3)][..]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let length = graph.create_named_value("length", DataType::Int32, vec![]);
+        for input in [x, length] {
+            graph.add_input(input);
+        }
+        let mut ports = vec![Some(x), Some(length)];
+        if opset >= 20 {
+            let axis = graph.create_named_value("axis", DataType::Int64, vec![]);
+            graph.add_input(axis);
+            ports.push(Some(axis));
+        }
+        let mut dims: Vec<_> = (0..3)
+            .map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("dft_output_{axis}"))))
+            .collect();
+        dims.push(Dim::Static(if inverse && onesided { 1 } else { 2 }));
+        let output = graph.create_named_value("output", DataType::Float32, dims);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "DFT", ports, vec![output]);
+        node.attributes
+            .insert("inverse".into(), Attribute::Int(i64::from(inverse)));
+        node.attributes
+            .insert("onesided".into(), Attribute::Int(i64::from(onesided)));
+        if opset < 20 {
+            node.attributes.insert("axis".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        let data: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|index| ((index * 11 % 37) as f32 - 18.0) * 0.125)
+            .collect();
+        let x = Tensor::from_f32(&shape, &data)?;
+        for &(axis, length) in runs {
+            let axis_tensor = Tensor::from_i64(&[], &[axis])?;
+            let length_tensor =
+                Tensor::from_raw(DataType::Int32, vec![], &(length as i32).to_le_bytes())?;
+            let mut feeds = vec![("x", &x), ("length", &length_tensor)];
+            if opset >= 20 {
+                feeds.push(("axis", &axis_tensor));
+            }
+            let expected = cpu.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (index, (actual, expected)) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+                .enumerate()
+            {
+                assert!(
+                    (actual - expected).abs() <= 4e-5 * expected.abs().max(1.0),
+                    "DFT opset {opset}, inverse={inverse} onesided={onesided}, axis={axis} length={length}, element {index}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict DFT radix-2 and Bluestein, real/complex and inverse modes, runtime axis and length"
+    );
+    Ok(())
+}
+
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
     use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
@@ -6763,6 +6860,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_dft(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;

@@ -303,6 +303,12 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
 
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_dft(const int32_t geometry[8], int32_t inverse,
+                       int32_t real_inverse, const float *twiddles,
+                       const float *chirp, const float *spectrum,
+                       char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size);
 

@@ -3244,6 +3244,7 @@ dependencies = [
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
  "onnx-runtime-session",
+ "rustfft",
 ]
 
 [[package]]
