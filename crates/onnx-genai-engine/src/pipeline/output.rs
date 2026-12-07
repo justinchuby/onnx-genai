@@ -628,6 +628,40 @@ impl OutputStreamFacts<'_> {
     }
 }
 
+/// A borrowed partition of one authored workflow's output declarations.
+/// Both complementary participants use the same canonical family validator.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(any(feature = "native-backend", test)),
+    expect(
+        dead_code,
+        reason = "Only/Except are constructed by Native quantum participants; reference builds use the same canonical constructor with All"
+    )
+)]
+pub(crate) enum OutputSelection<'a> {
+    All,
+    Only(&'a str),
+    Except(&'a str),
+}
+impl OutputSelection<'_> {
+    fn contains(self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(selected) => name == selected,
+            Self::Except(selected) => name != selected,
+        }
+    }
+    fn validate(self, workflow: &WorkflowSpec) -> Result<()> {
+        if let Self::Only(name) | Self::Except(name) = self {
+            ensure!(
+                workflow.outputs.contains_key(name),
+                "output partition references undeclared output '{name}'; select an authored workflow output"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct OutputPublicationJournal {
     transaction: TurnTransactionId,
     publication_mode: TurnPublicationMode,
@@ -640,9 +674,18 @@ pub(crate) struct OutputPublicationJournal {
     provisional_delivery_cursor: usize,
     resolution: Option<OutputPublicationJournalResolution>,
     allocation_scope: crate::ProcessorAllocationScope,
+    partition: Option<Box<OutputPublicationJournal>>,
 }
 
 impl OutputPublicationJournal {
+    /// Only the cold-admitted selected PCM participant owns this partition.
+    /// Ordinary response journals retain their aggregate materialized outputs.
+    pub(crate) fn is_partition_output(&self, output: &str) -> bool {
+        self.partition
+            .as_ref()
+            .is_some_and(|partition| partition.outputs.contains_key(output))
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         transaction: TurnTransactionId,
@@ -656,6 +699,7 @@ impl OutputPublicationJournal {
             baselines,
             TurnPublicationMode::from(workflow.publication_mode),
             allocation_scope,
+            OutputSelection::All,
         )
     }
 
@@ -665,7 +709,9 @@ impl OutputPublicationJournal {
         baselines: BTreeMap<(String, OutputStreamId), OutputPublicationBaseline>,
         publication_mode: TurnPublicationMode,
         allocation_scope: &crate::ProcessorAllocationScope,
+        selection: OutputSelection<'_>,
     ) -> Result<Self> {
+        selection.validate(workflow)?;
         ensure!(
             publication_mode == TurnPublicationMode::from(workflow.publication_mode),
             "transaction publication mode {:?} diverges from pipeline.workflow.publication_mode \
@@ -674,7 +720,11 @@ impl OutputPublicationJournal {
             workflow.publication_mode,
         );
         if publication_mode == TurnPublicationMode::ProvisionalRevisions {
-            for (output, declaration) in &workflow.outputs {
+            for (output, declaration) in workflow
+                .outputs
+                .iter()
+                .filter(|(name, _)| selection.contains(name))
+            {
                 ensure!(
                     matches!(
                         declaration.family,
@@ -689,7 +739,11 @@ impl OutputPublicationJournal {
                 );
             }
         }
-        for (output, declaration) in &workflow.outputs {
+        for (output, declaration) in workflow
+            .outputs
+            .iter()
+            .filter(|(name, _)| selection.contains(name))
+        {
             if declaration.family_authored
                 && let WorkflowOutputFamily::Revisions { version } = &declaration.family
             {
@@ -703,6 +757,7 @@ impl OutputPublicationJournal {
         let outputs = workflow
             .outputs
             .iter()
+            .filter(|(name, _)| selection.contains(name))
             .map(|(name, declaration)| {
                 (
                     name.clone(),
@@ -818,7 +873,42 @@ impl OutputPublicationJournal {
             provisional_delivery_cursor: 0,
             resolution: None,
             allocation_scope: allocation_scope.clone(),
+            partition: None,
         })
+    }
+
+    /// Route a disjoint, independently committed output participant through the
+    /// same canonical emit validation. Nested routers are deliberately unsupported.
+    #[cfg(any(feature = "native-backend", test))]
+    pub(crate) fn attach_partition(&mut self, journal: Self) -> Result<()> {
+        self.ensure_open("attach output participant")?;
+        journal.ensure_open("attach output participant")?;
+        ensure!(
+            self.partition.is_none() && journal.partition.is_none(),
+            "output journal already has a selected participant; detach the current quantum before admitting another"
+        );
+        ensure!(
+            self.publication_mode == TurnPublicationMode::CommitOnly
+                && journal.publication_mode == TurnPublicationMode::CommitOnly,
+            "independently committed output participants require commit_only publication"
+        );
+        ensure!(
+            self.transaction != journal.transaction,
+            "selected output participant must have its own fresh transaction identity"
+        );
+        for name in journal.outputs.keys() {
+            ensure!(
+                !self.outputs.contains_key(name),
+                "output '{name}' belongs to both response and selected quantum journals; partition its authored declaration exactly once"
+            );
+        }
+        self.partition = Some(Box::new(journal));
+        Ok(())
+    }
+
+    #[cfg(any(feature = "native-backend", test))]
+    pub(crate) fn detach_partition(&mut self) -> Option<Self> {
+        self.partition.take().map(|journal| *journal)
     }
 
     fn ensure_open(
@@ -845,6 +935,11 @@ impl OutputPublicationJournal {
         stream: Option<&str>,
         mode: &WorkflowEmitMode,
     ) -> Result<()> {
+        if let Some(partition) = &self.partition
+            && partition.outputs.contains_key(output)
+        {
+            return partition.validate_emit(output, stream, mode);
+        }
         self.ensure_open("validate an output emission")?;
         let family = self
             .outputs
@@ -907,6 +1002,11 @@ impl OutputPublicationJournal {
         mode: &WorkflowEmitMode,
         payload: Option<Value>,
     ) -> Result<()> {
+        if let Some(partition) = &mut self.partition
+            && partition.outputs.contains_key(output)
+        {
+            return partition.publish(output, stream, mode, payload);
+        }
         self.validate_emit(output, stream, mode)?;
         let family = self
             .outputs
@@ -1080,6 +1180,10 @@ impl OutputPublicationJournal {
     /// committed journal.
     pub(crate) fn finalize_on_commit(&mut self) -> Result<()> {
         self.ensure_open("stage commit finalization")?;
+        ensure!(
+            self.partition.is_none(),
+            "response output finalization still owns an uncommitted selected quantum; prepare and detach that exact participant before finalizing the response"
+        );
         let open = self
             .revisions
             .streams
@@ -1151,6 +1255,10 @@ impl OutputPublicationJournal {
     /// succeed. This record is the finality authority for provisional output.
     pub(crate) fn record_commit(&mut self, outcome: &TurnTransactionOutcome) -> Result<()> {
         self.ensure_open("record a committed transaction")?;
+        ensure!(
+            self.partition.is_none(),
+            "cannot commit response output while its selected quantum is still attached; commit the disjoint participant first"
+        );
         let TurnTransactionOutcome::Committed { transaction, .. } = outcome else {
             bail!(
                 "output publication journal for transaction {:?} cannot record a commit from \
@@ -1290,6 +1398,21 @@ impl OutputPublicationJournal {
         Ok(states)
     }
 
+    /// Prepare transport payloads while the physical owner can still roll back.
+    /// This does not grant publication authority or consume the journal.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn prepare_append_payloads<T>(
+        &self,
+        output: &str,
+        mut prepare: impl FnMut(&Value) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        self.ensure_open("prepare selected append payloads")?;
+        self.publications.iter().map(|publication| match publication {
+            WorkflowOutputPublication::Materialized { output: name, operation: TypedRevisionOperation::Append, payload, finality: OutputFinality::Final } if name == output => prepare(payload),
+            other => bail!("selected output '{output}' staged a non-final or non-append publication {other:?}; retain its exact raw append contract before committing the quantum"),
+        }).collect()
+    }
+
     pub(crate) fn take(self) -> Vec<WorkflowOutputPublication> {
         self.publications
     }
@@ -1303,6 +1426,105 @@ mod tests {
     use super::*;
     use crate::pipeline::TurnTransaction;
     use proptest::prelude::*;
+
+    #[test]
+    fn selected_output_turns_keep_complement_private_and_continue_committed_event_cursor()
+    -> Result<()> {
+        let scope = fixture_scope();
+        let mut workflow =
+            revision_workflow(onnx_genai_metadata::WorkflowPublicationMode::CommitOnly);
+        workflow.outputs.get_mut("answer").unwrap().family = WorkflowOutputFamily::Materialized;
+        workflow.outputs.get_mut("tool").unwrap().family = WorkflowOutputFamily::Events;
+        let mut response = OutputPublicationJournal::new_with_publication_mode(
+            TurnTransactionId(10),
+            &workflow,
+            BTreeMap::new(),
+            TurnPublicationMode::CommitOnly,
+            &scope,
+            OutputSelection::Except("tool"),
+        )?;
+        response.publish("answer", None, &WorkflowEmitMode::Replace, Some(value(7)))?;
+        assert!(
+            response
+                .validate_emit("tool", None, &WorkflowEmitMode::Event)
+                .is_err()
+        );
+        assert!(response.take_pending_provisionals()?.is_empty());
+        let mut baselines = BTreeMap::new();
+        for (id, expected_sequence) in [(11, 1), (12, 2)] {
+            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(id));
+            let selected = OutputPublicationJournal::new_with_publication_mode(
+                turn.id(),
+                &workflow,
+                baselines,
+                TurnPublicationMode::CommitOnly,
+                &scope,
+                OutputSelection::Only("tool"),
+            )?;
+            assert!(
+                selected
+                    .validate_emit("answer", None, &WorkflowEmitMode::Replace)
+                    .is_err()
+            );
+            response.attach_partition(selected)?;
+            assert!(response.is_partition_output("tool"));
+            assert!(!response.is_partition_output("answer"));
+            response.publish(
+                "tool",
+                None,
+                &WorkflowEmitMode::Event,
+                Some(value(id as i64)),
+            )?;
+            assert!(response.finalize_on_commit().is_err());
+            let mut selected = response.detach_partition().expect("selected participant");
+            selected.finalize_on_commit()?;
+            let states = selected.committed_states()?;
+            assert!(states.values().all(|state| !state.closed));
+            baselines = states
+                .iter()
+                .map(|(key, state)| {
+                    Ok((
+                        key.clone(),
+                        super::super::turn_transaction::clone_output_state_as_baseline(
+                            state, &scope,
+                        )?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let mut foreign = TurnTransaction::admit_runtime_participant(TurnTransactionId(99));
+            assert!(
+                selected
+                    .record_commit(&foreign.commit_runtime_participant()?)
+                    .is_err()
+            );
+            let outcome = turn.commit_runtime_participant()?;
+            selected.record_commit(&outcome)?;
+            assert!(selected.record_commit(&outcome).is_err());
+            let frames = selected.take();
+            assert!(
+                matches!(frames.as_slice(), [WorkflowOutputPublication::Event { sequence: OutputSequence(sequence), finality: OutputFinality::Final, .. }] if *sequence == expected_sequence)
+            );
+            assert!(response.take_pending_provisionals()?.is_empty());
+        }
+        response.finalize_on_commit()?;
+        let mut response_turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(10));
+        response.record_commit(&response_turn.commit_runtime_participant()?)?;
+        assert!(
+            matches!(response.take().as_slice(), [WorkflowOutputPublication::Materialized { output, finality: OutputFinality::Final, .. }] if output == "answer")
+        );
+        assert!(
+            OutputPublicationJournal::new_with_publication_mode(
+                TurnTransactionId(13),
+                &workflow,
+                BTreeMap::new(),
+                TurnPublicationMode::CommitOnly,
+                &scope,
+                OutputSelection::Only("missing")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     fn value(value: i64) -> Value {
         Value::from_slice_i64(&[value], &[1]).expect("test value")
@@ -1822,6 +2044,7 @@ mod tests {
             turn.output_baselines().expect("output baselines"),
             mode,
             &super::super::session_tables::fixture_scope(),
+            OutputSelection::All,
         )
         .expect("revision journal admits");
         assert_journal_matches(&journal, &expected);
@@ -3085,6 +3308,7 @@ mod tests {
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
             &super::super::session_tables::fixture_scope(),
+            OutputSelection::All,
         )?;
         journal.publish(
             "answer",
@@ -3186,6 +3410,7 @@ mod tests {
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
             &super::super::session_tables::fixture_scope(),
+            OutputSelection::All,
         )?;
         journal.publish(
             "answer",
@@ -3275,6 +3500,7 @@ mod tests {
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
             &super::super::session_tables::fixture_scope(),
+            OutputSelection::All,
         )?;
         journal.publish(
             "answer",

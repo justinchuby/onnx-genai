@@ -621,45 +621,14 @@ impl Engine {
     /// executor for the package's declared decode step, which is a question
     /// about the contract that step names.
     pub fn from_dir(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
-        let config = admit_startup_lora_backend(config)?;
-        if !Self::decode_core_covers_declared_workflow(
-            model_dir,
-            config.decode_backend,
-            &package_selection_from_session_options(
-                &SessionOptions::default(),
-                config.package_variant.as_deref(),
-            ),
-            &config.onnx_load_limits,
-        )? {
-            return Self::from_interpreted_dir(model_dir, config, SessionOptions::default(), None);
-        }
-        Self::from_dir_impl(model_dir, config, SessionOptions::default(), false, None)
+        Self::from_directory_entry(model_dir, config, SessionOptions::default(), false, None)
     }
-
-    /// Load a package using a caller-owned device authority provider.
     pub fn from_dir_with_memory_authority_provider(
         model_dir: &Path,
         config: EngineConfig,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        let config = admit_startup_lora_backend(config)?;
-        if !Self::decode_core_covers_declared_workflow(
-            model_dir,
-            config.decode_backend,
-            &package_selection_from_session_options(
-                &SessionOptions::default(),
-                config.package_variant.as_deref(),
-            ),
-            &config.onnx_load_limits,
-        )? {
-            return Self::from_interpreted_dir(
-                model_dir,
-                config,
-                SessionOptions::default(),
-                Some(provider),
-            );
-        }
-        Self::from_dir_impl(
+        Self::from_directory_entry(
             model_dir,
             config,
             SessionOptions::default(),
@@ -667,26 +636,59 @@ impl Engine {
             Some(provider),
         )
     }
-
-    /// Load a package from a directory with explicit ORT session options.
     pub fn from_dir_with_session_options(
         model_dir: &Path,
         config: EngineConfig,
         session_options: SessionOptions,
     ) -> anyhow::Result<Self> {
+        Self::from_directory_entry(model_dir, config, session_options, true, None)
+    }
+    /// Decide whole-core, component-hosted and interpreted routes once for every
+    /// directory front door. Composite remains Composite throughout.
+    fn from_directory_entry(
+        model_dir: &Path,
+        config: EngineConfig,
+        session_options: SessionOptions,
+        programmatic: bool,
+        provider: Option<SharedMemoryAuthorityProvider>,
+    ) -> anyhow::Result<Self> {
         let config = admit_startup_lora_backend(config)?;
+        let selection = package_selection_from_session_options(
+            &session_options,
+            config.package_variant.as_deref(),
+        );
+        #[cfg(feature = "native-backend")]
+        if model_dir.is_dir()
+            && let Some(product) = crate::pipeline::PreparedFileWorkflow::resolve(
+                model_dir,
+                &config,
+                &session_options,
+                &selection,
+            )?
+        {
+            let prepared = PreparedModel::from_file_workflow(
+                model_dir,
+                product,
+                provider.as_ref(),
+                crate::ModelLoadControl::uncancelled(),
+            )?;
+            return Self::from_prepared_impl(
+                prepared,
+                config,
+                session_options,
+                programmatic,
+                provider,
+            );
+        }
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
             config.decode_backend,
-            &package_selection_from_session_options(
-                &session_options,
-                config.package_variant.as_deref(),
-            ),
+            &selection,
             &config.onnx_load_limits,
         )? {
-            return Self::from_interpreted_dir(model_dir, config, session_options, None);
+            return Self::from_interpreted_dir(model_dir, config, session_options, provider);
         }
-        Self::from_dir_impl(model_dir, config, session_options, true, None)
+        Self::from_dir_impl(model_dir, config, session_options, programmatic, provider)
     }
 
     /// Load a package whose every declared component the interpreter invokes
@@ -839,10 +841,7 @@ impl Engine {
             config.package_variant.as_deref(),
         );
         #[cfg(feature = "native-backend")]
-        if let Some(product) = prepared
-            .import()
-            .and_then(|imported| imported.paired_workflow.as_ref())
-        {
+        if let Some(product) = prepared.hosted_workflow() {
             product.hosted_decoder()?;
             anyhow::ensure!(
                 prepared
@@ -852,7 +851,17 @@ impl Engine {
                 "prepared hosted decoder has no resolved role-derived ABI; declare its sequence/logits/state ports before loading the Native executor"
             );
         }
-        let interpreted = if prepared.is_imported() {
+        let component_hosted = {
+            #[cfg(feature = "native-backend")]
+            {
+                prepared.hosted_workflow().is_some()
+            }
+            #[cfg(not(feature = "native-backend"))]
+            {
+                false
+            }
+        };
+        let interpreted = if prepared.is_imported() || component_hosted {
             false
         } else {
             !Self::decode_core_covers_declared_workflow(
@@ -928,8 +937,8 @@ impl Engine {
         )?;
         let metadata = {
             #[cfg(feature = "native-backend")]
-            if let Some(imported) = prepared.import() {
-                imported.metadata.clone()
+            if let Some(metadata) = prepared.inference_metadata() {
+                metadata.clone()
             } else {
                 load_inference_metadata(&model_directory)?
             }
@@ -1334,6 +1343,15 @@ impl Engine {
         authority: NativeLoadAuthority<'_>,
         prepared: &Arc<PreparedModel>,
     ) -> anyhow::Result<Self> {
+        if matches!(
+            prepared.hosted_workflow(),
+            Some(crate::pipeline::HostedWorkflowSource::Files(_))
+        ) {
+            anyhow::ensure!(
+                native_device == crate::NativeDecodeDevice::Cpu,
+                "original hosted workflow was prepared for Native CPU, but actual load selected {native_device:?}; retain CPU placement or prepare another supported source"
+            );
+        }
         let NativeLoadAuthority {
             provider: authority_provider,
             domain: authority_domain,
@@ -1379,10 +1397,7 @@ impl Engine {
                 || native_device == crate::native_decode::NativeDecodeDevice::Cpu,
             "--lora/--lora-scaled startup registration requires Native CPU, received device {native_device:?}; explicitly select --device cpu instead of an implicit device fallback"
         );
-        let native_adapter_service = match prepared
-            .import()
-            .and_then(|imported| imported.paired_workflow.as_ref())
-        {
+        let native_adapter_service = match prepared.hosted_workflow() {
             Some(product) => {
                 // The full hosted interpreter owns every auxiliary semantic
                 // extension. The core consumes only its selected graph ABI.
@@ -1503,9 +1518,13 @@ impl Engine {
                         .context("original GGUF source group length overflows")
                 })?,
             },
-            None => {
-                device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?
-            }
+            None => match prepared.hosted_workflow() {
+                Some(product) => product.memory_profile(&config.onnx_load_limits)?.0,
+                None => device_weight_package_bytes(
+                    &model_directory.model_path,
+                    &config.onnx_load_limits,
+                )?,
+            },
         };
         let cpu_planning = fixed_mapping_admission
             .as_ref()
@@ -1542,17 +1561,8 @@ impl Engine {
                 &config.onnx_load_limits,
             )?,
         };
-        if let Some(product) = prepared
-            .import()
-            .and_then(|imported| imported.paired_workflow.as_ref())
-        {
-            graph_memory = combine_graph_memory(
-                product
-                    .graphs
-                    .values()
-                    .map(|model| analyze_graph_memory(&model.graph)),
-                false,
-            );
+        if let Some(product) = prepared.hosted_workflow() {
+            graph_memory = product.memory_profile(&config.onnx_load_limits)?.1;
         }
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
@@ -1656,19 +1666,44 @@ impl Engine {
                 Err(_) => 0,
             }
         };
-        if !native_cuda_load
-            && let Some(product) = prepared
-                .import()
-                .and_then(|imported| imported.paired_workflow.as_ref())
-        {
+        if !native_cuda_load && let Some(product) = prepared.hosted_workflow() {
             let decoder = product.hosted_decoder()?;
-            for (name, model) in &product.graphs {
-                if name != decoder {
-                    resident_f32_cache_bytes = resident_f32_cache_bytes.checked_add(retained_bytes(&model.graph))
-                        .context("prepared auxiliary weight-cache planning overflows; reduce the selected workflow")?;
+            match product {
+                crate::pipeline::HostedWorkflowSource::Keyed(product) => {
+                    for (name, model) in &product.graphs {
+                        if name != decoder {
+                            resident_f32_cache_bytes = resident_f32_cache_bytes
+                                .checked_add(retained_bytes(&model.graph))
+                                .context("prepared auxiliary cache planning overflows")?;
+                        }
+                    }
+                }
+                crate::pipeline::HostedWorkflowSource::Files(product) => {
+                    // Every structured component executor has independent mutable
+                    // caches, including the bound decoder sibling. Its immutable
+                    // initializer store is shared with the core, never charged twice.
+                    for path in product.directory.model_paths.values() {
+                        let files = product.weights.for_graph(path)?;
+                        let planning = super::fixed_weights::CpuPlanningGraph::load(
+                            path,
+                            files.map_or(&[][..], |files| files.containers.as_slice()),
+                            fixed_mapping_admission
+                                .as_ref()
+                                .context(
+                                    "CPU hosted workflow has no real source mapping admission",
+                                )?
+                                .clone(),
+                            &config.onnx_load_limits,
+                        )?;
+                        let graph = planning.graph().map_err(|error|anyhow::anyhow!("plan original hosted mutable cache for '{}': {error}; correct that component source before loading",path.display()))?;
+                        resident_f32_cache_bytes = resident_f32_cache_bytes
+                            .checked_add(retained_bytes(graph))
+                            .context("original hosted mutable cache planning overflows")?;
+                    }
                 }
             }
         }
+
         // These borrowed descriptors are planning-only. Release their actual
         // backing before final SessionBuilder opens its own admitted store.
         drop(cpu_planning);
@@ -1840,9 +1875,14 @@ impl Engine {
                 program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
             })
         });
-        let target_cpu_resources = if requires_history_replay || named_private_host {
+        let target_cpu_resources = if requires_history_replay
+            || named_private_host
+            || matches!(
+                prepared.hosted_workflow(),
+                Some(crate::pipeline::HostedWorkflowSource::Files(_))
+            ) {
             governor.managed_cpu_memory_resources(cache_retention.clone())
-                .context("bind original Host payload ownership required by historical replay or a declared private named program before loading the target")?
+                .context("bind original Host payload ownership required by historical replay, a declared private program, or hosted structured execution before loading the target")?
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
@@ -2303,10 +2343,7 @@ impl Engine {
         let scheduler =
             Scheduler::with_byte_budget(scheduler_config, governor.byte_budget_after_native_load());
 
-        let workflow = match prepared
-            .import()
-            .and_then(|imported| imported.paired_workflow.as_ref())
-        {
+        let workflow = match prepared.hosted_workflow() {
             Some(product) => Box::new(crate::pipeline::WorkflowRuntime::hosted_prepared(
                 product,
                 native_device.clone(),
@@ -2323,6 +2360,12 @@ impl Engine {
                 &config.onnx_load_limits,
             )?,
         };
+        if matches!(
+            prepared.hosted_workflow(),
+            Some(crate::pipeline::HostedWorkflowSource::Files(_))
+        ) {
+            workflow.install_structured_decoder_sibling(&native_session)?;
+        }
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;
         Ok(Self {
@@ -4398,6 +4441,214 @@ mod decode_core_coverage_tests {
                 out.push((relative.display().to_string(), pipeline.workflow));
             }
         }
+    }
+
+    #[cfg(feature = "native-backend")]
+    mod hosted_pcm_source {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_streaming_pcm.rs"
+        ));
+    }
+    #[cfg(feature = "native-backend")]
+    fn hosted_pcm_config() -> EngineConfig {
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    fn hosted_pcm_request() -> crate::GenerateRequest {
+        let mut request = crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(vec![0]));
+        request.options.max_new_tokens = 2;
+        request.options.stop_on_eos = false;
+        request.options.greedy = true;
+        request.options.temperature = 0.;
+        request
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn original_hosted_decoder_keeps_composite_and_loaded_weights_for_structured_execution()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        hosted_pcm_source::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            hosted_pcm_source::Options::default(),
+        );
+        let path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        let components = metadata["pipeline"]["workflow"]["components"]
+            .as_mapping_mut()
+            .unwrap();
+        let mut decoder = components
+            .remove(serde_yaml::Value::String("decoder".into()))
+            .unwrap();
+        decoder["implementation"]["artifact"] =
+            serde_yaml::Value::String("actual-target.onnx.textproto".into());
+        components.insert(serde_yaml::Value::String("actual_target".into()), decoder);
+        std::fs::rename(
+            root.path().join("model.onnx.textproto"),
+            root.path().join("actual-target.onnx.textproto"),
+        )?;
+        for node in metadata["pipeline"]["workflow"]["steps"][0]["steps"]
+            .as_sequence_mut()
+            .unwrap()
+        {
+            if node["component"].as_str() == Some("decoder") {
+                node["component"] = serde_yaml::Value::String("actual_target".into());
+            }
+        }
+        // State-service component aliases are original ABI facts too.
+        if let Some(groups) =
+            metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"].as_mapping_mut()
+        {
+            for (_, group) in groups {
+                if let Some(ports) = group["ports"].as_mapping_mut()
+                    && let Some(value) = ports.remove(serde_yaml::Value::String("decoder".into()))
+                {
+                    ports.insert(serde_yaml::Value::String("actual_target".into()), value);
+                }
+            }
+        }
+        std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+        let metadata = onnx_genai_metadata::load_metadata(&path)?;
+        let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
+        assert!(!onnx_genai_metadata::is_single_decoder_workflow(workflow));
+        assert!(!Engine::decode_core_covers(workflow, None));
+        assert_eq!(
+            onnx_genai_metadata::classify_workflow(workflow).decoder_component(),
+            Some("actual_target")
+        );
+        let mut engine = Engine::from_dir(root.path(), hosted_pcm_config())?;
+        let native = engine
+            .native_session
+            .as_ref()
+            .context("actual original hosted Native decoder was not bound")?;
+        assert!(
+            engine
+                .workflow
+                .structured_decoder_shares_loaded_weights(native)?
+        );
+        assert!(
+            engine
+                ._prepared_model
+                .as_ref()
+                .unwrap()
+                .model_directory()
+                .model_path
+                .ends_with("actual-target.onnx.textproto")
+        );
+        assert!(!engine._prepared_model.as_ref().unwrap().is_imported());
+        let before = engine.native_component_run_count().context(
+            "actual hosted Native component counter is absent before structured execution",
+        )?;
+        let output = engine.run_generation_outputs(
+            crate::pipeline::PipelineGenerateRequest::new(hosted_pcm_request()),
+        )?;
+        let audio = engine.encode_audio_output(
+            &output,
+            "audio",
+            crate::pipeline::AudioOutputFormat::PcmF32Le,
+        )?;
+        let actual = audio
+            .bytes
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, hosted_pcm_source::expected_f32(1, 2));
+        assert_eq!(
+            engine.native_component_run_count().context(
+                "actual hosted Native component counter is absent after structured execution"
+            )? - before,
+            7,
+            "one real empty-state initialization plus sequence inputs, structured decoder and waveform must execute in both iterations"
+        );
+        Ok(())
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn original_hosted_source_preserves_interpreted_route_outside_serving_loop_coverage()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        hosted_pcm_source::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            hosted_pcm_source::Options::default(),
+        );
+        let path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        let body = metadata["pipeline"]["workflow"]["steps"][0]["steps"].clone();
+        metadata["pipeline"]["workflow"]["steps"][0]["steps"] =
+            serde_yaml::to_value(serde_json::json!([{"kind":"sequence","steps":body}]))?;
+        std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+        assert!(
+            crate::pipeline::PreparedFileWorkflow::resolve(
+                root.path(),
+                &hosted_pcm_config(),
+                &SessionOptions::default(),
+                &onnx_genai_ort::ModelPackageSelection::default()
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn original_hosted_source_rejects_invalid_decoder_io_and_does_not_choose_two_decoders()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        hosted_pcm_source::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            hosted_pcm_source::Options::default(),
+        );
+        let path = root.path().join("inference_metadata.yaml");
+        let original = std::fs::read_to_string(&path)?;
+        let mut metadata: serde_yaml::Value = serde_yaml::from_str(&original)?;
+        let decoder = metadata["pipeline"]["workflow"]["components"]["decoder"].clone();
+        metadata["pipeline"]["workflow"]["components"]["other_target"] = decoder;
+        std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+        assert!(
+            crate::pipeline::PreparedFileWorkflow::resolve(
+                root.path(),
+                &hosted_pcm_config(),
+                &SessionOptions::default(),
+                &onnx_genai_ort::ModelPackageSelection::default()
+            )?
+            .is_none()
+        );
+        let mut metadata: serde_yaml::Value = serde_yaml::from_str(&original)?;
+        metadata["pipeline"]["workflow"]["components"]["decoder"]["ports"]["roles"]["nonexistent_logits"] =
+            serde_yaml::Value::String("logits".into());
+        std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+        let error = match crate::pipeline::PreparedFileWorkflow::resolve(
+            root.path(),
+            &hosted_pcm_config(),
+            &SessionOptions::default(),
+            &onnx_genai_ort::ModelPackageSelection::default(),
+        ) {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("invalid original decoder roles were admitted"),
+        };
+        assert!(
+            format!("{error:#}").contains("nonexistent_logits"),
+            "{error:#}"
+        );
+        std::fs::write(&path, original)?;
+        assert!(
+            crate::pipeline::PreparedFileWorkflow::resolve(
+                root.path(),
+                &hosted_pcm_config(),
+                &SessionOptions::default(),
+                &onnx_genai_ort::ModelPackageSelection::default()
+            )?
+            .is_some()
+        );
+        Ok(())
     }
 
     /// The smallest complete single decoder: one ONNX graph, one runtime policy.

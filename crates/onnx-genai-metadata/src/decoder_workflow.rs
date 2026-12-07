@@ -224,6 +224,17 @@ fn decoder_workflow_impl(
     }
     for group in &abi.state_groups {
         for port in &group.ports {
+            if port.initializer.as_ref().is_some_and(|seed| {
+                !matches!(
+                    seed.origin,
+                    crate::schema::DecoderStateInitializerOrigin::Literal
+                )
+            }) {
+                return Err(BuildError::InvalidStateContract(format!(
+                    "state '{}' has a computed initializer producer; retain its complete original workflow instead of rebuilding it as a literal-only decoder",
+                    port.input
+                )));
+            }
             if let Some(maximum) = port.maximum_extent
                 && i64::try_from(maximum).is_err()
             {

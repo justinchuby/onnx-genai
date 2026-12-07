@@ -94,7 +94,7 @@ the configured key count; it does not contain credentials or their digests.
 | GET, DELETE | `/v1/stream` | Byte-offset replay or explicit producer cancellation by `conv_id` |
 | POST | `/v1/streams/lookup` | Lookup only requested conversation IDs, including model-qualified IDs |
 | POST | `/v1/audio/transcriptions`, `/audio/transcriptions` | Native frame-decoding and generative multipart transcription; typed JSON/SSE, budgets and usage; [contract](TRANSCRIPTION.md) |
-| POST | `/v1/audio/speech`, `/audio/speech`, `/tts` | Declared buffered speech workflow; native input/prompt and raw-prompt handling |
+| POST | `/v1/audio/speech`, `/audio/speech`, `/tts` | Declared buffered speech and Native delivery-only raw PCM streaming workflows; native input/prompt and raw-prompt handling |
 | WS | `/v1/realtime` | Metadata-declared native streaming audio/text sessions; [contract and current limits](REALTIME.md) |
 | GET | `/models/sse` | Model status, actual per-file download progress, pause/failure and removal events |
 | POST | `/models/load`, `/models/unload` | Configured and cached model IDs; cache mode also supports pausing downloads |
@@ -944,7 +944,8 @@ has one RNG/history, and no per-policy control mapping is declared. Graph-owned
 samplers reject active runtime controls instead of accepting and ignoring them.
 Buffered workflow output-unit limits are not token budgets: max_tokens/n_predict
 are not aliases for max_output_units. Voice/reference audio, CFG/flow-step
-conditioning and streaming synthesis remain separate capabilities.
+conditioning remains a separate capability. Streaming synthesis requires the
+explicit raw streaming contract described below.
 
 Buffered speech supports native `/tts` `response_format=wav` (default), `pcm`
 (float32 little-endian), and `pcm16` (signed 16-bit little-endian). OpenAI
@@ -958,6 +959,47 @@ provide its existing quantized samples, scaled by 32768 for float transport.
 PCM16 waveform encoding rounds `clamp(sample, -1, 1) * 32767`, including WAV;
 nonfinite waveform samples fail with their sample index. Streaming speech
 remains unsupported for these buffered workflow contracts.
+
+A Native workflow may instead declare a materialized, pre-adapter F32 raw PCM
+streaming output with explicit rate and channels. With one guidance row,
+`stream=true` serves committed interleaved raw batches: Native `/tts` uses
+`pcm` for F32 or `pcm16` for signed 16-bit; OpenAI speech `pcm` is signed
+16-bit. WAV, multiple guidance rows, speculative decoding and non-Native
+streaming are refused rather than silently flattened or buffered. The same
+raw waveform can be aggregated for `stream=false`; ordinary buffered output
+contracts remain buffered-only. The selected streaming output must be
+delivery-only: subsequent computation, state initialization and recurrence
+must not read it. Such consumers are rejected at admission; use buffered
+output when later workflow steps require the accumulated waveform.
+
+Eligible original ONNX composite packages on Native CPU bind their declared decoder
+through the admitted hosted-workflow representation while retaining real
+auxiliary graph execution. Their whole-workflow classification remains
+composite. Ambiguous decoders or unsupported auxiliary contracts are refused;
+they are not relabelled as single-decoder workflows to enable streaming.
+Buffered/structured execution still needs real package-supplied state
+initialization values wherever the interpreter reads that state. A runtime-only
+state declaration with no producer is not automatically converted to zero KV.
+A computed empty Native append seed requires a unique initial-region producer
+with the admitted empty-history contract and an actual zero-element append
+output matching the decoder state geometry. Its real setup graph still runs;
+nonempty computed seeds are not inferred or automatically supported.
+The authored fixture declares actual KV-initialization and sequence-input graphs;
+it does not establish execution for every runtime-only composite package.
+
+Streaming requires an actually loaded Native decoder owner; absent owners
+are refused before reserving or queueing a generation. This is a necessary
+owner condition, not a replacement for selected-output/topology admission.
+
+HTTP headers wait for the first nonempty committed PCM batch or successful
+empty completion. Failure before that point remains a typed HTTP error; a
+later error fails the raw response body without JSON or SSE framing. The
+response body owns cancellation; dropping it cancels actual generation and
+releases its worker. Delivery uses a bounded batch channel plus one pending
+batch iterator, not a total waveform allocation or process RSS bound.
+Source-linked Native fixture tests and their remaining execution limits are
+listed in [the behavior matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md); source inventory
+checks alone do not establish fresh streaming acceptance.
 
 For example, `curl http://localhost:8080/tts -H 'Content-Type: application/json'
 -d '{"input":"hello","response_format":"pcm"}' --output speech.f32` returns

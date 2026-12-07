@@ -160,6 +160,9 @@ pub(crate) struct EngineDriver {
     /// startup. Facts about the document, not about which executor runs it.
     pub(crate) workflow_facts: WorkflowFacts,
     pub(crate) runtime_sampling: bool,
+    /// Actual loaded owner fact, not the requested backend or workflow shape.
+    #[cfg(feature = "native-backend")]
+    pub(crate) has_native_decode_session: bool,
     /// Exact mode resolved by the loaded owner, not inferred from CLI defaults.
     pub(crate) speculation: crate::speculation::ResolvedSpeculation,
     pub(crate) reranking: Option<Arc<onnx_genai_metadata::task_profiles::RerankingContract>>,
@@ -333,6 +336,17 @@ pub(crate) enum DriverCommand {
         input: Option<MultimodalInput>,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
         events: DriverEventSender,
+        permit: WorkerPermit,
+    },
+    #[cfg(feature = "native-backend")]
+    StreamSpeech {
+        request: Box<GenerateRequest>,
+        audio_output: String,
+        format: onnx_genai_engine::AudioOutputFormat,
+        authority: onnx_genai_engine::pipeline::StreamingGenerationControl,
+        admission:
+            oneshot::Sender<Result<onnx_genai_engine::pipeline::AudioStreamFormat, DriverFailure>>,
+        events: mpsc::Sender<SpeechEvent>,
         permit: WorkerPermit,
     },
     SynthesizeSpeech {
@@ -605,6 +619,121 @@ impl onnx_genai_engine::TokenBatchSink for NativeBatchSink {
     }
 }
 
+#[cfg(feature = "native-backend")]
+pub(crate) enum SpeechEvent {
+    Batch(onnx_genai_engine::pipeline::CommittedPcmBatch),
+    Error(DriverFailure),
+    Finished,
+}
+
+/// Owns cancellation and the driver until the raw response body is dropped.
+/// One pending batch iterator may coexist with the bounded channel.
+#[cfg(feature = "native-backend")]
+pub(crate) struct DriverSpeechStream {
+    receiver: mpsc::Receiver<SpeechEvent>,
+    pending: Option<<onnx_genai_engine::pipeline::CommittedPcmBatch as IntoIterator>::IntoIter>,
+    admission: Option<
+        oneshot::Receiver<Result<onnx_genai_engine::pipeline::AudioStreamFormat, DriverFailure>>,
+    >,
+    authority: onnx_genai_engine::pipeline::StreamingGenerationControl,
+    _driver: EngineDriver,
+    enqueue_pending: bool,
+}
+#[cfg(feature = "native-backend")]
+impl Drop for DriverSpeechStream {
+    fn drop(&mut self) {
+        self.authority.cancel();
+        if self.enqueue_pending {
+            crate::metrics::generation_queue_cancelled();
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+impl DriverSpeechStream {
+    pub(crate) async fn admitted(
+        &mut self,
+    ) -> Result<onnx_genai_engine::pipeline::AudioStreamFormat, GenerateSubmitError> {
+        self.admission
+            .take()
+            .ok_or_else(|| {
+                GenerateSubmitError::Failed(DriverFailure::internal(
+                    "speech admission already consumed",
+                ))
+            })?
+            .await
+            .map_err(|_| GenerateSubmitError::DriverStopped)?
+            .map_err(GenerateSubmitError::Failed)
+    }
+    pub(crate) async fn next_audio(&mut self) -> Result<Option<EncodedAudio>, DriverFailure> {
+        loop {
+            if let Some(pending) = &mut self.pending {
+                for audio in pending.by_ref() {
+                    if !audio.bytes.is_empty() {
+                        return Ok(Some(audio));
+                    }
+                }
+                self.pending = None;
+            }
+            match self.receiver.recv().await {
+                Some(SpeechEvent::Batch(batch)) => self.pending = Some(batch.into_iter()),
+                Some(SpeechEvent::Error(error)) => return Err(error),
+                Some(SpeechEvent::Finished) => return Ok(None),
+                None => {
+                    return Err(DriverFailure::internal(
+                        "speech worker closed before reporting completion",
+                    ));
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+struct NativePcmSink {
+    events: mpsc::Sender<SpeechEvent>,
+}
+#[cfg(feature = "native-backend")]
+struct NativePcmPermit {
+    permit: mpsc::OwnedPermit<SpeechEvent>,
+}
+#[cfg(feature = "native-backend")]
+impl onnx_genai_engine::pipeline::PcmBatchPermit for NativePcmPermit {
+    fn publish(self: Box<Self>, batch: onnx_genai_engine::pipeline::CommittedPcmBatch) {
+        self.permit.send(SpeechEvent::Batch(batch));
+    }
+}
+#[cfg(feature = "native-backend")]
+impl onnx_genai_engine::pipeline::PcmBatchSink for NativePcmSink {
+    fn reserve(&mut self) -> anyhow::Result<Box<dyn onnx_genai_engine::pipeline::PcmBatchPermit>> {
+        let deadline = Instant::now() + DELIVERY_GRACE;
+        loop {
+            match self.events.clone().try_reserve_owned() {
+                Ok(permit) => return Ok(Box::new(NativePcmPermit { permit })),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(DriverDeliveryError::Disconnected.into());
+                }
+                Err(mpsc::error::TrySendError::Full(_)) if Instant::now() >= deadline => {
+                    return Err(DriverDeliveryError::Stalled.into());
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => thread::sleep(DELIVERY_RETRY_INTERVAL),
+            }
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event: SpeechEvent) {
+    let deadline = Instant::now() + DELIVERY_GRACE;
+    loop {
+        match events.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(_)) if Instant::now() >= deadline => return,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                event = returned;
+                thread::sleep(DELIVERY_RETRY_INTERVAL);
+            }
+        }
+    }
+}
+
 pub(crate) struct DriverGeneration {
     pub(crate) worker: WorkerId,
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
@@ -622,6 +751,8 @@ impl std::fmt::Display for DriverFailure {
         formatter.write_str(&self.message)
     }
 }
+
+impl std::error::Error for DriverFailure {}
 
 impl DriverFailure {
     pub(crate) fn internal(message: impl Into<String>) -> Self {
@@ -855,6 +986,8 @@ struct EngineWorkerReady {
     memory_accounting: Option<EngineMemoryAccounting>,
     workflow_facts: WorkflowFacts,
     runtime_sampling: bool,
+    #[cfg(feature = "native-backend")]
+    has_native_decode_session: bool,
     speculation: crate::speculation::ResolvedSpeculation,
     reranking: Option<Arc<onnx_genai_metadata::task_profiles::RerankingContract>>,
     decision: Option<Arc<onnx_genai_metadata::decision::DecisionContract>>,
@@ -1000,6 +1133,10 @@ fn prepare_engine_worker<DropProbe>(
     };
     let resource_snapshot = Arc::new(Mutex::new(Some(engine.resource_snapshot())));
     let runtime_sampling = engine.supports_runtime_sampling();
+    #[cfg(feature = "native-backend")]
+    let has_native_decode_session = engine.decode_backend()
+        == onnx_genai_engine::EngineDecodeBackend::Native
+        && engine.has_native_decode_session();
     let speculation =
         crate::speculation::ResolvedSpeculation::from_mode(engine.resolved_speculative_mode());
     #[cfg(feature = "native-backend")]
@@ -1016,6 +1153,8 @@ fn prepare_engine_worker<DropProbe>(
         memory_accounting,
         workflow_facts,
         runtime_sampling,
+        #[cfg(feature = "native-backend")]
+        has_native_decode_session,
         speculation,
         reranking,
         decision,
@@ -1078,6 +1217,8 @@ impl EngineDriver {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            #[cfg(feature = "native-backend")]
+            has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
@@ -1315,7 +1456,13 @@ impl EngineDriver {
             .first()
             .expect("at least one worker reported ready");
         for (index, ready) in worker_readies.iter().enumerate().skip(1) {
-            if ready.batching.supported != first_ready.batching.supported
+            #[cfg(feature = "native-backend")]
+            let native_owner_differs =
+                ready.has_native_decode_session != first_ready.has_native_decode_session;
+            #[cfg(not(feature = "native-backend"))]
+            let native_owner_differs = false;
+            if native_owner_differs
+                || ready.batching.supported != first_ready.batching.supported
                 || ready.batching.effective_max_batch != first_ready.batching.effective_max_batch
                 || ready.decision != first_ready.decision
                 || ready.reranking != first_ready.reranking
@@ -1371,6 +1518,8 @@ impl EngineDriver {
                 batching: first_ready.batching,
                 workflow_facts: first_ready.workflow_facts,
                 runtime_sampling: first_ready.runtime_sampling,
+                #[cfg(feature = "native-backend")]
+                has_native_decode_session: first_ready.has_native_decode_session,
                 speculation: first_ready.speculation,
                 reranking: first_ready.reranking,
                 decision: first_ready.decision,
@@ -2011,6 +2160,55 @@ impl EngineDriver {
             .map_err(|error| GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error)))
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) async fn stream_speech(
+        &self,
+        request: GenerateRequest,
+        audio_output: String,
+        format: onnx_genai_engine::AudioOutputFormat,
+    ) -> Result<DriverSpeechStream, GenerateSubmitError> {
+        if !self.has_native_decode_session {
+            return Err(GenerateSubmitError::Failed(DriverFailure {
+                message: format!(
+                    "speech output '{audio_output}' cannot use stream=true because this loaded owner has no actual Native decoder owner; use stream=false or load a package with a supported Native decoder"
+                ),
+                kind: DriverFailureKind::InvalidRequest,
+            }));
+        }
+        let (commands, permit) = self.reserve_stateless_command()?;
+        let (admission, response) = oneshot::channel();
+        let (events, receiver) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+        let authority = onnx_genai_engine::pipeline::StreamingGenerationControl::new();
+        // Construct the cancellation owner before enqueueing: dropping a pending
+        // HTTP future also cancels a command waiting for its worker.
+        crate::metrics::generation_queued();
+        let mut stream = DriverSpeechStream {
+            receiver,
+            pending: None,
+            admission: Some(response),
+            authority: authority.clone(),
+            _driver: self.clone(),
+            enqueue_pending: true,
+        };
+        if commands
+            .send(DriverCommand::StreamSpeech {
+                request: Box::new(request),
+                audio_output,
+                format,
+                authority,
+                admission,
+                events,
+                permit,
+            })
+            .await
+            .is_err()
+        {
+            return Err(GenerateSubmitError::DriverStopped);
+        }
+        stream.enqueue_pending = false;
+        Ok(stream)
+    }
+
     pub(crate) async fn synthesize_speech(
         &self,
         request: GenerateRequest,
@@ -2296,17 +2494,27 @@ fn run_engine_driver<DropProbe>(mut worker: EngineWorkerState<DropProbe>) {
 }
 
 fn reject_shutdown_command(command: DriverCommand) {
-    if let DriverCommand::Generate {
-        admission, events, ..
-    } = command
-    {
-        crate::metrics::generation_queue_cancelled();
-        let failure = DriverFailure {
-            message: crate::shutdown::ServerStopping.to_string(),
-            kind: DriverFailureKind::WorkerUnavailable,
-        };
-        let _ = admission.send(Err(failure.clone()));
-        let _ = events.try_send(DriverEvent::Error(failure));
+    let failure = DriverFailure {
+        message: crate::shutdown::ServerStopping.to_string(),
+        kind: DriverFailureKind::WorkerUnavailable,
+    };
+    match command {
+        DriverCommand::Generate {
+            admission, events, ..
+        } => {
+            crate::metrics::generation_queue_cancelled();
+            let _ = admission.send(Err(failure.clone()));
+            let _ = events.try_send(DriverEvent::Error(failure));
+        }
+        #[cfg(feature = "native-backend")]
+        DriverCommand::StreamSpeech {
+            admission, events, ..
+        } => {
+            crate::metrics::generation_queue_cancelled();
+            let _ = admission.send(Err(failure.clone()));
+            let _ = events.try_send(SpeechEvent::Error(failure));
+        }
+        _ => {}
     }
 }
 
@@ -2868,6 +3076,10 @@ fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -> usize {
     deferred
         .iter()
         .filter(|command| {
+            #[cfg(feature = "native-backend")]
+            if matches!(command, DriverCommand::StreamSpeech { .. }) {
+                return true;
+            }
             matches!(
                 command,
                 DriverCommand::Generate { .. }
@@ -3113,6 +3325,24 @@ fn handle_driver_command(
     mut command: DriverCommand,
     completion: &mut Option<crate::slots::SlotExecution>,
 ) {
+    #[cfg(feature = "native-backend")]
+    if let DriverCommand::StreamSpeech {
+        authority, events, ..
+    } = &command
+        && (authority.is_cancelled() || events.is_closed())
+    {
+        crate::metrics::generation_queue_cancelled();
+        publish_slot_completion(engine, completion);
+        return;
+    }
+    #[cfg(feature = "native-backend")]
+    if let DriverCommand::StreamSpeech {
+        request, permit, ..
+    } = &mut command
+    {
+        permit.start();
+        request.options.execution_ticket = Some(permit.execution_request.ticket());
+    }
     match &mut command {
         DriverCommand::Generate { permit, .. }
         | DriverCommand::GenerateFim { permit, .. }
@@ -3135,6 +3365,10 @@ fn handle_driver_command(
         _ => {}
     }
     let _phase = onnx_genai_engine::execution_metrics::phase_for_worker_command(match &command {
+        #[cfg(feature = "native-backend")]
+        DriverCommand::StreamSpeech { .. } => {
+            onnx_genai_engine::execution_metrics::ExecutionClass::Multimodal
+        }
         DriverCommand::Prefill { .. }
         | DriverCommand::Embed { .. }
         | DriverCommand::Decide { .. }
@@ -3311,6 +3545,58 @@ fn handle_driver_command(
         // one with the right role or it does not, and the runtime says which.
         // Refusing them up front by package kind would have been a guess about
         // the same question the workflow already answers.
+        #[cfg(feature = "native-backend")]
+        DriverCommand::StreamSpeech {
+            request,
+            audio_output,
+            format,
+            authority,
+            admission,
+            events,
+            permit,
+        } => {
+            let metrics = GenerationMetrics::start();
+            let mut admission = Some(admission);
+            let mut on_admission = |info: &onnx_genai_engine::pipeline::AudioStreamFormat| {
+                if let Some(sender) = admission.take() {
+                    let _ = sender.send(Ok(info.clone()));
+                }
+            };
+            let mut sink = NativePcmSink {
+                events: events.clone(),
+            };
+            let cancellation = authority.clone();
+            let result = engine.generate_committed_pcm_stream(
+                *request,
+                &audio_output,
+                format,
+                authority,
+                Some(&mut on_admission),
+                &mut sink,
+            );
+            // Release the worker before publishing a terminal result, so retry
+            // observes the same owner as available after the body completes.
+            publish_slot_completion(engine, completion);
+            drop(permit);
+            drop(metrics);
+            match result {
+                Ok(_) => deliver_speech_event(&events, SpeechEvent::Finished),
+                Err(error) => {
+                    if cancellation.is_cancelled()
+                        || error.chain().any(|cause| cause.is::<DriverDeliveryError>())
+                    {
+                        tracing::debug!(output = %audio_output, error = %format!("{error:#}"), "PCM speech delivery stopped");
+                    } else {
+                        tracing::warn!(output = %audio_output, error = %format!("{error:#}"), "PCM speech generation failed");
+                    }
+                    let failure = DriverFailure::from_engine_error(&error);
+                    if let Some(sender) = admission.take() {
+                        let _ = sender.send(Err(failure.clone()));
+                    }
+                    deliver_speech_event(&events, SpeechEvent::Error(failure));
+                }
+            }
+        }
         DriverCommand::SynthesizeSpeech {
             request,
             audio_output,
@@ -4787,6 +5073,8 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            #[cfg(feature = "native-backend")]
+            has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
@@ -5293,6 +5581,8 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            #[cfg(feature = "native-backend")]
+            has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,
@@ -5359,6 +5649,8 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            #[cfg(feature = "native-backend")]
+            has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,

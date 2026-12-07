@@ -126,8 +126,38 @@ impl NativeStateBindings {
             let initial = declared.and_then(|(_, p)| p.initializer.as_ref());
             anyhow::ensure!(
                 declared.is_none() || initial.is_some(),
-                "state '{input}' has no resolved workflow literal initializer; use an actual typed literal seed rather than silently zeroing runtime/application data"
+                "state '{input}' has no resolved workflow initializer; declare an actual typed literal seed or a unique declared empty-state producer rather than silently zeroing runtime/application data"
             );
+            if let Some(initial) = initial
+                && let onnx_genai_metadata::DecoderStateInitializerOrigin::ComputedEmpty {
+                    component,
+                    output_port,
+                    value_binding,
+                } = &initial.origin
+            {
+                anyhow::ensure!(
+                    declared.is_some_and(|(group, _)| group.kind == StateKind::FullAttention)
+                        && matches!(update, StateUpdate::Append),
+                    "state '{input}' computed empty producer '{component}.{output_port}' ({value_binding}) requires FullAttention Append ownership"
+                );
+                let axis = sequence_axis
+                    .context("computed empty append seed has no declared sequence axis")?;
+                anyhow::ensure!(
+                    initial.contract.shape.get(axis) == Some(&TensorDimension::Fixed(0))
+                        && matches!(&initial.value,LiteralValue::Elements(values) if values.is_empty()),
+                    "state '{input}' computed empty producer '{component}.{output_port}' must declare exactly zero sequence extent and zero elements; do not replace a nonempty or opaque initializer"
+                );
+                for (index, dimension) in initial.contract.shape.iter().enumerate() {
+                    if index == axis || Some(index) == batch_axis {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        matches!((dimension,effective_shape.get(index)),(TensorDimension::Fixed(expected),Some(Dim::Static(actual))) if *expected>0 && usize::try_from(*expected).ok()==Some(*actual)),
+                        "state '{input}' computed empty producer '{component}.{output_port}' axis {index} {dimension:?} does not match the actual admitted decoder extent {:?}; retain its real typed geometry",
+                        effective_shape.get(index)
+                    );
+                }
+            }
             let mut seed_shape = Vec::new();
             if let Some(initial) = initial {
                 let declared_dtype =

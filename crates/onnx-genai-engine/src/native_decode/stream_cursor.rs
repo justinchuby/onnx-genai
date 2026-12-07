@@ -34,6 +34,7 @@ pub(crate) struct NativeGenerationCursor {
     authority: StreamingGenerationControl,
     speculation: Option<crate::native_speculative::NativeSpeculativeExecution>,
     speculative_stats: crate::SpeculativeStats,
+    pcm: Option<crate::pipeline::NativePcmPublicationState>,
 }
 impl std::fmt::Debug for NativeGenerationCursor {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,9 +74,17 @@ impl NativeGenerationCursor {
         observer: Option<ToolCallStagedOutputObserver>,
         authority: &StreamingGenerationControl,
         mut speculation: Option<crate::native_speculative::NativeSpeculativeExecution>,
+        pcm: Option<crate::pipeline::StreamingPcmOutput>,
     ) -> anyhow::Result<Self> {
         runtime.discard_committed_output_publications();
         Self::validate(runtime)?;
+        if let Some(output) = &pcm {
+            WorkflowGenerationCursor::validate_selected_pcm(runtime, output)?;
+            anyhow::ensure!(
+                speculation.is_none(),
+                "selected PCM requires the authored per-token workflow; disable speculative execution rather than bypassing waveform production"
+            );
+        }
         options.validate()?;
         anyhow::ensure!(
             !prompt_tokens.is_empty(),
@@ -166,6 +175,7 @@ impl NativeGenerationCursor {
                 DECODE_CORE_CONTRACTS,
                 &mut hosted,
                 publication_destination,
+                pcm.as_ref().map(|output| output.name.as_str()),
             )?;
             anyhow::ensure!(
                 host.can_suspend(),
@@ -195,6 +205,7 @@ impl NativeGenerationCursor {
             authority: authority.clone(),
             speculation,
             speculative_stats,
+            pcm: pcm.map(crate::pipeline::NativePcmPublicationState::new),
         })
     }
 
@@ -251,6 +262,18 @@ impl NativeGenerationCursor {
                 .try_reserve(event_bound)
                 .context("prepare Native response probability history before decoder execution")?;
         }
+        let pcm_turn = if let Some(pcm) = &self.pcm {
+            Some(
+                pcm.begin(
+                    self.workflow
+                        .as_mut()
+                        .context("selected PCM has no authored workflow cursor")?,
+                    runtime,
+                )?,
+            )
+        } else {
+            None
+        };
         let before = self.state.generated_tokens.len();
         let mut reason;
         if self.state.step >= self.options.max_new_tokens {
@@ -335,6 +358,16 @@ impl NativeGenerationCursor {
         if reason.is_none() && self.state.step >= self.options.max_new_tokens {
             reason = Some(FinishReason::MaxTokens);
         }
+        let pcm = pcm_turn
+            .map(|turn| {
+                turn.prepare(
+                    self.workflow
+                        .as_mut()
+                        .context("selected PCM lost its authored cursor before preparation")?,
+                    runtime,
+                )
+            })
+            .transpose()?;
         let disposition = if let Some(mut finish) = reason {
             // Intermediate tool syntax may be incomplete. Only the actual
             // response boundary performs required-tool/final-envelope checks.
@@ -384,6 +417,7 @@ impl NativeGenerationCursor {
             physical_authority: physical_authority.clone(),
             disposition,
             quantum: quantum.id(),
+            pcm,
         })
     }
 }
@@ -396,6 +430,7 @@ pub(crate) struct PendingNativeQuantum {
     physical_authority: crate::engine::NativeTurnOutputAuthority,
     disposition: PendingDisposition,
     quantum: StreamingQuantumId,
+    pcm: Option<crate::pipeline::PreparedNativePcm>,
 }
 impl std::fmt::Debug for PendingNativeQuantum {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -480,7 +515,7 @@ impl PreparedNativeQuantum {
         receipt: CommittedStreamingQuantum,
         physical: crate::engine::NativeCommittedTurn,
     ) -> anyhow::Result<CommittedNativeQuantum> {
-        let pending = self.pending;
+        let mut pending = self.pending;
         if !receipt.belongs_to(&pending.cursor.authority) || receipt.id() != pending.quantum {
             pending.cursor.authority.cancel();
             anyhow::bail!(
@@ -494,6 +529,13 @@ impl PreparedNativeQuantum {
             );
         }
         let map = self.map.map(|map| map.commit(&physical)).transpose()?;
+        let pcm = if let Some(pcm) = pending.pcm.take() {
+            let (next, batch) = pcm.commit()?;
+            pending.cursor.pcm = Some(next);
+            Some(batch)
+        } else {
+            None
+        };
         let continuation = match pending.disposition {
             PendingDisposition::Continue => NativeQuantumContinuation::Continue(pending.cursor),
             PendingDisposition::Terminal {
@@ -514,6 +556,7 @@ impl PreparedNativeQuantum {
                 admission: pending.event_admission,
             },
             continuation,
+            pcm,
         })
     }
 }
@@ -567,6 +610,7 @@ pub(crate) struct CommittedNativeQuantum {
     map: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
     continuation: NativeQuantumContinuation,
     events: crate::CommittedTokenBatch,
+    pcm: Option<crate::pipeline::CommittedPcmBatch>,
 }
 impl CommittedNativeQuantum {
     pub(crate) fn into_parts(
@@ -575,9 +619,16 @@ impl CommittedNativeQuantum {
         crate::TokenIds,
         Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
         crate::CommittedTokenBatch,
+        Option<crate::pipeline::CommittedPcmBatch>,
         NativeQuantumContinuation,
     ) {
-        (self.history, self.map, self.events, self.continuation)
+        (
+            self.history,
+            self.map,
+            self.events,
+            self.pcm,
+            self.continuation,
+        )
     }
 }
 
@@ -656,6 +707,7 @@ mod tests {
             chain,
             None,
             authority,
+            None,
             None,
         )
     }
@@ -768,6 +820,7 @@ mod tests {
             None,
             &authority,
             Some(execution),
+            None,
         )?;
         let mut emitted = Vec::new();
         let mut saw_block = false;
@@ -785,7 +838,7 @@ mod tests {
                 native.output_authority(),
             )?;
             let stats = pending.speculative_stats();
-            let (history, checkpoint, events, continuation) =
+            let (history, checkpoint, events, _pcm, continuation) =
                 commit_pending(pending, quantum, native)?.into_parts();
             let checkpoint =
                 checkpoint.expect("a map quantum must retain its committed checkpoint");
@@ -976,7 +1029,7 @@ mod tests {
             let payload = prepared.history.as_ptr();
             let gate = quantum.begin_commit()?;
             let committed = prepared.commit(gate.finish(), native.commit()?)?;
-            let (history, _map, events, continuation) = committed.into_parts();
+            let (history, _map, events, _pcm, continuation) = committed.into_parts();
             assert_eq!(
                 history.as_ptr(),
                 payload,
@@ -1069,7 +1122,7 @@ mod tests {
                 // A real admitted Native participant must commit before a
                 // matching gate receipt can expose this staged continuation.
                 let committed = commit_pending(pending, quantum, native_turn)?;
-                let (history, _map, events, continuation) = committed.into_parts();
+                let (history, _map, events, _pcm, continuation) = committed.into_parts();
                 assert_eq!(history.len(), prompt.len() + count);
                 assert!(history.starts_with(&prompt));
                 assert_eq!(&history[prompt.len()..], &baseline.token_ids[..count]);
@@ -1321,7 +1374,7 @@ mod tests {
         );
         let physical = native_turn.commit()?;
         let committed = prepared.commit(commit.finish(), physical)?;
-        let (_history, _map, events, continuation) = committed.into_parts();
+        let (_history, _map, events, _pcm, continuation) = committed.into_parts();
         assert!(events.is_empty());
         assert!(matches!(
             continuation,
@@ -1440,7 +1493,7 @@ mod tests {
                 native_turn.output_authority(),
             )?;
             assert_eq!(pending.is_terminal(), index == 2);
-            let (_history, _map, events, continuation) =
+            let (_history, _map, events, _pcm, continuation) =
                 commit_pending(pending, quantum, native_turn)?.into_parts();
             assert_eq!(events.len(), 1);
             assert_eq!(events.events()[0].token_id, [5, 15, 26][index]);
@@ -1494,7 +1547,7 @@ mod tests {
                 .is_empty(),
             "staged finality cannot escape before physical commit"
         );
-        let (_history, _map, events, continuation) =
+        let (_history, _map, events, _pcm, continuation) =
             commit_pending(pending, quantum, native_turn)?.into_parts();
         assert_eq!(events.len(), 1);
         assert!(
@@ -1669,6 +1722,189 @@ mod tests {
                 .to_string()
                 .contains("whole-pass external effect participant")
         );
+        Ok(())
+    }
+    mod pcm_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_streaming_pcm.rs"
+        ));
+    }
+    fn pcm_engine() -> anyhow::Result<(tempfile::TempDir, Engine)> {
+        let root = tempfile::tempdir()?;
+        pcm_fixture::build(
+            root.path(),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            pcm_fixture::Options::default(),
+        );
+        let engine = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )?;
+        Ok((root, engine))
+    }
+    fn fresh_pcm_cursor(
+        engine: &mut Engine,
+        steps: usize,
+        authority: &StreamingGenerationControl,
+    ) -> anyhow::Result<NativeGenerationCursor> {
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let options = GenerateOptions {
+            max_new_tokens: steps,
+            stop_on_eos: false,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let chain = chain(&options, &tokenizer)?;
+        let pcm = crate::pipeline::StreamingPcmOutput::resolve(
+            engine.workflow.workflow_spec(),
+            "audio",
+            crate::pipeline::AudioOutputFormat::PcmF32Le,
+        )?;
+        let native = engine.native_session.as_mut().unwrap();
+        native.reset()?;
+        NativeGenerationCursor::start(
+            native,
+            &engine.workflow,
+            &engine.workflow,
+            &tokenizer,
+            vec![0],
+            vec![0],
+            PreparedPrompt::Reused { tokens: 0 },
+            options,
+            chain,
+            None,
+            authority,
+            None,
+            Some(pcm),
+        )
+    }
+    fn pcm_samples(batch: crate::pipeline::CommittedPcmBatch) -> Vec<f32> {
+        batch
+            .into_iter()
+            .flat_map(|audio| {
+                audio
+                    .bytes
+                    .chunks_exact(4)
+                    .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    #[test]
+    fn native_pcm_quanta_publish_only_matching_physical_receipts_and_keep_other_outputs_terminal()
+    -> anyhow::Result<()> {
+        let (_root, mut engine) = pcm_engine()?;
+        let authority = StreamingGenerationControl::new();
+        let mut cursor = fresh_pcm_cursor(&mut engine, 2, &authority)?;
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let mut samples = Vec::new();
+        for step in 0..2 {
+            let quantum = authority.begin_quantum()?;
+            let turn = engine.admit_native_cursor_test_turn()?;
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                &tokenizer,
+                &quantum,
+                turn.output_authority(),
+            )?;
+            assert!(
+                engine.take_committed_workflow_publications().is_empty(),
+                "staged output cannot escape before its Native physical receipt"
+            );
+            let (_history, _map, events, pcm, continuation) =
+                commit_pending(pending, quantum, turn)?.into_parts();
+            assert_eq!(events.len(), 1);
+            samples.extend(pcm_samples(pcm.context("actual PCM participant absent")?));
+            assert_eq!(samples, pcm_fixture::expected_f32(1, step + 1));
+            assert!(
+                engine.take_committed_workflow_publications().is_empty(),
+                "complementary response output remains private even after a PCM quantum commits"
+            );
+            match continuation {
+                NativeQuantumContinuation::Continue(next) => {
+                    assert_eq!(step, 0);
+                    cursor = next;
+                }
+                NativeQuantumContinuation::Terminal(response) => {
+                    assert_eq!(step, 1);
+                    let result =
+                        response.complete(&engine.workflow, authority.finish_response()?)?;
+                    assert_eq!(result.token_ids, vec![1, 1]);
+                    assert!(
+                        authority.finish_response().is_err(),
+                        "a response-success proof cannot publish twice"
+                    );
+                    let publications = engine.take_committed_workflow_publications();
+                    assert!(publications.iter().any(|publication|matches!(publication,crate::pipeline::WorkflowOutputPublication::Materialized{output,..} if output=="summary")));
+                    assert!(publications.iter().all(|publication|!matches!(publication,crate::pipeline::WorkflowOutputPublication::Materialized{output,..} if output=="audio")),"response completion must not duplicate separately committed PCM");
+                    return Ok(());
+                }
+            }
+        }
+        anyhow::bail!("two real Native waveform quanta did not complete")
+    }
+
+    #[test]
+    fn native_pcm_prepared_payloads_reject_foreign_response_or_turn_without_publication()
+    -> anyhow::Result<()> {
+        for foreign_response in [true, false] {
+            let (_root, mut engine) = pcm_engine()?;
+            let authority = StreamingGenerationControl::new();
+            let cursor = fresh_pcm_cursor(&mut engine, 1, &authority)?;
+            let quantum = authority.begin_quantum()?;
+            let own = engine.admit_native_cursor_test_turn()?;
+            let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                &tokenizer,
+                &quantum,
+                own.output_authority(),
+            )?;
+            assert!(
+                pending.pcm.is_some(),
+                "this negative must stage actual waveform bytes, not merely token events"
+            );
+            assert!(pending.is_terminal());
+            let prepared = prepare_pending_history(pending)?;
+            let error = if foreign_response {
+                let other = StreamingGenerationControl::new();
+                let foreign = other.begin_quantum()?.begin_commit()?.finish();
+                match prepared.commit(foreign, own.commit()?) {
+                    Ok(_) => anyhow::bail!("foreign response released actual PCM"),
+                    Err(error) => error,
+                }
+            } else {
+                let unrelated = engine.admit_native_cursor_test_turn()?;
+                let gate = quantum.begin_commit()?;
+                let error = match prepared.commit(gate.finish(), unrelated.commit()?) {
+                    Ok(_) => anyhow::bail!("foreign physical turn released actual PCM"),
+                    Err(error) => error,
+                };
+                own.abort(
+                    &mut engine,
+                    crate::pipeline::TurnAbortReason::ExecutionFailure,
+                )?;
+                error
+            };
+            let text = format!("{error:#}");
+            assert!(
+                if foreign_response {
+                    text.contains("does not match the staged response/quantum")
+                } else {
+                    text.contains("physical receipt belongs to another turn")
+                },
+                "{text}"
+            );
+            assert!(authority.is_cancelled());
+            assert!(engine.take_committed_workflow_publications().is_empty());
+        }
         Ok(())
     }
 }
