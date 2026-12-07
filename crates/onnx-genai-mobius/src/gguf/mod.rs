@@ -1,6 +1,12 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
+mod arcee;
 mod companion;
+mod deci;
+mod granite;
+mod jais2;
+mod minicpm;
+mod scaled_dense;
 mod source_values;
 pub use companion::CompanionModelConfig;
 mod dense;
@@ -19,10 +25,12 @@ mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
 pub use crate::models::decoder::BuiltModel;
+mod olmo;
 mod olmo2;
 mod olmoe;
 mod projection;
 mod stablelm;
+mod starcoder;
 mod starcoder2;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
@@ -304,10 +312,18 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("deci")) => model::DenseDecoder::new(deci::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("arcee")) => model::DenseDecoder::new(arcee::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("jais2")) => model::DenseDecoder::new(jais2::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("granite")) => model::DenseDecoder::new(granite::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("minicpm")) => model::DenseDecoder::new(minicpm::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("exaone")) => model::DenseDecoder::new(exaone::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("olmo")) => {
+            model::DenseDecoder::new(olmo::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("olmo2"))=>model::DenseDecoder::new(olmo2::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("stablelm")) => { model::DenseDecoder::new(stablelm::resolve(index,options)?,options.max_inline_bytes) }
         Some(GgufMetadataValue::String("gpt2")) => {
@@ -324,6 +340,9 @@ fn resolve_dense(
         }
         Some(GgufMetadataValue::String("phi3")) => {
             model::DenseDecoder::new(phi3::resolve(index, options)?, options.max_inline_bytes)
+        }
+        Some(GgufMetadataValue::String("starcoder")) => {
+            model::DenseDecoder::new(starcoder::resolve(index, options)?, options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String("starcoder2")) => {
             model::DenseDecoder::new(starcoder2::resolve(index, options)?, options.max_inline_bytes)
@@ -385,6 +404,12 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/learned_position.rs"),
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/arcee.rs", include_bytes!("arcee.rs")),
+        ("gguf/deci.rs", include_bytes!("deci.rs")),
+        ("gguf/jais2.rs", include_bytes!("jais2.rs")),
+        ("gguf/granite.rs", include_bytes!("granite.rs")),
+        ("gguf/minicpm.rs", include_bytes!("minicpm.rs")),
+        ("gguf/scaled_dense.rs", include_bytes!("scaled_dense.rs")),
         ("gguf/exaone.rs", include_bytes!("exaone.rs")),
         ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
         ("gguf/companion.rs", include_bytes!("companion.rs")),
@@ -393,8 +418,10 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("gemma2_companion.rs"),
         ),
         ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
+        ("gguf/starcoder.rs", include_bytes!("starcoder.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
         ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
+        ("gguf/olmo.rs", include_bytes!("olmo.rs")),
         ("gguf/olmo2.rs", include_bytes!("olmo2.rs")),
         ("gguf/olmoe.rs", include_bytes!("olmoe.rs")),
         ("gguf/projection.rs", include_bytes!("projection.rs")),

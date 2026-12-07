@@ -1455,32 +1455,39 @@ fn build_pipeline_handle(
         .load()
         .map_err(|e| anyhow::anyhow!("Failed to load pipeline tokenizer: {e}"))?;
     let multimodal = crate::multimodal::build(&directory)?;
-    // Resolve one exact speech capability at load time: bind the single
-    // text-assembly processor to the single compatible buffered PCM16 WAV audio
-    // output that serving will encode. Fail closed on zero, ambiguous, or
-    // mismatched candidates so admission and encoding can never disagree about
-    // which output is served.
+    // Bind one original output across both supported delivery contracts.
+    // A buffered WAV contract alone never grants raw streaming capability.
     let speech = match crate::speech::load_speech_prompt_processor(model_dir)? {
         None => None,
         Some(processor) => {
-            let candidates = onnx_genai_engine::pipeline::buffered_pcm16_wav_output_names(
-                &directory.spec.workflow,
+            let mut candidates: Vec<_> =
+                onnx_genai_engine::pipeline::buffered_pcm16_wav_output_names(
+                    &directory.spec.workflow,
+                )
+                .into_iter()
+                .map(|name| (name, crate::speech::SpeechOutputDelivery::Buffered))
+                .collect();
+            candidates.extend(
+                onnx_genai_engine::pipeline::streaming_pcm_output_names(&directory.spec.workflow)?
+                    .into_iter()
+                    .map(|name| (name, crate::speech::SpeechOutputDelivery::RawStreaming)),
             );
-            let audio_output = match candidates.as_slice() {
+            let (audio_output, delivery) = match candidates.as_slice() {
                 [] => anyhow::bail!(
-                    "model '{model_id}' declares an {} speech adapter but no workflow output declares a compatible buffered PCM16 WAV audio contract",
+                    "model '{model_id}' declares an {} speech adapter but no compatible buffered PCM16 WAV or raw streaming PCM workflow output",
                     crate::speech::TEXT_ASSEMBLY_ABI
                 ),
                 [single] => single.clone(),
                 many => anyhow::bail!(
-                    "model '{model_id}' declares {} workflow outputs with a compatible buffered PCM16 WAV audio contract ({}); exactly one is required to bind the speech text-assembly adapter",
+                    "model '{model_id}' declares {} compatible speech workflow outputs ({:?}); exactly one is required to bind the speech text-assembly adapter",
                     many.len(),
-                    many.join(", ")
+                    many.iter().map(|(name, _)| name).collect::<Vec<_>>()
                 ),
             };
             Some(crate::speech::SpeechCapability {
                 processor,
                 audio_output,
+                delivery,
             })
         }
     };

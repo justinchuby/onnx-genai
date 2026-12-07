@@ -42,7 +42,7 @@ pub(crate) async fn models(
         let model_status = if let Some(transfer) = &status.transfer {
             serde_json::json!({"value":if transfer.running {"downloading"} else {"incomplete"},"error":transfer.error})
         } else {
-            serde_json::json!({"value":if handle.is_some() {"loaded"} else {"unloaded"}})
+            serde_json::json!({"value":status.lifecycle.as_str()})
         };
         data.push(ModelObject {
             id: status.id,
@@ -416,7 +416,7 @@ pub(crate) async fn admin_list_models(
         .into_iter()
         .map(|status| AdminModelObject {
             id: status.id,
-            loaded: status.loaded,
+            loaded: status.lifecycle == crate::registry::ModelLifecycle::Loaded,
             is_default: status.is_default,
             last_request_at: status.last_request_at,
         })
@@ -445,7 +445,9 @@ pub(crate) async fn admin_load_model(
         .load(&id)
         .await
         .map_err(|error| map_model_load_error(&id, error))?;
-    Ok(Json(AdminLoadResponse { id, loaded: true }))
+    let loaded = state.registry.lifecycle(&id).map_err(map_registry_error)?
+        == crate::registry::ModelLifecycle::Loaded;
+    Ok(Json(AdminLoadResponse { id, loaded }))
 }
 
 /// `POST /v1/admin/models/{id}/warm` — run a small generation to initialize a
@@ -477,7 +479,8 @@ pub(crate) async fn admin_warmup_model(
 
 /// `DELETE /v1/admin/models/{id}` — unload a loaded model.  The spec is kept
 /// available so the model can be lazily reloaded on a later request.  404 if the
-/// model is not currently loaded.
+/// model is neither loaded nor preparing. Cancelling a preparing load is acknowledged
+/// without claiming its constructor backing has synchronously exited.
 pub(crate) async fn admin_unload_model(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -487,7 +490,7 @@ pub(crate) async fn admin_unload_model(
     // instead of stalling the executor that has to keep serving everyone else.
     let registry = state.registry.clone();
     let unload_id = id.clone();
-    tokio::task::spawn_blocking(move || registry.unload(&unload_id))
+    let outcome = tokio::task::spawn_blocking(move || registry.unload(&unload_id))
         .await
         .map_err(|err| ApiError::internal(format!("model unload task panicked: {err}")))?
         .map_err(|err| {
@@ -500,7 +503,10 @@ pub(crate) async fn admin_unload_model(
                 ApiError::not_found(format!("model '{id}' is not loaded"))
             }
         })?;
-    Ok(StatusCode::NO_CONTENT)
+    match outcome {
+        crate::registry::UnloadOutcome::RemovedReady
+        | crate::registry::UnloadOutcome::CancelledPreparing => Ok(StatusCode::NO_CONTENT),
+    }
 }
 
 #[cfg(feature = "metrics")]

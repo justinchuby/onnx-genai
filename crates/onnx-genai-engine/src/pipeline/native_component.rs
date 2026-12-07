@@ -356,6 +356,35 @@ pub(crate) enum NativeComponentSources<'a> {
 }
 
 impl NativeComponentSet {
+    /// Move independent mutable executors under the same workflow owner. The
+    /// caller built these from the physical decoder's actual CPU load context,
+    /// sharing immutable initializer backing rather than reopening its source.
+    pub(crate) fn include_owned(&mut self, other: Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.device_label == other.device_label && self.cuda_ordinal == other.cuda_ordinal,
+            "cannot combine Native component owners on different devices ('{}' versus '{}'); retain the original CPU load context",
+            self.device_label,
+            other.device_label
+        );
+        let scope = self.semantic_payload_scope.as_ref().context(
+            "hosted Native component merge requires its actual semantic Host/process owner",
+        )?;
+        for (name, component) in &other.components {
+            anyhow::ensure!(
+                !self.components.contains_key(name),
+                "Native workflow component '{name}' is already loaded; retain exactly one structured executor for each declared component"
+            );
+            scope
+                .ensure_matching_host_allocator(&component.host_allocator)
+                .with_context(|| {
+                    format!(
+                        "retain actual Host/process allocation owner for hosted component '{name}'"
+                    )
+                })?;
+        }
+        self.components.extend(other.components);
+        Ok(())
+    }
     pub(crate) fn bind_semantic_payload_scope(
         &mut self,
         scope: crate::ProcessorAllocationScope,

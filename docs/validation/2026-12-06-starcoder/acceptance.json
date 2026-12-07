@@ -1,0 +1,741 @@
+{
+  "status": "verified actual original StarCoder evidence; publisher executed no runtime",
+  "actual_receipt_sha256": "76a93e5e177ae44c50ebaddd134e05b70bacaff59cf9db904b35446b1d3aa165",
+  "actual_outer_guard": {
+    "path": "/private/tmp/nxrt-starcoder-native-r161-watchdog/receipt.json",
+    "sha256": "706a53d377bb5e12f1d4d7a4dd68045afcaa8601144b8243a0b94af3f2d5938c",
+    "status": "process exited zero; main receipt required for smoke acceptance",
+    "exit": 0,
+    "watchdog_reason": null,
+    "deadline_seconds": 7200,
+    "command": [
+      "/opt/homebrew/opt/python@3.15/bin/python3.15",
+      "/private/tmp/nxrt-starcoder-targeted-gate-source-r3/gate.py",
+      "--execute",
+      "--out",
+      "/private/tmp/nxrt-starcoder-native-r161"
+    ],
+    "scope": "coarse owned group RSS/pressure observations, mapped RSS is observational, not a private-memory cap"
+  },
+  "accepted_base": {
+    "head": "149c9c62f3887719015cda98ff0e07e4daf4d5a6",
+    "tree": "47a491104a39ee39b29d094e7f5db172bb2d4fe5"
+  },
+  "package_manifest_pins": {
+    "/private/tmp/nxrt-linear-original-geometry-diagnostic-delta-r1": "a0592c9c38188e960dff7dfca95a5e1c22ef95d34a4ad7786d77ab61d150222f",
+    "/private/tmp/nxrt-starcoder-required-bias-diagnostic-delta-r1": "138c483588d37d534a921f4a41a86e7a5381170fdba805c67f9a49ada97330ee",
+    "/private/tmp/nxrt-starcoder-targeted-gate-source-r3": "62bb0e736cffefcaf7596e18cf2e271ac9d910ec22de838a5825cd17b0d76248",
+    "/private/tmp/nxrt-starcoder-source-r1": "496c57a7427a0c939259fd5d58a17d5b78638552f0494a36999e5ffc27b80535",
+    "/private/tmp/nxrt-starcoder-reference-source-r1": "711d986d296129a0ae001e1a2446bdd803f4afc72829e8301cf1323ff347818e"
+  },
+  "source_fence": {
+    "count": 9828,
+    "canonical_sha256": "2707a6a8cf21b0087228df8ef21de47c14a8f65886ba5992c8a3bf5b8ac1d71f"
+  },
+  "compiled_source_join": {
+    "count": 6,
+    "canonical_sha256": "c0528a24870f761675afbd5359408b24f487efb05215b5006ee5403bcbefb070"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/metadata.log",
+      "sha256": "c44de2d568c5ec5ca8496ac40befd5ea7def74752b465194a98375d73ce1679c"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-mobius-engine-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/strict-mobius-engine-all-targets.log",
+      "sha256": "4da9a1019910e19e99147d82bd5f97d8dc285ec30f12a89f5d44b370dfb7063d"
+    },
+    {
+      "name": "starcoder-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--no-fail-fast",
+        "--test",
+        "starcoder_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/starcoder-native-discover.log",
+      "sha256": "698b511059bdec257fabf675e942c2dfcad9fb6b9266fcf8a4b2a3a73a6a9eff"
+    },
+    {
+      "name": "starcoder-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--no-fail-fast",
+        "--test",
+        "starcoder_native",
+        "--test",
+        "gpt2_native",
+        "--test",
+        "starcoder2_native",
+        "--test",
+        "nn_modules_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/starcoder-native-execute.log",
+      "sha256": "b3ad824b3e20d38d16e31de765eb8635aa29fb9335111dcc6df25314c5920d95"
+    },
+    {
+      "name": "reference-starcoder-mqa-learned-untied",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-starcoder-reference-source-r1/starcoder_reference.py",
+        "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-untied",
+        "--gguf",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-untied.gguf",
+        "--native",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-untied-native.json",
+        "--cohort",
+        "starcoder-mqa-learned-untied"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-untied.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-starcoder-mqa-learned-tied",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-starcoder-reference-source-r1/starcoder_reference.py",
+        "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-tied",
+        "--gguf",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-tied.gguf",
+        "--native",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-tied-native.json",
+        "--cohort",
+        "starcoder-mqa-learned-tied"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-tied.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-starcoder-mqa-learned-explicit",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-starcoder-reference-source-r1/starcoder_reference.py",
+        "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-explicit",
+        "--gguf",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-explicit.gguf",
+        "--native",
+        "/private/tmp/nxrt-starcoder-native-r161/original-gguf/starcoder-mqa-learned-explicit-native.json",
+        "--cohort",
+        "starcoder-mqa-learned-explicit"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-explicit.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "starcoder-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::starcoder_original_prepared_native_engine_three_sources_whole_reset_cap_retry",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/starcoder-engine-discover.log",
+      "sha256": "d4f56e0b4141162ff5679105e75660b9bd71e419bc25f7c4a47c89bf0357737f"
+    },
+    {
+      "name": "starcoder-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::starcoder_original_prepared_native_engine_three_sources_whole_reset_cap_retry",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-starcoder-native-r161/starcoder-engine-execute.log",
+      "sha256": "58007c99063c20fc314daf553c0f69e0a66d1ec56c988b3572c47fb5df59e3fb"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-starcoder-native-r161/metadata.log": "c44de2d568c5ec5ca8496ac40befd5ea7def74752b465194a98375d73ce1679c",
+    "/private/tmp/nxrt-starcoder-native-r161/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-starcoder-native-r161/strict-mobius-engine-all-targets.log": "4da9a1019910e19e99147d82bd5f97d8dc285ec30f12a89f5d44b370dfb7063d",
+    "/private/tmp/nxrt-starcoder-native-r161/starcoder-native-discover.log": "698b511059bdec257fabf675e942c2dfcad9fb6b9266fcf8a4b2a3a73a6a9eff",
+    "/private/tmp/nxrt-starcoder-native-r161/starcoder-native-execute.log": "b3ad824b3e20d38d16e31de765eb8635aa29fb9335111dcc6df25314c5920d95",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-untied.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-tied.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-explicit.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-starcoder-native-r161/starcoder-engine-discover.log": "d4f56e0b4141162ff5679105e75660b9bd71e419bc25f7c4a47c89bf0357737f",
+    "/private/tmp/nxrt-starcoder-native-r161/starcoder-engine-execute.log": "58007c99063c20fc314daf553c0f69e0a66d1ec56c988b3572c47fb5df59e3fb",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-untied/receipt.json": "a3535fd5fbdfc951588a16a8404e4a0bb1504dad80468f222941bc6cd8609d1e",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-tied/receipt.json": "d6b0e297e183af52150465cc89134ddcbc5f4c823fdaa41001882f1432195767",
+    "/private/tmp/nxrt-starcoder-native-r161/reference-starcoder-mqa-learned-explicit/receipt.json": "669d87ba024238e68e184ee28a01ae0a90873cf751fbaf7372f7db9327bffc8c",
+    "/private/tmp/nxrt-starcoder-native-r161/engine-starcoder-three/receipt.json": "127d0e0afbbdd0b998338f8a59d96386c13a8c3d74b2e7af753bbddee98d59da",
+    "/private/tmp/nxrt-starcoder-native-r161/engine-dense-eight/receipt.json": "4c3ab5551600d3fd6a87270772be2c4371d0387cf502a173a601f54e9932054d"
+  },
+  "actual_Native_targets": [
+    {
+      "target": "Running tests/gpt2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gpt2_native-ef398bd1b1dc5359)",
+      "names": [
+        "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+        "gpt2_learned_positions_half_kv_boundaries"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/nn_modules_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/nn_modules_native-8b8d7aa060fedcab)",
+      "names": [
+        "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+        "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+        "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f16_storage_explicit_f32_compute_and_original_backing",
+        "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+        "original_f32_activation_views_match_independent_scalar",
+        "original_half_activation_views_match_rounded_scalar",
+        "unpacked_parameter_geometry_refuses_before_registration_then_native_retry"
+      ],
+      "count": 8
+    },
+    {
+      "target": "Running tests/starcoder2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/starcoder2_native-01d366d50f61b4c4)",
+      "names": [
+        "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+        "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+        "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+        "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/starcoder_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/starcoder_native-e8b98efee61f43f2)",
+      "names": [
+        "starcoder_original_mqa_learned_positions_full_arrays_cache_embeddings_and_owners",
+        "starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_then_mapped_retry"
+      ],
+      "count": 2
+    }
+  ],
+  "actual_Native_count": 16,
+  "required_new_names": [
+    "starcoder_original_mqa_learned_positions_full_arrays_cache_embeddings_and_owners",
+    "starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_then_mapped_retry"
+  ],
+  "actual_Native_names": [
+    "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+    "gpt2_learned_positions_half_kv_boundaries",
+    "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+    "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+    "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+    "original_f32_activation_views_match_independent_scalar",
+    "original_half_activation_views_match_rounded_scalar",
+    "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+    "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+    "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+    "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+    "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip",
+    "starcoder_original_mqa_learned_positions_full_arrays_cache_embeddings_and_owners",
+    "starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_then_mapped_retry"
+  ],
+  "actual_Native_extras": [
+    "gpt2_learned_positions_fused_nonfourfold_ffn_tied_and_untied_heads",
+    "gpt2_learned_positions_half_kv_boundaries",
+    "concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases",
+    "module_foreign_input_refuses_before_coarse_node_limit_then_native_retry",
+    "modules_bf16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f16_storage_explicit_f32_compute_and_original_backing",
+    "modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs",
+    "original_f32_activation_views_match_independent_scalar",
+    "original_half_activation_views_match_rounded_scalar",
+    "unpacked_parameter_geometry_refuses_before_registration_then_native_retry",
+    "starcoder2_explicit_zero_window_is_full_causal_not_missing_metadata_default",
+    "starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry",
+    "starcoder2_native_full_layernorm_plain_gelu_and_window_match_scalar_all_outputs",
+    "starcoder2_native_windowed_prefill_decode_preserve_real_half_cache_roundtrip"
+  ],
+  "native_numpy_arrays": 306,
+  "actual_HF_arrays": 0,
+  "HF_scope": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "fixed_native_numpy_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "max_abs": {
+    "native_numpy": 1.0728836059570312e-06
+  },
+  "cohorts": {
+    "starcoder-mqa-learned-untied": {
+      "source_sha256": "ecdd3ff6ae51571cf4a2175fa8ff36a6ee2efce3d57633bdeb707083d04e3181",
+      "source_bytes": 32864,
+      "native_sha256": "67ec026a80179d2ec0f959d38cfb595de59f011eb764acd24746b1c9b7528b22",
+      "reference_sha256": "a3535fd5fbdfc951588a16a8404e4a0bb1504dad80468f222941bc6cd8609d1e",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 5.960464477539062e-07,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "wrong_position_clock": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.4457757472991943
+        },
+        "missing_position": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.8963581323623657
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.11441147327423096
+        },
+        "drop_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.4508048892021179
+        },
+        "silu_not_gelu": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.06447526812553406
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "query_heads": 4,
+        "kv_heads": 1,
+        "head_width": 6,
+        "intermediate": 37,
+        "layers": 2,
+        "vocab": 7,
+        "learned_position_rows": 19,
+        "canonical_fused_qkv": true,
+        "qkv_bias": true,
+        "tied_output": false
+      }
+    },
+    "starcoder-mqa-learned-tied": {
+      "source_sha256": "b2c4474b9ca819304a8a39ebabad173186aee01a1f276ebf74cd6bdc86af9a49",
+      "source_bytes": 50336,
+      "native_sha256": "6444fc2af0089d1010dfc784e65b38a2a14046a48aa19bebb0ec24475a93c552",
+      "reference_sha256": "d6b0e297e183af52150465cc89134ddcbc5f4c823fdaa41001882f1432195767",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 8.344650268554688e-07,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "wrong_position_clock": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.0480999946594238
+        },
+        "missing_position": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.473677158355713
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.19622033834457397
+        },
+        "drop_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.7832074761390686
+        },
+        "silu_not_gelu": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.3012436628341675
+        }
+      },
+      "geometry": {
+        "hidden": 32,
+        "query_heads": 4,
+        "kv_heads": 1,
+        "head_width": 8,
+        "intermediate": 43,
+        "layers": 2,
+        "vocab": 7,
+        "learned_position_rows": 19,
+        "canonical_fused_qkv": true,
+        "qkv_bias": true,
+        "tied_output": true
+      }
+    },
+    "starcoder-mqa-learned-explicit": {
+      "source_sha256": "e74bfb7a46b5809b7815274d839b8f4bc745f5cd321c4ddfac5c208d9144d9a2",
+      "source_bytes": 35392,
+      "native_sha256": "474325420cefc8d5956f2fb4b37502c8e65c19462397fcbd17868a63fddbc36d",
+      "reference_sha256": "669d87ba024238e68e184ee28a01ae0a90873cf751fbaf7372f7db9327bffc8c",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 1.0728836059570312e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "wrong_position_clock": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 2.028787136077881
+        },
+        "missing_position": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.7549328804016113
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.19955503940582275
+        },
+        "drop_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.5036922097206116
+        },
+        "silu_not_gelu": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.1279788613319397
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "query_heads": 3,
+        "kv_heads": 1,
+        "head_width": 8,
+        "intermediate": 41,
+        "layers": 2,
+        "vocab": 7,
+        "learned_position_rows": 19,
+        "canonical_fused_qkv": true,
+        "qkv_bias": true,
+        "tied_output": false
+      }
+    }
+  },
+  "actual_Engine_names": [
+    "engine::prepared_import::tests::starcoder_original_prepared_native_engine_three_sources_whole_reset_cap_retry",
+    "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry"
+  ],
+  "actual_Engine_cases": {
+    "starcoder-three": [
+      {
+        "label": "starcoder-mqa-learned-untied",
+        "prepared_identity": "c9a0078a46a2ee2cb345dd13c22167b4a12da5cbae3be2a04a559d927d15176f",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "ecdd3ff6ae51571cf4a2175fa8ff36a6ee2efce3d57633bdeb707083d04e3181",
+        "wrapped_sha256": "d49e863a5e0b0d9aad2329e880228dc0b7caaad0682c46e0d79e1e3b58aae77d",
+        "original_bytes": 32864,
+        "wrapped_bytes": 33536,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "starcoder-mqa-learned-tied",
+        "prepared_identity": "8383cb42b82d1a6ec32e6851fe0328e20c60a7094394da5fa2eec2683370df88",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "b2c4474b9ca819304a8a39ebabad173186aee01a1f276ebf74cd6bdc86af9a49",
+        "wrapped_sha256": "a38fceba9c4a3758963998219811cd1ec4135c3667a6e3adc74a38dafb835207",
+        "original_bytes": 50336,
+        "wrapped_bytes": 50976,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "starcoder-mqa-learned-explicit",
+        "prepared_identity": "a38c02889735064410aea1a25b360e2c0fecf6e1131922c5d2bd2f4cb5c43931",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "e74bfb7a46b5809b7815274d839b8f4bc745f5cd321c4ddfac5c208d9144d9a2",
+        "wrapped_sha256": "4d27389aacba4929adec92508be16ecbc5f35f3d5f01268b1ac88d446d7b6aa6",
+        "original_bytes": 35392,
+        "wrapped_bytes": 36064,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "dense-eight": [
+      {
+        "label": "neox-sequential",
+        "prepared_identity": "0463c261baad8d7fe034baff602d5d4f59505c804e036a5ddddf80cbe02a6604",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "b08b2d6f6432e3ae6b10ac2aae359256fc87c48667b3a100347426c49cdaf128",
+        "wrapped_sha256": "045d7ee1ff57644961e81a7f836b8e9c6f117ca7445deaf98407ba7e89603b23",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "neox-dual-parallel",
+        "prepared_identity": "daa44ae3495a3c4ee5dc18d58786a993a3b39fd0bcb5dabd97117958916881e7",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "291a7cd69cb52e55988aa8649111058bf641c815fa201472abb4a97e4dfddc94",
+        "wrapped_sha256": "abe3cd01773097345135c1fc15bec4d1ac8eabc9944ef18455b3e13f86b31b76",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-sequential-plain",
+        "prepared_identity": "9c80dae168d304e9f032b59d7dccc7c6f15ccac7935767d997318fdf619ca815",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "59051e0cd2e9ac1c33ac0cb7eddd94334c0c2ed8378d509574ed2a77cf30e137",
+        "wrapped_sha256": "dc6925e043ed4aa987eff659ecc643a4f776e2149164da46986bd4c6bae05586",
+        "original_bytes": 22560,
+        "wrapped_bytes": 23200,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-parallel-head-layernorm-fused",
+        "prepared_identity": "11ce580942636a503efcc7a43fce27e57da535e592ef081b125c2e76c05bbdb2",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "c843b381fe24635cb5733f8b6085a40125c8eafc6b186ffb6abad40aaa69fed1",
+        "wrapped_sha256": "47fa0629fb8079bfff1f29bf78387400a7eb63d577535968eeae2c951281412e",
+        "original_bytes": 22112,
+        "wrapped_bytes": 22784,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-separate-qkv-experts",
+        "prepared_identity": "d5378542dbc023e57d7235718786a99ced220d7364d40ed20149be5d9179d8e7",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "2912d98ff42cf6866ccd1da07d90a5a14d456cc41f238e42aa17e3bfa8db237c",
+        "wrapped_sha256": "c852802d5f946d5f7be009667bc4419ccbbb044f758254461423b3cbe1804e5f",
+        "original_bytes": 31936,
+        "wrapped_bytes": 32576,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-fused-qkv-experts",
+        "prepared_identity": "bd8f5a1623c5e76f26038d826e52005155f7e037260a094d89ea88bc751c02d5",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "53ef82197497cc008d4771d2230a731295820cff1a4ab98616d5373a106ce235",
+        "wrapped_sha256": "06d807105b73e558e626cd5885848c9c92b6982f15e6fbd9f931c5b0b0bdda20",
+        "original_bytes": 31072,
+        "wrapped_bytes": 31744,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-separate",
+        "prepared_identity": "071c385dfbf2e7552fdf0ac3c330fb45b531e7783e293de87dd38a80ea136519",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2421e35e95f84b276dc46574503102a3f781da2c9f13794e0e175c1287295f8d",
+        "wrapped_sha256": "b465c6645ebfe1ca85e5ee4933bf2927cb1c33c3a373e3a24ec5ea68b891a958",
+        "original_bytes": 40928,
+        "wrapped_bytes": 41600,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-fused",
+        "prepared_identity": "b18210825a6cf3bc56d8f0c67905f0cc2a69f43d655aeab986c0f8ae5eb91563",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "33e337a15ba53b12afcc4de8ef4d0e586ba74bdc611f560f879a308605008670",
+        "wrapped_sha256": "7567f168e2b684c560e573e3d03f766324e3079bf206664594759922084310b5",
+        "original_bytes": 40704,
+        "wrapped_bytes": 41344,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ]
+  },
+  "actual_fresh_Engine_case_count": 11,
+  "accepted_parent_source": {
+    "head": "149c9c62f3887719015cda98ff0e07e4daf4d5a6",
+    "tree": "47a491104a39ee39b29d094e7f5db172bb2d4fe5",
+    "merge_proof_sha256": "004a02a44fb4c4f3204176cec6d72f628e18ebbc57e1a9ea84ad22683067b3c1",
+    "runtime_snapshot_sha256": "7b08009399722257316125979e62bd782376f3cdb0e530576cd47be617251250",
+    "runtime_files": 2927,
+    "scope": "Accepted merged DECI source baseline only; its old test/reference/Engine counts are not rerun or inherited as fresh StarCoder results."
+  },
+  "source_metadata_erratum": "Sealed SOURCE NEW_TESTS.json uses engine::prepared_dense_frontends_tests for its Engine module hint; actual exact discovery and execution use engine::prepared_import::tests. Original source package bytes remain unchanged.",
+  "scope": "Cold additive original StarCoder only; shared Dense/GPT2 math unchanged; generic Linear geometry diagnostics enriched. Authored original F32 MQA, learned absolute positions, affine LayerNorm/tanh-GELU and complete fusedQKV+bias/tiedhead. Fixed per-value0.00015*(1+abs(reference)); actualHF custom-source compatibility N/A0. No126oldNative/51otherEngine replay, historical reference rerun, pretrained/quantized/GPU/performance claim."
+}

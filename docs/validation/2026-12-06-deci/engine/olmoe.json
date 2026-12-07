@@ -1,0 +1,85 @@
+{
+  "scope": "four authored OLMoE GGUF plus explicit test tokenizer Native Engine boundary cases, not a pretrained model",
+  "cases": [
+    {
+      "label": "olmoe-separate-bias0",
+      "prepared_identity": "3d30fc37fe0b917d51a054d36507737b52d62a9c43907debc6362ef69f148316",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "3c570a2abfdbb5a0809e0b3538dcd01e022257d591115421976c49ea716c845a",
+      "wrapped_sha256": "dcdffddb5957de220e03bf8d30a4b1b93ef14ccaf9bb2358571e490e8b1b0968",
+      "original_bytes": 139104,
+      "wrapped_bytes": 139744,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "olmoe-fused-bias0",
+      "prepared_identity": "d290031c3524e68e3bb003fac8ad6333b83035a8056174734b7c94e915057207",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "f1582cb7aad155b3a5eba9df1a4333a8287c78a05067389a294d642df9aaab93",
+      "wrapped_sha256": "17f7fe4a9d840c07b1661758fb0a4fac1c87548c6a98c7dc8049e064ac1686e0",
+      "original_bytes": 138848,
+      "wrapped_bytes": 139520,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "olmoe-separate-bias1",
+      "prepared_identity": "dd5bb9d066df3c1a3146270e447a2bfa11e4935279e93f457e9ec9e9162d0d77",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "0c4b796a218c740d18ad8e5c73ab53cc4d285814f00aa7e1a50b023d32c7940a",
+      "wrapped_sha256": "6e82a2d5ed3ff5172e1b5d8fc8d1a919955712f6ba228c683f63e02390047621",
+      "original_bytes": 139968,
+      "wrapped_bytes": 140640,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "olmoe-fused-bias1",
+      "prepared_identity": "f40be93722b54cb21ad933962d55c59ce1c27d33f172649ceeff41a9607dda1e",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "a5a15c0fbf15dc011b3d3b961c5a7f811b550262feb3033c8eb9a2ef3be6b1a5",
+      "wrapped_sha256": "494c693215a8d4b69688021cd95b96830681e4663cf6a72a0025eada05c89da7",
+      "original_bytes": 139552,
+      "wrapped_bytes": 140192,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ]
+}

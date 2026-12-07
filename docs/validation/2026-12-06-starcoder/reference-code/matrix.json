@@ -1,0 +1,48 @@
+{
+  "producer_contract_sha256": "9c2a1b0179b555d6a985c5d65415985c8134e16b32f09118a7b1e04cac66aa3b",
+  "cohorts": {
+    "starcoder-mqa-learned-untied": {
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 1,
+      "head_width": 6,
+      "intermediate": 37,
+      "layers": 2,
+      "vocab": 7,
+      "tied_output": false,
+      "explicit_metadata": false
+    },
+    "starcoder-mqa-learned-tied": {
+      "hidden": 32,
+      "query_heads": 4,
+      "kv_heads": 1,
+      "head_width": 8,
+      "intermediate": 43,
+      "layers": 2,
+      "vocab": 7,
+      "tied_output": true,
+      "explicit_metadata": false
+    },
+    "starcoder-mqa-learned-explicit": {
+      "hidden": 24,
+      "query_heads": 3,
+      "kv_heads": 1,
+      "head_width": 8,
+      "intermediate": 41,
+      "layers": 2,
+      "vocab": 7,
+      "tied_output": false,
+      "explicit_metadata": true
+    }
+  },
+  "required_controls": [
+    "wrong_position_clock",
+    "missing_position",
+    "rms_not_layer",
+    "drop_bias",
+    "silu_not_gelu"
+  ],
+  "native_HF_scope": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "HF_scope": "N/A: actual StarCoder HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "planned_arrays": 306
+}

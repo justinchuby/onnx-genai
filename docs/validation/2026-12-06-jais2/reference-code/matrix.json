@@ -1,0 +1,63 @@
+{
+  "status": "SOURCE_ONLY_UNEXECUTED3cohorts306arrays",
+  "native_HF_scope": "N/A: actual JAIS-2 HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "HF_scope": "No verified strict same-source JAIS-2 custom HF implementation/state/cache compatibility; actual HF N/A0, no substitute model forward",
+  "required_controls": [
+    "relu_not_squared",
+    "silu_not_relu_squared",
+    "wrong_adjacent",
+    "rms_not_layer",
+    "drop_norm_bias"
+  ],
+  "fixed_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "arrays_per_cohort": 102,
+  "planned_native_numpy_arrays": 306,
+  "planned_HF_arrays": 0,
+  "cohorts": {
+    "jais2-mha-separate-affine-defaults": {
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 4,
+      "head_width": 6,
+      "intermediate": 41,
+      "layers": 2,
+      "vocab": 7,
+      "fused_qkv": false,
+      "qkv_bias": true,
+      "tied_output": false,
+      "frequency_scale": 1,
+      "omit_optional_defaults": true
+    },
+    "jais2-gqa-fused-affine-linear2": {
+      "hidden": 32,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 8,
+      "intermediate": 43,
+      "layers": 2,
+      "vocab": 7,
+      "fused_qkv": true,
+      "qkv_bias": true,
+      "tied_output": false,
+      "frequency_scale": 2,
+      "omit_optional_defaults": false
+    },
+    "jais2-gqa-separate-tied-no-qkv-bias": {
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "intermediate": 37,
+      "layers": 2,
+      "vocab": 7,
+      "fused_qkv": false,
+      "qkv_bias": false,
+      "tied_output": true,
+      "frequency_scale": 1,
+      "omit_optional_defaults": false
+    }
+  }
+}

@@ -1,20 +1,22 @@
 # Official Llama Chat on a separate origin
 
-The frontend is pinned to llama.cpp nightly `b12974`
-(`72a780e6a6b5e64aee96379f67765760003d7948`, 2026-12-04), including Llama Chat
-0.4.0. The static route inventory is independently pinned to llama.cpp
-`c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (observed 2026-12-06): 68 source
-registrations give 59 distinct method/path contracts, including seven tool-runtime
-contracts delegated to the external harness. This route refresh does not change
-the UI assets. The stable release checked during the earlier UI refresh was
-v1.1.0 (2026-11-26).
+The source refresh target is the explicit llama.cpp commit
+`c8abb2d842ab729f9a5fb819f6348fd0d62518ef` (2026-12-06), including Llama Chat
+0.4.0. The vendor `PROVENANCE.json` identifies the actually built assets; changing
+this source target alone is not a rebuilt-asset or passing-browser claim. The
+previous b12974 (`72a780e6a6b5e64aee96379f67765760003d7948`) receipts remain
+historical. The static route inventory independently pins c8abb: 68 source
+registrations give 59 method/path contracts, including seven external-harness
+exclusions. Matching source pins do not establish complete behavioral parity.
 
-The b12887-to-b12974 refresh includes bounded visible/online SSE resume,
-terminal 404/410 handling and installed-app history changes. Background task and
-MCP execution remain external-harness features; the backend does not implement
-a tool runtime. The transport patch still applies directly to the new source. The build uses upstream's official `VITE_PUBLIC_AGENTIC=false` chat-only mode, so initialization does not discover `/tools` or run the browser agent harness.
-Source review, unit tests and a successful build require separate browser/server
-acceptance; they do not establish complete protocol or model parity.
+The build uses upstream's official `VITE_PUBLIC_AGENTIC=false` chat-only mode.
+Background tools, MCP and agentic execution remain external-harness features;
+the backend implements no tool runtime. The transport patch routes actual
+chat/control/replay/slot requests through the official server configuration.
+It also contains six routing-service tests and four model-load progress tests.
+Projector `mmproj_model` remains a valid progress phase; only an obsolete bare
+stage notification was removed upstream. Source/unit/build checks require
+separate actual Native browser/server acceptance.
 
 The application reads its upstream `config.json` before starting. Embedded
 assets contain `{}`, so APIs remain on the nxrt server origin. A static host
@@ -40,6 +42,10 @@ The small launcher uses the **unmodified upstream CLI static server**, vendored
 with its source hash and license. It answers `config.json` and serves official
 assets without HTML injection or a fetch override. Its example accepts an API
 origin mounted at `/`; prefix/proxy/TLS deployments require their own acceptance.
+Model loading and unloading in the UI require the backend's explicit
+`--enable-admin-endpoints` management switch (or an enabled model manager).
+The loading browser fixture opts in on its authenticated loopback server.
+
 The browser calls the configured backend directly. Static API requests return
 404 or 405; the host never forwards inference, tools or a CORS proxy. Optional
 request diagnostics belong to the caller and are off by default.
@@ -53,7 +59,11 @@ with an external harness, and nxrt provides no `/tools` or `/cors-proxy` runtime
 Voice/media URL configuration is not proof that all media modes work.
 
 Refresh assets with `python3 scripts/update_llama_chat.py`; Cargo builds never
-run npm or download UI code. The update records the upstream revision, routing
+run npm or download UI code. Prebuilt distribution import is not supported: each
+refresh checks out the exact source, installs locked dependencies, runs the two
+patched unit files (six routing-service cases and four loading-progress cases),
+and performs a fresh chat-only build. Unit failures stop before any vendor write.
+The unit tests and build both set `VITE_PUBLIC_AGENTIC=false`. The update records the upstream revision, routing
 patch, npm lockfile, static-server source hash, dependency notices and every
 asset hash. Keep these artifacts together.
 
@@ -63,7 +73,7 @@ Validation (browser work runs under the shared workload lock):
 node --test scripts/llama_chat/standalone-host.test.mjs
 python3 scripts/update_llama_chat.py --check
 node scripts/test_llama_separate_ui.mjs /path/to/playwright/index.mjs \
-  /path/to/onnx-genai /tmp/separate-ui-receipt.json /tmp/separate-ui.png
+  /path/to/nxrt /tmp/separate-ui-receipt.json /tmp/separate-ui.png
 ```
 
 The real Chrome driver loads the official application from its own origin,
@@ -83,7 +93,7 @@ Audio attachment acceptance uses the actual official file menu and file chooser:
 
 ```sh
 node scripts/test_llama_audio_ui.mjs /path/to/playwright/index.mjs \
-  /path/to/onnx-genai /tmp/audio-ui-receipt.json /tmp/audio-ui
+  /path/to/nxrt /tmp/audio-ui-receipt.json /tmp/audio-ui
 ```
 
 The three fresh conversations upload WAV silence, MP3 signal and Ogg signal.
@@ -98,7 +108,7 @@ Mixed image/audio attachment acceptance has a separate driver:
 
 ```sh
 node scripts/test_llama_mixed_media_ui.mjs /path/to/playwright/index.mjs \
-  /path/to/onnx-genai /tmp/mixed-ui-receipt.json /tmp/mixed-ui
+  /path/to/nxrt /tmp/mixed-ui-receipt.json /tmp/mixed-ui
 ```
 
 It uses the official multiple-file chooser to upload one original small PNG
@@ -115,7 +125,7 @@ producer, with loopback HTTP faults confined to transport:
 
 ```sh
 node scripts/test_llama_ui_recovery.mjs /path/to/playwright/index.mjs \
-  /path/to/onnx-genai /tmp/ui-recovery-receipt.json
+  /path/to/nxrt /tmp/ui-recovery-receipt.json
 ```
 
 The driver checks actual browser offline/online recovery, byte-offset replay,
@@ -132,3 +142,17 @@ and ChatService still serializes tool-call history and parses streamed tool-call
 deltas. Backend tool definitions and declared model tool-call wire protocols are
 separate API features; this UI refresh does not remove them. Source retention is
 not a browser acceptance claim for every tool-call presentation.
+
+A separate model-loading browser regression exercises a real Native lazy model:
+
+```sh
+node scripts/test_llama_loading_ui.mjs /path/to/playwright/index.mjs \
+  /path/to/nxrt /tmp/loading-ui-receipt.json
+```
+
+It distinguishes the actual UI pending-load operation from the backend's current
+unloaded/loaded registry feed, then checks loaded UI state and a subsequent real
+Native completion. It does not fabricate server loading phases or percentages.
+The four upstream unit cases separately retain legitimate projector progress.
+This source definition requires a passing browser receipt; it is not a browser
+pass merely because assets were rebuilt.

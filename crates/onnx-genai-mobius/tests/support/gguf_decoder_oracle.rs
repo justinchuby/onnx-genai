@@ -3,6 +3,16 @@ use std::collections::BTreeMap;
 mod wire {
     include!("build_gguf_lora.rs");
 }
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Shared oracle activation cases are selected by individual integration fixtures."
+)]
+pub enum PlainActivation {
+    ReluSquared,
+    Relu,
+    Silu,
+}
 #[derive(Clone)]
 pub struct Fixture {
     pub query_heads: Option<usize>,
@@ -19,7 +29,16 @@ pub struct Fixture {
     pub parallel_dual_norm: bool,
     pub shared_norm_sequential_control: bool,
     pub layer_norm: bool,
+    /// Actual normalization without original affine source roles.
+    pub non_affine_norm: bool,
+    pub qkv_clip: Option<f32>,
+    /// Mathematical wrong-order control only; original callers keep false.
+    pub qkv_clip_after_rotary_control: bool,
+    pub skip_normalization_control: bool,
+    pub missing_ffn_residual_control: bool,
     pub plain_mlp: bool,
+    /// None preserves the existing independent tanh-GELU plain-MLP oracle.
+    pub plain_activation: Option<PlainActivation>,
     pub attention_window: Option<usize>,
     pub hidden: usize,
     pub vocab: usize,
@@ -31,6 +50,8 @@ pub struct Fixture {
     pub rotary_frequency_factors: Option<Vec<f32>>,
     pub rotary_cos_sin_scale: f32,
     pub embedding_gain: f32,
+    pub residual_gain: f32,
+    pub logits_gain: f32,
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
@@ -63,7 +84,13 @@ impl Fixture {
             parallel_dual_norm: false,
             shared_norm_sequential_control: false,
             layer_norm: false,
+            non_affine_norm: false,
+            qkv_clip: None,
+            qkv_clip_after_rotary_control: false,
+            skip_normalization_control: false,
+            missing_ffn_residual_control: false,
             plain_mlp: false,
+            plain_activation: None,
             attention_window: None,
             hidden,
             vocab,
@@ -72,6 +99,8 @@ impl Fixture {
             rotary_frequency_factors: None,
             rotary_cos_sin_scale: 1.,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
             per_head_qk_layer_norm: false,
@@ -190,6 +219,9 @@ impl Fixture {
         x.iter().map(|v| v / scale).collect()
     }
     fn weighted_norm(&self, values: &[f32], scale: &str) -> Vec<f32> {
+        if self.skip_normalization_control {
+            return values.to_vec();
+        }
         let units = if self.layer_norm {
             let mean = values.iter().sum::<f32>() / values.len() as f32;
             let variance =
@@ -201,6 +233,9 @@ impl Fixture {
         } else {
             Self::norm(values)
         };
+        if self.non_affine_norm {
+            return units;
+        }
         let bias = scale
             .strip_suffix(".weight")
             .and_then(|stem| self.weights.get(&format!("{stem}.bias")));
@@ -262,8 +297,18 @@ impl Fixture {
                 normalized_inputs.push(normalized.clone());
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), query_width);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), kh * d);
-                let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
-                if self.full_qk_norm {
+                let mut v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), kh * d);
+                if let Some(limit) = self
+                    .qkv_clip
+                    .filter(|_| !self.qkv_clip_after_rotary_control)
+                {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
+                        }
+                    }
+                }
+                if self.full_qk_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
@@ -280,7 +325,7 @@ impl Fixture {
                         }
                     }
                 }
-                if self.per_head_qk_norm {
+                if self.per_head_qk_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), d);
@@ -294,7 +339,7 @@ impl Fixture {
                         }
                     }
                 }
-                if self.per_head_qk_layer_norm {
+                if self.per_head_qk_layer_norm && !self.skip_normalization_control {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
@@ -338,6 +383,13 @@ impl Fixture {
                             let b = head[right];
                             head[left] = a * cos - b * sin;
                             head[right] = a * sin + b * cos;
+                        }
+                    }
+                }
+                if let Some(limit) = self.qkv_clip.filter(|_| self.qkv_clip_after_rotary_control) {
+                    for values in [&mut q, &mut k, &mut v] {
+                        for value in values {
+                            *value = value.clamp(-limit, limit);
                         }
                     }
                 }
@@ -405,7 +457,7 @@ impl Fixture {
                 let residual = xs[t]
                     .iter()
                     .zip(&attn)
-                    .map(|(&a, &b)| a + b)
+                    .map(|(&a, &b)| a + b * self.residual_gain)
                     .collect::<Vec<_>>();
                 assert!(
                     !(self.parallel_shared_norm && self.parallel_dual_norm),
@@ -434,13 +486,18 @@ impl Fixture {
                     );
                     let activated = up
                         .into_iter()
-                        .map(|x| {
-                            0.5 * x
-                                * (1.
-                                    + (std::f32::consts::FRAC_2_PI.sqrt()
-                                        * x
-                                        * (1. + 0.044715 * x * x))
-                                        .tanh())
+                        .map(|x| match self.plain_activation {
+                            Some(PlainActivation::ReluSquared) => x.max(0.).powi(2),
+                            Some(PlainActivation::Relu) => x.max(0.),
+                            Some(PlainActivation::Silu) => x / (1. + (-x).exp()),
+                            None => {
+                                0.5 * x
+                                    * (1.
+                                        + (std::f32::consts::FRAC_2_PI.sqrt()
+                                            * x
+                                            * (1. + 0.044715 * x * x))
+                                            .tanh())
+                            }
                         })
                         .collect::<Vec<_>>();
                     self.linear(&activated, &format!("{stem}.ffn_down.weight"), h)
@@ -479,7 +536,9 @@ impl Fixture {
                 } else {
                     down
                 };
-                xs[t] = if self.parallel_dual_norm
+                xs[t] = if self.missing_ffn_residual_control {
+                    down.iter().map(|v| v * self.residual_gain).collect()
+                } else if self.parallel_dual_norm
                     || (self.parallel_shared_norm && !self.shared_norm_sequential_control)
                 {
                     xs[t]
@@ -489,7 +548,11 @@ impl Fixture {
                         .map(|((&x, a), f)| x + (a + f))
                         .collect()
                 } else {
-                    residual.iter().zip(down).map(|(&a, b)| a + b).collect()
+                    residual
+                        .iter()
+                        .zip(down)
+                        .map(|(&a, b)| a + b * self.residual_gain)
+                        .collect()
                 };
             }
         }
@@ -514,6 +577,7 @@ impl Fixture {
                     )
                     .into_iter()
                     .map(|value| {
+                        let value = value * self.logits_gain;
                         self.final_softcap
                             .map_or(value, |cap| cap * (value / cap).tanh())
                     })

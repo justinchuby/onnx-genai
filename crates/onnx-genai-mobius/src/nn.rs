@@ -75,15 +75,21 @@ impl Linear {
         }
         let shape = &weight.binding().logical_shape;
         if shape.len() != 2 || shape.contains(&0) {
-            return Err(invalid(
-                "linear weight must have positive [output,input] dimensions",
-            ));
+            return Err(invalid(format!(
+                "linear weight {:?} has actual logical shape {shape:?}; expected positive [output,input] dimensions; correct the original projection geometry",
+                weight.binding().name
+            )));
         }
-        if bias
-            .as_ref()
-            .is_some_and(|b| b.binding().logical_shape != [shape[0]])
+        if let Some(bias) = &bias
+            && bias.binding().logical_shape != [shape[0]]
         {
-            return Err(invalid("linear bias must match the actual output width"));
+            return Err(invalid(format!(
+                "linear weight {:?} has actual logical shape {shape:?}, but bias {:?} has actual logical shape {:?}; expected one bias value per projection output feature, shape [{}]; supply the original bias matching this weight's output width",
+                weight.binding().name,
+                bias.binding().name,
+                bias.binding().logical_shape,
+                shape[0]
+            )));
         }
         Ok(Self {
             weight,
@@ -122,6 +128,7 @@ pub enum Activation {
     GeluErf,
     GeluTanh,
     QuickGelu,
+    ReluSquared,
 }
 impl Module for Activation {
     type Inputs = Value;
@@ -130,6 +137,10 @@ impl Module for Activation {
         op.type_info(&input)?;
         match self {
             Self::Silu => op.unary("Swish", &input),
+            Self::ReluSquared => {
+                let activated = op.unary("Relu", &input)?;
+                op.mul(&activated, &activated)
+            }
             Self::GeluErf | Self::GeluTanh => op.onnx(
                 "Gelu",
                 &[Input::Value(&input)],
@@ -192,8 +203,8 @@ impl Module for RmsNorm {
 
 #[derive(Clone)]
 pub struct LayerNorm {
-    scale: Parameter,
-    bias: Option<Parameter>,
+    // None is genuine non-affine normalization; a bias cannot exist alone.
+    affine: Option<(Parameter, Option<Parameter>)>,
     epsilon: f32,
     dtype: DataType,
 }
@@ -210,34 +221,105 @@ impl LayerNorm {
             bias.validate_geometry()?;
         }
         if !epsilon.is_finite() || epsilon <= 0. || scale.binding().logical_shape.len() != 1 {
-            return Err(invalid(
-                "LayerNorm requires a finite positive epsilon and a vector scale",
-            ));
+            return Err(invalid(format!(
+                "LayerNorm requires a finite positive epsilon and a vector scale; actual scale {:?} has logical shape {:?}, epsilon {epsilon:?}; correct the original scale geometry or normalization epsilon",
+                scale.binding().name,
+                scale.binding().logical_shape
+            )));
         }
-        if bias
-            .as_ref()
-            .is_some_and(|b| b.binding().logical_shape != scale.binding().logical_shape)
+        if let Some(bias) = &bias
+            && bias.binding().logical_shape != scale.binding().logical_shape
         {
-            return Err(invalid(
-                "LayerNorm bias and scale must have the same feature geometry",
-            ));
+            return Err(invalid(format!(
+                "LayerNorm bias and scale must have the same feature geometry; actual scale {:?} shape {:?}, bias {:?} shape {:?}; supply the original bias matching that scale",
+                scale.binding().name,
+                scale.binding().logical_shape,
+                bias.binding().name,
+                bias.binding().logical_shape
+            )));
         }
         Ok(Self {
-            scale,
-            bias,
+            affine: Some((scale, bias)),
             epsilon,
             dtype,
         })
+    }
+    pub fn without_affine(epsilon: f32, dtype: DataType) -> Result<Self> {
+        compute_dtype(dtype)?;
+        if !epsilon.is_finite() || epsilon <= 0. {
+            return Err(invalid(format!(
+                "non-affine LayerNorm epsilon {epsilon:?} must be finite and positive; correct the source normalization declaration"
+            )));
+        }
+        Ok(Self {
+            affine: None,
+            epsilon,
+            dtype,
+        })
+    }
+}
+fn validate_layer_norm_input(op: &OpBuilder<'_>, input: &Value, dtype: DataType) -> Result<()> {
+    let info=op.type_info(input)?.ok_or_else(||invalid(format!("LayerNorm input {input:?} requires declared rank and dtype; supply typed activation geometry")))?;
+    if info.shape.is_empty() || info.dtype != dtype {
+        return Err(invalid(format!(
+            "LayerNorm input {input:?} has actual shape {:?}/dtype {:?}; expected rank>=1 and computation dtype {dtype:?}; correct or explicitly cast the activation before normalization",
+            info.shape, info.dtype
+        )));
+    }
+    Ok(())
+}
+// Standard LayerNormalization requires Scale even for unweighted source math.
+// The graph builder interns this bounded identity scalar, never an H-sized Vec.
+fn unit_layer_normalize(
+    op: &mut OpBuilder<'_>,
+    input: Value,
+    epsilon: f32,
+    dtype: DataType,
+) -> Result<Value> {
+    validate_layer_norm_input(op, &input, dtype)?;
+    if let Some(info) = op.type_info(&input)?
+        && info.shape.last().and_then(|d| d.as_const()) == Some(0)
+    {
+        return Err(invalid(format!(
+            "non-affine LayerNorm input {input:?} has actual shape {:?} with zero normalized feature extent; supply a positive feature width (symbolic extents are checked by the standard operator at runtime)",
+            info.shape
+        )));
+    }
+    if dtype == DataType::Float32 {
+        op.onnx(
+            "LayerNormalization",
+            &[Input::Value(&input), Input::F32(1.)],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("epsilon", Attribute::Float(epsilon)),
+            ],
+        )
+    } else {
+        let unit = op.onnx(
+            "Cast",
+            &[Input::F32(1.)],
+            &[("to", Attribute::Int(dtype.to_onnx() as i64))],
+        )?;
+        op.onnx(
+            "LayerNormalization",
+            &[Input::Value(&input), Input::Value(&unit)],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("epsilon", Attribute::Float(epsilon)),
+            ],
+        )
     }
 }
 impl Module for LayerNorm {
     type Inputs = Value;
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
-        op.type_info(&input)?;
-        let scale = read_parameter(op, &self.scale, self.dtype)?;
-        let bias = self
-            .bias
+        let Some((scale, bias)) = &self.affine else {
+            return unit_layer_normalize(op, input, self.epsilon, self.dtype);
+        };
+        validate_layer_norm_input(op, &input, self.dtype)?;
+        let scale = read_parameter(op, scale, self.dtype)?;
+        let bias = bias
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))
             .transpose()?;

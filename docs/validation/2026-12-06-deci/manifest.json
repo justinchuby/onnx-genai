@@ -1,0 +1,155 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/deci-heterogeneous-causal.gguf",
+      "bytes": 62176,
+      "sha256": "1559339e43521c67428b67f6e13b781d6b6d479ec078b0336cd03bcf7ed7febf",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/deci-heterogeneous-causal-native.json",
+      "bytes": 264835,
+      "sha256": "e477613ff41b74e15f8218a0ec2b69e11d621fae356eb482d4524f858001ad00",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/deci-heterogeneous-causal.json",
+      "bytes": 32728,
+      "sha256": "768e02c9a41d5cc971ab32bc2b4405de7bda58689849f5074168344110a6e70f",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/deci-mixed-sparse-cache.gguf",
+      "bytes": 55664,
+      "sha256": "3d988c5a051c219a1dba626970e1d3be381a7b310f9fe7676af6c25a046cab75",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/deci-mixed-sparse-cache-native.json",
+      "bytes": 141066,
+      "sha256": "c6ec118cb8ed499af408ad26dc61759bc458f203c505d20c580d9f8216481a80",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/deci-mixed-sparse-cache.json",
+      "bytes": 25833,
+      "sha256": "a3bc65013b2ced28f0a7f50450990d74853aae0e017717866bb66a84624145f3",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/deci-dummy-projection-preserve.gguf",
+      "bytes": 23104,
+      "sha256": "4b192f3322c8170779fd73ef1d6c5fd21038c138c7245154024112837b6186b3",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/deci-dummy-projection-preserve-native.json",
+      "bytes": 104816,
+      "sha256": "541a21373defa466b34d90853ba46735a7d34e00ddbebda8fe20379d4cb61cb3",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/deci-dummy-projection-preserve.json",
+      "bytes": 17470,
+      "sha256": "6a02a29e727de47f33796e1681fbd6434f38808ab748bf384fbbcadfd45bc237",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/dense_frontends.json",
+      "bytes": 7212,
+      "sha256": "08d9eb6f72762243c79627cd0221a13046abf0b29fb7510cda869f37723e84b5",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/olmoe.json",
+      "bytes": 3670,
+      "sha256": "c75b7220e588c366f9c2714520491c67e7b6c850637a4d68f6de9ead1cdfcf13",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/internlm2.json",
+      "bytes": 8174,
+      "sha256": "b9052e095427e560e58b00449d0f01a47ef645aec68c35872e9002958ad6ec9a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/phi3.json",
+      "bytes": 5675,
+      "sha256": "b61f3e63807233e10cb99a80eeb8fe2b83019a8084385bfa4b63e273b3d0595f",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/orion.json",
+      "bytes": 3724,
+      "sha256": "31ea8a9c03481375ddf55127c2fe93d093443f138fb210bc8acf832ece0af639",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/qwen.json",
+      "bytes": 2870,
+      "sha256": "d60a7f4294b1ed0cec7e7f3beedf78c3276b10d076e70e74b54af79a947eecc0",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/exaone.json",
+      "bytes": 2857,
+      "sha256": "885b00d94659e4a79b796fc89ddb1c0c58aca6e521699af1bfffeb912bbfca2e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/arcee.json",
+      "bytes": 3780,
+      "sha256": "c66ab682b43fad01fa178990022cab97a72ba8dae32625064cfc55cb7de7d2e5",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/scaled_dense.json",
+      "bytes": 4677,
+      "sha256": "01a98024855310607d485c29f17463e09e501dbab0f0c2c6f00c67dd7aefa69e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/jais2.json",
+      "bytes": 2866,
+      "sha256": "ef5a73376b7e9ba60d49e63127121be45bc98c3e6ae75c21b6afede89d81641a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/deci.json",
+      "bytes": 2833,
+      "sha256": "5d765b4fddd3c5bfd022b178cb1bae6d81e0a83a269ac010810c2d8d2cd37e69",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/deci_reference.py",
+      "bytes": 19531,
+      "sha256": "136bfb01e96b8eef8d1fa78816dfc4530dd656127e10bd948602bd93046dcf9d",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 3038,
+      "sha256": "22b8b7997f3b88dbb9c67a762c443bb43c9659e95a3c92290dc777f4c913ce10",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 3114,
+      "sha256": "7cd65025b2500b49839d9b1f5ca29cf748a23f85f3353e128fda29e6b01ddf37",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 111111,
+      "sha256": "f6d5fbab37e7e94ebdbfa032f5c578edd321fbfdd536660ccd23ac9320204f43",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3628,
+      "sha256": "de54c344066d5cb657b316cb1ce65a357214dbdc985bcd2c06ae137f8c1766b2",
+      "kind": "derived scope description"
+    }
+  ]
+}

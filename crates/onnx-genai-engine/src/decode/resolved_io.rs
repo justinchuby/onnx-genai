@@ -666,6 +666,7 @@ mod reference_typed_state_admission_tests {
                     recurrence: ShapeRecurrence::Invariant,
                     maximum_extent: None,
                     initializer: Some(DecoderStateInitializer {
+                        origin: onnx_genai_metadata::DecoderStateInitializerOrigin::Literal,
                         contract,
                         value: LiteralValue::Scalar(ScalarValue::Integer(0)),
                     }),

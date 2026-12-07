@@ -168,6 +168,7 @@ fn io() -> DecoderAbi {
         batch_axis: contract.batch_layout.request_axis(),
         contract,
         initializer: Some(DecoderStateInitializer {
+            origin: onnx_genai_metadata::DecoderStateInitializerOrigin::Literal,
             contract: initial,
             value: LiteralValue::Scalar(value),
         }),
@@ -551,5 +552,86 @@ fn native_append_refuses_actual_nonsequence_axis_change_and_canonical_fixed_seed
     healthy.decode(&[1], 0)?;
     assert_eq!(healthy.past["past_kv"].shape, [1, 1, 1, 1]);
     assert_eq!(healthy.past["past_kv"].to_vec_f32(), [1.]);
+    Ok(())
+}
+
+#[test]
+fn native_computed_empty_append_seed_executes_and_refuses_unproven_or_mismatched_geometry()
+-> anyhow::Result<()> {
+    let mut definition = resolved_io(io())?;
+    let original = definition
+        .state_groups
+        .iter_mut()
+        .find(|group| group.kind == StateKind::FullAttention)
+        .unwrap()
+        .ports[0]
+        .initializer
+        .as_mut()
+        .unwrap();
+    original.origin = onnx_genai_metadata::DecoderStateInitializerOrigin::ComputedEmpty {
+        component: "original_initializer".into(),
+        output_port: "empty_key".into(),
+        value_binding: "initial.key".into(),
+    };
+    original.value = LiteralValue::Elements(vec![]);
+    // This tests the Native consumer's actual graph guards; canonical producer
+    // resolution is tested separately, and the PCM tests exercise both together.
+    let mut healthy = NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(build_graph()?)?,
+        &definition,
+    )?;
+    assert_eq!(healthy.current_len(), 0);
+    assert_eq!(healthy.decode(&[2, 3], 0)?[0], [0., 187.]);
+    assert_eq!(healthy.past["past_kv"].shape, [1, 1, 2, 1]);
+    healthy.reset()?;
+    assert!(!healthy.past.contains_key("past_kv"));
+    for case in [
+        "missing", "nonempty", "axis", "width", "dtype", "kind", "update",
+    ] {
+        let mut invalid = definition.clone();
+        let group = invalid
+            .state_groups
+            .iter_mut()
+            .find(|group| group.kind == StateKind::FullAttention)
+            .unwrap();
+        match case {
+            "missing" => group.ports[0].initializer = None,
+            "kind" => group.kind = StateKind::Recurrent,
+            "update" => group.update = Some(StateUpdate::Replace),
+            _ => {
+                let initial = group.ports[0].initializer.as_mut().unwrap();
+                match case {
+                    "nonempty" => {
+                        initial.value = LiteralValue::Elements(vec![ScalarValue::Float(0.)])
+                    }
+                    "axis" => initial.contract.shape[2] = TensorDimension::Fixed(1),
+                    "width" => initial.contract.shape[3] = TensorDimension::Fixed(2),
+                    "dtype" => initial.contract.dtype = "int64".into(),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let error = match NativeDecodeSession::from_session_with_io(
+            InferenceSession::from_graph(build_graph()?)?,
+            &invalid,
+        ) {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("{case}: invalid computed seed was admitted"),
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("state")
+                && (message.contains("initializer")
+                    || message.contains("producer")
+                    || message.contains("replacement")),
+            "{case}: {message}"
+        );
+        let mut retry = NativeDecodeSession::from_session_with_io(
+            InferenceSession::from_graph(build_graph()?)?,
+            &definition,
+        )?;
+        retry.decode(&[2, 3], 0)?;
+        assert_eq!(retry.past["past_kv"].shape, [1, 1, 2, 1]);
+    }
     Ok(())
 }

@@ -417,9 +417,6 @@ pub(crate) async fn load_model(
     }
     let id = request.model;
     let _ = super::admin::admin_load_model(State(state.clone()), AxumPath(id.clone())).await?;
-    if let Some(manager) = &state.model_manager {
-        manager.loaded_changed(&id, true);
-    }
     Ok(Json(json!({"success": true})))
 }
 
@@ -439,9 +436,6 @@ pub(crate) async fn unload_model(
     }
     let id = request.model;
     super::admin::admin_unload_model(State(state.clone()), AxumPath(id.clone())).await?;
-    if let Some(manager) = &state.model_manager {
-        manager.loaded_changed(&id, false);
-    }
     Ok(Json(json!({"success": true})))
 }
 
@@ -452,7 +446,7 @@ async fn send_model_event(tx: &mpsc::Sender<Result<Event, Infallible>>, value: V
 }
 async fn poll_model_statuses(
     state: &AppState,
-    last: &mut std::collections::BTreeMap<String, bool>,
+    last: &mut std::collections::BTreeMap<String, crate::registry::ModelLifecycle>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> bool {
     let statuses = match state.registry.statuses() {
@@ -468,10 +462,10 @@ async fn poll_model_statuses(
             continue;
         }
         present.insert(status.id.clone());
-        if last.insert(status.id.clone(), status.loaded) == Some(status.loaded) {
+        if last.insert(status.id.clone(), status.lifecycle) == Some(status.lifecycle) {
             continue;
         }
-        if !send_model_event(tx,json!({"model":status.id,"event":"model_status","data":{"status":if status.loaded {"loaded"} else {"unloaded"}}})).await {return false;}
+        if !send_model_event(tx,json!({"model":status.id,"event":"model_status","data":{"status":status.lifecycle.as_str()}})).await {return false;}
     }
     last.retain(|id, _| present.contains(id));
     true

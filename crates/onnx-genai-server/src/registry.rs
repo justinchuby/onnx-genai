@@ -192,11 +192,34 @@ impl ModelHandle {
     }
 }
 
+/// Current registry authority, not a constructor progress journal or backing-release claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelLifecycle {
+    Unloaded,
+    Loading,
+    Loaded,
+}
+impl ModelLifecycle {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unloaded => "unloaded",
+            Self::Loading => "loading",
+            Self::Loaded => "loaded",
+        }
+    }
+}
+/// An effective registry removal/cancellation; pending constructors retain their completion owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnloadOutcome {
+    RemovedReady,
+    CancelledPreparing,
+}
+
 /// Loaded/available status for a single model, returned by the admin listing.
 #[derive(Debug, Clone)]
 pub(crate) struct ModelStatus {
     pub(crate) id: String,
-    pub(crate) loaded: bool,
+    pub(crate) lifecycle: ModelLifecycle,
     pub(crate) executable: bool,
     pub(crate) cached: bool,
     pub(crate) artifacts: Option<crate::model_hub::GgufArtifacts>,
@@ -352,9 +375,12 @@ impl std::ops::Deref for Registrations {
     }
 }
 impl Registrations {
-    fn cancel_load(&mut self, id: &str) {
+    fn cancel_load(&mut self, id: &str) -> bool {
         if let Some(control) = self.loading.remove(id) {
             control.cancel();
+            true
+        } else {
+            false
         }
     }
     fn insert(&mut self, id: String, value: Registration) -> Option<Registration> {
@@ -415,6 +441,31 @@ impl Drop for LoadWaiter {
     fn drop(&mut self) {
         if !self.published {
             self.control.cancel();
+        }
+    }
+}
+
+/// Cold rollback owns exactly the original ticket, never a replacement load or ready handle.
+struct LoadAttemptGuard {
+    inner: Arc<RwLock<RegistryInner>>,
+    id: String,
+    control: onnx_genai_engine::ModelLoadControl,
+    published: bool,
+}
+impl Drop for LoadAttemptGuard {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        self.control.cancel();
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if inner
+            .available
+            .loading
+            .get(&self.id)
+            .is_some_and(|current| current.is_same_load(&self.control))
+        {
+            inner.available.loading.remove(&self.id);
         }
     }
 }
@@ -1137,6 +1188,11 @@ impl ModelRegistry {
 
     /// Snapshot of every configured model with its loaded/available status,
     /// ordered by configured id for determinism.
+    /// Current authority for a single acknowledgement, using the same classifier as listings/SSE.
+    pub(crate) fn lifecycle(&self, id: &str) -> Result<ModelLifecycle, RegistryError> {
+        Ok(self.read()?.lifecycle(id))
+    }
+
     pub(crate) fn statuses(&self) -> Result<Vec<ModelStatus>, RegistryError> {
         let inner = self.read()?;
         let default = inner.default_id.as_deref();
@@ -1180,7 +1236,7 @@ impl ModelRegistry {
                         }) => package.is_executable(),
                         Some(Registration::RemotePreset { .. }) | None => false,
                     },
-                    loaded: loaded.is_some(),
+                    lifecycle: inner.lifecycle(id),
                     cached: matches!(inner.available.get(id), Some(Registration::Cached(_))),
                     artifacts: match inner.available.get(id) {
                         Some(
@@ -1356,13 +1412,20 @@ impl ModelRegistry {
         // Serialise concurrent Engine loads only after remote publication.
         let guard = self.load_guard(id).await;
         let _held = guard.lock().await;
+        supplied_control.check(onnx_genai_engine::ModelLoadPhase::OpenSource)
+            .with_context(||format!("model '{id}' load waiter was cancelled after its per-id guard; retry with a fresh request"))?;
 
         // Re-check after acquiring the guard: another waiter may have loaded it.
         if let Some(handle) = self.get_loaded(id)? {
             return Ok(handle);
         }
         let _policy = self.policy_lock.read().await;
-        let (registration, control) = {
+        supplied_control
+            .check(onnx_genai_engine::ModelLoadPhase::OpenSource)
+            .with_context(|| {
+                format!("model '{id}' load waiter was cancelled while awaiting source policy; retry with a fresh request")
+            })?;
+        let (registration, mut attempt) = {
             let mut inner = self.write()?;
             let registration = inner.available.get(id).cloned().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1371,17 +1434,21 @@ impl ModelRegistry {
             })?;
             self.ensure_running()?;
             let control = inner.available.begin_load(id, supplied_control)?;
-            (registration, control)
+            let attempt = LoadAttemptGuard {
+                inner: Arc::clone(&self.inner),
+                id: id.to_owned(),
+                control,
+                published: false,
+            };
+            (registration, attempt)
         };
+        let control = attempt.control.clone();
         #[cfg(test)]
         let control = match &self.config.model_load_observer {
             Some(observer) => control.with_phase_observer(Arc::clone(&observer.0)),
             None => control,
         };
-        let mut waiter = LoadWaiter {
-            control: control.clone(),
-            published: false,
-        };
+        attempt.control = control.clone();
         let mut spec = registration
             .spec()
             .with_context(|| format!("resolve executable source for model '{id}'"))?;
@@ -1440,9 +1507,9 @@ impl ModelRegistry {
             if let Some(prepared) = &handle.prepared_model {
                 prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::RegistryPublication)?;
             }
-            inner.available.finish_load(id, &waiter.control)?;
+            inner.available.finish_load(id, &attempt.control)?;
             inner.insert_loaded(Arc::clone(&handle));
-            waiter.published = true;
+            attempt.published = true;
             Ok(inner.enforce_eviction(self.config.max_loaded_models, id))
         })();
         let evicted = match publication {
@@ -1496,22 +1563,27 @@ impl ModelRegistry {
     /// **Blocking**, for that reason: an async caller must go through
     /// `spawn_blocking`.
     ///
-    /// Returns an error if the id is not currently loaded (mapped to 404).
-    pub(crate) fn unload(&self, id: &str) -> anyhow::Result<()> {
+    /// Acknowledges either a removed ready model or a revoked preparing ticket.
+    /// Cancellation does not claim that the constructor's backing has already exited.
+    /// A genuinely idle id remains an actionable not-loaded error.
+    pub(crate) fn unload(&self, id: &str) -> anyhow::Result<UnloadOutcome> {
         // The write lock is released before the join: waiting for a generation
         // to finish while holding it would stall every other model's requests.
-        let unloaded = {
+        let (unloaded, cancelled) = {
             let mut inner = self.write()?;
-            inner.available.cancel_load(id);
-            inner.remove_loaded(id)
+            let cancelled = inner.available.cancel_load(id);
+            (inner.remove_loaded(id), cancelled)
         };
         match unloaded {
             Some(handle) => {
                 release_handle(handle);
                 tracing::info!(id = %id, "unloaded model");
-                Ok(())
+                Ok(UnloadOutcome::RemovedReady)
             }
-            None => anyhow::bail!("model '{id}' is not loaded"),
+            None if cancelled => Ok(UnloadOutcome::CancelledPreparing),
+            None => anyhow::bail!(
+                "model '{id}' is not loaded and has no preparing ticket to cancel; load a registered model before unloading"
+            ),
         }
     }
 
@@ -1822,6 +1894,21 @@ impl Drop for ModelRegistry {
 }
 
 impl RegistryInner {
+    fn lifecycle(&self, id: &str) -> ModelLifecycle {
+        if self.models.contains_key(id) {
+            ModelLifecycle::Loaded
+        } else if self
+            .available
+            .loading
+            .get(id)
+            .is_some_and(|ticket| !ticket.is_cancelled())
+        {
+            ModelLifecycle::Loading
+        } else {
+            ModelLifecycle::Unloaded
+        }
+    }
+
     /// Insert a loaded handle, appending to `order` if the id is new.  Never
     /// changes `default_id` (registration and removal own that policy).
     fn insert_loaded(&mut self, handle: Arc<ModelHandle>) {
@@ -2065,9 +2152,9 @@ mod tests {
                 load.abort();
                 assert!(matches!(load.await, Err(error) if error.is_cancelled()));
             } else {
-                assert!(
-                    registry.unload("bare").is_err(),
-                    "unloaded candidate has no routable handle yet"
+                assert_eq!(
+                    registry.unload("bare").unwrap(),
+                    UnloadOutcome::CancelledPreparing
                 );
             }
             let (lock, ready) = &*released;
@@ -3257,3 +3344,6 @@ mod gguf_role_execution_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "native-backend"))]
+mod lifecycle_tests;

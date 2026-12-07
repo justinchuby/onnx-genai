@@ -696,13 +696,6 @@ impl ModelManager {
             .events
             .send(ManagementEvent::Progress(Arc::clone(job)));
     }
-    pub(crate) fn loaded_changed(&self, id: &str, loaded: bool) {
-        self.event(
-            "status_change",
-            id,
-            json!({"status":if loaded {"loaded"} else {"unloaded"}}),
-        );
-    }
     pub(crate) fn request_shutdown(&self) -> anyhow::Result<()> {
         self.0.permits.close();
         for job in self.0.registry.transfers()? {

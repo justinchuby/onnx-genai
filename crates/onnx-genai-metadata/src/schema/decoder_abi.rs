@@ -238,10 +238,25 @@ pub struct DecoderStateGroup {
     pub ports: Vec<DecoderStatePort>,
 }
 
-/// Actual literal seed lowered from the workflow initializer, never a second
-/// serialized model declaration. Its contract is the INITIAL tensor shape.
+/// Original source of a derived Native seed. This is not serialized metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecoderStateInitializerOrigin {
+    Literal,
+    /// A unique initial-region auxiliary output declares empty history and an
+    /// actual zero sequence extent. No nonempty tensor value is inferred.
+    ComputedEmpty {
+        component: String,
+        output_port: String,
+        value_binding: String,
+    },
+}
+
+/// Actual seed lowered from the workflow initializer, never a second serialized
+/// model declaration. Empty computed seeds retain their real producer identity.
+/// The contract is the INITIAL tensor shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecoderStateInitializer {
+    pub origin: DecoderStateInitializerOrigin,
     pub contract: TensorContract,
     pub value: LiteralValue,
 }

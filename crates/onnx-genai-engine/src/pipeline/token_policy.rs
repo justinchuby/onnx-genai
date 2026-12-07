@@ -131,9 +131,17 @@ fn invoked_components(
 /// Only SSA aliases of an actual delegated selection may feed generation.
 /// Graph operators are opaque: their names/topology never prove token identity.
 #[derive(Debug, Clone, Copy)]
-enum SelectionEdgeMode {
+enum SelectionEdgeMode<'a> {
     TokenIdentity,
     MediaDependency,
+    #[cfg_attr(
+        not(feature = "native-backend"),
+        expect(
+            dead_code,
+            reason = "Selected media dependency is constructed only by the Native streaming admission helper"
+        )
+    )]
+    SelectedMediaDependency(&'a str),
 }
 
 fn validate_selection_outputs(
@@ -146,7 +154,7 @@ fn validate_selection_outputs(
 fn validate_selection_edges(
     workflow: &WorkflowSpec,
     policies: &std::collections::BTreeSet<String>,
-    mode: SelectionEdgeMode,
+    mode: SelectionEdgeMode<'_>,
 ) -> anyhow::Result<()> {
     use onnx_genai_metadata::{WorkflowOutputRole, WorkflowStep};
     type Owned = std::collections::BTreeSet<String>;
@@ -157,7 +165,7 @@ fn validate_selection_edges(
         policies: &Owned,
         validate: bool,
         emits: &mut usize,
-        mode: SelectionEdgeMode,
+        mode: SelectionEdgeMode<'_>,
     ) -> anyhow::Result<Owned> {
         for step in steps {
             match step {
@@ -167,8 +175,11 @@ fn validate_selection_edges(
                     outputs,
                     ..
                 } => {
-                    let transformed = matches!(mode, SelectionEdgeMode::MediaDependency)
-                        && inputs.values().any(|value| owned.contains(value));
+                    let transformed = matches!(
+                        mode,
+                        SelectionEdgeMode::MediaDependency
+                            | SelectionEdgeMode::SelectedMediaDependency(_)
+                    ) && inputs.values().any(|value| owned.contains(value));
                     for (port, value) in outputs {
                         if (policies.contains(component) && port == "token") || transformed {
                             owned.insert(value.clone());
@@ -307,7 +318,16 @@ fn validate_selection_edges(
                             o.role
                                 == match mode {
                                     SelectionEdgeMode::TokenIdentity => WorkflowOutputRole::Tokens,
-                                    SelectionEdgeMode::MediaDependency => WorkflowOutputRole::Audio,
+                                    SelectionEdgeMode::MediaDependency
+                                    | SelectionEdgeMode::SelectedMediaDependency(_) => {
+                                        WorkflowOutputRole::Audio
+                                    }
+                                }
+                                && match mode {
+                                    SelectionEdgeMode::SelectedMediaDependency(selected) => {
+                                        output.as_str() == selected
+                                    }
+                                    _ => true,
                                 }
                         }) =>
                 {
@@ -334,11 +354,37 @@ fn validate_selection_edges(
         &mut emits,
         mode,
     )?;
+    if let SelectionEdgeMode::SelectedMediaDependency(output) = mode {
+        anyhow::ensure!(
+            emits > 0,
+            "selected streaming audio output '{output}' has no actual policy-dependent emit; author its selected-token dataflow inside the generation loop"
+        );
+    }
     anyhow::ensure!(
         !matches!(mode, SelectionEdgeMode::TokenIdentity) || emits > 0,
         "runtime token-policy has no generation-token emit supplied by its invoked selections; declare the final token output boundary"
     );
     Ok(())
+}
+
+/// Reuse the canonical causal selection proof for one explicit audio boundary.
+/// An opaque graph's declared edges prove dependency, not its internal mathematics.
+#[cfg(feature = "native-backend")]
+pub(super) fn validate_streaming_media_edges(
+    workflow: &WorkflowSpec,
+    output: &str,
+) -> anyhow::Result<()> {
+    let policies = declared_policies(workflow)?;
+    anyhow::ensure!(
+        policies.len() == 1,
+        "streaming audio output '{output}' requires one actual delegated token policy, found {}; retain one request-local sampler/history stream",
+        policies.len()
+    );
+    validate_selection_edges(
+        workflow,
+        &policies,
+        SelectionEdgeMode::SelectedMediaDependency(output),
+    )
 }
 
 struct AdmittedPolicy<'a> {

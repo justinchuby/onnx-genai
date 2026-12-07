@@ -9,13 +9,20 @@ pub(crate) const TEXT_ASSEMBLY_ABI: &str = "onnx-genai.text-assembly";
 /// A resolved speech capability: the single text-assembly prompt processor
 /// bound to the single workflow audio output that serving will encode.
 ///
-/// The pair is resolved once, at load time, so the output validated as a
-/// compatible buffered PCM16 WAV target is exactly the output later encoded.
+/// The pair is resolved once at load time; buffered-only outputs cannot be
+/// silently promoted to a raw streaming contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeechOutputDelivery {
+    Buffered,
+    RawStreaming,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpeechCapability {
     pub(crate) processor: Arc<SpeechPromptProcessor>,
     /// Name of the workflow output that serving encodes for this model.
     pub(crate) audio_output: String,
+    pub(crate) delivery: SpeechOutputDelivery,
 }
 
 #[derive(Debug, Clone, Deserialize)]

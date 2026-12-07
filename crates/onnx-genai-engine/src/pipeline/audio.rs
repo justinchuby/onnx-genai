@@ -79,6 +79,200 @@ pub struct EncodedAudio {
     pub channels: u16,
 }
 
+/// Immutable transport metadata from the exact admitted raw audio output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStreamFormat {
+    content_type: String,
+    sample_rate_hz: u32,
+    channels: u16,
+}
+impl AudioStreamFormat {
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+}
+
+/// Only the matching physical Native commit releases this batch to a sink.
+#[derive(Debug)]
+pub struct CommittedPcmBatch {
+    chunks: Vec<EncodedAudio>,
+}
+impl CommittedPcmBatch {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn new(chunks: Vec<EncodedAudio>) -> Self {
+        Self { chunks }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+}
+impl IntoIterator for CommittedPcmBatch {
+    type Item = EncodedAudio;
+    type IntoIter = std::vec::IntoIter<EncodedAudio>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.chunks.into_iter()
+    }
+}
+
+/// Resolve every explicitly streaming audio candidate without silently skipping malformed media.
+pub fn streaming_pcm_output_names(workflow: &WorkflowSpec) -> anyhow::Result<Vec<String>> {
+    workflow
+        .outputs
+        .iter()
+        .filter(|(_, output)| {
+            output.role == WorkflowOutputRole::Audio
+                && output
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| media.delivery == MediaDelivery::Streaming)
+        })
+        .map(|(name, _)| {
+            StreamingPcmOutput::resolve(workflow, name, AudioOutputFormat::PcmF32Le)?;
+            Ok(name.clone())
+        })
+        .collect()
+}
+
+/// A cold-resolved raw waveform boundary, not a transport-selected output alias.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamingPcmOutput {
+    pub(crate) name: String,
+    sample_rate: u32,
+    channels: u16,
+    format: AudioOutputFormat,
+}
+impl StreamingPcmOutput {
+    pub(crate) fn resolve(
+        workflow: &WorkflowSpec,
+        name: &str,
+        format: AudioOutputFormat,
+    ) -> anyhow::Result<Self> {
+        use onnx_genai_metadata::{TensorDimension, WorkflowOutputFamily};
+        anyhow::ensure!(
+            format != AudioOutputFormat::Wav,
+            "streaming audio output '{name}' supports raw pcm/pcm16 only; select PCM instead of a WAV container"
+        );
+        let output = workflow
+            .outputs
+            .get(name)
+            .with_context(|| format!("workflow has no selected audio output '{name}'"))?;
+        let media = output
+            .media
+            .as_ref()
+            .with_context(|| format!("audio output '{name}' has no media contract"))?;
+        anyhow::ensure!(
+            output.role == WorkflowOutputRole::Audio
+                && output.family_authored
+                && output.family == WorkflowOutputFamily::Materialized
+                && output.stage == OutputStage::PreAdapter
+                && output.contract.dtype == "float32",
+            "streaming audio output '{name}' requires an explicitly materialized pre_adapter float32 waveform; actual role {:?}, family {:?}, stage {:?}, dtype '{}'",
+            output.role,
+            output.family,
+            output.stage,
+            output.contract.dtype
+        );
+        anyhow::ensure!(
+            media.delivery == MediaDelivery::Streaming
+                && media.container == MediaContainer::Raw
+                && media.encoding == MediaEncoding::PcmF32Le,
+            "streaming audio output '{name}' requires delivery streaming/raw/pcm_f32_le; actual media {media:?}"
+        );
+        let rate = media
+            .sample_rate_hz
+            .with_context(|| format!("streaming audio output '{name}' omits sample_rate_hz"))?;
+        let channels = media
+            .channels
+            .with_context(|| format!("streaming audio output '{name}' omits channels"))?;
+        anyhow::ensure!(
+            rate > 0 && channels > 0,
+            "streaming audio output '{name}' has invalid sample_rate_hz {rate} or channels {channels}; declare positive values"
+        );
+        anyhow::ensure!(
+            media.source_sample_rate_hz.unwrap_or(rate) == rate,
+            "streaming audio output '{name}' source rate {:?} differs from output rate {rate}; emit the declared rate until a persistent streaming resampler is admitted",
+            media.source_sample_rate_hz
+        );
+        let shape = &output.contract.shape;
+        anyhow::ensure!(
+            shape.len() == 3,
+            "streaming audio output '{name}' requires planar [1, channels, samples], declared {shape:?}"
+        );
+        for (axis, expected) in [(0, 1_i64), (1, i64::from(channels))] {
+            if let TensorDimension::Fixed(actual) = &shape[axis] {
+                anyhow::ensure!(
+                    *actual == expected,
+                    "streaming audio output '{name}' axis {axis} declares {actual}, expected {expected}; preserve the declared single-request channel layout"
+                );
+            }
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            sample_rate: rate,
+            channels,
+            format,
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn format_info(&self) -> AudioStreamFormat {
+        AudioStreamFormat {
+            content_type: self.format.content_type(self.sample_rate, self.channels),
+            sample_rate_hz: self.sample_rate,
+            channels: self.channels,
+        }
+    }
+
+    pub(crate) fn encode(
+        &self,
+        value: &onnx_genai_model_io::Value,
+    ) -> anyhow::Result<EncodedAudio> {
+        let shape = value.shape();
+        anyhow::ensure!(
+            value.dtype() == onnx_genai_model_io::DataType::Float32
+                && shape.len() == 3
+                && shape[0] == 1
+                && shape[1] == i64::from(self.channels),
+            "streaming audio output '{}' has actual {:?} {shape:?}; require float32 [1, {}, samples] before committing this quantum",
+            self.name,
+            value.dtype(),
+            self.channels
+        );
+        let planar = value.to_vec_f32_lossy()?;
+        let bytes = encode_planar_pcm(&planar, usize::from(self.channels), self.format)
+            .with_context(|| {
+                format!(
+                    "encode selected streaming audio output '{}' before Native quantum commit",
+                    self.name
+                )
+            })?;
+        Ok(EncodedAudio {
+            bytes,
+            content_type: self.format.content_type(self.sample_rate, self.channels),
+            sample_rate_hz: self.sample_rate,
+            channels: self.channels,
+        })
+    }
+}
+
+/// Reserve bounded transport capacity before advancing its actual Native quantum.
+pub trait PcmBatchSink {
+    fn reserve(&mut self) -> anyhow::Result<Box<dyn PcmBatchPermit>>;
+}
+/// A reserved publication cannot allocate, wait or fail after physical commit.
+pub trait PcmBatchPermit {
+    fn publish(self: Box<Self>, batch: CommittedPcmBatch);
+}
+
 impl WorkflowRuntime {
     /// Encode the named workflow audio output into a buffered WAV.
     ///
@@ -105,8 +299,14 @@ impl WorkflowRuntime {
         let media = declaration.media.as_ref().with_context(|| {
             format!("audio output '{output_name}' has no media delivery contract")
         })?;
-        if media.delivery != MediaDelivery::Buffered {
-            bail!("audio delivery currently supports buffered outputs only");
+        if media.delivery == MediaDelivery::Streaming {
+            let output = StreamingPcmOutput::resolve(&self.plan.workflow, output_name, format)?;
+            let value = self
+                .structured_output_for_name(outputs, output_name)
+                .with_context(|| {
+                    format!("workflow did not emit selected raw audio output '{output_name}'")
+                })?;
+            return output.encode(value);
         }
         if media.container != MediaContainer::Wav || media.encoding != MediaEncoding::PcmS16Le {
             bail!("audio delivery currently supports WAV with pcm_s16_le encoding only");

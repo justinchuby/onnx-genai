@@ -1,0 +1,112 @@
+{
+  "status": "frozen exact Rust fixture schema",
+  "cohorts": {
+    "granite-default-sentinels": {
+      "architecture": "granite",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "intermediate": 40,
+      "fused_qkv": false,
+      "affine_bias": false,
+      "tied_output": false,
+      "scalar_facts": {
+        "logit_scale": 2
+      },
+      "required_controls": [
+        "divisor_not_reciprocal"
+      ]
+    },
+    "granite-explicit-zero-sentinels": {
+      "architecture": "granite",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "intermediate": 40,
+      "fused_qkv": false,
+      "affine_bias": false,
+      "tied_output": false,
+      "scalar_facts": {
+        "embedding_scale": -0.0,
+        "residual_scale": 0.0,
+        "attention.scale": -0.0,
+        "logit_scale": 2
+      },
+      "required_controls": [
+        "divisor_not_reciprocal"
+      ]
+    },
+    "granite-signed-affine-branches": {
+      "architecture": "granite",
+      "hidden": 32,
+      "query_heads": 4,
+      "kv_heads": 4,
+      "head_width": 8,
+      "intermediate": 43,
+      "fused_qkv": true,
+      "affine_bias": true,
+      "tied_output": false,
+      "scalar_facts": {
+        "embedding_scale": -1.25,
+        "residual_scale": -0.75,
+        "attention.scale": -0.2,
+        "logit_scale": -2
+      },
+      "required_controls": [
+        "divisor_not_reciprocal",
+        "missing_embedding_gain",
+        "missing_residual_gain",
+        "scale_skip_not_branch"
+      ]
+    },
+    "minicpm-absent-legacy-defaults": {
+      "architecture": "minicpm",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "intermediate": 40,
+      "fused_qkv": false,
+      "affine_bias": false,
+      "tied_output": true,
+      "scalar_facts": {},
+      "required_controls": [
+        "divisor_not_reciprocal",
+        "missing_embedding_gain",
+        "missing_residual_gain",
+        "scale_skip_not_branch",
+        "scaled_tied_head_coefficients"
+      ]
+    },
+    "minicpm-explicit-modern-divisor": {
+      "architecture": "minicpm",
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 6,
+      "intermediate": 40,
+      "fused_qkv": true,
+      "affine_bias": false,
+      "tied_output": false,
+      "scalar_facts": {
+        "embedding_scale": 1.5,
+        "residual_scale": 0.625,
+        "logit_scale": 1.5
+      },
+      "required_controls": [
+        "divisor_not_reciprocal",
+        "missing_embedding_gain",
+        "missing_residual_gain",
+        "scale_skip_not_branch"
+      ]
+    }
+  },
+  "planned_total_native_numpy_arrays": 510,
+  "arrays_per_cohort": 102,
+  "HF_scope": "N/A: strict same-source HF scalar/default mapping is not verified, particularly legacy absent MiniCPM defaults; zero actual HF arrays.",
+  "native_HF_scope": "N/A: no verified strict same-source HF scalar/default mapping; no actual HF claim",
+  "rtol": 0.00015,
+  "atol": 0.00015
+}

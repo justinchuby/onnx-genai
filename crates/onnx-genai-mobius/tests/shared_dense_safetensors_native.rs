@@ -2,8 +2,7 @@
 //! roles and SafeTensors. This is not a complete Hugging Face input frontend.
 use onnx_genai_mobius::component::{LinearWeights, TensorBinding};
 use onnx_genai_mobius::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-    NormalizationWeights, QueryKeyNorm,
+    self, DenseDefinition, DenseLayerDefinition, DenseWeights, NormalizationWeights, QueryKeyNorm,
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
@@ -50,21 +49,20 @@ fn write_source(
 fn projection(roles: &BTreeMap<String, String>, original: &str) -> LinearWeights {
     LinearWeights {
         weight: roles[original].clone(),
-        bias: None,
+        bias: original
+            .strip_suffix(".weight")
+            .and_then(|stem| roles.get(&format!("{stem}.bias")))
+            .cloned(),
     }
 }
-fn definition(
-    fixture: &oracle::Fixture,
+fn source_tensors(
     bytes: &[u8],
     sources: &BTreeMap<String, String>,
-    roles: &BTreeMap<String, String>,
-) -> DenseDefinition {
-    // Actual stored dtype/shape comes from canonical SafeTensors parsing. The
-    // explicit semantic model declaration supplies topology, not a GGUF index.
+) -> BTreeMap<String, TensorBinding> {
     let header_len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap())).unwrap();
     let header_end = 8usize.checked_add(header_len).unwrap();
     let index = safetensors_index(&bytes[..header_end], bytes.len() as u64).unwrap();
-    let tensors = sources
+    sources
         .iter()
         .map(|(initializer, source)| {
             let tensor = &index[source];
@@ -79,44 +77,67 @@ fn definition(
                 },
             )
         })
-        .collect();
+        .collect()
+}
+fn definition(
+    fixture: &oracle::Fixture,
+    bytes: &[u8],
+    sources: &BTreeMap<String, String>,
+    roles: &BTreeMap<String, String>,
+) -> DenseDefinition {
+    // Actual stored dtype/shape comes from canonical SafeTensors parsing. The
+    // explicit semantic model declaration supplies topology, not a GGUF index.
+    let tensors = source_tensors(bytes, sources);
     let mut layers = vec![];
     for (i, &width) in fixture.head_dims.iter().enumerate() {
         let key = |role: &str| format!("blk.{i}.{role}.weight");
         layers.push(DenseLayerDefinition {
             residual: onnx_genai_mobius::models::dense::ResidualKind::Sequential,
-            attention_window: None,
-            query_heads: fixture.hidden / width,
-            kv_heads: 1,
-            rotary_width: Some(width),
-            declared_key_width: Some(width),
-            declared_value_width: Some(width),
-            declared_feed_forward: Some(2 * fixture.hidden),
-            weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: QueryKeyNorm::None,
-                attention_norm: Some(NormalizationWeights {
-                    scale: roles[&key("attn_norm")].clone(),
-                    bias: None,
-                }),
-                feed_forward_norm: Some(NormalizationWeights {
-                    scale: roles[&key("ffn_norm")].clone(),
-                    bias: None,
-                }),
-                qkv: onnx_genai_mobius::models::dense::QkvWeights::Separate {
-                    query: projection(roles, &key("attn_q")),
-                    key: projection(roles, &key("attn_k")),
-                    value: projection(roles, &key("attn_v")),
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
+                        scale: roles[&key("attn_norm")].clone(),
+                        bias: None,
+                    }),
+                    post_norm: fixture
+                        .post_attention_norm
+                        .then(|| NormalizationWeights::Affine {
+                            scale: roles[&key("post_attention_norm")].clone(),
+                            bias: None,
+                        }),
+                    qkv: onnx_genai_mobius::models::dense::QkvWeights::Separate {
+                        query: projection(roles, &key("attn_q")),
+                        key: projection(roles, &key("attn_k")),
+                        value: projection(roles, &key("attn_v")),
+                    },
+                    output: projection(roles, &key("attn_output")),
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: None,
+                    query_heads: fixture.hidden / width,
+                    kv_heads: 1,
+                    rotary_width: Some(width),
+                    declared_key_width: Some(width),
+                    declared_value_width: Some(width),
                 },
-                attention_output: projection(roles, &key("attn_output")),
-                feed_forward: dense::FeedForwardWeights::Gated {
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(dense::FeedForwardWeights::Gated {
                     gate_up: onnx_genai_mobius::models::dense::GateUpWeights::Separate {
                         gate: projection(roles, &key("ffn_gate")),
                         up: projection(roles, &key("ffn_up")),
                     },
                     down: projection(roles, &key("ffn_down")),
-                },
+                }),
+                norm: Some(NormalizationWeights::Affine {
+                    scale: roles[&key("ffn_norm")].clone(),
+                    bias: None,
+                }),
+                post_norm: fixture.post_ffn_norm.then(|| NormalizationWeights::Affine {
+                    scale: roles[&key("post_ffw_norm")].clone(),
+                    bias: None,
+                }),
+                declared_width: Some(2 * fixture.hidden),
             },
         });
     }
@@ -125,6 +146,8 @@ fn definition(
         final_softcap: None,
         normalization: onnx_genai_mobius::models::dense::NormalizationKind::Rms,
         embedding_gain: 1.,
+        residual_gain: 1.,
+        logits_gain: 1.,
         activation: onnx_genai_mobius::nn::Activation::Silu,
         hidden: fixture.hidden,
         max_sequence_length: 64,
@@ -141,8 +164,10 @@ fn definition(
         cache_dtype: DataType::Float32,
         weights: DenseWeights {
             embedding: roles["token_embd.weight"].clone(),
-            output_norm: roles["output_norm.weight"].clone(),
-            output_norm_bias: None,
+            output_norm: onnx_genai_mobius::models::dense::NormalizationWeights::Affine {
+                scale: roles["output_norm.weight"].clone(),
+                bias: None,
+            },
             output: projection(
                 roles,
                 if roles.contains_key("output.weight") {
@@ -339,9 +364,54 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
 
 #[test]
 fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
-    for (gain, tied) in [(1.0f32, false), (2.25, false), (1.0, true), (2.25, true)] {
+    for (gain, tied, residual_gain, logits_gain, biased, attention_scale) in [
+        (1.0f32, false, 1., 1., false, None),
+        (2.25, false, 1., 1., false, None),
+        (1.0, true, 1., 1., false, None),
+        (2.25, true, 1., 1., false, None),
+        (0., false, -0.75, -0.5, true, None),
+        (-1.25, false, -0.75, -0.5, true, None),
+        (1., false, 0., 0., true, None),
+        (1., false, 1., 1., true, Some(0.)),
+        (1., false, 1., 1., true, Some(-0.2)),
+    ] {
         let mut fixture = oracle::Fixture::new(24, vec![2, 4, 6]);
         fixture.embedding_gain = gain;
+        fixture.residual_gain = residual_gain;
+        fixture.logits_gain = logits_gain;
+        fixture.attention_scale = attention_scale;
+        if biased {
+            fixture.post_attention_norm = true;
+            fixture.post_ffn_norm = true;
+            fixture.final_softcap = Some(0.7);
+            let mut add = |name: String, values: Vec<f32>| {
+                fixture.wire.push((
+                    name.clone(),
+                    0,
+                    vec![values.len() as u64],
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ));
+                assert!(fixture.weights.insert(name, values).is_none());
+            };
+            for layer in 0..3 {
+                for (role, base) in [("attn_output.bias", 0.13), ("ffn_down.bias", -0.21)] {
+                    add(
+                        format!("blk.{layer}.{role}"),
+                        (0..24).map(|i| base + (i + layer) as f32 * 0.003).collect(),
+                    );
+                }
+                for role in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
+                    add(
+                        format!("blk.{layer}.{role}"),
+                        (0..24).map(|i| 0.9 + i as f32 * 0.002).collect(),
+                    );
+                }
+            }
+            add(
+                "output.bias".into(),
+                (0..7).map(|i| 0.17 - i as f32 * 0.04).collect(),
+            );
+        }
         if tied {
             fixture.weights.remove("output.weight");
             fixture.wire.retain(|tensor| tensor.0 != "output.weight");
@@ -351,6 +421,10 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         let (bytes, sources, roles) = write_source(&fixture, &path);
         let mut def = definition(&fixture, &bytes, &sources, &roles);
         def.embedding_gain = gain;
+        def.residual_gain = residual_gain;
+        def.logits_gain = logits_gain;
+        def.attention_scale = attention_scale;
+        def.final_softcap = fixture.final_softcap;
         let spec = dense::resolve(def, 8, 256).unwrap();
         let module = dense::DenseDecoder::new(spec, 65536).unwrap();
         let model = dense::CausalLMTask {
@@ -492,4 +566,14 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+}
+
+mod typed_optional_stages {
+    use super::*;
+    include!("support/typed_dense_optional_native.rs");
+}
+
+mod normalization_clip {
+    use super::*;
+    include!("support/normalization_clip_native.rs");
 }

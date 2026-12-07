@@ -1,0 +1,2091 @@
+{
+  "status": "passed supplied Native observations versus independent original-source NumPy and declared actual HF comparisons",
+  "cohort": "arcee-gqa-fused-tied-linear2",
+  "source_sha256": "84bdd6b622c89ee09e932ab8a062b92739cfc5ab2a804bddb62de07b35fdcdfe",
+  "source_bytes": 49600,
+  "native_sha256": "3377e939c10fa589f6a64a87efe4f357b873d1f14556e9ee1c6014849b79a18e",
+  "reader_source_identity": [
+    16777234,
+    360826238,
+    49600,
+    1796599557324573072,
+    1796599557324573072
+  ],
+  "native_array_count": 102,
+  "native": [
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 192,
+      "max_abs": 3.5762786865234375e-06
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 42,
+      "max_abs": 2.384185791015625e-06
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 96,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 96,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 96,
+      "max_abs": 1.0132789611816406e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 160,
+      "max_abs": 3.5762786865234375e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 35,
+      "max_abs": 2.384185791015625e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 80,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 80,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 80,
+      "max_abs": 1.0132789611816406e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 3.337860107421875e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 2.3245811462402344e-06
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 96,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 96,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 96,
+      "max_abs": 1.0132789611816406e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 64,
+      "max_abs": 5.364418029785156e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 32,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 1.8477439880371094e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 48,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 48,
+      "max_abs": 1.4901161193847656e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 48,
+      "max_abs": 5.066394805908203e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 48,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 64,
+      "max_abs": 1.6093254089355469e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 7.329508662223816e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 80,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 80,
+      "max_abs": 7.152557373046875e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 80,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 2.3245811462402344e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.0915100574493408e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 96,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 96,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 96,
+      "max_abs": 8.642673492431641e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 4.470348358154297e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 16,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 16,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 16,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 16,
+      "max_abs": 5.662441253662109e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 1.4901161193847656e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.2814998626708984e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 32,
+      "max_abs": 1.341104507446289e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 32,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 32,
+      "max_abs": 5.662441253662109e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 1.3373792171478271e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.0132789611816406e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 48,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 48,
+      "max_abs": 1.4901161193847656e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 48,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 48,
+      "max_abs": 5.662441253662109e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 1.1324882507324219e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 64,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 64,
+      "max_abs": 1.4901161193847656e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 64,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 64,
+      "max_abs": 7.152557373046875e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 8.940696716308594e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.0.key",
+      "values": 80,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.0.value",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.1.key",
+      "values": 80,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 4,
+      "name": "present.1.value",
+      "values": 80,
+      "max_abs": 7.152557373046875e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 2.0265579223632812e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.0728836059570312e-06
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.0.key",
+      "values": 96,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.0.value",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.1.key",
+      "values": 96,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false,
+      "step": 5,
+      "name": "present.1.value",
+      "values": 96,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "last_hidden_state",
+      "values": 64,
+      "max_abs": 5.364418029785156e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.0.key",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.0.value",
+      "values": 32,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.1.key",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 0,
+      "name": "present.1.value",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 1.8477439880371094e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.0.key",
+      "values": 48,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.0.value",
+      "values": 48,
+      "max_abs": 1.4901161193847656e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.1.key",
+      "values": 48,
+      "max_abs": 5.066394805908203e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 1,
+      "name": "present.1.value",
+      "values": 48,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "last_hidden_state",
+      "values": 64,
+      "max_abs": 1.6093254089355469e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "logits",
+      "values": 14,
+      "max_abs": 7.329508662223816e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.0.key",
+      "values": 80,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.0.value",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.1.key",
+      "values": 80,
+      "max_abs": 7.152557373046875e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 2,
+      "name": "present.1.value",
+      "values": 80,
+      "max_abs": 7.748603820800781e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "last_hidden_state",
+      "values": 32,
+      "max_abs": 2.3245811462402344e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "logits",
+      "values": 7,
+      "max_abs": 1.0915100574493408e-06
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.0.key",
+      "values": 96,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.0.value",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.1.key",
+      "values": 96,
+      "max_abs": 8.344650268554688e-07
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true,
+      "step": 3,
+      "name": "present.1.value",
+      "values": 96,
+      "max_abs": 8.642673492431641e-07
+    }
+  ],
+  "actual_hf_array_count": 102,
+  "direct_native_hf_array_count": 102,
+  "actual_hf": [
+    {
+      "status": "passed_actual_HF",
+      "array_count": 6,
+      "arrays": [
+        {
+          "step": 0,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.6987323760986328e-06,
+          "native_hf_max_abs": 2.175569534301758e-06
+        },
+        {
+          "step": 0,
+          "name": "logits",
+          "hf_numpy_max_abs": 1.2516975402832031e-06,
+          "native_hf_max_abs": 1.430511474609375e-06
+        },
+        {
+          "step": 0,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 1.0728836059570312e-06,
+          "native_hf_max_abs": 1.2516975402832031e-06
+        },
+        {
+          "step": 0,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 1.0728836059570312e-06,
+          "native_hf_max_abs": 1.1324882507324219e-06
+        }
+      ],
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "status": "passed_actual_HF",
+      "array_count": 12,
+      "arrays": [
+        {
+          "step": 0,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.6987323760986328e-06,
+          "native_hf_max_abs": 2.175569534301758e-06
+        },
+        {
+          "step": 0,
+          "name": "logits",
+          "hf_numpy_max_abs": 9.5367431640625e-07,
+          "native_hf_max_abs": 1.430511474609375e-06
+        },
+        {
+          "step": 0,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 7.748603820800781e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 4.76837158203125e-07,
+          "native_hf_max_abs": 8.344650268554688e-07
+        },
+        {
+          "step": 1,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.0132789611816406e-06,
+          "native_hf_max_abs": 3.337860107421875e-06
+        },
+        {
+          "step": 1,
+          "name": "logits",
+          "hf_numpy_max_abs": 7.152557373046875e-07,
+          "native_hf_max_abs": 2.1457672119140625e-06
+        },
+        {
+          "step": 1,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 1,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 6.705522537231445e-07,
+          "native_hf_max_abs": 1.3709068298339844e-06
+        },
+        {
+          "step": 1,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 1.3113021850585938e-06
+        }
+      ],
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "status": "passed_actual_HF",
+      "array_count": 24,
+      "arrays": [
+        {
+          "step": 0,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 7.152557373046875e-07,
+          "native_hf_max_abs": 8.940696716308594e-07
+        },
+        {
+          "step": 0,
+          "name": "logits",
+          "hf_numpy_max_abs": 5.066394805908203e-07,
+          "native_hf_max_abs": 9.5367431640625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 1.7881393432617188e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 5.364418029785156e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 5.960464477539062e-07
+        },
+        {
+          "step": 1,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.8849968910217285e-06
+        },
+        {
+          "step": 1,
+          "name": "logits",
+          "hf_numpy_max_abs": 6.556510925292969e-07,
+          "native_hf_max_abs": 1.3113021850585938e-06
+        },
+        {
+          "step": 1,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 1,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 6.854534149169922e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 7.152557373046875e-07
+        },
+        {
+          "step": 2,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.2516975402832031e-06,
+          "native_hf_max_abs": 1.4901161193847656e-06
+        },
+        {
+          "step": 2,
+          "name": "logits",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 8.344650268554688e-07
+        },
+        {
+          "step": 2,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 2,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 2,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 7.152557373046875e-07
+        },
+        {
+          "step": 2,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 7.748603820800781e-07
+        },
+        {
+          "step": 3,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.1324882507324219e-06,
+          "native_hf_max_abs": 2.5033950805664062e-06
+        },
+        {
+          "step": 3,
+          "name": "logits",
+          "hf_numpy_max_abs": 8.642673492431641e-07,
+          "native_hf_max_abs": 1.5795230865478516e-06
+        },
+        {
+          "step": 3,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 3,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 3,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 1.1920928955078125e-06
+        },
+        {
+          "step": 3,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 1.2218952178955078e-06
+        }
+      ],
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "status": "passed_actual_HF",
+      "array_count": 36,
+      "arrays": [
+        {
+          "step": 0,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 4.76837158203125e-07,
+          "native_hf_max_abs": 7.152557373046875e-07
+        },
+        {
+          "step": 0,
+          "name": "logits",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 4.76837158203125e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 3.725290298461914e-07,
+          "native_hf_max_abs": 6.258487701416016e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 3.5762786865234375e-07,
+          "native_hf_max_abs": 7.338821887969971e-07
+        },
+        {
+          "step": 1,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 6.92903995513916e-07,
+          "native_hf_max_abs": 1.3113021850585938e-06
+        },
+        {
+          "step": 1,
+          "name": "logits",
+          "hf_numpy_max_abs": 7.152557373046875e-07,
+          "native_hf_max_abs": 9.5367431640625e-07
+        },
+        {
+          "step": 1,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 1.7881393432617188e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 1,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.0728836059570312e-06
+        },
+        {
+          "step": 1,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 6.556510925292969e-07,
+          "native_hf_max_abs": 7.338821887969971e-07
+        },
+        {
+          "step": 2,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.8775463104248047e-06,
+          "native_hf_max_abs": 2.6226043701171875e-06
+        },
+        {
+          "step": 2,
+          "name": "logits",
+          "hf_numpy_max_abs": 1.0132789611816406e-06,
+          "native_hf_max_abs": 1.9073486328125e-06
+        },
+        {
+          "step": 2,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 2,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 2,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.2516975402832031e-06
+        },
+        {
+          "step": 2,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.1622905731201172e-06
+        },
+        {
+          "step": 3,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.0728836059570312e-06,
+          "native_hf_max_abs": 1.9669532775878906e-06
+        },
+        {
+          "step": 3,
+          "name": "logits",
+          "hf_numpy_max_abs": 4.76837158203125e-07,
+          "native_hf_max_abs": 1.2516975402832031e-06
+        },
+        {
+          "step": 3,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 3,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 3,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.2516975402832031e-06
+        },
+        {
+          "step": 3,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.1622905731201172e-06
+        },
+        {
+          "step": 4,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 8.940696716308594e-07,
+          "native_hf_max_abs": 1.0728836059570312e-06
+        },
+        {
+          "step": 4,
+          "name": "logits",
+          "hf_numpy_max_abs": 4.76837158203125e-07,
+          "native_hf_max_abs": 7.450580596923828e-07
+        },
+        {
+          "step": 4,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 4,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 4,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.2516975402832031e-06
+        },
+        {
+          "step": 4,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.1622905731201172e-06
+        },
+        {
+          "step": 5,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.1920928955078125e-06,
+          "native_hf_max_abs": 2.9802322387695312e-06
+        },
+        {
+          "step": 5,
+          "name": "logits",
+          "hf_numpy_max_abs": 1.1324882507324219e-06,
+          "native_hf_max_abs": 1.5795230865478516e-06
+        },
+        {
+          "step": 5,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 5,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 5,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 1.043081283569336e-06,
+          "native_hf_max_abs": 1.430511474609375e-06
+        },
+        {
+          "step": 5,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 1.0132789611816406e-06,
+          "native_hf_max_abs": 1.430511474609375e-06
+        }
+      ],
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "status": "passed_actual_HF",
+      "array_count": 24,
+      "arrays": [
+        {
+          "step": 0,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 7.152557373046875e-07,
+          "native_hf_max_abs": 8.940696716308594e-07
+        },
+        {
+          "step": 0,
+          "name": "logits",
+          "hf_numpy_max_abs": 5.066394805908203e-07,
+          "native_hf_max_abs": 9.5367431640625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 1.7881393432617188e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 0,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 5.364418029785156e-07
+        },
+        {
+          "step": 0,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 5.960464477539062e-07
+        },
+        {
+          "step": 1,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 8.344650268554688e-07,
+          "native_hf_max_abs": 1.8849968910217285e-06
+        },
+        {
+          "step": 1,
+          "name": "logits",
+          "hf_numpy_max_abs": 6.556510925292969e-07,
+          "native_hf_max_abs": 1.3113021850585938e-06
+        },
+        {
+          "step": 1,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 1,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.1920928955078125e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 6.854534149169922e-07
+        },
+        {
+          "step": 1,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 7.152557373046875e-07
+        },
+        {
+          "step": 2,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.2516975402832031e-06,
+          "native_hf_max_abs": 1.4901161193847656e-06
+        },
+        {
+          "step": 2,
+          "name": "logits",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 8.344650268554688e-07
+        },
+        {
+          "step": 2,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 2,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 2,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 7.152557373046875e-07
+        },
+        {
+          "step": 2,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 7.748603820800781e-07
+        },
+        {
+          "step": 3,
+          "name": "last_hidden_state",
+          "hf_numpy_max_abs": 1.1324882507324219e-06,
+          "native_hf_max_abs": 2.5033950805664062e-06
+        },
+        {
+          "step": 3,
+          "name": "logits",
+          "hf_numpy_max_abs": 8.642673492431641e-07,
+          "native_hf_max_abs": 1.5795230865478516e-06
+        },
+        {
+          "step": 3,
+          "name": "present.0.key",
+          "hf_numpy_max_abs": 2.384185791015625e-07,
+          "native_hf_max_abs": 2.384185791015625e-07
+        },
+        {
+          "step": 3,
+          "name": "present.0.value",
+          "hf_numpy_max_abs": 1.1920928955078125e-07,
+          "native_hf_max_abs": 1.7881393432617188e-07
+        },
+        {
+          "step": 3,
+          "name": "present.1.key",
+          "hf_numpy_max_abs": 5.364418029785156e-07,
+          "native_hf_max_abs": 1.1920928955078125e-06
+        },
+        {
+          "step": 3,
+          "name": "present.1.value",
+          "hf_numpy_max_abs": 5.960464477539062e-07,
+          "native_hf_max_abs": 1.2218952178955078e-06
+        }
+      ],
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true
+    }
+  ],
+  "wrong_controls": {
+    "relu_not_squared": {
+      "status": "finite-distinguished-at-existing-Native-tolerance",
+      "max_abs": 0.49677884578704834
+    },
+    "silu_not_relu_squared": {
+      "status": "finite-distinguished-at-existing-Native-tolerance",
+      "max_abs": 1.3713828325271606
+    },
+    "wrong_split_halves": {
+      "status": "finite-distinguished-at-existing-Native-tolerance",
+      "max_abs": 1.1558623313903809
+    },
+    "layer_not_rms": {
+      "status": "finite-distinguished-at-existing-Native-tolerance",
+      "max_abs": 0.35261356830596924
+    }
+  },
+  "geometry": {
+    "hidden": 32,
+    "query_heads": 4,
+    "kv_heads": 2,
+    "head_width": 8,
+    "query_width": 32,
+    "intermediate": 43,
+    "layers": 2,
+    "vocab": 7,
+    "frequency_scale": 2.0,
+    "canonical_fused_qkv": true,
+    "qkv_bias": false,
+    "tied_output": true,
+    "static_factors": null
+  },
+  "helpers": {
+    "arcee_reference.py": "e793bad1277ef2c9cfc8c59024c6dd55fbbfa1176374e8b29caed6581e44a9dc",
+    "matrix.json": "e029ce0231a8a0402ec3327b85d96977d70ce0d373a1179539122f6ae5da61cc",
+    "sources.json": "c69aa3c3482401d2b92398f50f5be860217fbc393a042a78478a46e83110c078"
+  },
+  "pins_sha256": "c69aa3c3482401d2b92398f50f5be860217fbc393a042a78478a46e83110c078",
+  "scope": "Authored two-layer F32 original Arcee GGUF. Complete logits, final hidden and all layer KV. Native execution provenance belongs to the producing source/binary gate, not this numeric comparator. HF N/A cohorts remain explicit; no full checkpoint/tokenizer, quantized, GPU or performance claim."
+}

@@ -46,12 +46,16 @@ impl ModelLoadControl {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+    /// Observe cancellation without running construction phase observers.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
     pub fn check(&self, phase: ModelLoadPhase) -> Result<(), ModelLoadCancelled> {
         #[cfg(any(test, feature = "test-output-staging"))]
         if let Some(observer) = &self.observer {
             observer(phase);
         }
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             Err(ModelLoadCancelled { phase })
         } else {
             Ok(())

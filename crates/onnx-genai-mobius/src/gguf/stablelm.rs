@@ -6,9 +6,9 @@ use super::{
 use crate::{
     MobiusError, Result,
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, NormalizationWeights, PositionEncoding,
-        QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryLayout,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        NormalizationKind, NormalizationWeights, PositionEncoding, QueryKeyNorm, ResidualKind,
+        ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
@@ -168,34 +168,39 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             } else {
                 ResidualKind::ParallelSharedNorm
             },
-            attention_window: None,
-            query_heads: heads,
-            kv_heads: kh,
-            rotary_width: Some(rotary),
-            declared_key_width: Some(kw),
-            declared_value_width: Some(vw),
-            declared_feed_forward: Some(ffn),
-            weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm,
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: Some(format!("{stem}.attn_norm.bias")),
-                }),
-                qkv: super::projection::qkv(&tensors, &stem, [hidden, kh * d, kh * d])?,
-                attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                feed_forward_norm: has_norm.then(|| NormalizationWeights {
-                    scale: fnorm,
-                    bias: has_bias.then_some(fbias),
-                }),
-                feed_forward: FeedForwardWeights::Gated {
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: Some(format!("{stem}.attn_norm.bias")),
+                    }),
+                    post_norm: None,
+                    qkv: super::projection::qkv(&tensors, &stem, [hidden, kh * d, kh * d])?,
+                    output: projection(&tensors, &format!("{stem}.attn_output")),
+                    query_key_norm,
+                    attention_window: None,
+                    query_heads: heads,
+                    kv_heads: kh,
+                    rotary_width: Some(rotary),
+                    declared_key_width: Some(kw),
+                    declared_value_width: Some(vw),
+                },
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Gated {
                     gate_up: crate::models::dense::GateUpWeights::Separate {
                         gate: projection(&tensors, &format!("{stem}.ffn_gate")),
                         up: projection(&tensors, &format!("{stem}.ffn_up")),
                     },
                     down: projection(&tensors, &format!("{stem}.ffn_down")),
-                },
+                }),
+                norm: has_norm.then(|| NormalizationWeights::Affine {
+                    scale: fnorm,
+                    bias: has_bias.then_some(fbias),
+                }),
+                post_norm: None,
+                declared_width: Some(ffn),
             },
         });
     }
@@ -205,6 +210,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             final_softcap: None,
             normalization: NormalizationKind::Layer,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation: Activation::Silu,
             hidden,
             max_sequence_length: scalar(index, "stablelm.context_length")?,
@@ -225,8 +232,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
-                output_norm: "output_norm.weight".into(),
-                output_norm_bias: Some("output_norm.bias".into()),
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: "output_norm.weight".into(),
+                    bias: Some("output_norm.bias".into()),
+                },
                 output: projection(&tensors, "output"),
             },
             layers,

@@ -466,3 +466,10 @@ fn llama_explicit_window_native_full_outputs_cached_boundaries_and_rope_position
         }
     }
 }
+
+mod scaled_profiles {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/scaled_dense_native_checks.rs"
+    ));
+}

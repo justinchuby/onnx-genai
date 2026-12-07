@@ -8,9 +8,9 @@ use crate::{
     MobiusError, Result,
     component::{LinearWeights, TensorBinding},
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm,
-        ResidualKind, ResolvedDenseModel, RotaryLayout,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm, ResidualKind,
+        ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
@@ -163,62 +163,64 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         let qkv = biased(&tensors, &format!("{stem}.attn_qkv"))?;
         layers.push(DenseLayerDefinition {
             residual,
-            attention_window: None,
-            query_heads: heads,
-            kv_heads,
-            // Canonical loader defaults omitted rotary width to the full real head.
-            rotary_width: Some(layer_integer(
-                index,
-                "gptneox.rope.dimension_count",
-                layer,
-                count,
-                Some(width),
-            )?),
-            declared_key_width: Some(layer_integer(
-                index,
-                "gptneox.attention.key_length",
-                layer,
-                count,
-                Some(width),
-            )?),
-            declared_value_width: Some(layer_integer(
-                index,
-                "gptneox.attention.value_length",
-                layer,
-                count,
-                Some(width),
-            )?),
-            declared_feed_forward: Some(layer_integer(
-                index,
-                "gptneox.feed_forward_length",
-                layer,
-                count,
-                None,
-            )?),
-            weights: DenseLayerWeights {
-                attention_norm: Some(NormalizationWeights {
-                    scale: tensor(&tensors, format!("{stem}.attn_norm.weight"))?,
-                    bias: Some(tensor(&tensors, format!("{stem}.attn_norm.bias"))?),
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    qkv_clip: None,
+                    norm: Some(NormalizationWeights::Affine {
+                        scale: tensor(&tensors, format!("{stem}.attn_norm.weight"))?,
+                        bias: Some(tensor(&tensors, format!("{stem}.attn_norm.bias"))?),
+                    }),
+                    post_norm: None,
+                    qkv: QkvWeights::Fused {
+                        projection: qkv,
+                        widths: [hidden, kv_width, kv_width],
+                        output_biases: None,
+                    },
+                    output: biased(&tensors, &format!("{stem}.attn_output"))?,
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: None,
+                    query_heads: heads,
+                    kv_heads,
+                    rotary_width: Some(layer_integer(
+                        index,
+                        "gptneox.rope.dimension_count",
+                        layer,
+                        count,
+                        Some(width),
+                    )?),
+                    declared_key_width: Some(layer_integer(
+                        index,
+                        "gptneox.attention.key_length",
+                        layer,
+                        count,
+                        Some(width),
+                    )?),
+                    declared_value_width: Some(layer_integer(
+                        index,
+                        "gptneox.attention.value_length",
+                        layer,
+                        count,
+                        Some(width),
+                    )?),
+                },
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Plain {
+                    up: biased(&tensors, &format!("{stem}.ffn_up"))?,
+                    down: biased(&tensors, &format!("{stem}.ffn_down"))?,
                 }),
-                feed_forward_norm: Some(NormalizationWeights {
+                norm: Some(NormalizationWeights::Affine {
                     scale: tensor(&tensors, format!("{stem}.ffn_norm.weight"))?,
                     bias: Some(tensor(&tensors, format!("{stem}.ffn_norm.bias"))?),
                 }),
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: QueryKeyNorm::None,
-                // Converter has already changed HF per-head interleaving to
-                // contiguous all-Q/all-K/all-V. Only view activations here.
-                qkv: QkvWeights::Fused {
-                    projection: qkv,
-                    widths: [hidden, kv_width, kv_width],
-                    output_biases: None,
-                },
-                attention_output: biased(&tensors, &format!("{stem}.attn_output"))?,
-                feed_forward: FeedForwardWeights::Plain {
-                    up: biased(&tensors, &format!("{stem}.ffn_up"))?,
-                    down: biased(&tensors, &format!("{stem}.ffn_down"))?,
-                },
+                post_norm: None,
+                declared_width: Some(layer_integer(
+                    index,
+                    "gptneox.feed_forward_length",
+                    layer,
+                    count,
+                    None,
+                )?),
             },
         });
     }
@@ -228,6 +230,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             final_softcap: None,
             normalization: NormalizationKind::Layer,
             embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
             activation: Activation::GeluTanh,
             hidden,
             max_sequence_length: scalar(index, "gptneox.context_length")?,
@@ -248,8 +252,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             cache_dtype: options.cache_dtype,
             weights: DenseWeights {
                 embedding: "token_embd.weight".into(),
-                output_norm: tensor(&tensors, "output_norm.weight".into())?,
-                output_norm_bias: Some(tensor(&tensors, "output_norm.bias".into())?),
+                output_norm: crate::models::dense::NormalizationWeights::Affine {
+                    scale: tensor(&tensors, "output_norm.weight".into())?,
+                    bias: Some(tensor(&tensors, "output_norm.bias".into())?),
+                },
                 output: LinearWeights {
                     weight: "output.weight".into(),
                     bias: None,

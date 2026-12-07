@@ -1,0 +1,47 @@
+{
+  "primary_0": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/granite.cpp",
+    "bytes": 11876,
+    "sha256": "6a45e9793a16a5cc8002b06d7cbcc7e6250feea29bb611c686dd97dc99f70d9c"
+  },
+  "primary_1": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/minicpm.cpp",
+    "bytes": 4730,
+    "sha256": "e0f24a522c501fc5872312173342ab6bee1e73a65d9f2858aba5461b33dc357a"
+  },
+  "primary_2": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/models.h",
+    "bytes": 151201,
+    "sha256": "ea6990cd02150c7698656cd5c1497de405aa8a233f63ac42f651ab2e651560bd"
+  },
+  "primary_3": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-graph.cpp",
+    "bytes": 183604,
+    "sha256": "6ba334466877545bb99fa90a60205afbc4f32ad91e860f258f121258111e7ebd"
+  },
+  "primary_4": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-hparams.h",
+    "bytes": 23150,
+    "sha256": "d18e3a47a09e9ec3080a7f66508ba927b2451e7a8e07389d719c6403cd367419"
+  },
+  "primary_5": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/llama-arch.cpp",
+    "bytes": 121402,
+    "sha256": "2447b4d21c11e7f379d3d53c4042f105f9f066ab219fa9e89295e622682f347b"
+  },
+  "primary_6": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/granite.py",
+    "bytes": 40961,
+    "sha256": "1066782187ed1251b9d61660cd290d623e02b30808ada9b4a389d416f3f6fda1"
+  },
+  "primary_7": {
+    "path": "/private/tmp/nxrt-llamacpp-qwen4-reference-230c-source-r1/llama.cpp-230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/minicpm.py",
+    "bytes": 16267,
+    "sha256": "8dff6962307216e9ba9b0353dc1b812627c633a0c889f648662d5c17310fc1a7"
+  },
+  "gguf_reader": {
+    "path": "/Users/justinc/Documents/GitHub/mobius/src/mobius/integrations/gguf/_reader.py",
+    "bytes": 23295,
+    "sha256": "d588abb55a98a10ece8d60a7e8c67f8bab15ff7d060a986b9fefaf2e7a83ca83"
+  }
+}

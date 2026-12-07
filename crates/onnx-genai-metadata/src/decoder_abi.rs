@@ -35,6 +35,150 @@ use crate::schema::{
     StatePortRole, StateUpdate, StaticCacheIoSpec, WorkflowSpec,
 };
 
+#[derive(Clone)]
+struct ComputedInitializer {
+    component: String,
+    output_port: String,
+    contract: crate::schema::TensorContract,
+    empty_history: bool,
+}
+/// Only dominating initial-region definitions are considered. Branches, loop
+/// bodies and unresolved aliases cannot authorize an initial physical buffer.
+fn computed_initializers(workflow: &WorkflowSpec) -> BTreeMap<String, Option<ComputedInitializer>> {
+    fn visit(
+        steps: &[crate::schema::WorkflowStep],
+        workflow: &WorkflowSpec,
+        values: &mut BTreeMap<String, Option<ComputedInitializer>>,
+        initial: &mut bool,
+    ) {
+        for step in steps {
+            match step {
+                crate::schema::WorkflowStep::Sequence { steps } => {
+                    visit(steps, workflow, values, initial)
+                }
+                crate::schema::WorkflowStep::Loop { setup, steps, .. } => {
+                    visit(setup, workflow, values, initial);
+                    *initial = false;
+                    visit(steps, workflow, values, initial);
+                }
+                crate::schema::WorkflowStep::Invoke {
+                    component, outputs, ..
+                } => {
+                    let declaration = workflow.components.get(component);
+                    let empty_history = declaration
+                        .and_then(|declaration| {
+                            crate::execution_semantics::auxiliary_compute_contract(
+                                workflow,
+                                component,
+                                declaration,
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .is_some_and(|contract| {
+                            contract.state_history()
+                                == crate::execution_semantics::AuxiliaryStateHistory::Empty
+                        });
+                    for (port, binding) in outputs {
+                        let candidate = declaration
+                            .filter(|_| *initial)
+                            .and_then(|declaration| declaration.ports.outputs.get(port))
+                            .map(|contract| ComputedInitializer {
+                                component: component.clone(),
+                                output_port: port.clone(),
+                                contract: contract.clone(),
+                                empty_history,
+                            });
+                        if values.contains_key(binding) {
+                            values.insert(binding.clone(), None);
+                        } else {
+                            values.insert(binding.clone(), candidate);
+                        }
+                    }
+                }
+                crate::schema::WorkflowStep::Branch {
+                    cases,
+                    default,
+                    outputs,
+                    ..
+                } => {
+                    for branch in cases.values() {
+                        visit(std::slice::from_ref(branch), workflow, values, &mut false);
+                    }
+                    if let Some(branch) = default {
+                        visit(
+                            std::slice::from_ref(branch.as_ref()),
+                            workflow,
+                            values,
+                            &mut false,
+                        );
+                    }
+                    for output in outputs.keys() {
+                        values.insert(output.clone(), None);
+                    }
+                }
+                crate::schema::WorkflowStep::Emit { .. } => {}
+            }
+        }
+    }
+    let mut values = BTreeMap::new();
+    visit(&workflow.steps, workflow, &mut values, &mut true);
+    values
+}
+fn computed_empty_seed(
+    workflow: &WorkflowSpec,
+    sources: &BTreeMap<String, Option<ComputedInitializer>>,
+    state: &crate::schema::WorkflowStateCell,
+    group: &crate::schema::StateGroupContract,
+) -> Option<DecoderStateInitializer> {
+    use crate::schema::{LiteralValue, TensorDimension};
+    if group.kind != StateKind::FullAttention
+        || group
+            .update
+            .as_ref()
+            .is_some_and(|update| !matches!(update, StateUpdate::Append))
+    {
+        return None;
+    }
+    // A workflow input is request/application-visible authority, not an inferred
+    // empty graph result, even when a producer reuses its spelling.
+    if workflow.inputs.contains_key(&state.initializer) {
+        return None;
+    }
+    let producer = sources.get(&state.initializer)?.as_ref()?;
+    let axis = group.sequence_axis?;
+    let contract = &producer.contract;
+    if !producer.empty_history
+        || contract.dtype != state.contract.dtype
+        || contract.shape.len() != state.contract.shape.len()
+        || contract.batch_layout.request_axis() != state.contract.batch_layout.request_axis()
+        || contract.shape.get(axis) != Some(&TensorDimension::Fixed(0))
+    {
+        return None;
+    }
+    for (index, (actual, declared)) in contract.shape.iter().zip(&state.contract.shape).enumerate()
+    {
+        if index == axis || Some(index) == contract.batch_layout.request_axis() {
+            continue;
+        }
+        let TensorDimension::Fixed(actual) = actual else {
+            return None;
+        };
+        if *actual <= 0 || matches!(declared,TensorDimension::Fixed(expected) if expected!=actual) {
+            return None;
+        }
+    }
+    Some(DecoderStateInitializer {
+        origin: crate::schema::DecoderStateInitializerOrigin::ComputedEmpty {
+            component: producer.component.clone(),
+            output_port: producer.output_port.clone(),
+            value_binding: state.initializer.clone(),
+        },
+        contract: contract.clone(),
+        value: LiteralValue::Elements(vec![]),
+    })
+}
+
 /// Ordered per-layer view of one state group's port bindings for a component.
 struct GroupPorts<'a> {
     /// `(layer, role, state cell, alias)` sorted into graph order.
@@ -279,6 +423,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
     // rather than inventing a presence key that no caller supplies.
     let optional_inputs = BTreeMap::new();
 
+    let computed_sources = computed_initializers(workflow);
     let state_groups = groups
         .iter()
         .filter_map(|(name, group)| {
@@ -299,10 +444,12 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                         })
                         .and_then(|input| {
                             input.default.as_ref().map(|value| DecoderStateInitializer {
+                                origin: crate::schema::DecoderStateInitializerOrigin::Literal,
                                 contract: input.contract.clone(),
                                 value: value.clone(),
                             })
-                        });
+                        })
+                        .or_else(|| computed_empty_seed(workflow, &computed_sources, state, group));
                     let maximum_extent = match &state.recurrence {
                         crate::schema::ShapeRecurrence::Bounded { max, .. } => workflow
                             .inputs
@@ -451,4 +598,160 @@ fn derive_static_cache(
             .filter_map(|alias| alias.output.clone())
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod computed_empty_initializer_tests {
+    use super::*;
+    use crate::schema::{
+        DecoderStateInitializerOrigin, LiteralValue, TensorDimension, WorkflowStep,
+    };
+    fn workflow() -> WorkflowSpec {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../tests/fixtures/onnx_genai_workflows/mixed_media_decoder/inference_metadata.yaml",
+        );
+        crate::load_metadata(&path)
+            .expect("maintained original initializer metadata")
+            .pipeline
+            .unwrap()
+            .workflow
+    }
+    fn seed(workflow: &WorkflowSpec) -> Option<DecoderStateInitializer> {
+        decoder_abi(workflow, "decoder")
+            .expect("original decoder roles retained")
+            .state_groups
+            .into_iter()
+            .flat_map(|group| group.ports)
+            .find(|port| port.input == "past_key_values.0.key")
+            .unwrap()
+            .initializer
+    }
+    #[test]
+    fn computed_empty_seed_retains_unique_initial_producer_and_refuses_literal_reauthoring() {
+        let workflow = workflow();
+        let initial = seed(&workflow).expect("actual declared empty initializer");
+        assert_eq!(
+            initial.origin,
+            DecoderStateInitializerOrigin::ComputedEmpty {
+                component: "kv_initializer".into(),
+                output_port: "cache_0".into(),
+                value_binding: "initialized.decoder_kv.0000".into()
+            }
+        );
+        assert_eq!(initial.value, LiteralValue::Elements(vec![]));
+        assert_eq!(initial.contract.shape[2], TensorDimension::Fixed(0));
+        let io = decoder_abi(&workflow, "decoder").unwrap();
+        let error = crate::decoder_workflow::decoder_workflow(
+            &io,
+            crate::schema::ComponentImplementation::Graph,
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("computed initializer producer"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn computed_empty_seed_refuses_unproven_nonempty_ambiguous_body_branch_and_mismatched_sources()
+    {
+        let original = workflow();
+        for case in [
+            "history",
+            "nonempty",
+            "dtype",
+            "width",
+            "ambiguous",
+            "body",
+            "branch",
+            "application",
+        ] {
+            let mut workflow = original.clone();
+            match case {
+                "history" => {
+                    workflow
+                        .components
+                        .get_mut("kv_initializer")
+                        .unwrap()
+                        .contract
+                        .as_mut()
+                        .unwrap()
+                        .parameters
+                        .remove("state_history");
+                }
+                "nonempty" => {
+                    workflow
+                        .components
+                        .get_mut("kv_initializer")
+                        .unwrap()
+                        .ports
+                        .outputs
+                        .get_mut("cache_0")
+                        .unwrap()
+                        .shape[2] = TensorDimension::Fixed(1)
+                }
+                "dtype" => {
+                    workflow
+                        .components
+                        .get_mut("kv_initializer")
+                        .unwrap()
+                        .ports
+                        .outputs
+                        .get_mut("cache_0")
+                        .unwrap()
+                        .dtype = "int64".into()
+                }
+                "width" => {
+                    workflow
+                        .components
+                        .get_mut("kv_initializer")
+                        .unwrap()
+                        .ports
+                        .outputs
+                        .get_mut("cache_0")
+                        .unwrap()
+                        .shape[3] = TensorDimension::Fixed(9)
+                }
+                "application" => {
+                    let mut input = workflow.inputs["request.input_ids"].clone();
+                    input.contract =
+                        workflow.components["kv_initializer"].ports.outputs["cache_0"].clone();
+                    input.source = crate::schema::WorkflowInputSource::Application {
+                        name: "external_state".into(),
+                    };
+                    input.externally_suppliable = true;
+                    workflow
+                        .inputs
+                        .insert("initialized.decoder_kv.0000".into(), input);
+                }
+                _ => {
+                    let WorkflowStep::Loop { setup, steps, .. } = &mut workflow.steps[0] else {
+                        panic!("maintained serving loop")
+                    };
+                    let index=setup.iter().position(|step|matches!(step,WorkflowStep::Invoke{component,..} if component=="kv_initializer")).unwrap();
+                    let initializer = setup[index].clone();
+                    match case {
+                        "ambiguous" => setup.push(initializer),
+                        "body" => {
+                            setup.remove(index);
+                            steps.insert(0, initializer);
+                        }
+                        "branch" => {
+                            setup[index] = WorkflowStep::Branch {
+                                predicate: "active".into(),
+                                cases: BTreeMap::from([("true".into(), initializer)]),
+                                default: None,
+                                outputs: BTreeMap::new(),
+                            };
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            assert!(
+                seed(&workflow).is_none(),
+                "{case}: no computed empty authority may be inferred"
+            );
+        }
+    }
 }

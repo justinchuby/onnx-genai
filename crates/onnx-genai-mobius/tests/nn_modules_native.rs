@@ -880,3 +880,285 @@ fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
         }
     }
 }
+
+#[test]
+fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar() {
+    let mut fixture = Fixture::new(DataType::Float32);
+    let head_scale = vec![0.5f32, 1., 1.5, 2., -0.75, 0.25, 1.25, -1.];
+    fixture.values.insert(
+        "head_scale".into(),
+        Stored {
+            shape: vec![2, 4],
+            bytes: head_scale.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            values: head_scale.clone(),
+        },
+    );
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 32,
+        max_inline_bytes: 4,
+    });
+    let batch = graph.symbol("batch").unwrap();
+    let x = graph
+        .input(
+            "input",
+            DataType::Float32,
+            vec![batch, 1.into(), 2.into(), 4.into()],
+        )
+        .unwrap();
+    let unit = LayerNorm::without_affine(EPS, DataType::Float32).unwrap();
+    let a = unit.forward(&mut graph.ops(), x.clone()).unwrap();
+    let b = unit.forward(&mut graph.ops(), x.clone()).unwrap();
+    let affine = LayerNorm::new(
+        fixture.parameter("scale"),
+        Some(fixture.parameter("offset")),
+        EPS,
+        DataType::Float32,
+    )
+    .unwrap()
+    .forward(&mut graph.ops(), x.clone())
+    .unwrap();
+    let head = onnx_genai_mobius::nn::HeadLayerNorm::new(fixture.parameter("head_scale"), EPS)
+        .unwrap()
+        .forward(&mut graph.ops(), x)
+        .unwrap();
+    for (name, value) in [
+        ("unit0", a),
+        ("unit1", b),
+        ("affine", affine),
+        ("heads", head),
+    ] {
+        graph.output(name, &value).unwrap();
+    }
+    let graph = graph.finish().unwrap();
+    let inline = graph
+        .initializers
+        .values()
+        .filter_map(|w| {
+            if let onnx_runtime_ir::WeightRef::Inline(t) = w {
+                Some(t.data.len())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inline,
+        vec![4],
+        "shared scalar unit, not a counterfeit original norm parameter or feature-sized vector"
+    );
+    assert!(graph.nodes.iter().all(|(_, node)| node.op_type != "Expand"));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("norms.safetensors");
+    fixture.write(&path);
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let mut owner = None;
+    for name in ["scale", "offset", "head_scale"] {
+        let store = session.initializer_store();
+        let parameter = store.named_initializer(name).unwrap();
+        let identity = store
+            .external_mmap_provenance(parameter.weight())
+            .unwrap()
+            .0;
+        if let Some(prior) = owner {
+            assert_eq!(prior, identity);
+        } else {
+            owner = Some(identity);
+        }
+    }
+    for (batch, raw) in [
+        (1, vec![1., 2., 4., 8., 3., 3., 3., 3.]),
+        (
+            2,
+            vec![
+                1., 2., 4., 8., 3., 3., 3., 3., 4., 0., -2., 6., -1., 1., 3., 7.,
+            ],
+        ),
+    ] {
+        let input = Tensor::from_f32(&[batch, 1, 2, 4], &raw).unwrap();
+        let names = session
+            .outputs()
+            .iter()
+            .map(|o| o.name.clone())
+            .collect::<Vec<_>>();
+        let actual = names
+            .into_iter()
+            .zip(session.run(&[("input", &input)]).unwrap())
+            .collect::<BTreeMap<_, _>>();
+        let mut expected = BTreeMap::<&str, Vec<f32>>::new();
+        for (row, values) in raw.chunks_exact(4).enumerate() {
+            let mean = values.iter().sum::<f32>() / 4.;
+            let variance = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 4.;
+            for (j, &value) in values.iter().enumerate() {
+                let normalized = (value - mean) / (variance + EPS).sqrt();
+                for name in ["unit0", "unit1"] {
+                    expected.entry(name).or_default().push(normalized);
+                }
+                expected.entry("affine").or_default().push(
+                    normalized * fixture.values["scale"].values[j]
+                        + fixture.values["offset"].values[j],
+                );
+                expected
+                    .entry("heads")
+                    .or_default()
+                    .push(normalized * head_scale[(row % 2) * 4 + j]);
+            }
+        }
+        for (name, value) in actual {
+            assert_eq!(value.dtype, DataType::Float32);
+            assert_eq!(value.shape, vec![batch, 1, 2, 4]);
+            for (i, (&actual, &expected)) in value
+                .to_vec_f32()
+                .iter()
+                .zip(&expected[name.as_str()])
+                .enumerate()
+            {
+                assert!(
+                    actual.is_finite() && expected.is_finite() && (actual - expected).abs() < 3e-5,
+                    "batch={batch} {name}[{i}] actual={actual} expected={expected}"
+                );
+            }
+        }
+    }
+    // Computation dtype is real, not merely a rounded source-weight format.
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 8,
+            max_inline_bytes: 4,
+        });
+        let batch = graph.symbol("batch").unwrap();
+        let x = graph.input("x", dtype, vec![batch, 4.into()]).unwrap();
+        let y = LayerNorm::without_affine(EPS, dtype)
+            .unwrap()
+            .forward(&mut graph.ops(), x)
+            .unwrap();
+        graph.output("y", &y).unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        for batch in [1, 2] {
+            let raw = if batch == 1 {
+                vec![-1f32, 1., -1., 1.]
+            } else {
+                vec![-1f32, 1., -1., 1., 3., 3., 3., 3.]
+            };
+            let encoded = raw
+                .iter()
+                .flat_map(|&v| match dtype {
+                    DataType::Float16 => half::f16::from_f32(v).to_bits().to_le_bytes().to_vec(),
+                    DataType::BFloat16 => half::bf16::from_f32(v).to_bits().to_le_bytes().to_vec(),
+                    _ => v.to_le_bytes().to_vec(),
+                })
+                .collect::<Vec<_>>();
+            let input = Tensor::from_raw(dtype, vec![batch, 4], &encoded).unwrap();
+            let output = session.run(&[("x", &input)]).unwrap().remove(0);
+            assert_eq!(output.dtype, dtype);
+            assert_eq!(output.shape, vec![batch, 4]);
+            let actual = match dtype {
+                DataType::Float16 => output
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                    .collect::<Vec<_>>(),
+                DataType::BFloat16 => output
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                    .collect::<Vec<_>>(),
+                _ => output.to_vec_f32(),
+            };
+            let expected = raw
+                .chunks_exact(4)
+                .flat_map(|row| {
+                    let mean = row.iter().sum::<f32>() / 4.;
+                    let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 4.;
+                    row.iter().map(move |v| {
+                        let x = (v - mean) / (variance + EPS).sqrt();
+                        match dtype {
+                            DataType::Float16 => half::f16::from_f32(x).to_f32(),
+                            DataType::BFloat16 => half::bf16::from_f32(x).to_f32(),
+                            _ => x,
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    a.is_finite() && e.is_finite() && (a - e).abs() < 3e-5,
+                    "actualcompute {dtype:?} batch={batch} [{i}] actual={a} expected={e}"
+                );
+            }
+        }
+    }
+    // Symbolic normalized feature extent is real standard-op geometry, not a
+    // promise of positivity made by cold graph construction.
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 4,
+    });
+    let batch = graph.symbol("batch").unwrap();
+    let width = graph.symbol("features").unwrap();
+    let x = graph
+        .input("x", DataType::Float32, vec![batch, width])
+        .unwrap();
+    let y = LayerNorm::without_affine(EPS, DataType::Float32)
+        .unwrap()
+        .forward(&mut graph.ops(), x)
+        .unwrap();
+    graph.output("y", &y).unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    for (batch, width, raw) in [
+        (2, 2, vec![-1f32, 1., 1., -1.]),
+        (1, 5, vec![-2f32, -1., 0., 1., 2.]),
+    ] {
+        let input = Tensor::from_f32(&[batch, width], &raw).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap().remove(0);
+        assert_eq!(output.shape, vec![batch, width]);
+        let expected = raw
+            .chunks_exact(width)
+            .flat_map(|row| {
+                let mean = row.iter().sum::<f32>() / width as f32;
+                let variance =
+                    row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+                row.iter()
+                    .map(move |v| (v - mean) / (variance + EPS).sqrt())
+            })
+            .collect::<Vec<_>>();
+        for (&a, &e) in output.to_vec_f32().iter().zip(&expected) {
+            assert!(
+                a.is_finite() && (a - e).abs() < 3e-5,
+                "dynamic feature width={width} actual={a} expected={e}"
+            );
+        }
+    }
+    let empty_feature = Tensor::zeros(DataType::Float32, vec![2, 0]).unwrap();
+    let error = session.run(&[("x", &empty_feature)]).err().unwrap();
+    assert!(
+        error.to_string().contains("normalization axis"),
+        "actual zero feature extent: {error}"
+    );
+    let healthy = Tensor::from_f32(&[1, 2], &[-1., 1.]).unwrap();
+    let values = session
+        .run(&[("x", &healthy)])
+        .unwrap()
+        .remove(0)
+        .to_vec_f32();
+    let expected = 1f32 / (1. + EPS).sqrt();
+    assert!((values[0] + expected).abs() < 3e-5 && (values[1] - expected).abs() < 3e-5);
+    let empty_groups = Tensor::zeros(DataType::Float32, vec![0, 2]).unwrap();
+    let output = session.run(&[("x", &empty_groups)]).unwrap().remove(0);
+    assert_eq!(output.shape, vec![0, 2]);
+    assert!(output.to_vec_f32().is_empty());
+}

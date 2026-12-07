@@ -95,6 +95,15 @@ fn events(wire: &str) -> Vec<Value> {
 }
 #[tokio::test]
 async fn native_function_key_wrong_schema_is_masked_and_content_call_content_publish_in_order() {
+    check_function_key_terminal(false).await;
+}
+#[tokio::test]
+async fn native_function_key_explicit_word_stop_preserves_calls_content_and_single_token_usage() {
+    check_function_key_terminal(true).await;
+}
+async fn check_function_key_terminal(word_stop: bool) {
+    const MARKER: &str = "<|native_fixture_stop_7e51|>";
+    let expected_finish = if word_stop { "tool_calls" } else { "length" };
     for (parallel, good, count) in [
         (
             false,
@@ -107,13 +116,16 @@ async fn native_function_key_wrong_schema_is_masked_and_content_call_content_pub
             2,
         ),
     ] {
-        let (_root, router) = fixture(
-            good,
-            "before<|tools_prefix|>[{\"read\":{\"city\":\"wrong\"}}]<|tools_suffix|>after",
-        );
+        let bad = "before<|tools_prefix|>[{\"read\":{\"city\":\"wrong\"}}]<|tools_suffix|>after";
+        let suffix = if word_stop { MARKER } else { "" };
+        let (_root, router) = fixture(&format!("{good}{suffix}"), &format!("{bad}{suffix}"));
         for stream in [false, true] {
             for invalid in [false, true, false] {
                 let mut current = body(stream, parallel);
+                if word_stop {
+                    current["max_tokens"] = json!(4);
+                    current["stop"] = json!([MARKER]);
+                }
                 if invalid {
                     current["tools"][0]["function"]["parameters"] =
                         json!({"type":"not-a-schema-type"});
@@ -160,7 +172,8 @@ async fn native_function_key_wrong_schema_is_masked_and_content_call_content_pub
                                 }
                             }
                         }
-                        if c["choices"][0]["finish_reason"] == "tool_calls" {
+                        if !c["choices"][0]["finish_reason"].is_null() {
+                            assert_eq!(c["choices"][0]["finish_reason"], expected_finish, "{wire}");
                             finish_at = Some(i);
                         }
                     }
@@ -196,7 +209,28 @@ async fn native_function_key_wrong_schema_is_masked_and_content_call_content_pub
                             .len(),
                         count
                     );
-                    assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
+                    let calls = response["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(calls[0]["function"]["name"], "read");
+                    assert_eq!(
+                        serde_json::from_str::<Value>(
+                            calls[0]["function"]["arguments"].as_str().unwrap()
+                        )
+                        .unwrap(),
+                        json!({"city":"Paris"})
+                    );
+                    if count == 2 {
+                        assert_eq!(calls[1]["function"]["name"], "read_more");
+                        assert_eq!(
+                            serde_json::from_str::<Value>(
+                                calls[1]["function"]["arguments"].as_str().unwrap()
+                            )
+                            .unwrap(),
+                            json!({"city":"Rome"})
+                        );
+                    }
+                    assert_eq!(response["choices"][0]["finish_reason"], expected_finish);
                     assert_eq!(response["usage"]["completion_tokens"], 1);
                 }
             }

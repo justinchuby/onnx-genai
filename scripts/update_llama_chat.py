@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 
 UPSTREAM = "https://github.com/ggml-org/llama.cpp.git"
-COMMIT = "72a780e6a6b5e64aee96379f67765760003d7948"
+COMMIT = "c8abb2d842ab729f9a5fb819f6348fd0d62518ef"
 REPOSITORY = Path(__file__).resolve().parents[1]
 DESTINATION = REPOSITORY / "crates/onnx-genai-server/vendor/llama-chat"
 PATCH = REPOSITORY / "scripts/llama_chat/server-config.patch"
@@ -26,6 +26,9 @@ def run(*args, cwd, env=None):
 
 
 def install_build(source, destination):
+    version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    if version != COMMIT:
+        raise SystemExit(f"Expected pinned UI source {COMMIT}, found {version}; rebuild from the declared revision")
     app = source / "ui/apps/chat"
     run("git", "apply", "--reverse", "--check", str(PATCH), cwd=source)
     if not (app / "dist/index.html").is_file():
@@ -39,7 +42,6 @@ def install_build(source, destination):
     cli = destination / "cli"
     cli.mkdir(exist_ok=True)
     shutil.copyfile(app / "cli/server.js", cli / "server.mjs")
-    version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     (destination / "UPSTREAM").write_text(f"{UPSTREAM}\n{version}\nui/apps/chat\nBuilt with npm ci && npm run build; scripts/llama_chat/server-config.patch applied; VITE_PUBLIC_AGENTIC=false (official chat-only build).\nOfficial config.json transport and unmodified CLI static server.\n")
     provenance = {"repository": UPSTREAM, "commit": version,
                   "patch_sha256": hashlib.sha256(PATCH.read_bytes()).hexdigest(),
@@ -64,7 +66,6 @@ def install_build(source, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--built-source", type=Path, help="Use a pinned checkout built with VITE_PUBLIC_AGENTIC=false npm run build")
     parser.add_argument("--check", action="store_true", help="Verify vendored asset names and SHA-256 hashes without network or npm")
     args = parser.parse_args()
     if args.check:
@@ -85,12 +86,6 @@ def main():
             raise SystemExit("Vendored Llama Chat assets differ from SHA256SUMS.json; rebuild the explicit upstream pin and review the asset diff")
         print(f"Verified {len(actual)} pinned Llama Chat assets")
         return
-    if args.built_source:
-        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.built_source, text=True).strip()
-        if actual != COMMIT:
-            raise SystemExit(f"Expected upstream {COMMIT}, found {actual}; update the explicit pin before refreshing")
-        install_build(args.built_source.resolve(), DESTINATION)
-        return
     with tempfile.TemporaryDirectory(prefix="nxrt-llama-chat-") as temp:
         source = Path(temp)
         run("git", "init", cwd=source)
@@ -100,6 +95,10 @@ def main():
         run("git", "apply", str(PATCH), cwd=source)
         app = source / "ui/apps/chat"
         run("npm", "ci", "--no-audit", "--no-fund", cwd=app)
+        run("npm", "run", "test:unit", "--", "--run",
+            "tests/unit/chat-service-server-config.test.ts",
+            "tests/unit/model-load-progress.test.ts",
+            cwd=app, env={**os.environ, "VITE_PUBLIC_AGENTIC": "false"})
         run("npm", "run", "build", cwd=app, env={**os.environ, "VITE_PUBLIC_AGENTIC": "false"})
         install_build(source, DESTINATION)
 

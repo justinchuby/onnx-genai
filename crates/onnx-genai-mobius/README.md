@@ -49,6 +49,105 @@ keys and have no GGUF field or filename conventions. Original factor banks and
 whole concatenated gate/up matrices retain their source bindings; only selected
 factor roles and actual coefficient consumers become graph initializers.
 
+Granite and original MiniCPM use shared Dense gains: embeddings are scaled once,
+each complete sequential attention/FFN branch is scaled before its residual add,
+and complete output logits are scaled before any softcap. Original coefficients,
+affine biases and tied token/output tables retain their source mappings. Finite
+signed gains are supported; generic zero is literal zero. Their GGUF embedding
+and residual zero sentinels instead select identity, and Granite's zero attention
+scale selects the default attention scale. Logit divisors must have a finite
+Float32 reciprocal; invalid or missing required facts are refused explicitly.
+Signed attention coefficients lower through standard operations: negative values
+negate Q and use their positive magnitude, while explicit generic zero zeros Q
+before unit-scale Attention. Positive/default attention and original K/V remain
+unchanged, preserving the [ONNX Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
+square-root scaling contract.
+
+MiniCPM's absent historical scalar defaults remain distinct from explicit modern
+source values: embedding gain is 12, residual gain is `1.4 / sqrt(original_layers)`,
+and logits gain is `original_hidden / 256`. An explicitly authored logit divisor
+instead produces its reciprocal. These cold profiles initially cover sequential
+pre-RMS SwiGLU, supported original separate/contiguous fused QKV, full conventional
+rotary geometry and none/linear scaling. Deepstack, experts, disabled rotary and
+other unrepresented topology facts are refused.
+[Validation](../../docs/validation/2026-12-06-scaled-dense/) records 113 actual
+Native definitions across 15 selected binaries, 510 complete Native/NumPy arrays
+(maximum absolute error `1.8358230590820312e-5`) and five Engine source/cache/reset/
+context-refusal/retry cases. The 56 freshly re-exported identity artifacts remain
+byte-identical; 60 other pinned artifacts are inherited evidence, not rerun.
+Actual HF is N/A (zero arrays); full checkpoints, GPU and performance are not claimed.
+
+Original JAIS-2 reuses the shared sequential Dense decoder with affine
+pre-attention/pre-FFN/final LayerNorm, plain affine up→ReLU²→affine down, full
+split-half RoPE and original MHA/GQA projections. Required norm, attention-output
+and FFN biases remain original mapped parameters; optional complete QKV biases
+and a genuinely tied token/output table are preserved without Q/K permutation.
+The initial profile admits conventional none/linear rotary scaling and refuses
+partial/unequal rotary extents, factors, experts, gated FFNs and unrepresented
+source facts. [Validation](../../docs/validation/2026-12-06-jais2/) records six
+actual Native definitions across JAIS2, Arcee and Orion, 306 complete independent
+Native/NumPy arrays (maximum absolute error `2.1569430828094482e-6`) and three
+Engine source-owner/whole/cache/reset/context-refusal/healthy-retry cases.
+Actual HF custom-source compatibility remains N/A (zero arrays); full-checkpoint,
+quantized-family, GPU and performance acceptance are not claimed.
+
+Original DECI uses shared closed attention/finish stages for causal, plain
+projection and absent attention, with FFN or preserved input. Per-layer original
+head/FFN schedules retain sparse semantic cache ordinals. A zero-FFN causal layer
+preserves hidden while still appending real K/V; projection-only attention applies
+its original matrix without an output bias. Original separate/whole fused QKV,
+complete mapped source extents and genuine tied output tables are preserved.
+The initial profile supports pre-RMS SiLU gated FFNs and ordinary none/linear
+adjacent-pair rotary. Static/LongRoPE banks, unsupported inactive optional biases,
+window/topology extensions and a first zero-query-head global-width schedule are
+refused. [Stage design](../../docs/architecture/MOBIUS_DENSE_STAGES.md) explains the
+six source cases and explicit typed cache contracts.
+[Validation](../../docs/validation/2026-12-06-deci/) records 126 actual Native
+definitions across 20 selected binaries, 306 complete independent Native/NumPy
+arrays (maximum absolute error `5.245208740234375e-6`) and 11 prepared Native Engine
+wrappers with 51 source/cache/reset/context-refusal/retry cases. The additional
+DECI dynamic-batch half-cache checks propagate the same independent pre-cast F32
+error interval through RNE; no new half-precision atol is introduced, and F32
+comparisons remain unchanged. Actual HF/custom sparse-cache compatibility is N/A
+(zero arrays); full checkpoints, arbitrary DECI extensions, quantized-family, GPU
+and performance acceptance are not claimed.
+
+Original StarCoder uses the existing shared learned-position Dense builder with
+centered affine LayerNorm, plain tanh-GELU FFN and sequential residuals. Original
+whole fused QKV+bias rows are sliced directly into actual query and KV widths;
+learned absolute table indices remain distinct from chronological causal cache
+append. Required norm, QKV, attention-output and FFN biases, complete mapped parameter
+extents and genuine tied token/output tables remain active, including tied heads
+with InputsEmbeds. Unsupported source facts, unused roles and inconsistent
+geometry are refused. Shared Dense and existing GPT2 mathematics are unchanged;
+generic Linear errors now identify original parameter names, actual shapes and
+the required bias output extent.
+[Validation](../../docs/validation/2026-12-06-starcoder/) records 16 actual Native definitions across four selected binaries, 306 complete
+independent Native/NumPy arrays (maximum absolute error `1.0728836059570312e-06`), and two
+exact prepared Native Engine wrappers with three new StarCoder and eight retained
+dense source-owner/whole/cache/reset/context-refusal/healthy-retry cases.
+Only authored original F32 MQA sources are covered. Actual HF/custom compatibility
+is N/A (zero arrays); pretrained checkpoint/tokenizer, additional GQA cohort,
+quantized-family, GPU and performance acceptance are not claimed.
+
+Original OLMo (`olmo`) uses typed non-affine LayerNorm for attention/FFN pre-norm
+and final hidden, original SiLU gated FFN roles, canonical adjacent-pair full
+rotary and complete or genuinely tied original output tables. Declared positive
+QKV clipping applies after the complete original affine and before Q/K
+normalization or RoPE. Generic Some(0) means actual clipping to zero; the cold
+OLMo source contract instead enables clipping only for a positive F32-converted
+hparam, so source zero and underflow-to-zero disable it. No original normalization
+parameters are fabricated. [Typed stage details](../../docs/architecture/MOBIUS_DENSE_STAGES.md)
+explain final norm slots, scalar units, source ownership and clipping order.
+[Actual validation](../../docs/validation/2026-12-07-olmo1/) records 83 Native
+passes across seven binaries, 306 complete independent original-GGUF NumPy
+comparisons (maximum absolute difference `1.6689300537109375e-6`), and two
+prepared Native Engine wrappers covering 11 cases. Three authored F32 sources
+cover MHA/defaults, biased fused GQA with positive clipping and linear scaling,
+and genuinely tied GQA with source-zero clipping disabled. Actual HF/custom
+compatibility is N/A (zero arrays); pretrained checkpoint/tokenizer,
+quantized-family, GPU and performance acceptance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
