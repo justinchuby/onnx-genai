@@ -84,6 +84,8 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+MaxRoiPool uses exact clipped integer bin boundaries and GPU maximum
+reduction for FP32 regions in batched feature maps.
 RoiAlign supports FP32 feature maps and ROI coordinates with INT64 batch
 indices, fixed or adaptive sampling, and average or maximum pooling.
 Resize supports rank 1–4 FP32 tensors, runtime scales or sizes, and nearest,

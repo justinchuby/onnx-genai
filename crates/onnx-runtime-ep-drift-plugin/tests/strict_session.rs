@@ -3868,6 +3868,93 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_max_roi_pool(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (opset, shape) in [(1, [2, 2, 4, 5]), (22, [2, 2, 0, 5])] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let n = Dim::Symbolic(graph.intern_symbol("num_rois"));
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let rois = graph.create_named_value("rois", DataType::Float32, vec![n, Dim::Static(5)]);
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            vec![n, Dim::Static(2), Dim::Static(2), Dim::Static(3)],
+        );
+        graph.add_input(x);
+        graph.add_input(rois);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "MaxRoiPool",
+            vec![Some(x), Some(rois)],
+            vec![output],
+        );
+        node.attributes
+            .insert("pooled_shape".into(), Attribute::Ints(vec![2, 3]));
+        node.attributes
+            .insert("spatial_scale".into(), Attribute::Float(0.5));
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph.clone())?;
+        let data: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|index| {
+                if index >= shape[2] * shape[3] * 3 {
+                    f32::NAN
+                } else {
+                    -((index * 7 % 29) as f32) - 1.0
+                }
+            })
+            .collect();
+        let x = Tensor::from_f32(&shape, &data)?;
+        let boxes = [
+            1.,
+            -1.,
+            -1.,
+            7.,
+            5.,
+            0.,
+            11.,
+            12.,
+            14.,
+            18.,
+            0.,
+            5.,
+            3.,
+            1.,
+            1.,
+            1.,
+            -4294967296.,
+            -2.,
+            4294967040.,
+            6.,
+        ];
+        for count in [4, 1, 0, 4] {
+            let rois = Tensor::from_f32(&[count, 5], &boxes[..count * 5])?;
+            let feeds = [("x", &x), ("rois", &rois)];
+            let expected = reference.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, [count, 2, 2, 3]);
+            assert_eq!(actual[0].to_vec_f32(), expected[0].to_vec_f32());
+        }
+        if opset == 1 {
+            let rois = Tensor::from_f32(&[1, 5], &[0.5, 0., 0., 1., 1.])?;
+            let error = build(graph)?
+                .run(&[("x", &x), ("rois", &rois)])
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("batch_id 0.5 must be an integer"),
+                "{error:#}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict MaxRoiPool exact clipped bins, dynamic ROIs, empty planes, negative maxima, and invalid batch IDs"
+    );
+    Ok(())
+}
+
 fn check_roi_align(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -6186,6 +6273,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_max_roi_pool(build)?;
     check_roi_align(build)?;
     check_resize(build)?;
     check_grid_sample(build)?;

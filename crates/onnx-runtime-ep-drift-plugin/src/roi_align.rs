@@ -17,6 +17,13 @@ use super::{Backend, DeviceGraph, diagnostic};
 pub(super) type Compile =
     unsafe extern "C" fn(*const i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
+#[repr(i32)]
+pub(super) enum RoiPoolKind {
+    AlignAverage,
+    AlignMax,
+    MaxRoiPool,
+}
+
 pub(super) fn prepare(spec: RoiAlign, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(RoiAlignKernel {
         spec,
@@ -185,11 +192,14 @@ impl Kernel for RoiAlignKernel {
             _ => {
                 // SAFETY: the input/output extents and metadata were checked against the ABI.
                 let handle = unsafe {
-                    (self.backend.compile_roi_align)(
+                    (self.backend.compile_roi_pool)(
                         geometry.as_ptr(),
                         self.spec.output_height as i32,
                         self.spec.output_width as i32,
-                        i32::from(self.spec.pool == Pool::Max),
+                        match self.spec.pool {
+                            Pool::Average => RoiPoolKind::AlignAverage,
+                            Pool::Max => RoiPoolKind::AlignMax,
+                        } as i32,
                         output_count,
                         error.as_mut_ptr(),
                         error.len(),

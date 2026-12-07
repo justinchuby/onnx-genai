@@ -106,6 +106,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             | ("RNN", 1 | 14)
             | ("GridSample", 16..)
             | ("RoiAlign", 10..)
+            | ("MaxRoiPool", 1..)
             | ("ReverseSequence", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
             ("AffineGrid", 20..) | ("CenterCropPad", 18..) | ("OneHot", 11..) => return Some(&[1]),

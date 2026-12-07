@@ -26,6 +26,7 @@ mod grid_sample;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
+mod max_roi_pool;
 mod mel_weight_matrix;
 mod one_hot;
 mod range;
@@ -121,7 +122,7 @@ struct Backend {
     compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
-    compile_roi_align: roi_align::Compile,
+    compile_roi_pool: roi_align::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -208,8 +209,8 @@ impl Backend {
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
                     .map_err(symbol_error)?,
-                compile_roi_align: *library
-                    .get(b"nxrt_drift_compile_roi_align")
+                compile_roi_pool: *library
+                    .get(b"nxrt_drift_compile_roi_pool")
                     .map_err(symbol_error)?,
                 compile_resize: *library
                     .get(b"nxrt_drift_compile_resize")
@@ -1067,6 +1068,22 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "MaxRoiPool" {
+            if dtypes != [DataType::Float32, DataType::Float32] {
+                return KernelMatch::unsupported("ML Drift MaxRoiPool needs FP32 X and rois");
+            }
+            if let Err(reason) =
+                onnx_runtime_ir::max_roi_pool::validate_claim(node, opset, shapes, dtypes)
+            {
+                return KernelMatch::unsupported(reason);
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "RoiAlign" {
             use onnx_runtime_ir::roi_align::RoiAlign;
             if dtypes != [DataType::Float32, DataType::Float32, DataType::Int64] {
@@ -1393,6 +1410,11 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "MaxRoiPool" {
+            let attrs = onnx_runtime_ir::max_roi_pool::Attributes::parse(node)
+                .map_err(EpError::KernelFailed)?;
+            return Ok(max_roi_pool::prepare(attrs, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "RoiAlign" {
             let spec = onnx_runtime_ir::roi_align::RoiAlign::parse(node, opset)

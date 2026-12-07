@@ -4643,25 +4643,32 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_roi_align(const int32_t shape[5], int32_t output_height,
-                             int32_t output_width, int32_t max_pool,
+nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,
+                             int32_t output_width, int32_t pool_kind,
                              int32_t output_elements, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (shape[0] <= 0 || shape[1] <= 0 || shape[2] < 0 || shape[3] < 0 ||
         shape[4] < 1 || shape[4] > (INT32_MAX - 3) / 8 ||
-        (max_pool != 0 && max_pool != 1)) {
-      throw std::invalid_argument("ML Drift RoiAlign has invalid feature or ROI geometry");
+        (pool_kind < 0 || pool_kind > 2)) {
+      throw std::invalid_argument("ML Drift ROI pooling has invalid feature or ROI geometry");
     }
     const bool empty_plane = shape[2] == 0 || shape[3] == 0;
     const int32_t output_factors[] = {shape[4], shape[1], output_height, output_width};
     const int32_t actual_output = Channels(output_factors, 4);
     if (actual_output != output_elements) {
-      throw std::invalid_argument("ML Drift RoiAlign output does not match the pooled geometry");
+      throw std::invalid_argument("ML Drift ROI pooling output does not match the pooled geometry");
     }
     const BHWC input_shape(1, 1, 1, empty_plane ? 1 : Channels(shape, 4));
     const BHWC output_shape(1, 1, 1, actual_output);
-    const BHWC metadata_shape(1, 1, 1, shape[4] * 8);
+    const bool integer_bins = pool_kind == 2;
+    const int64_t bins_per_roi = int64_t{output_width} + output_height;
+    if (integer_bins && bins_per_roi > INT32_MAX) {
+      throw std::invalid_argument("ML Drift MaxRoiPool has too many bins per ROI");
+    }
+    const int32_t table_factors[] = {shape[4],
+        integer_bins ? static_cast<int32_t>(bins_per_roi) : 2, 4};
+    const BHWC metadata_shape(1, 1, 1, Channels(table_factors, 3));
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
@@ -4682,7 +4689,13 @@ nxrt_drift_compile_roi_align(const int32_t shape[5], int32_t output_height,
     op->args_.AddInt("width", shape[3]);
     op->args_.AddInt("out_h", output_height);
     op->args_.AddInt("out_w", output_width);
-    op->args_.AddInt("max_pool", max_pool);
+    if (integer_bins) {
+      // WGSL rejects infinite constant expressions; reconstruct the value at runtime.
+      op->args_.AddInt("negative_infinity_bits", std::bit_cast<int32_t>(
+          -std::numeric_limits<float>::infinity()));
+    } else {
+      op->args_.AddInt("max_pool", pool_kind);
+    }
     op->args_.AddInt("grid_x", grid_x);
     op->args_.AddInt("grid_y", grid_y);
     op->code_ = R"(
@@ -4702,6 +4715,26 @@ MAIN_FUNCTION($0) {
     index /= args.out_h;
     int channel = index % args.channels;
     int roi = index / args.channels;
+)";
+    if (integer_bins) {
+      op->code_ += R"(
+    int bin_base = roi * (args.out_h + args.out_w);
+    int4 rows = args.boxes.Read(0, 0, bin_base + py);
+    int4 cols = args.boxes.Read(0, 0, bin_base + args.out_h + px);
+    if (rows.x >= rows.y || cols.x >= cols.y) continue;
+    int base = ((rows.z * args.channels + channel) * args.height) * args.width;
+    float best = ucl::Reinterpret<int, float>(args.negative_infinity_bits);
+    for (int iy = rows.x; iy < rows.y; ++iy) {
+      for (int ix = cols.x; ix < cols.y; ++ix) {
+        int offset = base + iy * args.width + ix;
+        float value = args.data.Read(0, 0, offset / 4)[offset % 4];
+        if (value > best) best = value;
+      }
+    }
+    result[lane] = best;
+)";
+    } else {
+      op->code_ += R"(
     int4 bounds = args.boxes.Read(0, 0, 2 * roi);
     int4 sampling = args.boxes.Read(0, 0, 2 * roi + 1);
     int nx = sampling.y;
@@ -4761,17 +4794,21 @@ MAIN_FUNCTION($0) {
       sum /= ucl::Convert<float>(nx) * ucl::Convert<float>(ny);
     }
     result[lane] = sum;
+)";
+    }
+    op->code_ += R"(
   }
   args.dst.Write(result, 0, 0, slice);
 }
 )";
-    builder.AddGpuOperation({data, boxes}, output, std::move(op), "onnx_roi_align");
+    builder.AddGpuOperation({data, boxes}, output, std::move(op),
+                            integer_bins ? "onnx_max_roi_pool" : "onnx_roi_align");
     graph->inputs = {data.id, boxes.id};
     graph->input_ports = {{input_shape}, {metadata_shape, DataType::kInt32}};
     graph->outputs = {output.id};
     graph->output_ports = {{output_shape}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift RoiAlign",
+    nxrt_drift::Check("Finalize ML Drift ROI pooling",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
