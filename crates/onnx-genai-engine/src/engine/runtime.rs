@@ -2769,9 +2769,58 @@ impl Engine {
         Ok(())
     }
 
+    /// Enable shared KV by discovering an allocator on the selected native plugin.
+    /// The decoder ABI and varying axes describe the package's ONNX ports.
     #[cfg(feature = "native-backend")]
-    fn validate_external_kv_model(&self, decoder_path: &std::path::Path) -> anyhow::Result<()> {
+    pub fn configure_plugin_shared_kv(
+        &mut self,
+        device: crate::NativeDecodeDevice,
+        abi: onnx_genai_metadata::DecoderAbi,
+        axes: Vec<(String, usize, crate::NativeDecodeExtent)>,
+    ) -> anyhow::Result<()> {
+        let crate::NativeDecodeDevice::Plugin {
+            library,
+            registration_name,
+            require_full_graph: true,
+            ..
+        } = &device
+        else {
+            anyhow::bail!(
+                "shared KV discovery requires a native plugin with require_full_graph=true"
+            );
+        };
+        let model = self.external_kv_model_path()?;
+        // SAFETY: the caller selected this native library for execution. Discovery uses
+        // the same registration and plugin artifact as decoder compilation.
+        let allocator = unsafe {
+            onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
+                library,
+                registration_name.as_deref(),
+            )
+        }?
+        .with_context(|| format!(
+            "plugin '{}' has no shared tensor allocator for registration {:?}; select a backend advertising this capability",
+            library.display(), registration_name
+        ))?;
+        let decoder = crate::NativeExternalKvDecoder::with_host_resources(
+            model,
+            device,
+            abi,
+            axes,
+            self.governor.cpu_memory_resources(Default::default()),
+        )?;
+        self.configure_external_kv(decoder, move |dtype, shape| {
+            Ok(allocator.allocate(dtype, shape)?)
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn external_kv_model_path(&self) -> anyhow::Result<std::path::PathBuf> {
         self.require_workflow_execution_admitted()?;
+        anyhow::ensure!(
+            self.decode_backend == EngineDecodeBackend::Native,
+            "shared KV requires a Native Engine"
+        );
         let Some(crate::native_model_source::NativeModelSource::File(path)) = self
             ._prepared_model
             .as_ref()
@@ -2781,6 +2830,12 @@ impl Engine {
                 "external KV generation requires a package with a file-backed ONNX decoder"
             );
         };
+        Ok(path)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn validate_external_kv_model(&self, decoder_path: &std::path::Path) -> anyhow::Result<()> {
+        let path = self.external_kv_model_path()?;
         let model_path = path
             .canonicalize()
             .with_context(|| format!("resolve the Engine decoder '{}'", path.display()))?;

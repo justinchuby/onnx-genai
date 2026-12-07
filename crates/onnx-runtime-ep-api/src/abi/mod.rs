@@ -33,6 +33,7 @@ mod output_allocation;
 pub mod resources;
 mod runtime;
 mod semantic_state;
+pub mod shared_tensor;
 mod weights;
 
 use ffi_helpers::{MAX_PLUGIN_EP_DEVICES, ep_device_hardware, ep_device_metadata};

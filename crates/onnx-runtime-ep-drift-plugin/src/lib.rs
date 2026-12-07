@@ -3503,6 +3503,25 @@ unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut o
     unsafe { create_status(ort::ORT_FAIL, message.as_ptr()) }
 }
 
+fn selected_backend(
+    registration: Option<&CStr>,
+) -> std::result::Result<(PathBuf, Backend), String> {
+    let path = std::env::var_os(BACKEND_PATH)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))?;
+    let backend = Backend::load(&path).map_err(|error| error.to_string())?;
+    if let Some(expected) = registration.and_then(|name| name.to_bytes().strip_prefix(b"ml_drift:"))
+        && expected != backend.name.as_bytes()
+    {
+        return Err(format!(
+            "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
+            String::from_utf8_lossy(expected),
+            backend.name,
+        ));
+    }
+    Ok((path, backend))
+}
+
 /// # Safety
 /// All arguments must satisfy the ORT plugin C ABI.
 #[unsafe(no_mangle)]
@@ -3519,21 +3538,9 @@ pub unsafe extern "C" fn CreateEpFactories(
         if !count.is_null() {
             unsafe { *count = 0 };
         }
-        let backend = std::env::var_os(BACKEND_PATH)
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("Set {BACKEND_PATH} to a built ML Drift backend library"))
-            .and_then(|path| Backend::load(&path).map_err(|error| error.to_string()));
-        let provider = backend.and_then(|backend| {
-            // SAFETY: the ABI caller supplies a null pointer or a C string.
-            if !registration.is_null()
-                && let Some(expected) = unsafe { CStr::from_ptr(registration) }.to_bytes().strip_prefix(b"ml_drift:")
-                && expected != backend.name.as_bytes()
-            {
-                return Err(format!(
-                    "Requested ML Drift backend '{}' but {BACKEND_PATH} points to '{}'; select the matching library",
-                    String::from_utf8_lossy(expected), backend.name,
-                ));
-            }
+        // SAFETY: the ABI caller supplies a null registration or a live C string.
+        let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
+        let provider = selected_backend(registration).and_then(|(_, backend)| {
             let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
             Ok(DriftProvider {
                 backend: Arc::new(backend),

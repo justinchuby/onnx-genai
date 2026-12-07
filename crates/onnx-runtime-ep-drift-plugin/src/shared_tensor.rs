@@ -159,3 +159,111 @@ mod tests {
         assert!(error.to_string().contains(&path.display().to_string()));
     }
 }
+
+fn ffi_status(
+    error: *mut c_char,
+    capacity: usize,
+    call: impl FnOnce() -> std::result::Result<i32, String>,
+) -> i32 {
+    let detail = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(Ok(status)) => return status,
+        Ok(Err(detail)) => detail,
+        Err(_) => "Drift shared tensor callback panicked".into(),
+    };
+    if !error.is_null() && capacity > 0 {
+        let len = detail.len().min(capacity - 1);
+        // SAFETY: callers of these exports supply a writable diagnostic buffer of capacity bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(detail.as_ptr(), error.cast(), len);
+            error.add(len).write(0);
+        }
+    }
+    -1
+}
+
+/// # Safety
+/// Registration and output pointers must satisfy the nxrt shared tensor allocator ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
+    version: u32,
+    registration: *const c_char,
+    out: *mut onnx_runtime_ep_api::abi::shared_tensor::SharedTensorApi,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    use onnx_runtime_ep_api::abi::shared_tensor::{SharedTensorApi, VERSION};
+    ffi_status(error, capacity, || {
+        if version != VERSION || out.is_null() {
+            return Err(format!(
+                "Drift shared tensor allocator requires ABI version {VERSION} and an output slot"
+            ));
+        }
+        // SAFETY: registration is null or a live C string.
+        let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
+        let (path, backend) = super::selected_backend(registration)?;
+        if backend.name != "metal" {
+            return Ok(1);
+        }
+        // SAFETY: selected_backend verified that this is the configured Drift backend.
+        let allocator = unsafe { SharedBackend::load(&path) }.map_err(|error| error.to_string())?;
+        let api = SharedTensorApi {
+            context: Box::into_raw(Box::new(allocator)).cast(),
+            allocate: Some(allocate_shared),
+            release_tensor: Some(release_tensor),
+            release_allocator: Some(release_allocator),
+        };
+        // SAFETY: the caller supplies a writable output slot.
+        unsafe { out.write(api) };
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn allocate_shared(
+    context: *mut c_void,
+    dtype: i32,
+    bytes: usize,
+    owner: *mut *mut c_void,
+    data: *mut *mut c_void,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    ffi_status(error, capacity, || {
+        let width = size_of::<f32>();
+        if dtype != DataType::Float32.to_onnx() || bytes == 0 || !bytes.is_multiple_of(width) {
+            return Err(format!(
+                "Drift Metal shared tensors require nonempty dense FP32 storage, got ONNX dtype {dtype} and {bytes} bytes"
+            ));
+        }
+        if context.is_null() || owner.is_null() || data.is_null() {
+            return Err(
+                "Drift shared tensor allocation requires a context and both output slots".into(),
+            );
+        }
+        // SAFETY: context is the live allocator owner transferred during discovery.
+        let allocator = unsafe { &*context.cast::<Arc<SharedBackend>>() };
+        let tensor = allocator
+            .allocate(vec![bytes / width])
+            .map_err(|error| error.to_string())?;
+        let address = tensor.as_ptr().cast();
+        // SAFETY: the ABI caller supplies these writable output slots.
+        unsafe {
+            owner.write(Box::into_raw(Box::new(tensor)).cast());
+            data.write(address);
+        }
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn release_tensor(owner: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the caller releases the unique owner of a successful allocation exactly once.
+        unsafe { drop(Box::from_raw(owner.cast::<SharedTensor>())) };
+    });
+}
+
+unsafe extern "C" fn release_allocator(owner: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the caller releases the unique allocator context exactly once.
+        unsafe { drop(Box::from_raw(owner.cast::<Arc<SharedBackend>>())) };
+    });
+}

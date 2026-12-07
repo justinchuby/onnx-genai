@@ -52,17 +52,18 @@ disabled. The [decoder validation](decoder-validation.md) compares ONNX
 prefill and cached decode logits and KV outputs against nxrt CPU, with
 an option to require every runtime node to execute through the EP.
 
-For Metal shared KV, construct `onnx_genai_engine::NativeExternalKvDecoder`
-with the strict plugin device, the model's decoder ABI and its varying port
-axes. Call `Engine::configure_external_kv` once with that decoder and a compatible
-device allocator. Subsequent `Engine::generate` and streaming calls run through
-the package workflow with shared device KV. Each request gets an empty prefix
-and reuses the admitted model and weights. For one request, call
-`Engine::generate_with_external_kv` directly. The Engine's loaded decoder must use the
-same file-backed ONNX artifact. For individual token batches, call `forward`
-on the decoder directly.
-For other backends, use `NativeDecodeSession` with the selected plugin and
-explicit shape overrides.
+For Metal shared KV, call `Engine::configure_plugin_shared_kv` with the strict
+plugin device, the model's decoder ABI and its varying port axes. The Engine
+discovers the allocator through the selected plugin's
+[`nxrt_shared_tensor.h`](../../onnx-runtime-ep-api/include/nxrt_shared_tensor.h)
+ABI. Subsequent `Engine::generate` and streaming calls get an empty prefix and
+reuse the admitted model and weights.
+
+Callers supplying their own compatible allocator can use
+`Engine::configure_external_kv` or, for a single request,
+`Engine::generate_with_external_kv`. The Engine's decoder must use the same
+file-backed ONNX artifact. For other backends, use `NativeDecodeSession` with
+the selected plugin and explicit shape overrides.
 
 With `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` set,
 run the end-to-end Engine test on Metal:

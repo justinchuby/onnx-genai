@@ -34,6 +34,18 @@ pub unsafe trait NativeExternalKvBuffer {
     fn byte_len(&self) -> usize;
 }
 
+// SAFETY: the native allocator ABI returns unique owned dense storage that
+// remains valid at its binding address until this owner is released.
+unsafe impl NativeExternalKvBuffer for onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensor {
+    fn address(&self) -> NonNull<c_void> {
+        self.address()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.byte_len()
+    }
+}
+
 struct KvTensor<B> {
     dtype: DataType,
     shape: Vec<usize>,

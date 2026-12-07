@@ -188,16 +188,36 @@ mod tests {
             Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
             NativeDecodeExtent, NativeExternalKvDecoder,
         };
-        use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+        use onnx_runtime_ep_api::abi::shared_tensor::{
+            PluginSharedTensor, PluginSharedTensorAllocator,
+        };
         use prost::Message;
 
         let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
             .ok_or_else(|| anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN to the Drift plugin"))?;
-        let backend = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").ok_or_else(|| {
-            anyhow::anyhow!("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend")
-        })?;
-        // SAFETY: the trusted device test supplies the same native backend to both callers.
-        let backend = unsafe { SharedBackend::load(std::path::Path::new(&backend)) }?;
+        let plugin_path = std::path::Path::new(&plugin);
+        // SAFETY: the test explicitly supplies a trusted, built Drift plugin.
+        let allocator =
+            unsafe { PluginSharedTensorAllocator::load(plugin_path, Some("ml_drift:metal")) }?
+                .expect("the selected Metal registration must expose shared tensors");
+        // SAFETY: this is the same trusted image and an intentionally mismatched registration.
+        let mismatch =
+            unsafe { PluginSharedTensorAllocator::load(plugin_path, Some("ml_drift:opencl")) };
+        assert!(
+            mismatch
+                .err()
+                .expect("reject backend mismatch")
+                .to_string()
+                .contains("points to 'metal'")
+        );
+        assert!(
+            allocator
+                .allocate(onnx_runtime_ir::DataType::Int64, &[1])
+                .err()
+                .expect("reject unsupported storage")
+                .to_string()
+                .contains("dense FP32")
+        );
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-engine");
         let package = tempfile::tempdir()?;
@@ -224,7 +244,7 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let make_decoder = || {
+        let decoder_parts = || {
             let kv_inputs = vec![
                 "past_key_values.0.key".into(),
                 "past_key_values.0.value".into(),
@@ -243,8 +263,7 @@ mod tests {
                 .iter()
                 .map(|(name, _, _)| (name.clone(), 0, 1))
                 .collect();
-            NativeExternalKvDecoder::new(
-                model.clone(),
+            (
                 NativeDecodeDevice::Plugin {
                     library: plugin.clone().into(),
                     registration_name: Some("ml_drift:metal".into()),
@@ -265,6 +284,10 @@ mod tests {
                 axes,
             )
         };
+        let make_decoder = || {
+            let (device, abi, axes) = decoder_parts();
+            NativeExternalKvDecoder::new(model.clone(), device, abi, axes)
+        };
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
         request.options.greedy = true;
         request.options.max_new_tokens = 3;
@@ -273,7 +296,7 @@ mod tests {
             .generate_with_external_kv(
                 request.clone(),
                 make_decoder()?,
-                |_, _| -> anyhow::Result<SharedTensor> {
+                |_, _| -> anyhow::Result<PluginSharedTensor> {
                     anyhow::bail!("injected KV allocation error")
                 },
                 None,
@@ -291,7 +314,7 @@ mod tests {
         engine.configure_external_kv(make_decoder()?, move |dtype, shape| {
             assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
             lengths.lock().unwrap().push(shape[2]);
-            Ok(backend.allocate(shape.to_vec())?)
+            Ok(allocator.allocate(dtype, shape)?)
         })?;
         let mut events = Vec::new();
         let mut admissions = 0;
@@ -309,14 +332,13 @@ mod tests {
         assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
         assert_eq!(engine.scheduler.running_count(), 0);
 
+        let (device, abi, axes) = decoder_parts();
+        engine.configure_plugin_shared_kv(device, abi, axes)?;
         // A configured Engine has already admitted the graph and its immutable weights.
         std::fs::rename(&model, package.path().join("admitted-model.onnx"))?;
         let second = engine.generate(request)?;
         assert_eq!(second.token_ids, result.token_ids);
-        assert_eq!(
-            *cache_lengths.lock().unwrap(),
-            [1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3]
-        );
+        assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
         assert_eq!(engine.scheduler.running_count(), 0);
         Ok(())
     }
