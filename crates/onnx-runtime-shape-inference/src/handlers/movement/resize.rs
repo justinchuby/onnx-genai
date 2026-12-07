@@ -116,9 +116,61 @@ pub fn resize_v10(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         ctx.set_output(0, input.dtype, output);
         return Ok(());
     };
+    infer_scales(ctx, input, scales, "Resize")
+}
+
+pub fn upsample(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(input) = ctx.input_type(0).cloned() else {
+        return Ok(());
+    };
+    let opset = ctx.opset("");
+    let scales = if opset >= 9 {
+        validate_vector_input(ctx, 1, "Upsample")?;
+        ctx.input_shape_data(1)
+            .and_then(ShapeData::as_float_vector)
+            .map(<[f64]>::to_vec)
+    } else if opset >= 7 {
+        match ctx.node.attr("scales") {
+            Some(Attribute::Floats(scales)) => {
+                Some(scales.iter().copied().map(f64::from).collect())
+            }
+            _ => None,
+        }
+    } else {
+        match (
+            ctx.node.attr("height_scale").and_then(Attribute::as_float),
+            ctx.node.attr("width_scale").and_then(Attribute::as_float),
+        ) {
+            (Some(height), Some(width)) => Some(vec![1.0, 1.0, height.into(), width.into()]),
+            _ => None,
+        }
+    };
+    let Some(scales) = scales else {
+        let output = (0..input.rank()).map(|_| ctx.fresh_dim()).collect();
+        ctx.set_output(0, input.dtype, output);
+        return Ok(());
+    };
+    if let Some(scale) = scales
+        .iter()
+        .find(|scale| !scale.is_finite() || **scale < 1.0)
+    {
+        return Err(ShapeInferError::Invalid {
+            op: "Upsample".into(),
+            detail: format!("expected a finite scale of at least 1, got {scale}"),
+        });
+    }
+    infer_scales(ctx, input, scales, "Upsample")
+}
+
+fn infer_scales(
+    ctx: &mut InferenceContext,
+    input: crate::context::TypeInfo,
+    scales: Vec<f64>,
+    op: &str,
+) -> Result<(), ShapeInferError> {
     if scales.len() != input.rank() {
         return Err(ShapeInferError::Invalid {
-            op: "Resize".into(),
+            op: op.into(),
             detail: format!(
                 "scales has {} values but input rank is {}",
                 scales.len(),

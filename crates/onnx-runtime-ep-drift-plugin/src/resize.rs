@@ -6,18 +6,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ep_api::{DevicePtr, EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ep_cpu::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node};
 
 use super::{Backend, DeviceGraph, diagnostic};
 
 pub(super) type Compile =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, f32, *mut c_char, usize) -> *mut c_void;
 
-pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<ResizeKernel> {
+pub(super) struct Sampling {
+    resize: ResizeKernel,
+    attribute_scales: Option<Vec<f32>>,
+    upsample: bool,
+}
+
+pub(super) fn is_sampling(node: &Node) -> bool {
+    node.is_default_domain() && matches!(node.op_type.as_str(), "Resize" | "Upsample")
+}
+
+pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
     if !node.is_default_domain()
-        || node.op_type != "Resize"
         || !(1..=4).contains(&rank)
         || !matches!(node.outputs.as_slice(), [Some(_)])
         || !matches!(node.inputs.first(), Some(Some(_)))
@@ -27,6 +36,62 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<ResizeKernel
     {
         return None;
     }
+    if node.op_type == "Upsample" {
+        let mut normalized = node.clone();
+        let mode = match node.attr("mode") {
+            None => "nearest",
+            Some(mode) => mode.as_str()?,
+        };
+        let (mode, attribute_scales, allowed) = match opset {
+            1..=6 if node.inputs.len() == 1 && rank == 4 => {
+                let height = node.attr("height_scale")?.as_float()?;
+                let width = node.attr("width_scale")?.as_float()?;
+                let mode = match mode {
+                    "bilinear" => "linear",
+                    "nearest" => "nearest",
+                    _ => return None,
+                };
+                (
+                    mode,
+                    Some(vec![1.0, 1.0, height, width]),
+                    &["height_scale", "width_scale"][..],
+                )
+            }
+            7..=8 if node.inputs.len() == 1 => {
+                let Attribute::Floats(scales) = node.attr("scales")? else {
+                    return None;
+                };
+                (mode, Some(scales.clone()), &["scales"][..])
+            }
+            9 if matches!(node.inputs.as_slice(), [Some(_), Some(_)]) => (mode, None, &[][..]),
+            _ => return None,
+        };
+        if !matches!(mode, "nearest" | "linear")
+            || node
+                .attributes
+                .keys()
+                .any(|name| name != "mode" && !allowed.contains(&name.as_str()))
+            || attribute_scales.as_ref().is_some_and(|scales| {
+                scales.len() != rank
+                    || scales
+                        .iter()
+                        .any(|scale| !scale.is_finite() || *scale < 1.0)
+            })
+        {
+            return None;
+        }
+        normalized.attributes.clear();
+        normalized
+            .attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        return Some(Sampling {
+            resize: ResizeFactory { since_version: 10 }
+                .parse(&normalized)
+                .ok()?,
+            attribute_scales,
+            upsample: true,
+        });
+    }
     let version = match opset {
         0..=9 => return None,
         10 if matches!(node.inputs.as_slice(), [Some(_), Some(_)]) => 10,
@@ -34,11 +99,16 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<ResizeKernel
         _ if (3..=4).contains(&node.inputs.len()) => 11,
         _ => return None,
     };
-    ResizeFactory {
+    let resize = ResizeFactory {
         since_version: version,
     }
     .parse(node)
-    .ok()
+    .ok()?;
+    Some(Sampling {
+        resize,
+        attribute_scales: None,
+        upsample: false,
+    })
 }
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
@@ -56,7 +126,7 @@ pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
     })
 }
 
-pub(super) fn prepare(plan: ResizeKernel, backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare(plan: Sampling, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(DriftResize {
         plan,
         backend,
@@ -65,7 +135,7 @@ pub(super) fn prepare(plan: ResizeKernel, backend: Arc<Backend>) -> Box<dyn Kern
 }
 
 struct DriftResize {
-    plan: ResizeKernel,
+    plan: Sampling,
     backend: Arc<Backend>,
     compiled: Mutex<Option<([i32; 5], DeviceGraph)>>,
 }
@@ -161,7 +231,46 @@ impl Kernel for DriftResize {
         let input_count = gpu_count(data.shape)?;
         // Validate the output product before allocating the per-axis host tables.
         let output_count = gpu_count(output.shape)?;
-        let plan = self.plan.sampling_tables(inputs, output.shape)?;
+        let controls = [self.plan.attribute_scales.as_ref().map_or(0, Vec::len)];
+        let with_attributes;
+        let inputs = if let Some(scales) = &self.plan.attribute_scales {
+            with_attributes = [
+                *data,
+                TensorView::new(
+                    DevicePtr(scales.as_ptr().cast()),
+                    DataType::Float32,
+                    &controls,
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+            ];
+            &with_attributes[..]
+        } else {
+            inputs
+        };
+        if self.plan.upsample {
+            let Some(scales) = inputs.get(1) else {
+                return Err(failure("Upsample requires its scales input"));
+            };
+            if scales.is_absent()
+                || scales.dtype != DataType::Float32
+                || scales.shape != [data.shape.len()]
+            {
+                return Err(failure("Upsample requires one FP32 scale per input axis"));
+            }
+            // The views above have been validated and are densely host-accessible.
+            let values = (0..scales.shape[0])
+                .map(|index| unsafe { scales.data_ptr::<f32>().add(index).read_unaligned() });
+            if let Some(scale) = values
+                .into_iter()
+                .find(|scale| !scale.is_finite() || *scale < 1.0)
+            {
+                return Err(failure(format!(
+                    "Upsample scale must be finite and at least 1, got {scale}"
+                )));
+            }
+        }
+        let plan = self.plan.resize.sampling_tables(inputs, output.shape)?;
         if output_count == 0 {
             return Ok(());
         }

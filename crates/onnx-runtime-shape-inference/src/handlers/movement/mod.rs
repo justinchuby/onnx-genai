@@ -101,6 +101,9 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Expand", 8, expand);
     reg.register("", "Resize", 10, resize_v10);
     reg.register("", "Resize", 11, resize);
+    reg.register("", "Upsample", 1, upsample);
+    reg.register("", "Upsample", 7, upsample);
+    reg.register("", "Upsample", 9, upsample);
     reg.register("", "Concat", 1, concat);
     reg.register("", "Slice", 1, slice);
     reg.register("", "Split", 1, split);

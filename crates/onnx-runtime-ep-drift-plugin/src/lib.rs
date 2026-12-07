@@ -1354,7 +1354,7 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if node.is_default_domain() && node.op_type == "Resize" {
+        if resize::is_sampling(node) {
             if !resize::supports(node, dtypes, opset)
                 || shapes
                     .first()
@@ -1362,7 +1362,7 @@ impl ExecutionProvider for DriftProvider {
                     .is_none()
             {
                 return KernelMatch::unsupported(
-                    "ML Drift Resize needs a rank 1–4 FP32 input, valid shape controls and antialias=0",
+                    "ML Drift Resize/Upsample needs rank 1–4 FP32 data, valid shape controls and antialias=0",
                 );
             }
             return KernelMatch::Supported {
@@ -1727,13 +1727,13 @@ impl ExecutionProvider for DriftProvider {
                 .map_err(EpError::KernelFailed)?;
             return Ok(roi_align::prepare(spec, Arc::clone(&self.backend)));
         }
-        if node.is_default_domain() && node.op_type == "Resize" {
+        if resize::is_sampling(node) {
             let plan = shapes
                 .first()
                 .and_then(|shape| resize::parse(node, opset, shape.len()))
                 .ok_or_else(|| {
                     EpError::KernelFailed(
-                        "ML Drift Resize needs supported attributes and rank 1–4".into(),
+                        "ML Drift Resize/Upsample needs supported attributes and rank 1–4".into(),
                     )
                 })?;
             return Ok(resize::prepare(plan, Arc::clone(&self.backend)));

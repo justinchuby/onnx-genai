@@ -6369,6 +6369,70 @@ fn check_resize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     Ok(())
 }
 
+fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let input = Tensor::from_f32(&[1, 1, 2, 2], &[0.0, 2.0, 4.0, 6.0])?;
+    for (opset, mode) in [(1, "bilinear"), (7, "linear"), (9, "nearest")] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
+        graph.add_input(x);
+        let mut inputs = vec![Some(x)];
+        if opset == 9 {
+            let scales = graph.create_named_value("scales", DataType::Float32, static_shape([4]));
+            graph.add_input(scales);
+            inputs.push(Some(scales));
+        }
+        let height = Dim::Symbolic(graph.intern_symbol("upsample_height"));
+        let width = Dim::Symbolic(graph.intern_symbol("upsample_width"));
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(1), height, width],
+        );
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Upsample", inputs, vec![y]);
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        if opset == 1 {
+            node.attributes
+                .insert("height_scale".into(), Attribute::Float(2.0));
+            node.attributes
+                .insert("width_scale".into(), Attribute::Float(2.0));
+        } else if opset == 7 {
+            node.attributes
+                .insert("scales".into(), Attribute::Floats(vec![1.0, 1.0, 2.0, 2.0]));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        if opset == 9 {
+            for factor in [2, 3, 2] {
+                let scales = Tensor::from_f32(&[4], &[1.0, 1.0, 2.0, factor as f32])?;
+                let result = session.run(&[("x", &input), ("scales", &scales)])?;
+                let expected = (0..4)
+                    .flat_map(|row| {
+                        (0..2 * factor).map(move |col| (4 * (row / 2) + 2 * (col / factor)) as f32)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(result[0].shape, [1, 1, 4, 2 * factor]);
+                assert_eq!(result[0].to_vec_f32(), expected);
+            }
+            let scales = Tensor::from_f32(&[4], &[1.0, 1.0, 0.5, 2.0])?;
+            assert!(session.run(&[("x", &input), ("scales", &scales)]).is_err());
+        } else {
+            let result = session.run(&[("x", &input)])?;
+            assert_eq!(result[0].shape, [1, 1, 4, 4]);
+            assert_eq!(
+                result[0].to_vec_f32(),
+                [
+                    0.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0, 5.0, 6.0, 6.0, 4.0, 5.0, 6.0, 6.0,
+                ]
+            );
+        }
+    }
+    println!("PASS: strict Upsample legacy interpolation and changing runtime scales");
+    Ok(())
+}
+
 fn check_grid_sample(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8484,6 +8548,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_col2im(build)?;
     check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;
+    check_upsample(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;

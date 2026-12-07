@@ -139,6 +139,9 @@ indices, fixed or adaptive sampling, and average or maximum pooling.
 Resize supports rank 1–4 FP32 tensors, runtime scales or sizes, and nearest,
 linear, or cubic interpolation without antialiasing. The shared ONNX geometry
 planner supplies per-axis sampling tables for GPU interpolation.
+Legacy FP32 Upsample uses the same GPU interpolation with asymmetric
+coordinates, including NCHW height and width attributes, per-axis scale
+attributes, and runtime scales through opset 9.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.
