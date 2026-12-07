@@ -2659,6 +2659,112 @@ static std::string BitShiftCode(bool right, int width, bool is_signed) {
   return code;
 }
 
+static std::string IntegerModCode(bool floor, int width, bool is_signed) {
+  std::string code;
+  if (width < 64) {
+    for (const char lane : {'x', 'y', 'z', 'w'}) {
+      code += std::string("  { uint value = ucl::Reinterpret<int, uint>(a.") + lane +
+          "); uint divisor = ucl::Reinterpret<int, uint>(c." + lane + ");\n";
+      if (is_signed) {
+        code += R"(
+    uint sign_bit = 1u << (args.bit_width - 1u);
+    uint mask = 0xffffffffu >> (32u - args.bit_width);
+    bool value_negative = (value & sign_bit) != 0u;
+    bool divisor_negative = (divisor & sign_bit) != 0u;
+    if (value_negative) { value = (0u - value) & mask; }
+    if (divisor_negative) { divisor = (0u - divisor) & mask; }
+)";
+      }
+      code += R"(
+    uint remainder = 0u;
+    if (divisor != 0u) { remainder = value % divisor; }
+)";
+      if (is_signed) {
+        if (floor) {
+          code += R"(
+    if (remainder != 0u && value_negative != divisor_negative) {
+      remainder = divisor - remainder;
+    }
+)";
+        }
+        code += floor ? "    if (divisor_negative) { remainder = 0u - remainder; }\n"
+                      : "    if (value_negative) { remainder = 0u - remainder; }\n";
+      }
+      code += std::string("    result.") + lane + " = ucl::Reinterpret<uint, int>(remainder); }\n";
+    }
+    return code;
+  }
+  for (const int lane : {0, 2}) {
+    const char lo = "xyzw"[lane];
+    const char hi = "xyzw"[lane + 1];
+    code += std::string("  { uint low = ucl::Reinterpret<int, uint>(a.") + lo +
+        "); uint high = ucl::Reinterpret<int, uint>(a." + hi +
+        "); uint divisor_low = ucl::Reinterpret<int, uint>(c." + lo +
+        "); uint divisor_high = ucl::Reinterpret<int, uint>(c." + hi + ");\n";
+    if (is_signed) {
+      code += R"(
+    bool value_negative = (high & 0x80000000u) != 0u;
+    bool divisor_negative = (divisor_high & 0x80000000u) != 0u;
+    if (value_negative) {
+      high = 0u - high;
+      if (low != 0u) { high -= 1u; }
+      low = 0u - low;
+    }
+    if (divisor_negative) {
+      divisor_high = 0u - divisor_high;
+      if (divisor_low != 0u) { divisor_high -= 1u; }
+      divisor_low = 0u - divisor_low;
+    }
+)";
+    }
+    code += R"(
+    uint rem_low = 0u;
+    uint rem_high = 0u;
+    if (divisor_low != 0u || divisor_high != 0u) {
+      if (high == 0u && divisor_high == 0u) {
+        rem_low = low % divisor_low;
+      } else {
+        // Restore the remainder after appending each dividend bit.
+        for (int bit = 0; bit < 64; ++bit) {
+          rem_high = (rem_high << 1u) | (rem_low >> 31u);
+          rem_low = (rem_low << 1u) | (high >> 31u);
+          high = (high << 1u) | (low >> 31u);
+          low <<= 1u;
+          if (rem_high > divisor_high ||
+              (rem_high == divisor_high && rem_low >= divisor_low)) {
+            rem_high -= divisor_high;
+            if (rem_low < divisor_low) { rem_high -= 1u; }
+            rem_low -= divisor_low;
+          }
+        }
+      }
+    }
+)";
+    if (is_signed) {
+      if (floor) {
+        code += R"(
+    if ((rem_low != 0u || rem_high != 0u) && value_negative != divisor_negative) {
+      rem_high = divisor_high - rem_high;
+      if (divisor_low < rem_low) { rem_high -= 1u; }
+      rem_low = divisor_low - rem_low;
+    }
+)";
+      }
+      code += floor ? "    if (divisor_negative) {\n" : "    if (value_negative) {\n";
+      code += R"(
+      rem_high = 0u - rem_high;
+      if (rem_low != 0u) { rem_high -= 1u; }
+      rem_low = 0u - rem_low;
+    }
+)";
+    }
+    code += std::string("    result.") + lo +
+        " = ucl::Reinterpret<uint, int>(rem_low);\n    result." + hi +
+        " = ucl::Reinterpret<uint, int>(rem_high); }\n";
+  }
+  return code;
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
@@ -2670,10 +2776,12 @@ nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
     const uint32_t metadata = select >> 8u;
     select &= 255u;
     const bool bitwise = select >= 15;
-    const bool shift = select >= 19;
-    if (select > 20 || metadata > 15 || (paired && !bitwise) ||
-        (!shift && (metadata & ~1u) != 0u) ||
-        (shift && paired != (shift_width == 64)) || !shapes || !output) {
+    const bool shift = select == 19 || select == 20;
+    const bool remainder = select >= 21;
+    const bool typed_integer = shift || remainder;
+    if (select > 22 || metadata > 15 || (paired && !bitwise) ||
+        (!typed_integer && (metadata & ~1u) != 0u) ||
+        (typed_integer && paired != (shift_width == 64)) || !shapes || !output) {
       throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
     }
     const bool where = select == 1;
@@ -2742,6 +2850,9 @@ MAIN_FUNCTION($0) {
     } else if (shift) {
       if (!paired) op->args_.AddUint("bit_width", shift_width);
       op->code_ += BitShiftCode(select == 20, shift_width, is_signed);
+    } else if (remainder) {
+      if (!paired && is_signed) op->args_.AddUint("bit_width", shift_width);
+      op->code_ += IntegerModCode(select == 21, shift_width, is_signed);
     } else if (bitwise) {
       const char *expressions[] = {"a & c", "a | c", "a ^ c", "~a"};
       op->code_ += std::string("  result = ") + expressions[select - 15] + ";\n";

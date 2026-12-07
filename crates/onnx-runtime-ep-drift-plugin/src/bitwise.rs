@@ -56,6 +56,18 @@ impl Bitwise {
                 "RIGHT" => 20,
                 _ => return None,
             }
+        } else if node.op_type == "Mod" {
+            use onnx_runtime_ir::modulo::ModMode;
+            if opset < 10
+                || node.attributes.keys().any(|key| key != "fmod")
+                || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            {
+                return None;
+            }
+            match ModMode::parse(node).ok()? {
+                ModMode::Floor => 21,
+                ModMode::Trunc => 22,
+            }
         } else {
             if opset < 18 || !node.attributes.is_empty() {
                 return None;
@@ -94,7 +106,7 @@ impl Bitwise {
     }
 
     fn admits_version(&self, dtype: DataType) -> bool {
-        self.code < 19 || self.opset >= 28 || !is_signed(dtype)
+        !matches!(self.code, 19 | 20) || self.opset >= 28 || !is_signed(dtype)
     }
 
     fn words_fit(&self) -> bool {

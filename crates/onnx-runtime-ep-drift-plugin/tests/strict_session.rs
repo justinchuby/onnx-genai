@@ -294,6 +294,66 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
             );
         }
         println!("PASS: strict {dtype:?} BitShift left and right with broadcast counts");
+        let left = [
+            u64::MAX - 16,
+            1_u64 << (bits - 1),
+            (1_u64 << (bits - 1)) - 1,
+        ];
+        let divisors = [0, 1, 3, u64::MAX, u64::MAX - 4, 1_u64 << (bits - 1)];
+        let left_tensor = Tensor::from_raw(dtype, vec![3, 1], &encode(&left))?;
+        let right_tensor = Tensor::from_raw(dtype, vec![1, 6], &encode(&divisors))?;
+        let decode = |raw| {
+            let bits_value = i128::from(raw & width_mask);
+            if signed && bits_value & (1_i128 << (bits - 1)) != 0 {
+                bits_value - (1_i128 << bits)
+            } else {
+                bits_value
+            }
+        };
+        for fmod in [0, 1] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 28);
+            let x = graph.create_named_value("x", dtype, static_shape([3, 1]));
+            let n = graph.create_named_value("n", dtype, static_shape([1, 6]));
+            let y = graph.create_named_value("y", dtype, static_shape([3, 6]));
+            graph.add_input(x);
+            graph.add_input(n);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), "Mod", vec![Some(x), Some(n)], vec![y]);
+            node.attributes.insert("fmod".into(), Attribute::Int(fmod));
+            graph.insert_node(node);
+            let expected: Vec<_> = left
+                .iter()
+                .flat_map(|&value| {
+                    divisors.iter().map(move |&divisor| {
+                        let value = decode(value);
+                        let divisor = decode(divisor);
+                        if divisor == 0 {
+                            return 0;
+                        }
+                        let trunc = value % divisor;
+                        let result = if fmod == 0 && trunc != 0 && (trunc < 0) != (divisor < 0) {
+                            trunc + divisor
+                        } else {
+                            trunc
+                        };
+                        result as u64
+                    })
+                })
+                .collect();
+            let output = build(graph)
+                .map_err(|error| anyhow::anyhow!("strict {dtype:?} Mod fmod={fmod}: {error:#}"))?
+                .run(&[("x", &left_tensor), ("n", &right_tensor)])?;
+            anyhow::ensure!(
+                output[0].dtype == dtype
+                    && output[0].shape == [3, 6]
+                    && output[0].as_bytes() == encode(&expected),
+                "strict {dtype:?} Mod fmod={fmod} expected {:?}, got {:?}",
+                encode(&expected),
+                output[0].as_bytes()
+            );
+        }
+        println!("PASS: strict {dtype:?} Mod with floor and truncating remainder");
     }
     Ok(())
 }
@@ -3749,12 +3809,12 @@ fn strict_session() -> anyhow::Result<()> {
         .attributes
         .insert("fmod".into(), Attribute::Int(1));
     match build(unsupported) {
-        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported Mod"),
+        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported FP32 Mod"),
         Err(error) => anyhow::ensure!(
             error.to_string().contains("CPU fallback is disabled"),
-            "unsupported Mod produced an unexpected error: {error:#}"
+            "unsupported FP32 Mod produced an unexpected error: {error:#}"
         ),
     }
-    println!("PASS: unsupported Mod was rejected with CPU fallback disabled");
+    println!("PASS: unsupported FP32 Mod was rejected with CPU fallback disabled");
     Ok(())
 }

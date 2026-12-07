@@ -42,6 +42,8 @@ broadcasting on static shapes up to rank four.
 BitShift uses the same integer path, with unsigned tensors from opset 11
 and signed tensors from opset 28. Left shifts discard overflow bits. Signed
 right shifts extend the sign bit, including for out-of-range counts.
+Integer Mod supports the same widths and broadcast shapes, with both floor
+and truncating remainder modes.
 The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization
