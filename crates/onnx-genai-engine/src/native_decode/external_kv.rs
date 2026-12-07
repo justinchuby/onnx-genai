@@ -22,6 +22,16 @@ pub enum NativeDecodeExtent {
     QueryAndPast,
 }
 
+impl NativeDecodeExtent {
+    pub(crate) fn resolve(self, query: usize, past: usize, total: usize) -> usize {
+        match self {
+            Self::Query => query,
+            Self::Past => past,
+            Self::QueryAndPast => total,
+        }
+    }
+}
+
 /// An owned device allocation for one dense KV tensor.
 ///
 /// # Safety
@@ -247,11 +257,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
                 builder = builder.dimension_override(port, *axis, *extent);
             }
             for (port, axis, extent) in &self.source.shape_axes {
-                let value = match extent {
-                    NativeDecodeExtent::Query => query,
-                    NativeDecodeExtent::Past => past,
-                    NativeDecodeExtent::QueryAndPast => total,
-                };
+                let value = extent.resolve(query, past, total);
                 builder = builder.dimension_override(port, *axis, value);
             }
             let session = builder.build().with_context(|| {

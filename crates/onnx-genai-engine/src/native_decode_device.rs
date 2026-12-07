@@ -332,6 +332,36 @@ mod tests {
         assert_eq!(*cache_lengths.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
         assert_eq!(engine.scheduler.running_count(), 0);
 
+        let (device, _, axes) = decoder_parts();
+        let unsupported = Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                native_shared_kv_axes: Some(axes.clone()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("CPU must reject requested device-owned KV");
+        assert!(format!("{unsupported:#}").contains("requires a native plugin"));
+        let mut loaded = Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(device),
+                native_shared_kv_axes: Some(axes),
+                ..Default::default()
+            },
+        )?;
+        assert!(loaded.external_kv_request.is_some());
+        assert_eq!(
+            loaded.generate(request.clone())?.token_ids,
+            result.token_ids
+        );
+        assert_eq!(loaded.scheduler.running_count(), 0);
+        drop(loaded);
+
         let (device, abi, axes) = decoder_parts();
         engine.configure_plugin_shared_kv(device, abi, axes)?;
         // A configured Engine has already admitted the graph and its immutable weights.

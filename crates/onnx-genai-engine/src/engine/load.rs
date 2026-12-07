@@ -699,6 +699,11 @@ impl Engine {
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-backend")]
+        anyhow::ensure!(
+            config.native_shared_kv_axes.is_none(),
+            "shared KV package load requires a workflow with a hosted native decoder step"
+        );
         let mut session_options = session_options;
         session_options.onnx_load_limits = config.onnx_load_limits;
         admit_stateful_ngram_backend(&config.speculative_mode, false)?;
@@ -828,12 +833,54 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
-        let config = {
+        let (config, shared_kv) = {
             let mut config = config;
             if let Some(imported) = prepared.import() {
                 config.native_device = Some(imported.device.clone());
             }
-            config
+            let shared_kv = if let Some(axes) = config.native_shared_kv_axes.take() {
+                anyhow::ensure!(
+                    !axes.is_empty()
+                        && !prepared.is_imported()
+                        && config.decode_backend != EngineDecodeBackend::Ort,
+                    "shared KV package load requires nonempty varying axes and a file-backed Native decoder"
+                );
+                anyhow::ensure!(
+                    config.native_decode_batch.unwrap_or(1) == 1,
+                    "shared KV package load currently requires native_decode_batch=1"
+                );
+                config.native_decode_batch = Some(1);
+                let device =
+                    resolve_native_decode_device(config.native_device.clone(), &session_options)?;
+                let mut initial_device = device.clone();
+                let crate::NativeDecodeDevice::Plugin {
+                    require_full_graph: true,
+                    dimension_overrides,
+                    ..
+                } = &mut initial_device
+                else {
+                    anyhow::bail!(
+                        "shared KV package load requires a native plugin with require_full_graph=true"
+                    );
+                };
+                // The initial executor validates one empty-prefix profile. All
+                // generation requests obtain their own exact runtime profiles.
+                dimension_overrides.retain(|(port, axis, _)| {
+                    !axes
+                        .iter()
+                        .any(|(varying, index, _)| port == varying && axis == index)
+                });
+                dimension_overrides
+                    .extend(axes.iter().map(|(port, axis, extent)| {
+                        (port.clone(), *axis, extent.resolve(1, 0, 1))
+                    }));
+                config.native_device = Some(initial_device);
+                config.decode_backend = EngineDecodeBackend::Native;
+                Some((device, axes))
+            } else {
+                None
+            };
+            (config, shared_kv)
         };
         prepared.checkpoint(crate::ModelLoadPhase::LoadSession)?;
         let selection = package_selection_from_session_options(
@@ -864,6 +911,11 @@ impl Engine {
                 &config.onnx_load_limits,
             )?
         };
+        #[cfg(feature = "native-backend")]
+        anyhow::ensure!(
+            !interpreted || shared_kv.is_none(),
+            "shared KV package load requires a workflow with a hosted native decoder step"
+        );
         // Keep the large Engine result in this frame. An enclosing fallible
         // closure otherwise retains another set of Engine return-value slots
         // throughout Native session construction on the actual owner thread.
@@ -885,13 +937,22 @@ impl Engine {
         };
         match result {
             Ok(mut engine) => {
+                engine._prepared_model = Some(Arc::clone(&prepared));
+                #[cfg(feature = "native-backend")]
+                if let Some((device, axes)) = shared_kv {
+                    let abi = engine.metadata.decoder_io().cloned().context(
+                        "shared KV package load needs the workflow's declared decoder ports and KV state roles",
+                    )?;
+                    engine
+                        .configure_plugin_shared_kv(device, abi, axes)
+                        .context("configure shared KV for the loaded native decoder")?;
+                }
                 if let Err(cause) = prepared.checkpoint(crate::ModelLoadPhase::PublishModel) {
                     // Session consumers must retire before the final source /
                     // cache owner can report a failed cleanup or release Disk.
                     drop(engine);
                     return Err(cause);
                 }
-                engine._prepared_model = Some(prepared);
                 Ok(engine)
             }
             Err(cause) => Err(cause),

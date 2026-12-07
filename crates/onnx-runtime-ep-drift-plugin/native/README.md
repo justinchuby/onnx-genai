@@ -52,8 +52,11 @@ disabled. The [decoder validation](decoder-validation.md) compares ONNX
 prefill and cached decode logits and KV outputs against nxrt CPU, with
 an option to require every runtime node to execute through the EP.
 
-For Metal shared KV, call `Engine::configure_plugin_shared_kv` with the strict
-plugin device, the model's decoder ABI and its varying port axes. The Engine
+For Metal shared KV, select a strict plugin device and set
+`EngineConfig::native_shared_kv_axes` to the model's varying ONNX port axes.
+Package load resolves the decoder ABI from workflow port and state roles.
+An already-loaded Engine can also use `Engine::configure_plugin_shared_kv`
+with an explicit decoder ABI. The Engine
 discovers the allocator through the selected plugin's
 [`nxrt_shared_tensor.h`](../../onnx-runtime-ep-api/include/nxrt_shared_tensor.h)
 ABI. Subsequent `Engine::generate` and streaming calls get an empty prefix and
