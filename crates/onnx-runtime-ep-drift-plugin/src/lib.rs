@@ -15,6 +15,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout,
 mod affine_quantization;
 mod arg_reduce;
 mod attention;
+mod bit_cast;
 mod bitwise;
 mod group_query_attention;
 mod matmul_integer;
@@ -961,6 +962,9 @@ impl ExecutionProvider for DriftProvider {
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
+            if let Some(bit_cast) = bit_cast::BitCast::parse(node, opset, shapes) {
+                return bit_cast.supports(dtypes);
+            }
             if let Some(bitwise) = bitwise::Bitwise::parse(node, opset, shapes) {
                 return bitwise.supports(dtypes);
             }
@@ -1161,6 +1165,9 @@ impl ExecutionProvider for DriftProvider {
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if let Some(bit_cast) = bit_cast::BitCast::parse(node, opset, shapes) {
+            return bit_cast.compile(&self.backend);
         }
         if let Some(bitwise) = bitwise::Bitwise::parse(node, opset, shapes) {
             return Ok(bitwise.prepare(Arc::clone(&self.backend)));

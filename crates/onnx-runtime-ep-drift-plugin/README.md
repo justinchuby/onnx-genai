@@ -36,6 +36,8 @@ axes or an explicit runtime INT64 axes input from opset 13.
 CastLike preserves FP32 and INT64 values when their type already matches
 the template, and converts INT64 or BOOL to FP32. The output shape follows
 the data input.
+BitCast-26 copies the storage of equal-width schema types on the GPU,
+including packed 2-bit and 4-bit tensors and partial final words.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

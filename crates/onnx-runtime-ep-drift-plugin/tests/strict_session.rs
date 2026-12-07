@@ -151,6 +151,50 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_bit_cast(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (from, to) in [
+        (DataType::Uint2, DataType::Int2),
+        (DataType::Uint4, DataType::Float4E2M1),
+        (DataType::Float8E4M3FN, DataType::Uint8),
+        (DataType::Uint16, DataType::BFloat16),
+        (DataType::Float32, DataType::Uint32),
+        (DataType::Int64, DataType::Float64),
+        (DataType::Complex64, DataType::Uint64),
+    ] {
+        let shape = [7];
+        let mut data: Vec<_> = (0..from.storage_bytes(7))
+            .map(|i| (i * 137 + 125) as u8)
+            .collect();
+        if from == DataType::Uint2 {
+            data[1] &= 0x3f;
+        }
+        if from == DataType::Uint4 {
+            data[3] &= 0x0f;
+        }
+        let input = Tensor::from_raw(from, shape.to_vec(), &data)?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 26);
+        let x = graph.create_named_value("x", from, static_shape(shape));
+        let y = graph.create_named_value("y", to, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "BitCast", vec![Some(x)], vec![y]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(i64::from(to.to_onnx())));
+        graph.insert_node(node);
+        let output = build(graph)
+            .map_err(|error| anyhow::anyhow!("strict BitCast {from:?} to {to:?}: {error:#}"))?
+            .run(&[("x", &input)])?;
+        anyhow::ensure!(
+            output[0].dtype == to && output[0].shape == shape && output[0].as_bytes() == data,
+            "strict BitCast {from:?} to {to:?} changed payload {:?}",
+            output[0].as_bytes()
+        );
+        println!("PASS: strict BitCast {from:?} to {to:?} preserves raw storage");
+    }
+    Ok(())
+}
+
 fn check_cast_like(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3772,6 +3816,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_bitwise(build)?;
     check_float_mod(build)?;
     check_cast_like(build)?;
+    check_bit_cast(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;
