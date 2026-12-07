@@ -1,0 +1,10 @@
+[
+  "_CreateEpFactories",
+  "_ReleaseEpFactory",
+  "_nxrt_plugin_retain_model_function",
+  "_nxrt_get_semantic_state_api",
+  "_nxrt_get_shared_tensor_allocator",
+  "_nxrt_drift_compiled_regions",
+  "_nxrt_drift_region_operations",
+  "_nxrt_drift_resident_initializers"
+]

@@ -1,0 +1,269 @@
+//! Ownership of backend-allocated tensors for zero-copy external-memory bindings.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::io::Error;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use onnx_runtime_ir::{DataType, checked_expected_bytes};
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(std::io::ErrorKind::InvalidInput, message.into())
+}
+
+type Allocate = unsafe extern "C" fn(usize, *mut *mut c_void, *mut c_char, usize) -> *mut c_void;
+type Release = unsafe extern "C" fn(*mut c_void);
+type Transfers = unsafe extern "C" fn(*const c_void, *mut u64, *mut u64);
+
+/// Loaded Drift backend with support for shared tensor allocations.
+pub struct SharedBackend {
+    allocate: Allocate,
+    release: Release,
+    transfers: Transfers,
+    _library: libloading::Library,
+}
+
+impl SharedBackend {
+    /// Loads the shared-tensor ABI from the selected Drift backend library.
+    ///
+    /// # Safety
+    /// The library must be trusted and implement the ML Drift backend ABI.
+    pub unsafe fn load(path: &Path) -> Result<Arc<Self>> {
+        // SAFETY: the backend path is explicitly chosen for this trusted native EP.
+        unsafe {
+            let library = libloading::Library::new(path).map_err(|error| {
+                invalid(format!(
+                    "Load Drift shared tensor backend '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            let symbol_error = |error| {
+                invalid(format!(
+                    "Drift backend '{}' does not expose the shared tensor ABI: {error}",
+                    path.display()
+                ))
+            };
+            Ok(Arc::new(Self {
+                allocate: *library
+                    .get(b"nxrt_drift_allocate_shared_tensor")
+                    .map_err(symbol_error)?,
+                release: *library
+                    .get(b"nxrt_drift_release_shared_tensor")
+                    .map_err(symbol_error)?,
+                transfers: *library
+                    .get(b"nxrt_drift_shared_tensor_transfers")
+                    .map_err(symbol_error)?,
+                _library: library,
+            }))
+        }
+    }
+
+    /// Allocates a nonempty, dense FP32 shared tensor.
+    pub fn allocate(self: &Arc<Self>, shape: Vec<usize>) -> Result<SharedTensor> {
+        let bytes = checked_expected_bytes(DataType::Float32, &shape)
+            .filter(|&bytes| bytes > 0)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Metal shared cache cannot allocate FP32 shape {shape:?}"
+                ))
+            })?;
+        let mut data = std::ptr::null_mut();
+        let mut error = [0; 1024];
+        // SAFETY: the backend writes only through the live output slots.
+        let handle = unsafe { (self.allocate)(bytes, &mut data, error.as_mut_ptr(), error.len()) };
+        let Some(handle) = NonNull::new(handle) else {
+            // SAFETY: the native diagnostic preserves NUL termination.
+            let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+            return Err(invalid(format!(
+                "Allocate Metal shared cache for shape {shape:?}: {detail}"
+            )));
+        };
+        let Some(data) = NonNull::new(data.cast::<f32>()).filter(|data| data.as_ptr().is_aligned())
+        else {
+            // SAFETY: ownership of the successful handle has not been transferred.
+            unsafe { (self.release)(handle.as_ptr()) };
+            return Err(invalid(
+                "Metal shared cache allocator returned no aligned tensor address",
+            ));
+        };
+        Ok(SharedTensor {
+            backend: Arc::clone(self),
+            handle,
+            data,
+            bytes,
+            shape,
+        })
+    }
+}
+
+/// Owns a shared tensor and keeps its backend loaded until release.
+pub struct SharedTensor {
+    backend: Arc<SharedBackend>,
+    handle: NonNull<c_void>,
+    data: NonNull<f32>,
+    bytes: usize,
+    shape: Vec<usize>,
+}
+
+impl Drop for SharedTensor {
+    fn drop(&mut self) {
+        // SAFETY: raw binding users must finish execution before releasing the owner.
+        unsafe { (self.backend.release)(self.handle.as_ptr()) };
+    }
+}
+
+impl SharedTensor {
+    /// Returns the number of GPU reads and writes recorded by the backend.
+    pub fn transfers(&self) -> (u64, u64) {
+        let (mut read, mut written) = (0, 0);
+        // SAFETY: the handle and output slots are live until this returns.
+        unsafe { (self.backend.transfers)(self.handle.as_ptr(), &mut read, &mut written) };
+        (read, written)
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Returns the address for a read-only binding through an external-memory ABI.
+    pub fn as_ptr(&self) -> *mut f32 {
+        self.data.as_ptr()
+    }
+
+    /// Returns the address for a writable binding. The caller must keep this
+    /// allocation alive and exclusive until the GPU has finished writing.
+    pub fn as_mut_ptr(&mut self) -> *mut f32 {
+        self.data.as_ptr()
+    }
+}
+
+fn ffi_status(
+    error: *mut c_char,
+    capacity: usize,
+    call: impl FnOnce() -> std::result::Result<i32, String>,
+) -> i32 {
+    let detail = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(Ok(status)) => return status,
+        Ok(Err(detail)) => detail,
+        Err(_) => "Drift shared tensor callback panicked".into(),
+    };
+    if !error.is_null() && capacity > 0 {
+        let len = detail.len().min(capacity - 1);
+        // SAFETY: callers of these exports supply a writable diagnostic buffer of capacity bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(detail.as_ptr(), error.cast(), len);
+            error.add(len).write(0);
+        }
+    }
+    -1
+}
+
+/// # Safety
+/// Registration and output pointers must satisfy the nxrt shared tensor allocator ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
+    version: u32,
+    registration: *const c_char,
+    out: *mut onnx_runtime_ep_api::abi::shared_tensor::SharedTensorApi,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    use onnx_runtime_ep_api::abi::shared_tensor::{SharedTensorApi, VERSION};
+    ffi_status(error, capacity, || {
+        if version != VERSION || out.is_null() {
+            return Err(format!(
+                "Drift shared tensor allocator requires ABI version {VERSION} and an output slot"
+            ));
+        }
+        // SAFETY: registration is null or a live C string.
+        let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
+        let (path, backend) = super::selected_backend(registration)?;
+        if backend.name != "metal" {
+            return Ok(1);
+        }
+        // SAFETY: selected_backend verified that this is the configured Drift backend.
+        let allocator = unsafe { SharedBackend::load(&path) }.map_err(|error| error.to_string())?;
+        let api = SharedTensorApi {
+            context: Box::into_raw(Box::new(allocator)).cast(),
+            allocate: Some(allocate_shared),
+            release_tensor: Some(release_tensor),
+            release_allocator: Some(release_allocator),
+        };
+        // SAFETY: the caller supplies a writable output slot.
+        unsafe { out.write(api) };
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn allocate_shared(
+    context: *mut c_void,
+    dtype: i32,
+    bytes: usize,
+    owner: *mut *mut c_void,
+    data: *mut *mut c_void,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    ffi_status(error, capacity, || {
+        let width = size_of::<f32>();
+        if dtype != DataType::Float32.to_onnx() || bytes == 0 || !bytes.is_multiple_of(width) {
+            return Err(format!(
+                "Drift Metal shared tensors require nonempty dense FP32 storage, got ONNX dtype {dtype} and {bytes} bytes"
+            ));
+        }
+        if context.is_null() || owner.is_null() || data.is_null() {
+            return Err(
+                "Drift shared tensor allocation requires a context and both output slots".into(),
+            );
+        }
+        // SAFETY: context is the live allocator owner transferred during discovery.
+        let allocator = unsafe { &*context.cast::<Arc<SharedBackend>>() };
+        let tensor = allocator
+            .allocate(vec![bytes / width])
+            .map_err(|error| error.to_string())?;
+        let address = tensor.as_ptr().cast();
+        // SAFETY: the ABI caller supplies these writable output slots.
+        unsafe {
+            owner.write(Box::into_raw(Box::new(tensor)).cast());
+            data.write(address);
+        }
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn release_tensor(owner: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the caller releases the unique owner of a successful allocation exactly once.
+        unsafe { drop(Box::from_raw(owner.cast::<SharedTensor>())) };
+    });
+}
+
+unsafe extern "C" fn release_allocator(owner: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the caller releases the unique allocator context exactly once.
+        unsafe { drop(Box::from_raw(owner.cast::<Arc<SharedBackend>>())) };
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_backend_library_names_the_configured_path() {
+        let directory = std::env::temp_dir();
+        let path = directory.join("nxrt-nonexistent-drift-shared-backend");
+        // SAFETY: the test supplies a nonexistent path without loading native code.
+        let Err(error) = (unsafe { SharedBackend::load(&path) }) else {
+            panic!("unexpected Drift library at {}", path.display());
+        };
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+}

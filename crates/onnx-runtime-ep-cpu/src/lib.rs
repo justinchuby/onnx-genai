@@ -89,6 +89,7 @@ pub use weight_offload::{
     WeightOffloadLayerStats, WeightOffloadStats, weight_offload_stats,
 };
 
+pub use kernels::resize::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
 pub use kernels::selection::non_max_suppression;
 
 pub use kernels::group_query_attention::{present_inplace_count, present_inplace_half_count};

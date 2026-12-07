@@ -1,0 +1,419 @@
+use std::{
+    ffi::{c_char, c_void},
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::{DataType, Node, Shape, causal_conv_with_state::Dilation};
+
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    word_buffer::{WordInput, with_word_output},
+};
+
+const OP: &str = "CausalConvWithState";
+
+pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+
+pub(super) fn matches(node: &Node, opset: u64) -> bool {
+    node.op_type == OP
+        && ((node.is_default_domain() && opset >= 27)
+            || (node.domain == "com.microsoft" && opset >= 1))
+}
+
+// The fused plugin ABI treats opset 29 dilation as a standalone graph rule.
+// Claim it explicitly when the graph carries both concrete output descriptors.
+pub(super) fn claims_dilated(node: &Node, graph: &onnx_runtime_ir::Graph) -> bool {
+    let opset = graph.effective_opset(node).unwrap_or(0);
+    if !node.is_default_domain() || opset < 29 || !matches(node, opset) {
+        return false;
+    }
+    let Ok(spec) = Spec::parse(node, opset) else {
+        return false;
+    };
+    let shapes: Vec<_> = node
+        .inputs
+        .iter()
+        .map(|slot| {
+            slot.and_then(|id| graph.value(id).tensor_shape().cloned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let dtypes: Vec<_> = node
+        .inputs
+        .iter()
+        .map(|slot| {
+            slot.and_then(|id| graph.value(id).tensor_dtype())
+                .unwrap_or(DataType::Undefined)
+        })
+        .collect();
+    if spec.validate(&shapes, &dtypes).is_err() {
+        return false;
+    }
+    let static_shape = |slot: usize| {
+        shapes
+            .get(slot)
+            .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
+    };
+    let (Some(x), Some(w)) = (static_shape(0), static_shape(1)) else {
+        return false;
+    };
+    let Ok([batch, channels, _, _, history, _]) = spec.geometry(
+        &x,
+        &w,
+        static_shape(2).as_deref(),
+        static_shape(3).as_deref(),
+    ) else {
+        return false;
+    };
+    node.outputs
+        .iter()
+        .zip([x, vec![batch, channels, history]])
+        .all(|(slot, expected)| {
+            slot.is_some_and(|id| {
+                let value = graph.value(id);
+                value.tensor_dtype() == dtypes.first().copied()
+                    && value
+                        .tensor_shape()
+                        .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
+                        == Some(expected)
+            })
+        })
+}
+
+fn error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift {OP}: {detail}"))
+}
+
+fn storage(dtype: DataType) -> Option<i32> {
+    match dtype {
+        DataType::Float32 => Some(0),
+        DataType::Float16 => Some(1),
+        DataType::BFloat16 => Some(2),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Spec {
+    dilation: Dilation,
+    standard: bool,
+    silu: bool,
+    bias: bool,
+    past: bool,
+    present: bool,
+}
+
+impl Spec {
+    pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
+        let standard = node.is_default_domain();
+        let present = node.outputs.get(1).is_some_and(Option::is_some);
+        if !matches(node, opset)
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), optional @ ..] if optional.len() <= 2)
+            || !matches!(node.outputs.as_slice(), [Some(_), optional @ ..] if optional.len() <= 1)
+            || (standard && !present)
+        {
+            return Err(error(
+                "bind x and depthwise weight, optional bias and past_state, and y plus present_state for standard ONNX",
+            ));
+        }
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "activation" if matches!(value.as_str(), Some("none" | "silu" | "swish")) => {}
+                "ndim" if value.as_int() == Some(1) => {}
+                "dilation" => {}
+                _ => {
+                    return Err(error(format_args!(
+                        "invalid or unsupported attribute {key}={value:?}; use ndim=1 and activation none, silu, or swish"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            dilation: Dilation::parse(node, opset).map_err(error)?,
+            standard,
+            silu: matches!(
+                node.attr("activation").and_then(|a| a.as_str()),
+                Some("silu" | "swish")
+            ),
+            bias: node.inputs.get(2).is_some_and(Option::is_some),
+            past: node.inputs.get(3).is_some_and(Option::is_some),
+            present,
+        })
+    }
+
+    pub(super) fn validate(&self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+        let dtype = dtypes.first().copied().unwrap_or(DataType::Undefined);
+        if storage(dtype).is_none() {
+            return Err(error(format_args!(
+                "bind matching FP32, FP16 or BF16 tensors, got x type {dtype:?}"
+            )));
+        }
+        for (slot, rank, present) in [
+            (0, 3, true),
+            (1, 3, true),
+            (2, 1, self.bias),
+            (3, 3, self.past),
+        ] {
+            if present
+                && (dtypes.get(slot) != Some(&dtype)
+                    || shapes.get(slot).is_none_or(|shape| shape.len() != rank))
+            {
+                return Err(error(format_args!(
+                    "input slot {slot} must have rank {rank} and match x type {dtype:?}"
+                )));
+            }
+        }
+        let known = |slot: usize| {
+            shapes
+                .get(slot)
+                .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
+        };
+        if let (Some(x), Some(w)) = (known(0), known(1)) {
+            self.geometry(&x, &w, known(2).as_deref(), known(3).as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn geometry(
+        &self,
+        x: &[usize],
+        w: &[usize],
+        bias: Option<&[usize]>,
+        past: Option<&[usize]>,
+    ) -> Result<[usize; 6]> {
+        let &[batch, channels, length] = x else {
+            return Err(error(format_args!("x must have shape [B,C,L], got {x:?}")));
+        };
+        let &[out, 1, kernel] = w else {
+            return Err(error(format_args!(
+                "weight must have shape [C,1,K], got {w:?}"
+            )));
+        };
+        let history = self.dilation.history_usize(kernel).map_err(error)?;
+        if out != channels
+            || (self.bias && bias.is_some_and(|shape| shape != [channels]))
+            || (self.past && past.is_some_and(|shape| shape != [batch, channels, history]))
+        {
+            return Err(error(format_args!(
+                "bind weight [C,1,K], bias [{channels}] and past_state [{batch},{channels},{history}]; got {w:?}, {bias:?}, {past:?}"
+            )));
+        }
+        let limit = (i32::MAX - 3) as usize;
+        let dilation = if kernel == 1 {
+            1
+        } else {
+            self.dilation.value() as usize
+        };
+        if [batch, channels, length, kernel, history, dilation]
+            .iter()
+            .any(|&n| n > limit)
+            || length.checked_add(history).is_none_or(|n| n > limit)
+            || [
+                [batch, channels, length],
+                [batch, channels, history],
+                [1, channels, kernel],
+            ]
+            .iter()
+            .any(|dims| onnx_runtime_ir::checked_numel(dims).is_none_or(|n| n > limit))
+        {
+            return Err(error(
+                "input, output, or history geometry exceeds signed GPU index capacity; reduce chunk or dilation size",
+            ));
+        }
+        Ok([batch, channels, length, kernel, history, dilation])
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        Box::new(CausalConv {
+            backend,
+            spec: self,
+            cache: Mutex::new(None),
+        })
+    }
+}
+
+struct CausalConv {
+    backend: Arc<Backend>,
+    spec: Spec,
+    cache: Mutex<Option<([i32; 11], DeviceGraph)>>,
+}
+
+impl Kernel for CausalConv {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let bad_io = || {
+            error(
+                "bind contiguous host x, weight, optional bias/past_state and matching y/present_state",
+            )
+        };
+        let [x, w, ..] = inputs else {
+            return Err(bad_io());
+        };
+        let slot = |i: usize| inputs.get(i).filter(|view| !view.is_absent());
+        let (bias, past) = (slot(2), slot(3));
+        let [y, rest @ ..] = outputs else {
+            return Err(bad_io());
+        };
+        let present = rest.first_mut().filter(|view| !view.is_absent());
+        if self.spec.bias != bias.is_some()
+            || self.spec.past != past.is_some()
+            || self.spec.present != present.is_some()
+            || y.is_absent()
+        {
+            return Err(bad_io());
+        }
+        let dtype = x.dtype;
+        let storage = storage(dtype).ok_or_else(bad_io)?;
+        let dims = self.spec.geometry(
+            x.shape,
+            w.shape,
+            bias.map(|v| v.shape),
+            past.map(|v| v.shape),
+        )?;
+        let [batch, channels, length, _, history, _] = dims;
+        let mut objects = vec![x, w];
+        objects.extend(bias);
+        objects.extend(past);
+        for tensor in &objects {
+            if tensor.dtype != dtype
+                || tensor.is_absent()
+                || !tensor.is_contiguous()
+                || !tensor.device.is_host_accessible()
+            {
+                return Err(bad_io());
+            }
+            tensor.validate()?;
+        }
+        let validate_out = |tensor: &TensorMut, expected: &[usize]| -> Result<()> {
+            if tensor.dtype != dtype
+                || tensor.shape != expected
+                || !tensor.is_contiguous()
+                || !tensor.device.is_host_accessible()
+            {
+                return Err(error(format_args!(
+                    "output must have type {dtype:?} and shape {expected:?}"
+                )));
+            }
+            tensor.validate()?;
+            Ok(())
+        };
+        validate_out(y, x.shape)?;
+        if let Some(present) = present.as_ref() {
+            validate_out(present, &[batch, channels, history])?;
+        }
+        if batch == 0 || channels == 0 {
+            return Ok(());
+        }
+        if length == 0 {
+            if let Some(present) = present.filter(|p| p.byte_size() != 0) {
+                let bytes = present.byte_size();
+                let target = present.data_ptr_mut::<u8>();
+                // SAFETY: all validated buffers span the same dense history shape.
+                unsafe {
+                    if let Some(past) = past {
+                        std::ptr::copy(past.data_ptr::<u8>(), target, bytes);
+                    } else {
+                        std::ptr::write_bytes(target, 0, bytes);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let has_past = self.spec.past && history != 0;
+        let has_present = self.spec.present && history != 0;
+        let descriptor = [
+            dims[0] as i32,
+            dims[1] as i32,
+            dims[2] as i32,
+            dims[3] as i32,
+            dims[4] as i32,
+            dims[5] as i32,
+            i32::from(self.spec.bias),
+            i32::from(has_past),
+            i32::from(has_present),
+            storage,
+            if self.spec.silu {
+                if self.spec.standard && storage != 0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            },
+        ];
+        let sources = objects
+            .iter()
+            .filter(|tensor| tensor.byte_size() != 0)
+            .map(|tensor| {
+                // SAFETY: the validated host view covers all dense bytes.
+                WordInput::new(unsafe {
+                    std::slice::from_raw_parts(tensor.data_ptr::<u8>(), tensor.byte_size())
+                })
+            })
+            .collect::<Vec<_>>();
+        let source_ptrs = sources
+            .iter()
+            .map(|word| word.as_ptr().cast())
+            .collect::<Vec<_>>();
+        let mut compiled = self
+            .cache
+            .lock()
+            .map_err(|_| error("compiled graph lock was poisoned; recreate the session"))?;
+        let mut message = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some((key, graph)) if *key == descriptor => graph,
+            _ => {
+                // SAFETY: descriptor and diagnostic buffer match the native ABI.
+                let handle = unsafe {
+                    (self.backend.compile_causal_conv)(
+                        descriptor.as_ptr(),
+                        message.as_mut_ptr(),
+                        message.len(),
+                    )
+                };
+                &compiled
+                    .insert((
+                        descriptor,
+                        DeviceGraph {
+                            handle: NonNull::new(handle).ok_or_else(|| diagnostic(OP, &message))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        let mut run = |destinations: &[*mut c_void]| -> Result<()> {
+            // SAFETY: all live source and destination buffers match native port sizes.
+            let status = unsafe {
+                (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    source_ptrs.as_ptr(),
+                    destinations.as_ptr(),
+                    message.as_mut_ptr(),
+                    message.len(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(diagnostic(OP, &message))
+            }
+        };
+        let y_bytes = y.byte_size();
+        // SAFETY: validated writable, distinct output surfaces span these exact byte sizes.
+        unsafe {
+            with_word_output(y.data_ptr_mut::<u8>(), y_bytes, |y_dst| {
+                if let Some(present) = present.filter(|_| has_present) {
+                    let present_bytes = present.byte_size();
+                    with_word_output(present.data_ptr_mut::<u8>(), present_bytes, |state_dst| {
+                        run(&[y_dst.cast(), state_dst.cast()])
+                    })
+                } else {
+                    run(&[y_dst.cast()])
+                }
+            })
+        }
+    }
+}

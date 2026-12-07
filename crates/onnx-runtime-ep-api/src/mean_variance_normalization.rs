@@ -55,7 +55,7 @@ impl Attributes {
         Ok(Self { axes, epsilon })
     }
 
-    fn reduction_mask(&self, rank: usize) -> Result<Vec<bool>> {
+    pub fn reduction_mask(&self, rank: usize) -> Result<Vec<bool>> {
         let mut reduce = vec![self.axes.is_empty(); rank];
         let rank = rank as i64;
         for &axis in &self.axes {

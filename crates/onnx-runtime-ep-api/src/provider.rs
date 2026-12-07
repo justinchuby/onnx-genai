@@ -2885,6 +2885,23 @@ pub trait ExecutionProvider: Send + Sync {
     /// The executor runs the provider's claim rewrite before leaf coverage
     /// checks and excludes heterogeneous placement. The provider must reject
     /// uncovered nodes in its rewrite and decline executable leaf kernels.
+    /// Request loader preservation of a portable ONNX local function call.
+    ///
+    /// This is an early candidate check, before the loader knows concrete
+    /// shapes. A retained call still needs the normal graph capability and
+    /// compilation checks. The planner may inline unsupported function bodies.
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        _function: &onnx_runtime_ir::onnx::FunctionProto,
+        _has_local_calls: bool,
+    ) -> bool {
+        self.supports_op(node, opset, &[], dtypes, &[])
+            .is_supported()
+    }
+
     fn requires_exclusive_graph_claim(&self) -> bool {
         false
     }

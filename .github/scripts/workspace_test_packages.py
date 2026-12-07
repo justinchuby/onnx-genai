@@ -80,6 +80,12 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Deletion ratio",
         "Root file allowlist",
     ),
+    "drift-ep.yml": (
+        "Drift Android ARM64 (cross-build)",
+        "Drift browser WebGPU (package)",
+        "Drift desktop (${{ matrix.os }})",
+        "Drift iOS ARM64 (cross-build)",
+    ),
     "fuzz.yml": (
         "IR pattern parser fuzz",
     ),
@@ -187,6 +193,7 @@ PR_TRIGGERED_WORKFLOWS: dict[str, frozenset[str]] = {
     "audit.yml": frozenset(),
     "ci.yml": frozenset({_DOCS_ONLY_GUARD}),
     "diff-guard.yml": frozenset(),
+    "drift-ep.yml": frozenset(),
     "fuzz.yml": frozenset(),
     "hostlock.yml": frozenset(),
     "miri.yml": frozenset(),

@@ -1,0 +1,348 @@
+name: Drift EP
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/drift-ep.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/onnx-genai-engine/**"
+      - "crates/onnx-runtime-ep-api/**"
+      - "crates/onnx-runtime-ep-cpu/**"
+      - "crates/onnx-runtime-ep-drift-plugin/**"
+      - "crates/onnx-runtime-ep-plugin/**"
+      - "crates/onnx-runtime-ir/**"
+      - "crates/onnx-runtime-loader/**"
+      - "crates/onnx-runtime-session/**"
+      - "crates/onnx-runtime-shape-inference/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BAZEL: bazelisk
+  DRIFT_CRATE: crates/onnx-runtime-ep-drift-plugin
+  DRIFT_CHECKOUT: .drift-build/upstream
+  DRIFT_REVISION: a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
+
+jobs:
+  desktop:
+    name: Drift desktop (${{ matrix.os }})
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            backend: opencl
+            library: libnxrt_drift_opencl.so
+            plugin: libonnx_runtime_ep_drift_plugin.so
+          - os: windows-2025
+            backend: opencl
+            library: nxrt_drift_opencl.dll
+            plugin: onnx_runtime_ep_drift_plugin.dll
+          - os: macos-15
+            backend: metal
+            library: libnxrt_drift_metal.dylib
+            plugin: libonnx_runtime_ep_drift_plugin.dylib
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Install Linux EGL and bindgen dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev libegl-dev libgles-dev libgl1-mesa-dri
+      - name: Locate Windows libclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'libclang.dll')) {
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          }
+      - name: Build backend and Rust plugin
+        shell: bash
+        env:
+          BACKEND: ${{ matrix.backend }}
+          BACKEND_LIBRARY: ${{ matrix.library }}
+          PLUGIN_LIBRARY: ${{ matrix.plugin }}
+        run: |
+          mkdir -p drift-artifacts
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$BACKEND" \
+            "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
+          cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
+          cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
+      - name: Build Linux OpenGL ES backend
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opengl_es \
+            drift-artifacts/libnxrt_drift_opengl_es.so -- --jobs=4
+      - name: Run strict Session on Linux Mesa software OpenGL ES
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "true"
+          NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
+        run: |
+          export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libonnx_runtime_ep_drift_plugin.so"
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test strict_session -- strict_session --exact --ignored --nocapture \
+            | tee drift-artifacts/strict-session.log
+          grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+      - name: Verify native model-function admission rules
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release -p onnx-runtime-ir --lib
+      - name: Verify native FP64 matrix fallback
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release -p onnx-runtime-session --test host_matrix_fp64
+      - name: Compile the native GenAI Engine integration
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked --release -p onnx-genai-engine \
+            --no-default-features --features native-backend --lib
+      - name: Check macOS Metal and plugin exports
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
+          nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
+          grep -E ' _nxrt_drift_backend_name$' drift-backend-symbols.txt
+          grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
+          grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
+          grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
+          grep -E ' _nxrt_plugin_retain_model_function$' drift-plugin-symbols.txt
+      - name: Check Windows DLL exports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $reader = Join-Path $env:ProgramFiles 'LLVM\bin\llvm-readobj.exe'
+          $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_drift_opencl.dll'
+          if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_backend_name$')) {
+            throw 'The Drift OpenCL DLL must export nxrt_drift_backend_name.'
+          }
+          $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not inspect exports in onnx_runtime_ep_drift_plugin.dll.'
+          }
+          foreach ($entry in @('CreateEpFactories', 'ReleaseEpFactory')) {
+            if (!($symbols -match "Name: ${entry}$")) {
+              throw "The nxrt Drift plugin DLL must export ${entry}."
+            }
+          }
+          if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_compiled_regions$')) {
+            throw 'The nxrt Drift plugin DLL must export nxrt_drift_compiled_regions.'
+          }
+          if (!($symbols -match 'Name: nxrt_plugin_retain_model_function$')) {
+            throw 'The nxrt Drift plugin DLL must export nxrt_plugin_retain_model_function.'
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-${{ matrix.os }}
+          path: drift-artifacts
+
+  ios:
+    name: Drift iOS ARM64 (cross-build)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-ios-arm64
+      cancel-in-progress: false
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Build iOS Metal backend and strict Session artifacts
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          rustup target add aarch64-apple-ios
+          mkdir -p drift-artifacts
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" metal \
+            drift-artifacts/libnxrt_drift_metal.dylib -- --jobs=4 \
+            --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
+            --apple_platform_type=ios --ios_minimum_os="$IPHONEOS_DEPLOYMENT_TARGET"
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $ios_sdk"
+          cargo build --locked --release --target aarch64-apple-ios \
+            -p onnx-runtime-ep-drift-plugin --lib
+          cargo test --locked --release --target aarch64-apple-ios \
+            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
+            --message-format=json-render-diagnostics > drift-ios-artifacts.jsonl
+          cp target/aarch64-apple-ios/release/libonnx_runtime_ep_drift_plugin.dylib drift-artifacts/
+          python3 - <<'PYTHON'
+          import json
+          import shutil
+
+          with open("drift-ios-artifacts.jsonl", encoding="utf-8") as artifacts:
+              executables = [
+                  event["executable"]
+                  for event in map(json.loads, artifacts)
+                  if event["reason"] == "compiler-artifact"
+                  and event["target"]["name"] == "strict_session"
+                  and event["target"]["kind"] == ["test"]
+                  and event["executable"]
+              ]
+          if len(executables) != 1:
+              raise SystemExit(f"expected one iOS strict Session executable, got {executables}")
+          shutil.copy2(executables[0], "drift-artifacts/strict_session")
+          PYTHON
+          for artifact in drift-artifacts/*; do
+            test "$(xcrun lipo -archs "$artifact")" = arm64
+            xcrun vtool -show-build "$artifact" | grep -E '^[[:space:]]*platform IOS$'
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-ios-arm64
+          path: drift-artifacts
+
+  android:
+    name: Drift Android ARM64 (cross-build)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-android-arm64
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Install Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev
+          ndk_archive="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip \
+            --output "$ndk_archive"
+          echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $ndk_archive" | sha1sum --check
+          unzip -q "$ndk_archive" -d "$RUNNER_TEMP"
+          rm "$ndk_archive"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+      - name: Build OpenCL and GLES backends for Android
+        shell: bash
+        run: |
+          mkdir -p drift-artifacts
+          for backend in opencl opengl_es; do
+            "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$backend" \
+              "drift-artifacts/libnxrt_drift_${backend}.so" -- --config=android_arm64 --jobs=4
+          done
+      - name: Build Android plugin and strict Session test executable
+        shell: bash
+        run: |
+          toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$toolchain/bin/aarch64-linux-android21-clang"
+          export CXX_aarch64_linux_android="$toolchain/bin/aarch64-linux-android21-clang++"
+          export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$toolchain/sysroot"
+          cargo build --locked --release --target aarch64-linux-android \
+            -p onnx-runtime-ep-drift-plugin --lib
+          cargo test --locked --release --target aarch64-linux-android \
+            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run
+          release=target/aarch64-linux-android/release
+          cp "$release/libonnx_runtime_ep_drift_plugin.so" drift-artifacts/
+          cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" drift-artifacts/
+          find "$release/deps" -type f -name 'strict_session-*' -executable \
+            -exec cp {} drift-artifacts/strict_session \;
+          for artifact in drift-artifacts/*; do
+            readelf -h "$artifact" | grep -E 'Machine: +AArch64$'
+          done
+          test -x drift-artifacts/strict_session
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-android-arm64
+          path: drift-artifacts
+
+  browser:
+    name: Drift browser WebGPU (package)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-browser
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: emscripten-core/emsdk
+          ref: 6f5f24bb9f054458008a460357f4c012f5808513
+          path: .drift-build/emsdk
+          persist-credentials: false
+      - name: Install browser build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev ninja-build
+          .drift-build/emsdk/emsdk install 7.0.3
+          .drift-build/emsdk/emsdk activate 7.0.3
+          rustup target add wasm32-unknown-emscripten
+      - name: Build the JSPI Session host and both Drift side modules
+        shell: bash
+        run: |
+          source .drift-build/emsdk/emsdk_env.sh
+          "$DRIFT_CRATE/tests/browser/build-session.sh" "$PWD/$DRIFT_CHECKOUT" "$PWD/drift-artifacts"
+          for artifact in nxrt_browser_session.js nxrt_browser_session.wasm preload.mjs session.html; do
+            test -s "drift-artifacts/$artifact"
+          done
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const wasmExports = name => new Set(WebAssembly.Module.exports(
+            new WebAssembly.Module(readFileSync(`drift-artifacts/${name}`)),
+          ).map(item => item.name));
+          const plugin = wasmExports('onnx_runtime_ep_drift_plugin.wasm');
+          const expected = JSON.parse(readFileSync(
+            `${process.env.DRIFT_CRATE}/native/emscripten/plugin.exports.json`, 'utf8',
+          ));
+          for (const symbol of expected) {
+            if (!plugin.has(symbol.slice(1))) throw Error(`Drift Wasm plugin is missing ${symbol}`);
+          }
+          if ([...plugin].some(symbol => symbol.includes('InferenceSession'))) {
+            throw Error('Drift Wasm plugin exports InferenceSession methods');
+          }
+          const backend = wasmExports('nxrt_drift_browser_backend.wasm');
+          for (const symbol of ['nxrt_drift_backend_name', 'nxrt_drift_compile_broadcast', 'nxrt_drift_run']) {
+            if (!backend.has(symbol)) throw Error(`Drift Wasm backend is missing ${symbol}`);
+          }
+          JS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-browser-webgpu
+          path: drift-artifacts

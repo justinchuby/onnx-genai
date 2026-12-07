@@ -7,6 +7,17 @@ use super::*;
 /// that must borrow the session field disjointly from other mutable fields.
 pub(crate) const MISSING_ORT_SESSION: &str = "ORT backend must own a decoder session";
 
+#[cfg(feature = "native-backend")]
+pub(crate) type ExternalKvRequest = dyn Fn(
+        &mut Engine,
+        GenerateRequest,
+        Option<&crate::pipeline::GenerationControl>,
+        Option<&mut dyn FnMut()>,
+        Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult>
+    + Send
+    + Sync;
+
 /// The one generation runtime.
 ///
 /// Every package declares `pipeline.workflow`, and every package executes it
@@ -149,6 +160,8 @@ pub struct Engine {
     /// sharing the immutable ORT session has dropped.
     pub(crate) _shared_memory_plan:
         Option<Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>>,
+    #[cfg(feature = "native-backend")]
+    pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
     /// ORT environment — MUST be the LAST field so it (and the plugin EP factory it owns via
     /// RegisterExecutionProviderLibrary) drops AFTER every Session/draft/mtp/eagle3 field above.
     /// Rust drops struct fields in declaration order; if the env dropped first, ORT would tear down
@@ -240,6 +253,8 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         })

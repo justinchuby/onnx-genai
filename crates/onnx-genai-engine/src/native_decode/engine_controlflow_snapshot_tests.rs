@@ -240,6 +240,8 @@ fn mlx_engine_controlflow_kv_snapshot_matches_history_dependent_oracle() -> anyh
         library: library.into(),
         registration_name: None,
         provider_name: "mlx".into(),
+        require_full_graph: false,
+        dimension_overrides: Vec::new(),
         host_arenas: Some(crate::NativePluginHostArenaCapacities {
             weights: 8 << 20,
             session_workspace: 8 << 20,

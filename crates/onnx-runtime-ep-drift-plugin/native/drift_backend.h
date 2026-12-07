@@ -44,6 +44,37 @@ enum NxrtDriftOp {
   NXRT_DRIFT_NEG = 6,
   NXRT_DRIFT_SIGMOID = 7,
   NXRT_DRIFT_SQRT = 8,
+  NXRT_DRIFT_ABS = 20,
+  NXRT_DRIFT_EXP = 21,
+  NXRT_DRIFT_LOG = 22,
+  NXRT_DRIFT_TANH = 23,
+  NXRT_DRIFT_CEIL = 24,
+  NXRT_DRIFT_FLOOR = 25,
+  NXRT_DRIFT_RELU = 26,
+  NXRT_DRIFT_HARD_SWISH = 27,
+  NXRT_DRIFT_SIGN = 28,
+  NXRT_DRIFT_SUB = 29,
+  NXRT_DRIFT_MISH = 30,
+  NXRT_DRIFT_RECIPROCAL = 31,
+  NXRT_DRIFT_SOFTSIGN = 32,
+  NXRT_DRIFT_TAN = 33,
+  NXRT_DRIFT_SINH = 34,
+  NXRT_DRIFT_COSH = 35,
+  NXRT_DRIFT_ATAN = 36,
+  NXRT_DRIFT_ASINH = 37,
+  NXRT_DRIFT_GELU = 38,
+  NXRT_DRIFT_GELU_TANH = 39,
+  NXRT_DRIFT_MAXIMUM = 40,
+  NXRT_DRIFT_MINIMUM = 41,
+  NXRT_DRIFT_ROUND_EVEN = 50,
+  NXRT_DRIFT_SOFTPLUS = 51,
+  NXRT_DRIFT_ASIN = 64,
+  NXRT_DRIFT_ACOS = 65,
+  NXRT_DRIFT_ACOSH = 66,
+  NXRT_DRIFT_ATANH = 67,
+  NXRT_DRIFT_ERF = 68,
+  NXRT_DRIFT_EXPM1 = 71,
+  NXRT_DRIFT_LOG1P = 72,
 };
 
 typedef struct NxrtDriftNode {
@@ -75,7 +106,41 @@ enum {
   NXRT_DRIFT_REGION_RMS = 17,
   NXRT_DRIFT_REGION_SMALL_ATTENTION = 18,
   NXRT_DRIFT_REGION_COMPARE_SELECT = 19,
+  NXRT_DRIFT_REGION_CONV2D = 42,
+  NXRT_DRIFT_REGION_MAX_POOL = 43,
+  NXRT_DRIFT_REGION_AVG_POOL = 44,
+  NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD = 45,
+  NXRT_DRIFT_REGION_LEAKY_RELU = 46,
+  NXRT_DRIFT_REGION_ELU = 47,
+  NXRT_DRIFT_REGION_CELU = 48,
+  NXRT_DRIFT_REGION_THRESHOLD_RELU = 49,
+  NXRT_DRIFT_REGION_PAD_CONSTANT = 52,
+  NXRT_DRIFT_REGION_PAD_REFLECT = 53,
+  NXRT_DRIFT_REGION_PAD_EDGE = 54,
+  NXRT_DRIFT_REGION_PAD_WRAP = 55,
+  NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D = 56,
+  NXRT_DRIFT_REGION_LOG_SOFTMAX = 57,
+  NXRT_DRIFT_REGION_HARDMAX = 58,
+  NXRT_DRIFT_REGION_LP_NORMALIZATION = 59,
+  NXRT_DRIFT_REGION_LRN_HEIGHT = 60,
+  NXRT_DRIFT_REGION_LRN_WIDTH = 61,
+  NXRT_DRIFT_REGION_LRN_CHANNELS = 62,
+  NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION = 63,
+  NXRT_DRIFT_REGION_SHRINK = 69,
+  NXRT_DRIFT_REGION_LP_POOL = 70,
 };
+enum NxrtDriftRegionInputStorage {
+  NXRT_DRIFT_REGION_INPUT_FP32 = 0,
+  NXRT_DRIFT_REGION_INPUT_I64_TO_F32 = 1,
+};
+
+typedef struct NxrtDriftRegionInput {
+  // Logical FP32 shape used by the region. An INT64 wire import stores
+  // the same number of elements, each in two INT32 words.
+  int32_t shape[4];
+  uint32_t storage;
+} NxrtDriftRegionInput;
+
 typedef struct NxrtDriftRegionNode {
   NxrtDriftNode node;
   int32_t output[4];
@@ -83,7 +148,7 @@ typedef struct NxrtDriftRegionNode {
 } NxrtDriftRegionNode;
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+nxrt_drift_compile_typed_region(const NxrtDriftRegionInput *inputs, size_t input_count,
                           const float *const *constant_data,
                           const NxrtDriftRegionNode *nodes, size_t node_count,
                           const uint32_t *outputs, size_t output_count,
@@ -99,8 +164,37 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
   NXRT_DRIFT_SOFTMAX_LAST = 1,
   NXRT_DRIFT_MEAN_LAST = 2,
+  NXRT_DRIFT_REDUCE_SUM = 3,
+  NXRT_DRIFT_REDUCE_PRODUCT = 4,
+  NXRT_DRIFT_REDUCE_MAX = 5,
+  NXRT_DRIFT_REDUCE_MIN = 6,
+  NXRT_DRIFT_REDUCE_MEAN = 7,
+  NXRT_DRIFT_REDUCE_L1 = 8,
+  NXRT_DRIFT_REDUCE_L2 = 9,
+  NXRT_DRIFT_REDUCE_SUM_SQUARE = 10,
+  NXRT_DRIFT_REDUCE_LOG_SUM = 11,
+  NXRT_DRIFT_REDUCE_LOG_SUM_EXP = 12,
+  NXRT_DRIFT_CUMSUM = 13,
+  NXRT_DRIFT_TILE = 14,
+  NXRT_DRIFT_LOG_SOFTMAX = 16,
+  NXRT_DRIFT_HARDMAX = 17,
+  NXRT_DRIFT_ARG_REDUCTION = 18,
+  NXRT_DRIFT_CUMPROD = 19,
+  NXRT_DRIFT_TOP_K = 20,
+  NXRT_DRIFT_LP_NORMALIZATION = 21,
+  NXRT_DRIFT_LRN_HEIGHT = 22,
+  NXRT_DRIFT_LRN_WIDTH = 23,
+  NXRT_DRIFT_LRN_CHANNELS = 24,
+  NXRT_DRIFT_DYNAMIC_QUANTIZE = 25,
+  NXRT_DRIFT_MEAN_VARIANCE_NORMALIZATION = 26,
+  NXRT_DRIFT_SHRINK = 27,
 };
 
+// TopK parameters are axis, K, largest and storage:
+// 0 = FP32, 1 = FP16, 2 = BF16, 3 = INT32, 4 = UINT32, 5 = INT64,
+// 6 = UINT64, 7 = INT16, 8 = UINT16, 9 = INT8, 10 = UINT8, 11 = FP64.
+// Narrow values pack into INT32 ports; 64-bit values use low/high words.
+// Indices on the wire are INT32 and widen to INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
@@ -121,11 +215,122 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size);
 
-// Equal has two FP32 inputs and writes INT32 predicate lanes. Where takes
-// an INT32 predicate and two FP32 values. Shapes are positive BHWC.
+// GatherElements indices are normalized INT32 values in the given BHWC shape.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_select(uint32_t where, const int32_t *shapes,
+nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *data,
+                                  const int32_t *indices, char *error,
+                                  size_t error_size);
+
+// Comparisons take two FP32 inputs. Logical operators take INT32 predicate
+// lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.
+// Integer operations and FP32 remainders take and write raw INT32 words. Select bits 8 and 9
+// mark 64-bit pairs and signed arithmetic, and bits 10-11 encode log2(byte width)
+// for shifts and remainders. All shapes are positive BHWC in wire words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_reverse_sequence(int32_t batch, int32_t time, int32_t words,
+                                    uint32_t batch_first, char *error,
+                                    size_t error_size);
+
+// Integer codes and optional zero points use signed INT32 wire lanes.
+// lower < upper selects quantization and specifies its saturation bounds.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t scale[4],
+                             int32_t axis, int32_t block, int32_t zero,
+                                      int32_t lower, int32_t upper,
+                             char *error, size_t error_size);
+
+// MatMulInteger takes widened INT32 codes and zero points and emits INT32 accumulators.
+// The batch map pairs left and right batch indices for each output batch.
+// Nonzero output bounds select QLinearMatMul with three scales and an output zero point.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
+                                 const int32_t *batch_map, int32_t lower, int32_t upper,
+                                 char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_quantized_conv(const int32_t dimensions[9], const int32_t *axes,
+                                 size_t bias, int32_t lower, int32_t upper,
+                                 char *error, size_t error_size);
+
+// Geometry is table rows, subrows per index, index count, logical width,
+// scale groups, block size, bit width, words per row, and optional zero words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_resident_gather_block_quantized(
+    const int32_t geometry[9], const int32_t *immutable_data,
+    const float *immutable_scales, const int32_t *immutable_zeros,
+    char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_grouped_matmul(const int32_t geometry[8], char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packing(const int32_t *geometry, char *error, size_t error_size);
+
+// QMoE routes tokens and projects selected symmetric packed integer experts.
+// Non-null entries bake FC1 packed weights, FC1 scales, FC2 packed weights, and
+// FC2 scales into the graph, in that order. Null entries remain runtime ports.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
+                       const void *const immutable_banks[4], char *error, size_t error_size);
+
+// Block FP8 MatMul accepts packed 16-bit activations, raw E4M3FN weight words,
+// FP32 block scales, optional FP32 activation scale and optional packed bias.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_block_fp8_matmul(const int32_t geometry[5], char *error,
+                                   size_t error_size);
+
+// MatMulNBits consumes packed little-endian words, FP32 scales, and optional
+// packed zero points, INT32 group indices and FP32 bias in that order.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
+                               size_t error_size);
+
+// RotaryEmbedding receives FP32 activation and caches, followed by optional
+// INT32 position indices already validated against the cache length.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_rotary(const int32_t geometry[8], char *error,
+                          size_t error_size);
+
+// Multimodal rotary binds FP32 activation and caches followed by three
+// stream-major planes of validated cache indices.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_mrotary(const int32_t geometry[12], char *error, size_t error_size);
+
+// The extra entry gives the packed storage (1: FP16, 2: BF16).
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_mrotary_packed(const int32_t geometry[13], char *error, size_t error_size);
+
+// FP32 attention wires bind Q, K, V, an optional additive mask, and optional
+// nonempty past K/V or a vector of INT32 valid lengths for external caches.
+// Cache outputs, when requested, use B,H,S,D layout.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_attention(const int32_t geometry[16], const int32_t mask_shape[4],
+                            char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_multi_head_attention(const int32_t geometry[16], const int32_t mask_shape[4],
+                                       char *error, size_t error_size);
+
+// One score matrix per active sequence; optional bias uses padded only as
+// its source shape. Inputs and output remain in packed token order.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *segments,
+                                   const int32_t mask_shape[4], char *error, size_t error_size);
+
+// Computes context and complete replacement cache images in private storage.
+// The caller publishes the cache images only after successful GPU completion.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
+                                        const int32_t *sequence_lengths,
+                                        const int32_t *prior_lengths,
+                                        char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
@@ -142,6 +347,59 @@ nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size);
 
 // Compile concatenation of positive-size FP32 BHWC inputs.
+// Shape-preserving preprocessing over a flattened feature matrix. Storage is
+// FP32, INT32, or little-endian INT64; only Binarizer preserves integer output.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
+                               const float *scale, const int32_t *imputation,
+                               char *error, size_t error_size);
+
+// Dictionary rows contain key-low, key-high, value-low, value-high raw words.
+// Sorted keys precede the final row carrying the default value.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
+                                int32_t value_words, int32_t table_rows,
+                                int32_t canonical_float, const int32_t *table,
+                                char *error, size_t error_size);
+
+// Numeric OneHotEncoder uses the same sorted dictionary representation, with
+// the category column in value-low and a final unknown row carrying -1.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_one_hot_encoder(int32_t elements, int32_t storage,
+                                  int32_t categories, int32_t table_rows,
+                                  const int32_t *table, char *error,
+                                  size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_regressor(int32_t rows, int32_t features, int32_t targets,
+                                    int32_t storage, int32_t transform,
+                                    const float *coefficients, const float *intercepts,
+                                    char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_classifier(int32_t rows, int32_t features, int32_t targets,
+                                     int32_t storage, int32_t transform,
+                                     const float *coefficients, const float *intercepts,
+                                     const int64_t *labels, char *error, size_t error_size);
+
+// Geometry order: rows, features, supports, storage, transform, kernel, one_class.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_svm_regressor(const int32_t geometry[7], const float *coefficients,
+                                 const float *vectors, const float *parameters,
+                                 float rho, char *error, size_t error_size);
+
+// Geometry: rows, features, classes, supports, storage, transform, kernel.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_svm_classifier(
+    const int32_t geometry[7], const float *coefficients, const float *vectors,
+    const float *rho, const int32_t *counts, const int64_t *labels,
+    const float *parameters, const float *probability, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
+                                     const int32_t *capacities, size_t count,
+                                     char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
                           int32_t axis, char *error, size_t error_size);
@@ -156,10 +414,292 @@ nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
+                           char *error, size_t error_size);
+
 // Input pointers address full dense tensors in the compiled input types.
 // Outputs use the compiled dense output types.
 // Input and output arrays have the counts supplied to compile.
 // A single compiled graph can be reused. Runs on that graph are serialized.
+// Permute flat 1-, 2-, 4-, or 8-byte elements through raw INT32 word buffers.
+// Describe output extents and input strides in output axis order, omitting
+// singleton axes. The final port word may contain zero padding.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
+                                   size_t rank, int32_t elements, int32_t element_bytes,
+                                   char *error, size_t error_size);
+
+// Range mode: 0 = FP32, 1 = INT32, 2 = INT64.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
+                         size_t error_size);
+
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
+                           int32_t inverse,
+                       int32_t real_inverse, const float *twiddles,
+                       const float *chirp, const float *spectrum,
+                       char *error, size_t error_size);
+
+typedef struct NxrtDriftRecurrentActivation {
+  int32_t kind;
+  float alpha, beta;
+} NxrtDriftRecurrentActivation;
+
+typedef struct NxrtDriftRecurrent {
+  int32_t cell, time, batch, input, hidden, directions;
+  int32_t batch_first, reverse_first, linear_before_reset, input_forget;
+  float clip;
+  uint32_t inputs, outputs;
+  NxrtDriftRecurrentActivation activations[2][3];
+} NxrtDriftRecurrent;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_recurrent(const NxrtDriftRecurrent *plan, char *error,
+                            size_t error_size);
+
+// Maps a dense target to the source using element strides, including stride
+// zero for broadcast and combined strides for repeated labels.
+typedef struct NxrtDriftEinsumMap {
+  const int32_t *dimensions;
+  const int32_t *strides;
+  size_t rank;
+} NxrtDriftEinsumMap;
+
+typedef struct NxrtDriftEinsumGemm {
+  int32_t batch, rows, inner, columns;
+  NxrtDriftEinsumMap left, right, output;
+} NxrtDriftEinsumGemm;
+
+typedef struct NxrtDriftEinsum {
+  const int32_t *elements;
+  size_t operand_count;
+  const int32_t *dimensions;
+  size_t rank;
+  size_t output_rank;
+  const int32_t *strides;
+  int32_t output_elements;
+  int32_t reduction_elements;
+  const NxrtDriftEinsumGemm *gemm;
+} NxrtDriftEinsum;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
+                         size_t error_size);
+
+typedef struct NxrtDriftFusedMatMul {
+  int32_t input_elements[2];
+  int32_t output_elements;
+  int32_t batch;
+  int32_t rows;
+  int32_t inner;
+  int32_t columns;
+  int32_t storage;
+  float alpha;
+  NxrtDriftEinsumMap left;
+  NxrtDriftEinsumMap right;
+} NxrtDriftFusedMatMul;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_fused_matmul(const NxrtDriftFusedMatMul *plan, char *error,
+                              size_t error_size);
+
+// Stable unary storage: 0 = FP32, 1 = packed FP16, 2 = packed BF16.
+typedef struct NxrtDriftNormalization {
+  int32_t input[4];
+  int32_t scale[4];
+  int32_t bias[4];
+  int32_t rows;
+  int32_t columns;
+  int32_t storage;
+  int32_t flags;
+  uint32_t epsilon_bits;
+  int32_t stash;
+  int32_t scale_storage;
+  int32_t stat_storage;
+} NxrtDriftNormalization;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_simplified_rms_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_rms_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_layer_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_group_normalization(
+    const NxrtDriftNormalization *geometry, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
+    char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_softmax(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t logarithmic,
+    char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
+                                  int32_t storage, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_stable_unary(int32_t count, uint32_t op, int32_t storage,
+                               char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
+                                   size_t error_size);
+
+// AttentionVJP geometry[8] uses bit 0 for causality and bit 1 for verified
+// exporter dV arithmetic.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_attention_vjp(const int32_t geometry[16], char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_sum_to_shape(const int32_t geometry[3], const int32_t *stages,
+                               size_t stage_count, char *error, size_t error_size);
+
+// Packed row-major matrices, or one zero INT32 word for order zero.
+// Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_cdist(const int32_t geometry[4], char *error, size_t error_size);
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_inverse(const int32_t geometry[4], char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
+                              char *error, size_t error_size);
+
+// Input: four INT32 words containing low/high halves of key and counter.
+// Mode 0 writes uniform samples; mode 1 writes normal samples.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
+                         float endpoint, char *error, size_t error_size);
+// Loss geometry is [batch, classes, flattened spatial length]. Reduction is
+// 0 = none, 1 = sum, 2 = mean. Flags enable weights, log-softmax, and log_prob.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_loss(const int32_t geometry[3], int32_t reduction,
+                       uint32_t flags, char *error, size_t error_size);
+
+// Mode 0 draws FP32 Bernoulli values; mode 1 draws multinomial class indices
+// as one INT32 word or two little-endian words for each INT64 result.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_sampler(int32_t mode, int32_t rows, int32_t classes,
+                          int32_t samples, int32_t result_words,
+                          char *error, size_t error_size);
+
+// geometry: batch, row size, output width, token words (1 or 2), maximum
+// stride, groups, grams, and pool words. Each group and gram uses four words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
+                        const int32_t *groups, const int32_t *grams,
+                        const int32_t *pool, char *error, size_t error_size);
+
+typedef struct NxrtDriftDeformConv {
+  int32_t batch, input_channels, output_channels, groups, offset_groups;
+  int32_t input[2], output[2], kernel[2], strides[2], dilations[2], pads[2];
+  int32_t has_bias, has_mask, storage;
+} NxrtDriftDeformConv;
+
+// Flat row-major ONNX ports: X, W, offsets, then any present B and mask.
+// Storage 0 is FP32. Storage 1 (FP16) and 2 (BF16) pack pairs into INT32
+// words. Empty inputs bind a single dummy word in place of their data.
+// B, C, L, kernel width, history, dilation, bias/past/present flags,
+// storage (F32/F16/BF16), and activation (none/fused/round-before-SiLU).
+// Geometry: B, T, query/key/state heads, key/value dimensions, decay and
+// beta layout, past/present/trajectory flags, state window, activation/state storage.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_attention(const int32_t geometry[15], float scale,
+                                    char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_varlen_conv(const int32_t *geometry, float scale, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gated_delta(const int32_t *geometry, float scale, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
+                              size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,
+                                     char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
+                       size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_nonzero(int32_t rank, int32_t count, char *error,
+                           size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_word_gather(const int32_t shape[3], int32_t selected_rows,
+                               int32_t bytes_per_element, char *error,
+                               size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,
+                             int32_t output_width, int32_t pool_kind,
+                             int32_t output_elements, char *error, size_t error_size);
+
+// Resize flags use bit 0 for nearest sampling, bits 1–2 for FP32/FP16/BF16
+// storage (0/1/2), and bits 16–31 for the packed nearest extrapolation value.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
+                         int32_t rank, int32_t flags, float extrapolation,
+                         char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_grid_sample(const int32_t shape[5], int32_t points,
+                              int32_t rank, int32_t mode, int32_t padding,
+                              int32_t align_corners, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
+                         char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
+                              int32_t height, int32_t width, int32_t align_corners,
+                              char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
+                                     size_t error_size);
+
+NxrtDriftGraph *
+nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
+                          size_t error_size);
+
+NxrtDriftGraph *
+nxrt_drift_compile_one_hot(const int32_t geometry[4], char *error,
+                          size_t error_size);
+
+NxrtDriftGraph *
+nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
+                            uint32_t one_high, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_indexed_copy(const int32_t geometry[4], char *error,
+                           size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
+                                   int32_t reduction, char *error,
+                                   size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_elementary_contrib(
+    const int32_t config[5], const int32_t *sizes, size_t arity,
+    char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
                                      void *const *outputs, char *error,

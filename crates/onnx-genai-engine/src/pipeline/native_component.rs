@@ -1239,7 +1239,9 @@ fn load_native_component(
             library,
             registration_name,
             provider_name,
+            require_full_graph,
             host_arenas,
+            ..
         } => {
             if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
                 cpu.as_ref(),
@@ -1248,11 +1250,11 @@ fn load_native_component(
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            let ep = onnx_runtime_session::PluginExecutionProvider::new(
+            let ep = crate::native_decode_device::plugin_execution_provider(
                 library.clone(),
                 registration_name.clone(),
                 provider_name.clone(),
-                provider_name,
+                *require_full_graph,
                 Arc::clone(&cpu),
             )
             .with_context(|| {

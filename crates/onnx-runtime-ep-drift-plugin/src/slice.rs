@@ -187,7 +187,7 @@ impl Kernel for SliceKernel {
             plan,
             DriftKernel {
                 handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Slice", &error))?,
-                output_shape,
+                output_shapes: vec![Some(output_shape)],
                 input_shapes: vec![self.input_shape.clone()],
                 backend: Arc::clone(&self.backend),
             },

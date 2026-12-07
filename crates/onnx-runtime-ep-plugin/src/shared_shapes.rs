@@ -94,6 +94,55 @@ pub(crate) fn infer_shared_node(node: &Node, inputs: &[TensorView<'_>]) -> Share
 pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     let opset = node.local_opset()?;
     let op = node.op_type.as_str();
+    if opset == 1 && onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(node).is_some() {
+        return Some(&[]);
+    }
+    if node.domain == "pkg.onnax" && op == "SumToShape" && opset == 1 {
+        return Some(&[1]);
+    }
+    if node.domain == "ai.onnx.ml" && op == "LabelEncoder" && opset >= 2 {
+        return Some(&[]);
+    }
+    if node.domain == "com.microsoft"
+        && matches!(
+            op,
+            "CDist"
+                | "Inverse"
+                | "MultiHeadAttention"
+                | "PackedMultiHeadAttention"
+                | "PagedAttention"
+                | "FusedMatMul"
+                | "MatMulBlockQuantizedFp4Weight"
+                | "MatMulBlockQuantizedFp8Weight"
+                | "MRotaryEmbedding"
+                | "GatedAdd"
+                | "GatedRMSNorm"
+                | "LinearAttentionGate"
+                | "LinearAttention"
+        )
+        && opset == 1
+    {
+        return Some(&[]);
+    }
+    if node.domain == "ai.onnx.ml"
+        && opset >= 1
+        && matches!(
+            op,
+            "ArrayFeatureExtractor"
+                | "Binarizer"
+                | "FeatureVectorizer"
+                | "Imputer"
+                | "LinearClassifier"
+                | "LinearRegressor"
+                | "Normalizer"
+                | "OneHotEncoder"
+                | "Scaler"
+                | "SVMClassifier"
+                | "SVMRegressor"
+        )
+    {
+        return Some(&[]);
+    }
     if node.is_default_domain() {
         // Constant axes remain metadata-only in the legacy rule. Dynamic axes
         // use the canonical native validator through the host-value adapter.
@@ -101,11 +150,29 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             return Some(&[1]);
         }
         match (op, opset) {
-            ("Det", 11)
-            | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)
-            | ("RNN", 1 | 14)
-            | ("ReverseSequence", 10) => return Some(&[]),
+            ("RandomNormal" | "RandomNormalLike" | "RandomUniform" | "RandomUniformLike", 1..)
+            | ("Bernoulli", 15..)
+            | ("Multinomial", 7..)
+            | ("Det", 11..)
+            | ("TfIdfVectorizer", 9..)
+            | ("NegativeLogLikelihoodLoss" | "SoftmaxCrossEntropyLoss", 12..)
+            | ("RNN", 1)
+            | ("RNN" | "GRU" | "LSTM", 7..)
+            | ("GridSample", 16..)
+            | ("RoiAlign", 10..)
+            | ("MaxRoiPool", 1..)
+            | ("ReverseSequence" | "ConvInteger" | "QLinearConv", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
+            ("AffineGrid", 20..) | ("CenterCropPad", 18..) | ("OneHot", 11..) => return Some(&[1]),
+            ("Resize", 10) => return Some(&[1]),
+            ("Upsample", 1..=8) => return Some(&[]),
+            ("Upsample", 9) => return Some(&[1]),
+            ("Resize", 11..) => return Some(&[2, 3]),
+            ("Col2Im", 18..) => return Some(&[1, 2]),
+            ("STFT", 17..) => return Some(&[1, 3]),
+            ("MelWeightMatrix", 17..) => return Some(&[0, 1]),
+            ("Range", 11..) => return Some(&[0, 1, 2]),
+            ("Size", 1..) | ("Dropout", 13..) => return Some(&[]),
             _ => {}
         }
         if (op == "DeformConv" && opset >= 19)
@@ -115,8 +182,8 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         }
         if opset >= 27 {
             match op {
-                "CausalConvWithState" | "LinearAttention" if opset <= 28 => return Some(&[]),
-                "Range" => return Some(&[0, 1, 2]),
+                "CausalConvWithState" if opset <= 28 => return Some(&[]),
+                "LinearAttention" => return Some(&[]),
                 _ => {}
             }
         }
@@ -129,6 +196,16 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         if opset >= 29 && onnx_runtime_ir::packed_routed::OPS.contains(&op) {
             return Some(if op == "Unpack" { &[1] } else { &[] });
         }
+    } else if node.domain == "com.microsoft"
+        && matches!(
+            op,
+            "GatherBlockQuantized"
+                | onnx_runtime_ir::packed_ssm::VARLEN_CONV
+                | onnx_runtime_ir::packed_ssm::GATED_DELTA
+        )
+        && opset >= 1
+    {
+        return Some(&[]);
     } else if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && matches!(
             op,
@@ -341,6 +418,58 @@ mod tests {
         device: DeviceId,
     ) -> TensorView<'a> {
         TensorView::new(DevicePtr(data.cast()), dtype, shape, strides, device)
+    }
+
+    #[test]
+    fn classification_losses_route_new_ops_with_metadata_only() {
+        let scores = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        let labels = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Int64,
+            &[2],
+            &[1],
+            DeviceId::cpu(),
+        );
+        for op in ["NegativeLogLikelihoodLoss", "SoftmaxCrossEntropyLoss"] {
+            assert_eq!(native_shape_operands(&node_at(op, 2, Some(11))), None);
+            for opset in [12, 13, 22, 23] {
+                let node = node_at(op, 2, Some(opset));
+                let operands = native_shape_operands(&node).expect("metadata-only loss rule");
+                assert!(operands.is_empty());
+                assert_eq!(
+                    infer_native_node(&node, &[scores, labels], |index| operands.contains(&index)),
+                    SharedShapeResult::Resolved(vec![vec![]])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn determinant_uses_metadata_at_and_after_its_initial_opset() {
+        let x = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 3, 4, 4],
+            &[48, 16, 4, 1],
+            DeviceId::cpu(),
+        );
+        assert_eq!(native_shape_operands(&node_at("Det", 1, Some(10))), None);
+        for opset in [11, 22, 29] {
+            let node = node_at("Det", 1, Some(opset));
+            let operands = native_shape_operands(&node).expect("metadata-only Det rule");
+            assert!(operands.is_empty());
+            assert_eq!(
+                infer_native_node(&node, std::slice::from_ref(&x), |index| operands
+                    .contains(&index)),
+                SharedShapeResult::Resolved(vec![vec![2, 3]])
+            );
+        }
     }
 
     #[test]

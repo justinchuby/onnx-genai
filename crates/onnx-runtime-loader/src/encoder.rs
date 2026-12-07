@@ -338,6 +338,25 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     })
 }
 
+/// Project the executable model-function IR body back to its declaration ABI.
+/// Reject local initializer storage and conflicting import scopes, which a
+/// FunctionProto cannot encode independently of its declaration.
+pub fn encode_model_function(
+    function: &onnx_runtime_ir::ModelFunction,
+) -> Result<FunctionProto, LoaderError> {
+    let imports = crate::graph_builder::import_opsets(
+        &function.declaration.opset_import,
+        "model-local function verification",
+    )?;
+    if !function.body.initializers.is_empty() || function.body.opset_imports != imports {
+        return Err(LoaderError::GraphBuild(
+            "model-local function body has initializers or imports inconsistent with its declaration".into(),
+        ));
+    }
+    let mut names = ExportNames::new(&function.body)?;
+    encode_function_proto(function, None, &mut names)
+}
+
 fn encode_function_proto<'a>(
     function: &'a onnx_runtime_ir::ModelFunction,
     weights: Option<&WeightStore>,

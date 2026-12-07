@@ -75,7 +75,12 @@ impl InferenceRegistry {
     /// registration with the greatest `min_opset <= version`.
     pub fn get(&self, domain: &str, op: &str, version: u64) -> Option<InferenceFn> {
         let key = (normalize_domain(domain).to_string(), op.to_string());
-        let entry = self.handlers.get(&key)?;
+        let Some(entry) = self.handlers.get(&key) else {
+            return (domain == "pkg.onnax"
+                && version == 1
+                && onnx_runtime_ir::attention_vjp::AttentionVjp::parse(op).is_some())
+            .then_some(crate::handlers::custom_ops::attention_vjp);
+        };
         let index = entry.partition_point(|&(min_opset, _, _)| min_opset <= version);
         let &(_, max_opset, rule) = entry.get(index.checked_sub(1)?)?;
         (version <= max_opset).then_some(rule)

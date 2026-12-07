@@ -1578,6 +1578,15 @@ pub struct EngineConfig {
     /// Native decoder device override. `None` follows the execution provider in
     /// [`onnx_genai_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
+    /// Varying ONNX port axes for device-owned KV on standard text generation.
+    /// When set, package load requires a strict native plugin with a shared
+    /// tensor allocator. Decoder port roles come from the package workflow.
+    #[cfg(feature = "native-backend")]
+    pub native_shared_kv_axes: Option<Vec<(String, usize, crate::NativeDecodeExtent)>>,
+    /// Maximum idle compiled shape profiles retained by shared KV generation.
+    /// Each profile may retain GPU memory. None releases profiles as requests advance.
+    #[cfg(feature = "native-backend")]
+    pub native_shared_kv_profile_cache: Option<std::num::NonZeroUsize>,
     /// Persistent native decode batch extent: how many sequences one fused
     /// forward advances (#750). `None` defers to
     /// `ONNX_GENAI_NATIVE_DECODE_BATCH`, which defaults to `1`.
@@ -1669,6 +1678,10 @@ impl Default for EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
             native_device: None,
+            #[cfg(feature = "native-backend")]
+            native_shared_kv_axes: None,
+            #[cfg(feature = "native-backend")]
+            native_shared_kv_profile_cache: None,
             native_decode_batch: None,
             native_state_files: NativeStateFilePolicy::Disabled,
             #[cfg(feature = "native-backend")]

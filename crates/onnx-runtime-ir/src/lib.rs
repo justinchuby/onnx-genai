@@ -48,6 +48,7 @@
 
 pub mod affine_gather;
 mod arena;
+pub mod attention_vjp;
 pub mod causal_conv_with_state;
 pub mod conv;
 pub mod deform_conv;
@@ -67,20 +68,29 @@ mod graph_extraction;
 pub mod graph_io;
 pub mod graph_rewrite;
 mod graph_view;
+pub mod image_decoder;
 pub mod int16_quantization;
 mod layout;
 pub mod linear_attention;
+pub mod linear_classifier;
+pub mod linear_regressor;
 pub mod lp_pool;
+pub mod matmul;
+pub mod matrix_ops;
 pub mod max_roi_pool;
 pub mod max_unpool;
 pub mod modulo;
+pub mod moe;
 mod node;
+pub mod onnax;
+mod onnax_attention_pullback;
 pub mod onnx;
 pub mod opset26;
 pub mod packed_arithmetic;
 pub mod packed_integer;
 pub mod packed_matmul;
 pub mod packed_routed;
+pub mod packed_ssm;
 pub mod pad;
 pub mod parameter_overlay;
 pub mod pattern;
@@ -88,11 +98,15 @@ pub mod pooling;
 pub mod qlinear_matmul;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
+pub mod range;
 pub mod roi_align;
 pub mod routed_moe;
 pub mod scatter;
 pub mod space_depth;
+pub mod split;
 pub mod standard_math;
+pub mod svm_classifier;
+pub mod svm_regressor;
 pub mod topk;
 pub mod trig;
 pub mod weight_layout;
@@ -131,7 +145,7 @@ pub use einsum::{
     EinsumTemporaryValuePlan, EinsumUnaryReductionPlan, EinsumUnsupportedReason, EinsumValueId,
 };
 pub use error::{GraphError, IrError, Result};
-pub use graph::{Graph, GraphAttribute, ModelFunction, ModelFunctionKey};
+pub use graph::{Graph, GraphAttribute, ModelFunction, ModelFunctionKey, function_has_local_calls};
 pub use graph_view::{ConsumerUse, FrozenGraph, GraphView, GraphViewCache, NodeIndex, ValueIndex};
 pub use layout::{
     ContiguousStridePlan, MemoryFormat, TensorLayout, ViewElementRange, ViewElementRangeError,

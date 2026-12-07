@@ -19,6 +19,17 @@ pub fn matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// MatMulInteger has MatMul's shape and an INT32 output.
+fn matmul_integer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let a = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
+    let b = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
+    if let (Some(a), Some(b)) = (a, b) {
+        let shape = matmul_shape(ctx, &a, &b, "MatMulInteger")?;
+        ctx.set_output(0, DataType::Int32, shape);
+    }
+    Ok(())
+}
+
 /// `QLinearMatMul` has MatMul's NumPy shape semantics; its output type is the
 /// type of `y_zero_point` (input 7).
 pub fn qlinear_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -61,6 +72,43 @@ pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     Ok(())
 }
 
+/// Block FP8 weights store output channels on axis zero and K on axis one.
+fn block_fp8_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(activation), Some(weight), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let [prefix @ .., k] = activation else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: 0,
+            detail: "activation must have a final K dimension".into(),
+        });
+    };
+    let [n, weight_k] = weight else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 1,
+            rank: weight.len(),
+            detail: "FP8 weight must have shape [N, K]".into(),
+        });
+    };
+    if let (Some(k), Some(weight_k)) = (k.as_const(), weight_k.as_const())
+        && k != weight_k
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K {k} must equal weight K {weight_k}"),
+        });
+    }
+    let mut output = prefix.to_vec();
+    output.push(n.clone());
+    ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
 /// Native packed arithmetic is validated independently of output shape.
 fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(ctx.node).map_err(
@@ -97,44 +145,11 @@ pub fn fused_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// Reorder a FusedMatMul operand's dims into the plain-MatMul `[batch…, row,
-/// col]` layout given its `trans` / `trans_batch` flags.
-///
-/// Mirrors ORT's `FusedMatMulShapeInference` (contrib_defs.cc): `trans` swaps
-/// the trailing row/col pair; `trans_batch` relocates the *leading* batch axis
-/// into the row slot (moving the remaining leading dims `1..rank-1` into the
-/// batch prefix). A rank-≤1 (vector) operand is returned unchanged — numpy
-/// transpose of a vector is a no-op, matching ORT which forces the flags off.
 fn apply_fused_trans(raw: &[DimExpr], trans: bool, trans_batch: bool) -> Vec<DimExpr> {
-    let rank = raw.len();
-    if rank < 2 {
-        return raw.to_vec();
-    }
-    let mut out = Vec::with_capacity(rank);
-    // Batch prefix: dims `1..rank-1` when relocating the leading batch axis,
-    // else the leading `0..rank-2`.
-    let (start, end) = if trans_batch {
-        (1, rank - 1)
-    } else {
-        (0, rank - 2)
-    };
-    out.extend_from_slice(&raw[start..end]);
-    // Row (M) then col (K) indices, per ORT's dim-selection expressions.
-    let row_idx = if trans {
-        rank - 1
-    } else if trans_batch {
-        0
-    } else {
-        rank - 2
-    };
-    let col_idx = if trans {
-        if trans_batch { 0 } else { rank - 2 }
-    } else {
-        rank - 1
-    };
-    out.push(raw[row_idx].clone());
-    out.push(raw[col_idx].clone());
-    out
+    onnx_runtime_ir::matmul::fused_operand_axes(raw.len(), trans, trans_batch)
+        .into_iter()
+        .map(|axis| raw[axis].clone())
+        .collect()
 }
 
 /// Compute the output shape of `A @ B` following `numpy.matmul`.
@@ -750,16 +765,121 @@ pub fn det(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 /// Register the linear-algebra family.
+/// NVFP4 is arranged as [N,K/2] raw bytes, two E2M1 weights per byte.
+pub fn block_fp4_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(activation), Some(weight), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "MatMulBlockQuantizedFp4Weight".into(),
+        detail,
+    };
+    let Some((k, prefix)) = activation.split_last() else {
+        return Err(invalid("activation must have rank at least one".into()));
+    };
+    let [n, pairs] = weight else {
+        return Err(invalid("packed weight must have shape [N,K/2]".into()));
+    };
+    if let (Some(k), Some(pairs)) = (k.as_const(), pairs.as_const())
+        && pairs.checked_mul(2) != Some(k)
+    {
+        return Err(invalid(format!(
+            "activation K={k} must equal twice the packed weight width {pairs}"
+        )));
+    }
+    let mut output = prefix.to_vec();
+    output.push(n.clone());
+    ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
+fn cdist(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    onnx_runtime_ir::matrix_ops::MatrixOp::from_node(ctx.node).map_err(|detail| {
+        ShapeInferError::Invalid {
+            op: "CDist".into(),
+            detail: detail.into(),
+        }
+    })?;
+    let (Some(a), Some(b), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: "CDist".into(),
+        detail: detail.into(),
+    };
+    let ([m, n], [k, features]) = (a, b) else {
+        return Err(invalid("A and B must be matrices [M,N] and [K,N]"));
+    };
+    if matches!((n.as_const(), features.as_const()), (Some(a), Some(b)) if a != b) {
+        return Err(invalid("A and B feature dimensions must match"));
+    }
+    if !matches!(dtype, DataType::Float32 | DataType::Float64) || Some(dtype) != ctx.input_dtype(1)
+    {
+        return Err(invalid("A and B must share float32 or float64 dtype"));
+    }
+    ctx.set_output(0, dtype, vec![m.clone(), k.clone()]);
+    Ok(())
+}
+
+fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    onnx_runtime_ir::matrix_ops::MatrixOp::from_node(ctx.node).map_err(|detail| {
+        ShapeInferError::Invalid {
+            op: "Inverse".into(),
+            detail: detail.into(),
+        }
+    })?;
+    let (Some(x), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: "Inverse".into(),
+        detail: detail.into(),
+    };
+    let [.., m, n] = x else {
+        return Err(invalid(
+            "input must have rank >= 2 and square trailing dimensions",
+        ));
+    };
+    if matches!((m.as_const(), n.as_const()), (Some(a), Some(b)) if a != b) {
+        return Err(invalid("input trailing dimensions must be square"));
+    }
+    if !matches!(dtype, DataType::Float32 | DataType::Float64) {
+        return Err(invalid("input must have float32 or float64 dtype"));
+    }
+    let shape = x.to_vec();
+    ctx.set_output(0, dtype, shape);
+    Ok(())
+}
+
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "MatMul", 1, matmul);
+    reg.register("", "MatMulInteger", 10, matmul_integer);
     reg.register("", "QLinearMatMul", 10, qlinear_matmul);
     reg.register("", "Gemm", 1, gemm);
     reg.register("", "Det", 11, det);
+    reg.register("com.microsoft", "CDist", 1, cdist);
+    reg.register("com.microsoft", "Inverse", 1, inverse);
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMatMul",
         1,
         packed_quantized_matmul,
+    );
+    reg.register(
+        "com.microsoft",
+        "MatMulBlockQuantizedFp8Weight",
+        1,
+        block_fp8_matmul,
+    );
+    reg.register(
+        "com.microsoft",
+        "MatMulBlockQuantizedFp4Weight",
+        1,
+        block_fp4_matmul,
     );
     reg.register("com.microsoft", "MatMulNBits", 1, quantized_matmul);
     // com.microsoft fused matmul honors transA/transB/transBatch attributes.

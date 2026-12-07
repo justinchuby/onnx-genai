@@ -24,6 +24,8 @@ fn plugin(host_arenas: Option<NativePluginHostArenaCapacities>) -> NativeDecodeD
         library,
         registration_name: None,
         provider_name: "mlx".into(),
+        require_full_graph: false,
+        dimension_overrides: Vec::new(),
         host_arenas,
     }
 }

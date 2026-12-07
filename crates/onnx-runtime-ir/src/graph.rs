@@ -175,6 +175,36 @@ impl ModelFunctionKey {
     }
 }
 
+/// Whether a FunctionProto refers to a model-local operator in its enclosing
+/// model catalog, including calls nested inside graph attributes.
+pub fn function_has_local_calls(
+    function: &FunctionProto,
+    mut contains: impl FnMut(&str, &str, &str) -> bool,
+) -> bool {
+    fn visit(
+        nodes: &[crate::onnx::NodeProto],
+        contains: &mut impl FnMut(&str, &str, &str) -> bool,
+    ) -> bool {
+        nodes.iter().any(|node| {
+            contains(
+                crate::normalize_domain(&node.domain),
+                &node.op_type,
+                &node.overload,
+            ) || node.attribute.iter().any(|attribute| {
+                attribute
+                    .g
+                    .as_ref()
+                    .is_some_and(|graph| visit(&graph.node, contains))
+                    || attribute
+                        .graphs
+                        .iter()
+                        .any(|graph| visit(&graph.node, contains))
+            })
+        })
+    }
+    visit(&function.node, &mut contains)
+}
+
 /// A model-local ONNX function body converted into IR for late legalization.
 #[derive(Clone, Debug)]
 pub struct ModelFunction {

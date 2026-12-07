@@ -161,7 +161,11 @@ fn stock_export_keeps_linear_attention_as_fused_op_with_zero_scans() -> anyhow::
     let bytes = std::fs::read(dir.join("model.onnx"))?;
     // Same predicate the session builds: keep a function call as an op iff this
     // EP's claim gate reports a fused kernel for it.
-    let keep = |node: &onnx_runtime_ir::Node, opset: u64, dtypes: &[onnx_runtime_ir::DataType]| {
+    let keep = |node: &onnx_runtime_ir::Node,
+                opset: u64,
+                dtypes: &[onnx_runtime_ir::DataType],
+                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                _local_calls: bool| {
         ep.supports_op(node, opset, &[], dtypes, &[]).is_supported()
     };
     let (graph, _weights) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(

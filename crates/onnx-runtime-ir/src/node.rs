@@ -81,6 +81,9 @@ pub struct Node {
     // Native-only ownership: explicitly absent from ONNX encoding. Cloning a
     // graph shares this actual artifact, never a numeric model-selected handle.
     runtime_artifact: Option<RuntimeArtifact>,
+    // Provider-local discriminator obtained through trusted body verification.
+    // This field is never encoded in a model or read from model attributes.
+    verified_function_specialization: Option<std::num::NonZeroU8>,
 }
 
 impl Node {
@@ -115,6 +118,7 @@ impl Node {
             device: None,
             exec_order: None,
             runtime_artifact: None,
+            verified_function_specialization: None,
         }
     }
 
@@ -125,6 +129,16 @@ impl Node {
         self.runtime_artifact = Some(RuntimeArtifact(artifact));
     }
     /// Whether this node already owns native runtime compilation state.
+    /// Attach a provider-local tag after checking the complete local function.
+    pub fn set_verified_function_specialization(&mut self, tag: Option<std::num::NonZeroU8>) {
+        self.verified_function_specialization = tag;
+    }
+
+    /// Provider-local tag verified by the host before projecting this node.
+    pub fn verified_function_specialization(&self) -> Option<std::num::NonZeroU8> {
+        self.verified_function_specialization
+    }
+
     pub fn has_runtime_artifact(&self) -> bool {
         self.runtime_artifact.is_some()
     }

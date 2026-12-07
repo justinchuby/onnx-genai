@@ -57,7 +57,7 @@ use std::sync::OnceLock;
 /// Outcome of the one pin attempt this process makes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinOutcome {
-    /// The extra reference was taken; the library will not be unmapped.
+    /// The loader keeps this library mapped for the lifetime of the process.
     Pinned,
     /// This code is running from the main executable, not from a dynamically
     /// loaded object. There is no loader reference to drop and nothing to
@@ -115,10 +115,11 @@ pub fn pin_outcome() -> Option<PinOutcome> {
 /// ask the platform loader which module we are. It must be a real, non-generic
 /// function defined in this crate: a generic or `#[inline]` function can be
 /// instantiated into a different codegen unit or crate.
+#[cfg(any(windows, all(unix, not(target_os = "emscripten"))))]
 #[inline(never)]
 extern "C" fn address_anchor() {}
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn pin_once() -> PinOutcome {
     use std::ffi::CStr;
 
@@ -174,7 +175,7 @@ fn pin_once() -> PinOutcome {
 
 /// Whether `name` and `other` name the same file on disk, comparing canonical
 /// paths so a relative `dli_fname` or a symlinked target still matches.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn same_file(name: &std::ffi::CStr, other: Option<&std::path::Path>) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
@@ -186,6 +187,14 @@ fn same_file(name: &std::ffi::CStr, other: Option<&std::path::Path>) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => this == other,
     }
+}
+
+#[cfg(target_os = "emscripten")]
+fn pin_once() -> PinOutcome {
+    // Emscripten's dlclose only validates the handle and leaves the side
+    // module loaded. Its dladdr is a stub, so ELF address discovery cannot
+    // take another reference. Browser hosts also open with RTLD_NODELETE.
+    PinOutcome::Pinned
 }
 
 #[cfg(windows)]
@@ -249,7 +258,7 @@ mod tests {
     /// The executable arm must be reached by *detection*, not by a failed
     /// `dlopen` that happens to look benign. If `same_file` stopped matching,
     /// this process would report `Failed` and the distinction would be lost.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     #[test]
     fn a_statically_linked_binary_is_recognised_rather_than_failing() {
         assert_eq!(
@@ -261,7 +270,7 @@ mod tests {
 
     /// `address_anchor` must resolve to this object rather than to a shared
     /// runtime. Without this, the pin could silently pin libc.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     #[test]
     fn the_anchor_address_resolves_to_this_object() {
         let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };

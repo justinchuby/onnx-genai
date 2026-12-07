@@ -4,6 +4,12 @@ use crate::{EpError, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Dim, Node, Shape};
 
 pub const OP: &str = "NegativeLogLikelihoodLoss";
+pub const SOFTMAX_CROSS_ENTROPY: &str = "SoftmaxCrossEntropyLoss";
+
+pub fn is_loss(node: &Node) -> bool {
+    onnx_runtime_ir::is_default_domain(&node.domain)
+        && matches!(node.op_type.as_str(), OP | SOFTMAX_CROSS_ENTROPY)
+}
 pub const VERSIONS: [u64; 3] = [12, 13, 22];
 pub const EDGE_DTYPES: &[DataType] = &[
     DataType::Float16,
@@ -39,6 +45,7 @@ pub struct Loss {
     pub reduction: Reduction,
     pub ignore_index: Option<i64>,
     version: u64,
+    softmax: bool,
 }
 
 pub struct Dimensions {
@@ -49,6 +56,9 @@ pub struct Dimensions {
 
 impl Loss {
     pub fn from_node(node: &Node, version: u64) -> Result<Self> {
+        let softmax = node.op_type == SOFTMAX_CROSS_ENTROPY;
+        let op = if softmax { SOFTMAX_CROSS_ENTROPY } else { OP };
+        let fail = |detail: &str| EpError::KernelFailed(format!("{op}: {detail}"));
         let reduction = match node.attr("reduction") {
             None => Reduction::Mean,
             Some(attr) => match attr.as_str() {
@@ -69,7 +79,24 @@ impl Loss {
             reduction,
             ignore_index,
             version,
+            softmax,
         })
+    }
+
+    pub fn is_softmax(self) -> bool {
+        self.softmax
+    }
+
+    pub fn op(self) -> &'static str {
+        if self.softmax {
+            SOFTMAX_CROSS_ENTROPY
+        } else {
+            OP
+        }
+    }
+
+    fn fail(self, detail: impl std::fmt::Display) -> EpError {
+        EpError::KernelFailed(format!("{}: {detail}", self.op()))
     }
 
     fn validate_dtypes(&self, x: DataType, target: DataType, weight: DataType) -> Result<()> {
@@ -77,12 +104,12 @@ impl Loss {
             DataType::Undefined | DataType::Float16 | DataType::Float32 | DataType::Float64 => {}
             DataType::BFloat16 if self.version >= VERSIONS[2] => {}
             DataType::BFloat16 => {
-                return Err(fail(
+                return Err(self.fail(
                     "BF16 requires opset 22 or later; upgrade the model or use a pre-22 floating-point input type",
                 ));
             }
             _ => {
-                return Err(fail(format!(
+                return Err(self.fail(format!(
                     "input must be f16, f32, f64, or (since opset 22) BF16, got {x:?}"
                 )));
             }
@@ -91,12 +118,10 @@ impl Loss {
             target,
             DataType::Undefined | DataType::Int32 | DataType::Int64
         ) {
-            return Err(fail(format!(
-                "target must be Int32 or Int64, got {target:?}"
-            )));
+            return Err(self.fail(format!("target must be Int32 or Int64, got {target:?}")));
         }
         if weight != DataType::Undefined && x != DataType::Undefined && weight != x {
-            return Err(fail(format!(
+            return Err(self.fail(format!(
                 "weight dtype {weight:?} must match input dtype {x:?}"
             )));
         }
@@ -105,13 +130,15 @@ impl Loss {
 
     pub fn validate(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<Dimensions> {
         if !(2..=3).contains(&inputs.len())
-            || outputs.len() != 1
+            || !(1..=1 + usize::from(self.softmax)).contains(&outputs.len())
             || inputs[..2].iter().any(TensorView::is_absent)
             || outputs[0].is_absent()
         {
-            return Err(fail(
-                "expected input, target, optional weight, and one loss output",
-            ));
+            return Err(self.fail(if self.softmax {
+                "expected scores, labels, optional weights, loss output, and optional log_prob output"
+            } else {
+                "expected input, target, optional weight, and one loss output"
+            }));
         }
         let (x, target, out) = (&inputs[0], &inputs[1], &outputs[0]);
         let weight = weight(inputs);
@@ -124,14 +151,14 @@ impl Loss {
             || target.dtype == DataType::Undefined
             || weight.is_some_and(|v| v.dtype == DataType::Undefined)
         {
-            return Err(fail("concrete input tensors must have defined dtypes"));
+            return Err(self.fail("concrete input tensors must have defined dtypes"));
         }
         if x.shape.len() < 2
             || target.shape.len() != x.shape.len() - 1
             || target.shape[0] != x.shape[0]
             || target.shape[1..] != x.shape[2..]
         {
-            return Err(fail(format!(
+            return Err(self.fail(format!(
                 "expected input [N,C,...] and target [N,...], got {:?} and {:?}",
                 x.shape, target.shape
             )));
@@ -140,7 +167,7 @@ impl Loss {
         if let Some(w) = weight
             && w.shape != [classes]
         {
-            return Err(fail(format!(
+            return Err(self.fail(format!(
                 "weight must have shape [{classes}], got {:?}",
                 w.shape
             )));
@@ -151,14 +178,23 @@ impl Loss {
             &[]
         };
         if out.shape != shape || out.dtype != x.dtype {
-            return Err(fail(format!(
+            return Err(self.fail(format!(
                 "loss must have dtype {:?} and shape {shape:?}, got {:?} {:?}",
                 x.dtype, out.dtype, out.shape
             )));
         }
+        if let Some(log_prob) = outputs.get(1).filter(|output| !output.is_absent()) {
+            if log_prob.shape != x.shape || log_prob.dtype != x.dtype {
+                return Err(self.fail(format!(
+                    "log_prob must match input dtype {:?} and shape {:?}, got {:?} {:?}",
+                    x.dtype, x.shape, log_prob.dtype, log_prob.shape
+                )));
+            }
+            log_prob.validate()?;
+        }
         let product = |a: usize, b: usize| {
             a.checked_mul(b)
-                .ok_or_else(|| fail("input or target element count overflows usize"))
+                .ok_or_else(|| self.fail("input or target element count overflows usize"))
         };
         let spatial = if target.shape.contains(&0) {
             0
@@ -184,7 +220,7 @@ impl Loss {
             return Ok(None);
         }
         usize::try_from(value).ok().filter(|&v| v < classes).map(Some).ok_or_else(|| {
-            fail(format!("target[{pos}] is {value}; expected a class in [0, {classes}) or ignore_index {:?}", self.ignore_index))
+            self.fail(format!("target[{pos}] is {value}; expected a class in [0, {classes}) or ignore_index {:?}", self.ignore_index))
         })
     }
 }
@@ -199,7 +235,7 @@ pub fn unsupported_reason(
     shapes: &[Shape],
     dtypes: &[DataType],
 ) -> Option<String> {
-    if node.op_type != OP || !matches!(node.domain.as_str(), "" | "ai.onnx") {
+    if !is_loss(node) {
         return None;
     }
     let check = || {
@@ -208,7 +244,7 @@ pub fn unsupported_reason(
         loss.validate_dtypes(dtype(0), dtype(1), dtype(2))?;
         if let Some(x) = shapes.first() {
             if x.len() < 2 {
-                return Err(fail(format!("input must have shape [N,C,...], got {x:?}")));
+                return Err(loss.fail(format!("input must have shape [N,C,...], got {x:?}")));
             }
             if let Some(target) = shapes.get(1) {
                 let expected = x.iter().take(1).chain(x.iter().skip(2));
@@ -217,7 +253,7 @@ pub fn unsupported_reason(
                         .zip(target.iter())
                         .any(|(a, b)| matches!((a, b), (Dim::Static(a), Dim::Static(b)) if a != b))
                 {
-                    return Err(fail(format!(
+                    return Err(loss.fail(format!(
                         "target must match input shape without the class axis, got {target:?} for {x:?}"
                     )));
                 }
@@ -226,8 +262,4 @@ pub fn unsupported_reason(
         Ok(())
     };
     check().err().map(|err| err.to_string())
-}
-
-fn fail(detail: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("{OP}: {detail}"))
 }

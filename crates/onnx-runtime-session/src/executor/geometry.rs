@@ -440,6 +440,7 @@ pub(super) fn bounded_compress_condition(dtype: DataType, shape: &[usize]) -> bo
 pub(super) fn reads_float_shape_input(node: &Node, input_index: usize, opset: u64) -> bool {
     node.is_default_domain()
         && ((node.op_type == "Resize" && input_index == if opset == 10 { 1 } else { 2 })
+            || (node.op_type == "Range" && opset >= 11 && input_index < 3)
             || (node.op_type == "NonMaxSuppression" && matches!(input_index, 0 | 1 | 3 | 4)))
 }
 

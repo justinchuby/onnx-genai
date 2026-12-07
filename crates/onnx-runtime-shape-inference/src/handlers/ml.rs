@@ -31,8 +31,8 @@ fn float_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// `ArrayFeatureExtractor` selects the trailing features named by its rank-1
-/// index tensor, replacing the final extent with the index count.
+/// `ArrayFeatureExtractor` replaces the trailing extent with the flattened
+/// index count and treats rank-one input as one row.
 fn array_feature_extractor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
@@ -48,18 +48,195 @@ fn array_feature_extractor(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
     let Some(indices) = ctx.input_shape(1) else {
         return Ok(());
     };
-    if indices.len() != 1 {
-        return Err(ShapeInferError::InvalidRank {
-            op: "ArrayFeatureExtractor".into(),
-            index: 1,
-            rank: indices.len(),
-            detail: "indices must be rank 1".into(),
-        });
-    }
+    let count = indices
+        .iter()
+        .fold(DimExpr::constant(1), |count, dim| count.mul(dim));
     let mut shape = input.shape;
     shape.pop();
-    shape.push(indices[0].clone());
+    if shape.is_empty() {
+        shape.push(DimExpr::constant(1));
+    }
+    shape.push(count);
     ctx.set_output(0, input.dtype, shape);
+    Ok(())
+}
+
+/// FeatureVectorizer concatenates feature blocks with declared widths.
+fn feature_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(dimensions) = ctx
+        .node
+        .attr("inputdimensions")
+        .and_then(Attribute::as_ints)
+    else {
+        return Err(ShapeInferError::Invalid {
+            op: "FeatureVectorizer".into(),
+            detail: "inputdimensions must be an integer array with one width per input".into(),
+        });
+    };
+    let width = (dimensions.len() == ctx.num_inputs() && !dimensions.is_empty())
+        .then(|| {
+            dimensions.iter().try_fold(0i64, |sum, &n| {
+                (n > 0).then(|| sum.checked_add(n)).flatten()
+            })
+        })
+        .flatten()
+        .ok_or_else(|| ShapeInferError::Invalid {
+            op: "FeatureVectorizer".into(),
+            detail:
+                "each input requires a positive width and total output width must be representable"
+                    .into(),
+        })?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let rows = match shape {
+        [_] => DimExpr::constant(1),
+        [rows, _] => rows.clone(),
+        _ => {
+            return Err(ShapeInferError::InvalidRank {
+                op: "FeatureVectorizer".into(),
+                index: 0,
+                rank: shape.len(),
+                detail: "input tensors must have rank 1 or 2".into(),
+            });
+        }
+    };
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(width)]);
+    Ok(())
+}
+
+/// OneHotEncoder appends the cardinality of the category list to the input.
+fn one_hot_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let categories = match (ctx.node.attr("cats_int64s"), ctx.node.attr("cats_strings")) {
+        (Some(Attribute::Ints(values)), None) => values.len(),
+        (None, Some(Attribute::Strings(values))) => values.len(),
+        _ => {
+            return Err(ShapeInferError::Invalid {
+                op: "OneHotEncoder".into(),
+                detail: "expected exactly one typed category list, cats_int64s or cats_strings"
+                    .into(),
+            });
+        }
+    };
+    if let Some(input) = ctx.input_shape(0) {
+        let mut output = input.to_vec();
+        output.push(DimExpr::constant(categories as i64));
+        ctx.set_output(0, DataType::Float32, output);
+    }
+    Ok(())
+}
+
+/// LinearClassifier emits one label and a score vector per example.
+fn linear_classifier(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "LinearClassifier".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::linear_classifier::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if let (Some(features), Some(expected)) = (features.as_const(), attrs.features)
+        && usize::try_from(features).ok() != Some(expected)
+    {
+        return Err(invalid(format!(
+            "model coefficients require {expected} features"
+        )));
+    }
+    let classes =
+        i64::try_from(attrs.classes()).map_err(|_| invalid("class count exceeds i64".into()))?;
+    ctx.set_output(0, attrs.labels.dtype(), vec![rows.clone()]);
+    ctx.set_output(1, DataType::Float32, vec![rows, DimExpr::constant(classes)]);
+    Ok(())
+}
+
+/// Numeric regression swaps the feature axis for a fixed target count.
+fn linear_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "LinearRegressor".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::linear_regressor::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if features
+        .as_const()
+        .is_some_and(|n| usize::try_from(n).ok() != Some(attrs.features))
+    {
+        return Err(invalid(format!(
+            "model coefficients require {} features, got {features:?}",
+            attrs.features
+        )));
+    }
+    let targets =
+        i64::try_from(attrs.targets).map_err(|_| invalid("targets exceed i64 range".into()))?;
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(targets)]);
+    Ok(())
+}
+
+fn svm_classifier(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "SVMClassifier".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::svm_classifier::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if let Some(features) = features.as_const()
+        && usize::try_from(features).ok() != Some(attrs.features)
+    {
+        return Err(invalid(format!(
+            "model requires {} input features",
+            attrs.features
+        )));
+    }
+    let scores =
+        i64::try_from(attrs.score_count).map_err(|_| invalid("score count exceeds i64".into()))?;
+    ctx.set_output(0, attrs.labels.dtype(), vec![rows.clone()]);
+    ctx.set_output(1, DataType::Float32, vec![rows, DimExpr::constant(scores)]);
+    Ok(())
+}
+
+fn svm_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "SVMRegressor".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::svm_regressor::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    if let Some(features) = shape.last().and_then(DimExpr::as_const)
+        && usize::try_from(features).ok() != Some(attrs.features)
+    {
+        return Err(invalid(format!(
+            "model requires {} input features",
+            attrs.features
+        )));
+    }
+    let rows = match shape {
+        [_] => DimExpr::constant(1),
+        [rows, _] => rows.clone(),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(1)]);
     Ok(())
 }
 
@@ -203,12 +380,18 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "ArrayFeatureExtractor", 1, array_feature_extractor);
     reg.register(ML, "Binarizer", 1, same_type);
     reg.register(ML, "CategoryMapper", 1, category_mapper);
+    reg.register(ML, "FeatureVectorizer", 1, feature_vectorizer);
     reg.register(ML, "Imputer", 1, same_type);
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
     reg.register(ML, "LabelEncoder", 2, label_encoder);
     reg.register(ML, "LabelEncoder", 4, label_encoder);
+    reg.register(ML, "LinearClassifier", 1, linear_classifier);
+    reg.register(ML, "LinearRegressor", 1, linear_regressor);
     reg.register(ML, "Normalizer", 1, float_output);
+    reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
     reg.register(ML, "Scaler", 1, float_output);
+    reg.register(ML, "SVMClassifier", 1, svm_classifier);
+    reg.register(ML, "SVMRegressor", 1, svm_regressor);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.
     reg.register(DEFAULT, "StringNormalizer", 10, string_normalizer);

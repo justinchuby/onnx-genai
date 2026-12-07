@@ -177,6 +177,80 @@ pub fn index_share(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// Packed QKV and separate inputs both return token-major rows.
+pub fn packed_multi_head_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    require_outputs(ctx, 1)?;
+    let Some(query) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (tokens, hidden) = match query {
+        [tokens, heads, projections, depth] => {
+            if projections.as_const().is_some_and(|count| count != 3) {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.op().into(),
+                    detail: "packed query must have three projection planes".into(),
+                });
+            }
+            (tokens.clone(), heads.mul(depth))
+        }
+        [tokens, _] => {
+            let tokens = tokens.clone();
+            let Some(value) = rank_shape(ctx, 2, 2)? else {
+                return Ok(());
+            };
+            (tokens, value[1].clone())
+        }
+        _ => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.op().into(),
+                detail: "query must be rank 2 or packed rank 4".into(),
+            });
+        }
+    };
+    if let Some(dtype) = ctx.input_dtype(0) {
+        ctx.set_output(0, dtype, vec![tokens, hidden]);
+    }
+    Ok(())
+}
+
+/// Paged attention returns token-major context and the physical cache tensors.
+pub fn paged_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(query) = rank_shape(ctx, 0, 2)? else {
+        return Ok(());
+    };
+    let Some(key_cache) = rank_shape(ctx, 3, 4)? else {
+        return Ok(());
+    };
+    let query_heads = positive_attr(ctx, "num_heads")?;
+    let configured_value_size = nonnegative_attr(ctx, "v_head_size", 0)?;
+    let value_depth = if configured_value_size == 0 {
+        key_cache[3].clone()
+    } else {
+        DimExpr::constant(configured_value_size)
+    };
+    let dtype = ctx.input_dtype(0).unwrap_or(DataType::Float16);
+    ctx.set_output(
+        0,
+        dtype,
+        vec![
+            query[0].clone(),
+            value_depth.mul(&DimExpr::constant(query_heads)),
+        ],
+    );
+    if ctx.num_outputs() >= 2
+        && let Some(dtype) = ctx.input_dtype(3)
+    {
+        ctx.set_output(1, dtype, key_cache);
+    }
+    if ctx.num_outputs() >= 3
+        && let Some(value_cache) = rank_shape(ctx, 4, 4)?
+        && let Some(dtype) = ctx.input_dtype(4)
+    {
+        ctx.set_output(2, dtype, value_cache);
+    }
+    Ok(())
+}
+
 /// `pkg.nxrt._private::VarlenAttention`: packed token-major attention. The output keeps
 /// query's total-token/head dimensions and uses value's head width.
 pub fn varlen_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -554,6 +628,13 @@ fn causal_conv_with_state_standard(ctx: &mut InferenceContext) -> Result<(), Sha
 pub fn linear_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let q_num_heads = int_attr(ctx, "q_num_heads", 0)?;
     let kv_num_heads = int_attr(ctx, "kv_num_heads", 0)?;
+    let window = int_attr(ctx, "state_window", 0)?;
+    if window < 0 {
+        return Err(ShapeInferError::Invalid {
+            op: "LinearAttention".into(),
+            detail: "state_window must be nonnegative".into(),
+        });
+    }
     if let (Some(query), Some(query_shape), Some(value_shape)) = (
         ctx.input_type(0).map(|t| t.dtype),
         ctx.input_shape(0).map(<[_]>::to_vec),
@@ -568,6 +649,16 @@ pub fn linear_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
             .checked_div(&c(kv_num_heads))
             .unwrap_or_else(DimExpr::overflow);
         let out_hidden = d_v.mul(&c(out_heads));
+        if ctx.num_outputs() >= 2 && !ctx.has_input(3) {
+            let d_k = query_shape[2]
+                .checked_div(&c(q_num_heads))
+                .unwrap_or_else(DimExpr::overflow);
+            let mut state = vec![query_shape[0].clone(), c(kv_num_heads), d_k, d_v];
+            if window != 0 {
+                state.insert(0, c(window));
+            }
+            ctx.set_output(1, query, state);
+        }
         ctx.set_output(
             0,
             query,
@@ -778,7 +869,12 @@ pub fn rotary_embedding(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
 pub fn gather_block_quantized(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let gather_axis = int_attr(ctx, "gather_axis", 0)?;
     let bits = int_attr(ctx, "bits", 4)?;
-    if gather_axis != 0 || bits <= 0 {
+    if (gather_axis != 0
+        && ctx
+            .input_shape(0)
+            .is_none_or(|shape| gather_axis != -(shape.len() as i64)))
+        || bits <= 0
+    {
         return Ok(());
     }
     // Only uint8-packed data stores several sub-byte elements per byte and needs
@@ -810,10 +906,101 @@ pub fn gather_block_quantized(ctx: &mut InferenceContext) -> Result<(), ShapeInf
     Ok(())
 }
 
+fn packed_ssm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::packed_ssm::{GATED_DELTA, GatedDelta, VarlenConv};
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let Some(dtype) = ctx.input_dtype(0) else {
+        return Ok(());
+    };
+    if ctx.node.op_type == GATED_DELTA {
+        let spec = GatedDelta::parse(ctx.node).map_err(&invalid)?;
+        if let (Some([tokens, packed]), Some([batch, heads, value, key])) =
+            (ctx.input_shape(0), ctx.input_shape(6))
+        {
+            let (tokens, packed, batch, heads, value, key) = (
+                tokens.clone(),
+                packed.clone(),
+                batch.clone(),
+                heads.clone(),
+                value.clone(),
+                key.clone(),
+            );
+            if spec.capacity > 0 {
+                let width = match packed
+                    .as_const()
+                    .zip(heads.as_const())
+                    .zip(value.as_const())
+                    .zip(key.as_const())
+                {
+                    Some((((p, h), v), k)) => spec
+                        .head_geometry(p as usize, h as usize, v as usize, k as usize)
+                        .map(|(_, width)| c(width as i64))
+                        .ok_or_else(|| {
+                            invalid("packed QKV/state head dimensions disagree".into())
+                        })?,
+                    None => ctx.fresh_dim(),
+                };
+                ctx.set_output(2, DataType::Float32, vec![batch.clone(), width]);
+            }
+            ctx.set_output(0, dtype, vec![tokens, heads.clone(), value.clone()]);
+            if spec.state_output {
+                ctx.set_output(1, DataType::Float32, vec![batch, heads, value, key]);
+            }
+        }
+    } else {
+        let spec = VarlenConv::parse(ctx.node).map_err(invalid)?;
+        if let (Some([tokens, channels]), Some([batch, _, history])) =
+            (ctx.input_shape(0), ctx.input_shape(4))
+        {
+            let (tokens, channels, batch, history) = (
+                tokens.clone(),
+                channels.clone(),
+                batch.clone(),
+                history.clone(),
+            );
+            if spec.capacity > 0 {
+                ctx.set_output(
+                    2,
+                    dtype,
+                    vec![batch.clone(), c(spec.capacity as i64), channels.clone()],
+                );
+            }
+            ctx.set_output(0, dtype, vec![tokens, channels.clone()]);
+            ctx.set_output(1, dtype, vec![batch, channels, history]);
+        }
+    }
+    Ok(())
+}
+
 /// Register custom runtime and ORT contrib operators.
+pub(crate) fn attention_vjp(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let config =
+        onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(ctx.node).ok_or_else(|| {
+            ShapeInferError::Invalid {
+                op: "AttentionVJP".into(),
+                detail: "invalid encoded local-function contract".into(),
+            }
+        })?;
+    for (out, input) in config.outputs.into_iter().enumerate() {
+        if let Some(shape) = ctx.input_shape(input) {
+            ctx.set_output(out, DataType::Float32, shape.to_vec());
+        }
+    }
+    Ok(())
+}
+
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "MoE", 1, moe);
     reg.register("com.microsoft", "QMoE", 1, moe);
+    for operation in [
+        onnx_runtime_ir::packed_ssm::VARLEN_CONV,
+        onnx_runtime_ir::packed_ssm::GATED_DELTA,
+    ] {
+        reg.register("com.microsoft", operation, 1, packed_ssm);
+    }
     reg.register(
         "com.microsoft",
         "CausalConvWithState",
@@ -843,6 +1030,14 @@ pub fn register(reg: &mut InferenceRegistry) {
         gather_block_quantized,
     );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
+    reg.register(
+        "com.microsoft",
+        "PackedMultiHeadAttention",
+        1,
+        packed_multi_head_attention,
+    );
+    reg.register("com.microsoft", "PagedAttention", 1, paged_attention);
+    reg.register("com.microsoft", "MRotaryEmbedding", 1, rotary_embedding);
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::routed_moe::softmax_first::OP,
