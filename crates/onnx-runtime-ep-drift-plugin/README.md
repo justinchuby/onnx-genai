@@ -302,6 +302,9 @@ infinity, and NaN consistently across shader backends.
 FP32 Mod supports truncating remainder since opset 10 and floor remainder
 since opset 28. It reduces binary significands directly and preserves signed
 zeros and subnormals.
+SpaceToDepth and DepthToSpace support DCR and CRD from their respective ONNX
+opsets. The GPU permutes raw words for fixed-width floating-point, integer and
+boolean tensors, preserving NaN payloads, signed zeros and integer bits.
 The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization

@@ -164,7 +164,6 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_REDUCE_LOG_SUM_EXP = 12,
   NXRT_DRIFT_CUMSUM = 13,
   NXRT_DRIFT_TILE = 14,
-  NXRT_DRIFT_SPACE_DEPTH = 15,
   NXRT_DRIFT_LOG_SOFTMAX = 16,
   NXRT_DRIFT_HARDMAX = 17,
   NXRT_DRIFT_ARG_REDUCTION = 18,
@@ -406,12 +405,13 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 // Outputs use the compiled dense output types.
 // Input and output arrays have the counts supplied to compile.
 // A single compiled graph can be reused. Runs on that graph are serialized.
-// Transpose flat 32-bit storage. The output dimensions and input strides are
-// listed in the requested output axis order, with singleton axes removed.
+// Permute flat 1-, 2-, 4-, or 8-byte elements through raw INT32 word buffers.
+// Describe output extents and input strides in output axis order, omitting
+// singleton axes. The final port word may contain zero padding.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_flat_transpose(const int32_t *extents, const int32_t *steps,
-                                  size_t rank, int32_t elements, char *error,
-                                  size_t error_size);
+nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
+                                   size_t rank, int32_t elements, int32_t element_bytes,
+                                   char *error, size_t error_size);
 
 // Range mode: 0 = FP32, 1 = INT32, 2 = INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

@@ -8978,48 +8978,118 @@ fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
 fn check_space_depth(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
-    let input_values: Vec<_> = (0..32).map(|i| i as f32).collect();
-    let input_shape = [1, 2, 4, 4];
-    let output_shape = [1, 8, 2, 2];
-    let data = Tensor::from_f32(&input_shape, &input_values)?;
-    for mode in ["DCR", "CRD"] {
-        let mut expected = Vec::new();
-        for i in 0..8 {
-            let (channel, offset) = if mode == "DCR" {
-                (i % 2, i / 2)
-            } else {
-                (i / 4, i % 4)
-            };
-            let base = 16 * channel + (offset / 2) * 4 + offset % 2;
-            expected.extend([base, base + 2, base + 8, base + 10].map(|value| value as f32));
-        }
-        let run = |op, input_shape, output_shape, input: &Tensor| -> anyhow::Result<Tensor> {
+    let run =
+        |op, mode: &str, block, source: &Tensor, shape: [usize; 4]| -> anyhow::Result<Tensor> {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 28);
-            let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
-            let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+            let x = graph.create_named_value(
+                "x",
+                source.dtype,
+                static_shape(source.shape.iter().copied()),
+            );
+            let y = graph.create_named_value("y", source.dtype, static_shape(shape));
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
             node.attributes
-                .insert("blocksize".into(), Attribute::Int(2));
+                .insert("blocksize".into(), Attribute::Int(block));
             node.attributes
                 .insert("mode".into(), Attribute::String(mode.into()));
             graph.insert_node(node);
-            Ok(build(graph)?.run(&[("x", input)])?.remove(0))
+            Ok(build(graph)?.run(&[("x", source)])?.remove(0))
         };
-        let packed = run("SpaceToDepth", input_shape, output_shape, &data)?;
-        anyhow::ensure!(
-            packed.to_vec_f32() == expected,
-            "strict SpaceToDepth {mode} differs"
-        );
-        let unpacked = run("DepthToSpace", output_shape, input_shape, &packed)?;
-        anyhow::ensure!(
-            unpacked.to_vec_f32() == input_values,
-            "strict DepthToSpace {mode} differs"
-        );
-        println!("PASS: strict FP32 space/depth permutation in {mode} order");
+    for dtype in [
+        DataType::Bool,
+        DataType::Int8,
+        DataType::Uint8,
+        DataType::Int16,
+        DataType::Uint16,
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Int32,
+        DataType::Uint32,
+        DataType::Float32,
+        DataType::Int64,
+        DataType::Uint64,
+        DataType::Float64,
+    ] {
+        let (shape, block) = if matches!(dtype, DataType::Float32 | DataType::Uint64) {
+            ([2, 2, 4, 4], 2)
+        } else {
+            // 81 elements makes the final word partial for 8- and 16-bit values.
+            ([1, 3, 3, 9], 3)
+        };
+        let [batches, channels, height, spatial_width] = shape;
+        let area = block * block;
+        let h = height / block;
+        let w = spatial_width / block;
+        let packed_shape = [batches, channels * area, h, w];
+        let count = batches * channels * height * spatial_width;
+        let width = dtype.byte_size();
+        let data: Vec<u8> = (0..count)
+            .flat_map(|i| {
+                let word = match (dtype, i % 9) {
+                    (DataType::Bool, _) => u64::from((i * i + i / 3) % 5 > 2),
+                    (DataType::Float16, 0) => 0x7e61,
+                    (DataType::BFloat16, 0) => 0x7fc5,
+                    (DataType::Float32, 0) => 0x7fc00019,
+                    (DataType::Float64, 0) => 0x7ff8000000000019,
+                    (
+                        DataType::Float16
+                        | DataType::BFloat16
+                        | DataType::Float32
+                        | DataType::Float64,
+                        1,
+                    ) => 1u64 << (width * 8 - 1),
+                    _ => (i as u64).wrapping_mul(0x62ade97f3237ab57),
+                };
+                word.to_le_bytes().into_iter().take(width)
+            })
+            .collect();
+        let source = Tensor::from_raw(dtype, shape.to_vec(), &data)?;
+        for mode in ["DCR", "CRD"] {
+            let mut expected = Vec::with_capacity(data.len());
+            for n in 0..batches {
+                for i in 0..channels * area {
+                    let (channel, offset) = if mode == "DCR" {
+                        (i % channels, i / channels)
+                    } else {
+                        (i / area, i % area)
+                    };
+                    for y in 0..h {
+                        for x in 0..w {
+                            let src_y = y * block + offset / block;
+                            let src_x = x * block + offset % block;
+                            let at = (((n * channels + channel) * height + src_y) * spatial_width
+                                + src_x)
+                                * width;
+                            expected.extend_from_slice(&data[at..at + width]);
+                        }
+                    }
+                }
+            }
+            let packed = run("SpaceToDepth", mode, block as i64, &source, packed_shape)?;
+            assert_eq!(packed.dtype, dtype);
+            assert_eq!(packed.shape, packed_shape);
+            assert_eq!(packed.as_bytes(), expected, "SpaceToDepth {dtype:?} {mode}");
+            let unpacked = run("DepthToSpace", mode, block as i64, &packed, shape)?;
+            assert_eq!(unpacked.dtype, dtype);
+            assert_eq!(unpacked.shape, shape);
+            assert_eq!(
+                unpacked.as_bytes(),
+                source.as_bytes(),
+                "DepthToSpace {dtype:?} {mode}"
+            );
+        }
     }
+    let empty = Tensor::from_raw(DataType::Uint16, vec![2, 3, 0, 2], &[])?;
+    let packed = run("SpaceToDepth", "DCR", 2, &empty, [2, 12, 0, 1])?;
+    assert_eq!(packed.shape, [2, 12, 0, 1]);
+    assert!(packed.as_bytes().is_empty());
+    let unpacked = run("DepthToSpace", "DCR", 2, &packed, [2, 3, 0, 2])?;
+    assert_eq!(unpacked.shape, [2, 3, 0, 2]);
+    assert!(unpacked.as_bytes().is_empty());
+    println!("PASS: space/depth roundtrips exact bytes for movable dtypes in both orders");
     Ok(())
 }
 

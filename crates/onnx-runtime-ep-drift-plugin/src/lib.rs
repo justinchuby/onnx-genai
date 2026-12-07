@@ -224,7 +224,7 @@ struct Backend {
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
-    compile_flat_transpose: transpose::Compile,
+    compile_word_permutation: transpose::Compile,
     compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
@@ -483,8 +483,8 @@ impl Backend {
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
                     .map_err(symbol_error)?,
-                compile_flat_transpose: *library
-                    .get(b"nxrt_drift_compile_flat_transpose")
+                compile_word_permutation: *library
+                    .get(b"nxrt_drift_compile_word_permutation")
                     .map_err(symbol_error)?,
                 compile_slice: *library
                     .get(b"nxrt_drift_compile_slice")
@@ -1052,34 +1052,6 @@ fn layout_shape(
         output,
         native_op,
     })
-}
-
-fn space_depth_shape(
-    node: &Node,
-    opset: u64,
-    shapes: &[Vec<usize>],
-) -> Option<([i32; 4], [i32; 4], Vec<usize>)> {
-    use onnx_runtime_ir::space_depth::{Direction, Order, SpaceDepth};
-    let [input] = shapes else { return None };
-    if !matches!(node.inputs.as_slice(), [Some(_)])
-        || node.outputs.len() != 1
-        || node
-            .attributes
-            .keys()
-            .any(|key| !matches!(key.as_str(), "blocksize" | "mode"))
-    {
-        return None;
-    }
-    let spec = SpaceDepth::parse(node, opset).ok()?;
-    let output = spec.output_shape(input).ok()?;
-    bhwc(&output)?;
-    let geometry = [
-        i32::try_from(spec.blocksize()).ok()?,
-        i32::from(spec.direction == Direction::DepthToSpace),
-        i32::from(spec.order == Order::Crd),
-        0,
-    ];
-    Some((bhwc(input)?, geometry, output.to_vec()))
 }
 
 struct BroadcastShape {
@@ -2106,7 +2078,8 @@ impl ExecutionProvider for DriftProvider {
                 return float_inputs && region::Conv2d::new(node, opset, shapes).is_some();
             }
             if matches!(node.op_type.as_str(), "DepthToSpace" | "SpaceToDepth") {
-                return float_inputs && space_depth_shape(node, opset, shapes).is_some();
+                return transpose::FlatTranspose::space_depth(node, opset, shapes)
+                    .is_some_and(|spec| spec.admits_space_depth(dtypes));
             }
             if node.op_type == "GatherElements" {
                 return GatherElements::new(node, opset, shapes)
@@ -2608,25 +2581,8 @@ impl ExecutionProvider for DriftProvider {
         if let Some(convolution) = region::Conv2d::new(node, opset, shapes) {
             return convolution.compile(&self.backend, shapes);
         }
-        if let Some((input, geometry, output_shape)) = space_depth_shape(node, opset, shapes) {
-            let mut error = [0; 1024];
-            // SAFETY: both descriptors are validated four-word arrays.
-            let handle = unsafe {
-                (self.backend.compile_layout)(
-                    15,
-                    input.as_ptr(),
-                    geometry.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            return Ok(Box::new(DriftKernel {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile space/depth permutation", &error))?,
-                output_shapes: vec![Some(output_shape)],
-                input_shapes: shapes.to_vec(),
-                backend: Arc::clone(&self.backend),
-            }));
+        if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
+            return Ok(permutation.prepare_space_depth(Arc::clone(&self.backend)));
         }
         if let Some(elements) = GatherElements::new(node, opset, shapes) {
             return elements.compile(&self.backend, shapes);
