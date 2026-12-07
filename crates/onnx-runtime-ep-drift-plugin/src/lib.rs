@@ -44,6 +44,7 @@ mod multi_head_attention;
 mod non_max_suppression;
 mod nonzero;
 mod one_hot;
+mod packed_attention;
 mod quantized_conv;
 mod random;
 mod range;
@@ -139,6 +140,7 @@ struct Backend {
     compile_mrotary_packed: rotary::Compile,
     compile_attention: attention::Compile,
     compile_multi_head_attention: attention::Compile,
+    compile_packed_attention: packed_attention::Compile,
     compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
@@ -222,6 +224,9 @@ impl Backend {
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
+                    .map_err(symbol_error)?,
+                compile_packed_attention: *library
+                    .get(b"nxrt_drift_compile_packed_attention")
                     .map_err(symbol_error)?,
                 compile_multi_head_attention: *library
                     .get(b"nxrt_drift_compile_multi_head_attention")
@@ -1224,6 +1229,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if packed_attention::matches(node, opset) {
+            if let Err(error) = packed_attention::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if rotary::is_multimodal(node, opset) {
             if let Err(error) = rotary::admit_multimodal(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -2106,6 +2122,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
+        }
+        if packed_attention::matches(node, opset) {
+            return packed_attention::prepare(node, Arc::clone(&self.backend));
         }
         if rotary::is_multimodal(node, opset) {
             return Ok(rotary::prepare_multimodal(node, Arc::clone(&self.backend)));

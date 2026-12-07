@@ -278,6 +278,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_multi_head_attention(const int32_t geometry[16], const int32_t mask_shape[4],
                                        char *error, size_t error_size);
 
+// One score matrix per active sequence; optional bias uses padded only as
+// its source shape. Inputs and output remain in packed token order.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *segments,
+                                   const int32_t mask_shape[4], char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);

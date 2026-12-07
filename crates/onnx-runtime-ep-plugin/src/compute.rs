@@ -205,12 +205,6 @@ pub enum ShapeInference {
         num_heads: usize,
         num_outputs: usize,
     },
-    /// `com.microsoft::PackedMultiHeadAttention`: output
-    /// `[token_count, v_hidden]` = `[input[0].dim0, input[2].dim1]`.
-    ///
-    /// Tokens are packed across the batch with no padding, so the output is
-    /// rank-2 and neither dim can be read off input[0] alone.
-    PackedMultiHeadAttention,
     /// Standard `ai.onnx::Attention` (opset 23+): scaled dot-product attention.
     ///
     /// Q/K/V are rank-3 `(batch, seq, hidden)` or rank-4
@@ -848,7 +842,6 @@ impl ShapeInference {
                 }
             }
             "RotaryEmbedding" => Self::RotaryEmbedding,
-            "PackedMultiHeadAttention" => Self::PackedMultiHeadAttention,
 
             // `com.microsoft::Attention` — packed QKV, guarded on domain so the
             // opset-23 `ai.onnx::Attention` arm below still owns its own
@@ -6340,30 +6333,6 @@ fn infer_shapes(
                 }
             }
             Ok(outputs)
-        }
-
-        ShapeInference::PackedMultiHeadAttention => {
-            // Tokens are packed with padding removed, so the output is rank-2:
-            // [token_count, v_hidden] = [query.dim0, value.dim1]. Neither dim
-            // can be read off input[0] alone, which is why this is not
-            // `SameAsInput(0)`.
-            if inputs.len() < 3 {
-                return Err(
-                    "PackedMultiHeadAttention: expected at least query, key and value".into(),
-                );
-            }
-            let q = inputs[0].shape;
-            let v = inputs[2].shape;
-            if q.is_empty() {
-                return Err("PackedMultiHeadAttention: query must not be rank-0".into());
-            }
-            if v.len() < 2 {
-                return Err(format!(
-                    "PackedMultiHeadAttention: value rank must be >= 2, got {}",
-                    v.len()
-                ));
-            }
-            Ok(vec![vec![q[0], v[1]]])
         }
 
         ShapeInference::AttentionStd {

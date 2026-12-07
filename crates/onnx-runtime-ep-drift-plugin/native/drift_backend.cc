@@ -4859,6 +4859,153 @@ nxrt_drift_compile_multi_head_attention(const int32_t geometry[16], const int32_
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *segments,
+                                   const int32_t mask_shape[4], char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || !segments) {
+      throw std::invalid_argument("ML Drift PackedMultiHeadAttention requires geometry and sequence lengths");
+    }
+    const int tokens = geometry[0], heads = geometry[1], depth = geometry[2];
+    const int value_depth = geometry[3], batch = geometry[4], padded = geometry[5];
+    const int flags = geometry[6], storage = geometry[8];
+    const float scale = std::bit_cast<float>(geometry[7]);
+    const bool packed = (flags & 1) != 0, has_bias = (flags & 2) != 0;
+    if (tokens <= 0 || heads <= 0 || depth <= 0 || value_depth <= 0 ||
+        batch <= 0 || padded <= 0 || flags < 0 || flags > 3 || storage < 0 || storage > 1 ||
+        (packed && value_depth != depth) || !std::isfinite(scale) || scale <= 0) {
+      throw std::invalid_argument("ML Drift PackedMultiHeadAttention geometry or scale is invalid");
+    }
+    int64_t sum = 0;
+    for (int n = 0; n < batch; ++n) {
+      const int length = segments[n];
+      if (length < 0 || length > padded) {
+        throw std::invalid_argument("ML Drift PackedMultiHeadAttention segment exceeds the padded sequence length");
+      }
+      if (length != 0) {
+        const int32_t scores[] = {heads, length, length};
+        Channels(scores, 3);
+      }
+      sum += length;
+    }
+    if (sum != tokens) {
+      throw std::invalid_argument("ML Drift PackedMultiHeadAttention segment lengths must cover every packed token");
+    }
+    const int32_t q_dims[] = {tokens, heads, depth};
+    const int32_t v_dims[] = {tokens, heads, value_depth};
+    Channels(q_dims, 3);
+    Channels(v_dims, 3);
+    if (mask_shape) {
+      Channels(mask_shape, 4);
+      if ((mask_shape[0] != 1 && mask_shape[0] != batch) ||
+          (mask_shape[1] != 1 && mask_shape[1] != heads) ||
+          mask_shape[2] != padded || mask_shape[3] != padded) {
+        throw std::invalid_argument("ML Drift PackedMultiHeadAttention attention_bias has invalid shape");
+      }
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](const BHWC &shape) {
+      const int32_t dims[] = {shape.b, shape.h, shape.w, shape.c};
+      const int count = Channels(dims, 4);
+      const BHWC port_shape = storage ? BHWC(1, 1, 1, (count + 1) / 2) : shape;
+      const auto dtype = storage ? DataType::kInt32 : DataType::kFloat32;
+      const auto port = builder.AddTensor(port_shape, dtype);
+      graph->inputs.push_back(port.id);
+      graph->input_ports.push_back({port_shape, dtype});
+      return storage ? builder.Reshape(UnpackFloat16Words(builder, port, count, false), shape) : port;
+    };
+    const int32_t q_hidden = heads * depth, v_hidden = heads * value_depth;
+    const int32_t strides[] = {1, 1, 1, 1};
+    TensorHandle q, k, v;
+    if (packed) {
+      const auto input = bind(BHWC(tokens, heads, 3, depth));
+      const auto project = [&](int plane) {
+        const int32_t starts[] = {0, 0, plane, 0};
+        const int32_t counts[] = {tokens, heads, 1, depth};
+        return builder.Reshape(LowerSlice(builder, input, starts, strides, counts),
+                               BHWC(1, 1, tokens, q_hidden));
+      };
+      q = project(0);
+      k = project(1);
+      v = project(2);
+    } else {
+      q = bind(BHWC(1, 1, tokens, q_hidden));
+      k = bind(BHWC(1, 1, tokens, q_hidden));
+      v = bind(BHWC(1, 1, tokens, v_hidden));
+    }
+    if (has_bias) {
+      const int64_t bias_width = 2LL * q_hidden + v_hidden;
+      if (bias_width > INT32_MAX - 3) {
+        throw std::invalid_argument("ML Drift PackedMultiHeadAttention projection bias exceeds GPU limits");
+      }
+      const auto bias = bind(BHWC(1, 1, 1, static_cast<int32_t>(bias_width)));
+      const auto add_bias = [&](const TensorHandle &input, int begin, int width) {
+        const int32_t starts[] = {0, 0, 0, begin};
+        const int32_t counts[] = {1, 1, 1, width};
+        return builder.Add(input, LowerSlice(builder, bias, starts, strides, counts));
+      };
+      q = add_bias(q, 0, q_hidden);
+      k = add_bias(k, q_hidden, q_hidden);
+      v = add_bias(v, 2 * q_hidden, v_hidden);
+    }
+    std::optional<TensorHandle> mask;
+    if (mask_shape) mask = bind(BHWC(1, mask_shape[0] * mask_shape[1], padded, padded));
+
+    std::vector<TensorHandle> parts;
+    int start = 0;
+    for (int n = 0; n < batch; ++n) {
+      const int length = segments[n];
+      if (length == 0) continue;
+      const auto split = [&](const TensorHandle &input, int channels) {
+        auto rows = input;
+        if (length != tokens) {
+          const int32_t starts[] = {0, 0, start, 0};
+          const int32_t counts[] = {1, 1, length, heads * channels};
+          rows = LowerSlice(builder, input, starts, strides, counts);
+        }
+        const auto sequence_first = builder.Reshape(rows, BHWC(1, length, heads, channels));
+        return builder.Transpose(sequence_first, BHWC(0, 2, 1, 3));
+      };
+      const auto qr = split(q, depth), kr = split(k, depth), vr = split(v, value_depth);
+      std::optional<TensorHandle> segment_bias;
+      const int32_t mask_heads = mask_shape ? mask_shape[1] : 1;
+      const int32_t local_shape[] = {1, mask_heads, length, length};
+      if (mask) {
+        const int32_t starts[] = {0, mask_shape[0] == 1 ? 0 : n * mask_heads, 0, 0};
+        segment_bias = LowerSlice(builder, *mask, starts, strides, local_shape);
+      }
+      const auto scores = AttentionScores(builder, qr, kr, segment_bias ? &*segment_bias : nullptr,
+                                          nullptr, heads, local_shape, false, false, 0,
+                                          scale, 0.0f, false, -1);
+      const auto values = AttentionValues(builder, AttentionSoftmax(builder, scores), vr);
+      const auto rows = builder.Transpose(values, BHWC(0, 2, 1, 3));
+      parts.push_back(builder.Reshape(rows, BHWC(1, 1, length, v_hidden)));
+      start += length;
+    }
+    auto output = parts.size() == 1 ? parts.front() : builder.Concat(parts, Axis::kWidth);
+    if (storage) {
+      const int count = Channels(v_dims, 3);
+      output = PackFloat16Words(builder, builder.Reshape(output, BHWC(1, 1, 1, count)), count, false);
+    }
+    graph->outputs = {output.id};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift PackedMultiHeadAttention",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size) {
   try {

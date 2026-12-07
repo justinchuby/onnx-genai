@@ -177,6 +177,42 @@ pub fn index_share(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// Packed QKV and separate inputs both return token-major rows.
+pub fn packed_multi_head_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    require_outputs(ctx, 1)?;
+    let Some(query) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (tokens, hidden) = match query {
+        [tokens, heads, projections, depth] => {
+            if projections.as_const().is_some_and(|count| count != 3) {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.op().into(),
+                    detail: "packed query must have three projection planes".into(),
+                });
+            }
+            (tokens.clone(), heads.mul(depth))
+        }
+        [tokens, _] => {
+            let tokens = tokens.clone();
+            let Some(value) = rank_shape(ctx, 2, 2)? else {
+                return Ok(());
+            };
+            (tokens, value[1].clone())
+        }
+        _ => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.op().into(),
+                detail: "query must be rank 2 or packed rank 4".into(),
+            });
+        }
+    };
+    if let Some(dtype) = ctx.input_dtype(0) {
+        ctx.set_output(0, dtype, vec![tokens, hidden]);
+    }
+    Ok(())
+}
+
 /// `pkg.nxrt._private::VarlenAttention`: packed token-major attention. The output keeps
 /// query's total-token/head dimensions and uses value's head width.
 pub fn varlen_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -848,6 +884,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         gather_block_quantized,
     );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
+    reg.register(
+        "com.microsoft",
+        "PackedMultiHeadAttention",
+        1,
+        packed_multi_head_attention,
+    );
     reg.register("com.microsoft", "MRotaryEmbedding", 1, rotary_embedding);
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,

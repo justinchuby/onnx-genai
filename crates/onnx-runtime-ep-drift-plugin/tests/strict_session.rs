@@ -3686,6 +3686,166 @@ fn check_attention(
     Ok(())
 }
 
+fn check_packed_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let token = Dim::Symbolic(graph.intern_symbol("tokens"));
+    let input = |graph: &mut Graph, name, dtype, shape| {
+        let value = graph.create_named_value(name, dtype, shape);
+        graph.add_input(value);
+        Some(value)
+    };
+    let float = DataType::Float32;
+    let int = DataType::Int32;
+    let q = input(&mut graph, "q", float, vec![token, Dim::Static(2)]);
+    let k = input(&mut graph, "k", float, vec![token, Dim::Static(2)]);
+    let v = input(&mut graph, "v", float, vec![token, Dim::Static(4)]);
+    let projection = input(&mut graph, "projection", float, static_shape([8]));
+    let offsets = input(&mut graph, "offsets", int, static_shape([3, 3]));
+    let cumulative = input(&mut graph, "cumulative", int, static_shape([4]));
+    let mask = input(&mut graph, "mask", float, static_shape([3, 1, 3, 3]));
+    let y = graph.create_named_value("y", float, vec![token, Dim::Static(4)]);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "PackedMultiHeadAttention",
+        vec![q, k, v, projection, offsets, cumulative, mask],
+        vec![y],
+    );
+    node.domain = "com.microsoft".into();
+    node.attributes
+        .insert("num_heads".into(), Attribute::Int(2));
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let i32_tensor = |shape: Vec<usize>, values: &[i32]| {
+        let bytes = values
+            .iter()
+            .copied()
+            .flat_map(i32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        Tensor::from_raw(int, shape, &bytes)
+    };
+    let q = Tensor::from_f32(&[3, 2], &[0.; 6])?;
+    let k = Tensor::from_f32(&[3, 2], &[0.; 6])?;
+    let v = Tensor::from_f32(
+        &[3, 4],
+        &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
+    let projection = Tensor::from_f32(&[8], &[1., 1., 0., 0., 1., 2., 3., 4.])?;
+    let mut bits = [0.; 27];
+    // Batch 0 row 0 assigns 3/4 to token 1, row 1 fully masks all active keys.
+    bits[1] = 3_f32.ln();
+    bits[3] = f32::NEG_INFINITY;
+    bits[4] = f32::NEG_INFINITY;
+    // Padding columns receive distracting logits. They must not appear in softmax.
+    bits[2] = 1e4;
+    bits[5] = 1e4;
+    let mask = Tensor::from_f32(&[3, 1, 3, 3], &bits)?;
+    for (ranges, map, expected) in [
+        (
+            [0, 2, 2, 3],
+            [0, 1, 6],
+            [5., 7., 9., 11., 0., 0., 0., 0., 10., 12., 14., 16.],
+        ),
+        (
+            [0, 1, 3, 3],
+            [0, 3, 4],
+            [2., 4., 6., 8., 8., 10., 12., 14., 8., 10., 12., 14.],
+        ),
+    ] {
+        let mut offsets_words = [0; 9];
+        offsets_words[..3].copy_from_slice(&map);
+        let offsets = i32_tensor(vec![3, 3], &offsets_words)?;
+        let cumulative = i32_tensor(vec![4], &ranges)?;
+        let inputs = [
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("projection", &projection),
+            ("offsets", &offsets),
+            ("cumulative", &cumulative),
+            ("mask", &mask),
+        ];
+        let actual = session.run(&inputs)?[0].to_vec_f32();
+        anyhow::ensure!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-6),
+            "strict PackedMultiHeadAttention ranges {ranges:?}: got {actual:?}, expected {expected:?}"
+        );
+    }
+    let offsets = i32_tensor(vec![3, 3], &[1; 9])?;
+    let cumulative = i32_tensor(vec![4], &[0, 1, 3, 3])?;
+    let error = session
+        .run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("projection", &projection),
+            ("offsets", &offsets),
+            ("cumulative", &cumulative),
+            ("mask", &mask),
+        ])
+        .unwrap_err()
+        .to_string();
+    anyhow::ensure!(
+        error.contains("token_offset[0]"),
+        "missing invalid packed offset context: {error}"
+    );
+
+    if cfg!(target_endian = "little") {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let half = DataType::Float16;
+        let qkv = input(&mut graph, "qkv", half, static_shape([3, 1, 3, 1]));
+        let offsets = input(&mut graph, "offsets", int, static_shape([2, 2]));
+        let cumulative = input(&mut graph, "cumulative", int, static_shape([3]));
+        let y = graph.create_named_value("y", half, static_shape([3, 1]));
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "PackedMultiHeadAttention",
+            vec![qkv, None, None, None, offsets, cumulative],
+            vec![y],
+        );
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(1));
+        graph.insert_node(node);
+        let encode = |words: &[u16]| {
+            words
+                .iter()
+                .copied()
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>()
+        };
+        let qkv = Tensor::from_raw(
+            half,
+            vec![3, 1, 3, 1],
+            &encode(&[0, 0, 0x4000, 0, 0, 0x4600, 0, 0, 0x4880]),
+        )?;
+        let offsets = i32_tensor(vec![2, 2], &[0, 1, 2, 3])?;
+        let cumulative = i32_tensor(vec![3], &[0, 2, 3])?;
+        let actual = build(graph)?.run(&[
+            ("qkv", &qkv),
+            ("offsets", &offsets),
+            ("cumulative", &cumulative),
+        ])?;
+        anyhow::ensure!(
+            actual[0].as_bytes() == encode(&[0x4400, 0x4400, 0x4880]),
+            "strict packed FP16 QKV output bytes {:?}",
+            actual[0].as_bytes()
+        );
+    }
+    println!(
+        "PASS: strict PackedMultiHeadAttention isolated variable-length segments, bias, fully masked rows and packed FP16 QKV"
+    );
+    Ok(())
+}
+
 fn check_multi_head_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -10628,6 +10788,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_mrotary_packed(build)?;
     check_attention(build)?;
     check_multi_head_attention(build)?;
+    check_packed_attention(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_gated_operations(build)?;

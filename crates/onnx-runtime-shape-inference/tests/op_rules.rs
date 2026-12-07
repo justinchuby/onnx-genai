@@ -684,11 +684,28 @@ fn mrotary_embedding_preserves_symbolic_activation_geometry() {
 }
 
 #[test]
+fn packed_multi_head_attention_infers_both_token_major_outputs() {
+    let attention = with_domain(node("PackedMultiHeadAttention", 6, 1), "com.microsoft");
+    let separate = run(
+        &attention,
+        vec![
+            f32in(vec![sym(92), c(4)]),
+            f32in(vec![sym(92), c(4)]),
+            f32in(vec![sym(92), c(6)]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&separate), vec![sym(92), c(6)]);
+    let packed = run(&attention, vec![f32in(vec![sym(92), c(2), c(3), c(5)])], 25);
+    assert_eq!(out_shape(&packed), vec![sym(92), c(10)]);
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        256,
+        257,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -697,7 +714,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        321,
+        322,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8346,6 +8363,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "MatMulNBits", 1),
     ("com.microsoft", "MoE", 1),
     ("com.microsoft", "MultiHeadAttention", 1),
+    ("com.microsoft", "PackedMultiHeadAttention", 1),
     ("com.microsoft", "QMoE", 1),
     ("com.microsoft", "QuickGelu", 1),
     ("com.microsoft", "RotaryEmbedding", 1),

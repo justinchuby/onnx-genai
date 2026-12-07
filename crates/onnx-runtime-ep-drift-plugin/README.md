@@ -305,6 +305,9 @@ ragged KV cache updates, and local sliding windows.
 FP32 `com.microsoft::MultiHeadAttention` admits rank-three and pretransposed
 rank-four K/V, dynamic sequence lengths, optional past/present K/V and QK
 outputs, projection and attention bias, and padding masks.
+`com.microsoft::PackedMultiHeadAttention` supports FP32 and FP16 inputs,
+separate or packed QKV, projection and attention biases, and ragged batch
+segments driven by cumulative sequence lengths.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.

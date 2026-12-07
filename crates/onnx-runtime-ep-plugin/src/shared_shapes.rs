@@ -101,6 +101,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         && matches!(
             op,
             "MultiHeadAttention"
+                | "PackedMultiHeadAttention"
                 | "MRotaryEmbedding"
                 | "GatedAdd"
                 | "GatedRMSNorm"
