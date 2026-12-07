@@ -50,6 +50,7 @@ mod top_k;
 mod transpose;
 mod unique;
 mod window;
+mod word_buffer;
 mod word_gather;
 
 pub mod shared_tensor;
@@ -224,7 +225,7 @@ impl Backend {
                     .get(b"nxrt_drift_compile_range")
                     .map_err(symbol_error)?,
                 compile_det: *library
-                    .get(b"nxrt_drift_compile_det")
+                    .get(b"nxrt_drift_compile_determinant")
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
@@ -1120,8 +1121,12 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if node.is_default_domain() && node.op_type == "Det" {
-            if opset < 11 || dtypes != [DataType::Float32] {
-                return KernelMatch::unsupported("ML Drift Det needs opset 11+ and FP32 input");
+            if opset < 11
+                || !matches!(dtypes, [dtype] if det::Storage::from_dtype(*dtype).is_some())
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift Det needs opset 11+ and FP16 or FP32 input",
+                );
             }
             if let Some(reason) =
                 onnx_runtime_ep_api::det::unsupported_reason(node, opset, shapes, dtypes)

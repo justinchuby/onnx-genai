@@ -155,6 +155,13 @@ the maximum deviations from ONNX Runtime CPU were 0.005927 for Drift
 and 0.046339 for nxrt CPU. These prompts did not pass the parity gate
 and are excluded from the timing table.
 
+A repeat with the later fused Metal backend, shared KV bindings and two
+cached decode steps used the same sequential prompts. Both prefill runs
+kept the CPU greedy token and had zero host nodes. The unchanged parity
+check still failed against nxrt CPU at 64 and 128 tokens, with maximum
+absolute errors of 0.053843 and 0.010327 respectively. The trace confirmed
+60 device-written KV outputs per step with zero host binding transfers.
+
 ```sh
 cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib
 NXRT_DECODER_REQUIRE_FULL_EP=1 \

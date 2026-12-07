@@ -310,9 +310,10 @@ nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                        char *error, size_t error_size);
 
 // Packed row-major FP32 matrices, or one zero INT32 word for order zero.
+// Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_det(int32_t batch, int32_t order, char *error,
-                       size_t error_size);
+nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
+                              char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,

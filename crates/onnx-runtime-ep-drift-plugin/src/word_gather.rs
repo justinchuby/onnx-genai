@@ -8,7 +8,7 @@ use std::{
 
 use onnx_runtime_ep_api::{EpError, Result};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
 
 pub(super) type Compile =
     unsafe extern "C" fn(*const i32, i32, i32, *mut c_char, usize) -> *mut c_void;
@@ -103,55 +103,23 @@ impl WordGather {
                     .1
             }
         };
-        let mut staged_input = Vec::<u32>::new();
-        let source = if input.is_empty()
-            || input.len() % 4 != 0
-            || !input.as_ptr().cast::<u32>().is_aligned()
-        {
-            staged_input.resize(input_words, 0);
-            // SAFETY: staging holds every input byte, plus any tail padding.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    input.as_ptr(),
-                    staged_input.as_mut_ptr().cast(),
-                    input.len(),
-                );
-            }
-            staged_input.as_ptr()
-        } else {
-            input.as_ptr().cast()
-        };
-        let mut staged_output = Vec::<u32>::new();
-        let destination =
-            if output.len() % 4 != 0 || !output.as_mut_ptr().cast::<u32>().is_aligned() {
-                staged_output.resize(output_words, 0);
-                staged_output.as_mut_ptr()
-            } else {
-                output.as_mut_ptr().cast()
+        let run = |source: *const u32, destination: *mut u32| {
+            // SAFETY: buffers span the compiled ports and stay live through synchronous completion.
+            let status = unsafe {
+                (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    [source.cast(), lookup.as_ptr().cast()].as_ptr(),
+                    [destination.cast()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
             };
-        // SAFETY: buffers span the compiled ports and stay live through synchronous completion.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), lookup.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute word gather", &error));
-        }
-        if !staged_output.is_empty() {
-            // SAFETY: both buffers span the logical output byte range.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staged_output.as_ptr().cast::<u8>(),
-                    output.as_mut_ptr(),
-                    output.len(),
-                );
+            if status != 0 {
+                return Err(diagnostic("execute word gather", &error));
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        // SAFETY: the mutable slice covers the dense result and does not alias the input.
+        unsafe { with_word_buffers(input, output.as_mut_ptr(), output.len(), run) }
     }
 }

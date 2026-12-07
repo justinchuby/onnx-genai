@@ -4948,20 +4948,25 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_det(int32_t batch, int32_t order, char *error,
-                      size_t error_size) {
+nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
+                              char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (order < 0) {
       throw std::invalid_argument("ML Drift Det requires nonnegative matrix order");
     }
+    if (storage != 0 && storage != 1) {
+      throw std::invalid_argument("ML Drift Det storage must be 0 (FP32) or 1 (FP16)");
+    }
+    const bool fp16 = storage == 1;
     const int32_t state_factors[] = {batch, 4};
     const int32_t matrix_factors[] = {batch, order, order};
     const int state_channels = Channels(state_factors, 2);
     const int matrix_channels = order == 0 ? 0 : Channels(matrix_factors, 3);
-    const BHWC input_shape(1, 1, 1, order == 0 ? 1 : matrix_channels);
+    const BHWC input_shape(1, 1, 1, order == 0 ? 1 :
+                           (fp16 ? (matrix_channels + 1) / 2 : matrix_channels));
     const BHWC state_shape(1, 1, 1, state_channels);
-    const BHWC result_shape(1, 1, 1, batch);
+    const BHWC result_shape(1, 1, 1, fp16 ? (batch + 1) / 2 : batch);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
@@ -4988,11 +4993,49 @@ MAIN_FUNCTION($0) {
     };
     // Supply one zero word for the empty matrix fill. OpenGL ES requires a
     // bound input buffer even though the logical matrix has no elements.
-    const auto input_type = order == 0 ? DataType::kInt32 : DataType::kFloat32;
+    const auto input_type = order == 0 || fp16 ? DataType::kInt32 : DataType::kFloat32;
     auto remaining = builder.AddTensor(input_shape, input_type);
     TensorHandle state;
     graph->inputs = {remaining.id};
     graph->input_ports = {{input_shape, input_type}};
+
+    if (fp16 && order > 1) {
+      auto unpacked = builder.AddTensor(BHWC(1, 1, 1, matrix_channels), DataType::kFloat32);
+      auto unpack = program(unpacked);
+      unpack->AddSrcTensor("src", remaining.tensor_desc);
+      unpack->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int word = i / 2;
+    uint packed = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+    uint bits = (packed >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+    uint fraction = bits & 0x03ffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint widened = sign;
+    if (exponent == 31u) {
+      widened = sign | 0x7f800000u | (fraction << 13u);
+    } else if (exponent != 0u) {
+      widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+    } else if (fraction != 0u) {
+      // The smallest nonzero FP16 value is a normal FP32 value.
+      uint power = 113u;
+      while (fraction < 0x0400u) {
+        fraction <<= 1u;
+        power -= 1u;
+      }
+      widened = sign | (power << 23u) | ((fraction & 0x03ffu) << 13u);
+    }
+    result[lane] = ucl::Reinterpret<uint, float>(widened);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({remaining}, unpacked, std::move(unpack), "onnx_det_unpack_f16");
+      remaining = unpacked;
+    }
 
     // Each step chooses the largest absolute pivot in the leading column,
     // then writes the next trailing Schur complement into a separate tensor.
@@ -5127,23 +5170,69 @@ MAIN_FUNCTION($0) {
     }
 
     // Use raw bits to round outputs at the subnormal boundary and to retain
-    // exact FP32 values in the order-one case.
+    // exact values in the order-one case.
     const auto output = builder.AddTensor(result_shape, DataType::kInt32);
     auto write = program(output);
     std::vector<TensorHandle> write_inputs;
     if (order == 0) {
       write->AddSrcTensor("src", remaining.tensor_desc);
       write_inputs = {remaining};
+      write->args_.AddInt("one_bits", fp16 ? 0x3c003c00 : 0x3f800000);
       write->code_ += R"(
-  int one_bits = args.src.Read(0, 0, 0).x | 0x3f800000;
+  int one_bits = args.src.Read(0, 0, 0).x | args.one_bits;
   args.dst.Write(ucl::Init<int4>(one_bits), 0, 0, slice);
 }
 )";
     } else if (order == 1) {
       write->AddSrcTensor("src", remaining.tensor_desc);
       write_inputs = {remaining};
-      write->code_ += R"(
+      write->code_ += fp16 ? R"(
+  args.dst.Write(args.src.Read(0, 0, slice), 0, 0, slice);
+}
+)" : R"(
   args.dst.Write(ucl::Reinterpret<float4, int4>(args.src.Read(0, 0, slice)), 0, 0, slice);
+}
+)";
+    } else if (fp16) {
+      write->AddSrcTensor("state", state.tensor_desc);
+      write->args_.AddInt("batch_count", batch);
+      write_inputs = {state};
+      write->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.dst.Channels()) continue;
+    uint packed = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int i = word * 2 + part;
+      if (i >= args.batch_count) continue;
+      int4 saved = args.state.Read(0, 0, i);
+      uint bits = ucl::Reinterpret<int, uint>(saved.y);
+      uint sign = (bits >> 16u) & 0x8000u;
+      uint encoded = sign;
+      if (saved.w == 2) { encoded = 0x7e00u; }
+      else if (saved.w == 1) { encoded = 0u; }
+      else if (saved.w == 3 || saved.z > 15) { encoded = sign | 0x7c00u; }
+      else if (saved.z >= -25) {
+        // One ties-to-even rounding directly from the scaled product avoids
+        // a second rounding at the FP16 normal/subnormal boundary.
+        uint shift = ucl::Convert<uint>(13 + max(0, -14 - saved.z));
+        uint significand = (bits & 0x007fffffu) | 0x00800000u;
+        uint halfway = 1u << (shift - 1u);
+        uint truncated = significand >> shift;
+        uint remainder = significand & ((1u << shift) - 1u);
+        if (remainder > halfway || (remainder == halfway && (truncated & 1u) != 0u)) {
+          truncated += 1u;
+        }
+        uint exponent_base = 0u;
+        if (saved.z >= -14) { exponent_base = ucl::Convert<uint>(saved.z + 14) << 10u; }
+        encoded = sign | (exponent_base + truncated);
+      }
+      packed |= encoded << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(packed);
+  }
+  args.dst.Write(result, 0, 0, slice);
 }
 )";
     } else {

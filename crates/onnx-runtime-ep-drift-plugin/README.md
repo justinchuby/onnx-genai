@@ -89,9 +89,10 @@ as the Fourier transform. It accepts runtime step, window and length controls.
 DFT runs FP32 real and complex transforms on the GPU with radix-2 FFT for
 power-of-two lengths and Bluestein convolution for other lengths. It accepts
 runtime axis and length controls and supports one-sided forward and inverse modes.
-Det computes batched FP32 determinants on the GPU using partial pivoting.
-It scales the pivot product to preserve results when intermediate products
-would overflow or underflow, and returns one for each empty square matrix.
+Det computes batched FP32 and FP16 determinants on the GPU using partial
+pivoting and FP32 elimination. The FP16 route unpacks on the GPU and rounds
+the scaled pivot product directly to FP16. Both types return one for each
+empty square matrix.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects

@@ -4081,6 +4081,22 @@ fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     Ok(())
 }
 
+fn det_graph(shape: &[usize], dtype: DataType) -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 22);
+    let input = graph.create_named_value("matrix", dtype, static_shape(shape.iter().copied()));
+    let output = graph.create_named_value(
+        "determinant",
+        dtype,
+        static_shape(shape[..shape.len() - 2].iter().copied()),
+    );
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(NodeId(0), "Det", vec![Some(input)], vec![output]));
+
+    graph
+}
+
 fn check_det(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, data) in [
         (
@@ -4143,22 +4159,7 @@ fn check_det(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         (vec![2, 0, 0], vec![]),
         (vec![0, 3, 3], vec![]),
     ] {
-        let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
-        let input = graph.create_named_value(
-            "matrix",
-            DataType::Float32,
-            static_shape(shape.iter().copied()),
-        );
-        let output = graph.create_named_value(
-            "determinant",
-            DataType::Float32,
-            static_shape(shape[..shape.len() - 2].iter().copied()),
-        );
-        graph.add_input(input);
-        graph.add_output(output);
-        graph.insert_node(Node::new(NodeId(0), "Det", vec![Some(input)], vec![output]));
-
+        let graph = det_graph(&shape, DataType::Float32);
         let mut cpu = InferenceSession::from_graph(graph.clone())?;
         let mut drift = build(graph)?;
         let tensor = Tensor::from_f32(&shape, &data)?;
@@ -4188,6 +4189,63 @@ fn check_det(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     println!(
         "PASS: strict Det batched pivots, singular and non-finite inputs, scaled products and empty matrices"
     );
+    Ok(())
+}
+
+fn check_det_fp16(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let diagonal_cases: [(u16, u16, u16); 11] = [
+        (0x0001, 0x3800, 0x0000), // half the smallest subnormal rounds to +0
+        (0x0003, 0x3800, 0x0002), // tie rounds up to the even subnormal
+        (0x0400, 0x3800, 0x0200), // normal input yields a subnormal
+        (0x07ff, 0x3800, 0x0400), // tie at the normal/subnormal boundary
+        (0x8001, 0x3800, 0x8000), // signed underflow
+        (0x3e00, 0x3c01, 0x3e02), // normal tie rounds up
+        (0x3e00, 0x3c03, 0x3e04), // normal tie rounds down
+        (0x7bff, 0x4000, 0x7c00), // overflow
+        (0xfc00, 0x3c00, 0xfc00), // negative infinity
+        (0x7c00, 0x0000, 0x7e00), // infinity and a zero pivot
+        (0x7e10, 0x3c00, 0x7e00), // NaN payload is immaterial after arithmetic
+    ];
+    let diagonal: Vec<_> = diagonal_cases
+        .iter()
+        .flat_map(|&(left, right, _)| [left, 0, 0, right])
+        .collect();
+    let results: Vec<_> = diagonal_cases
+        .iter()
+        .map(|&(_, _, result)| result)
+        .collect();
+    for (shape, input, results) in [
+        (
+            vec![3, 3, 3],
+            vec![
+                0, 0x4000, 0, 0x4200, 0, 0, 0, 0, 0x3c00, 0x3c00, 0, 0, 0x3c00, 0, 0, 0, 0, 0x3c00,
+                0x3c00, 0, 0, 0, 0x4000, 0, 0, 0, 0x4200,
+            ],
+            vec![0xc600, 0, 0x4600],
+        ),
+        (vec![11, 2, 2], diagonal, results),
+        (
+            vec![3, 1, 1],
+            vec![0x8000, 0x7e23, 0x0001],
+            vec![0x8000, 0x7e23, 0x0001],
+        ),
+        (vec![3, 0, 0], vec![], vec![0x3c00; 3]),
+        (vec![0, 3, 3], vec![], vec![]),
+    ] {
+        let encode = |data: Vec<u16>| {
+            data.into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let graph = det_graph(&shape, DataType::Float16);
+        let mut session = build(graph)?;
+        let matrix = Tensor::from_raw(DataType::Float16, shape.clone(), &encode(input))?;
+        let output = session.run(&[("matrix", &matrix)])?;
+        assert_eq!(output[0].shape, shape[..shape.len() - 2]);
+        assert_eq!(output[0].dtype, DataType::Float16);
+        assert_eq!(output[0].as_bytes(), encode(results), "FP16 Det {shape:?}");
+    }
+    println!("PASS: strict FP16 Det packed tails, GPU pivoting, IEEE rounding and empty shapes");
     Ok(())
 }
 
@@ -7089,6 +7147,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_stft(build)?;
     check_dft(build)?;
     check_det(build)?;
+    check_det_fp16(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;
