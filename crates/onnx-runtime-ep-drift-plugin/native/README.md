@@ -129,7 +129,7 @@ native CPU reference for prefill and two cached decode steps.
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
 | Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) builds the native libraries and runs strict Session on Mesa software OpenGL ES. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
-| Browser | The bare `wasm32-unknown-unknown` Session build reaches the tracer and requires a platform clock. ML Drift provides an Emscripten WebGPU path that accepts an externally created device. The browser integration still needs a linked Session host, device initialization and suspendable readback. |
+| Browser | A `wasm32-unknown-emscripten` nxrt Session built, linked and ran an Add graph under Node with Emscripten 3.1.68. Browser Drift execution still requires compatible WebGPU bindings, a browser GPU device imported into the linked backend, and suspendable readback. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
