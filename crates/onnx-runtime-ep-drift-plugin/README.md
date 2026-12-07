@@ -53,6 +53,9 @@ with ratio zero. Its optional boolean mask is generated on the GPU.
 Compress supports whole-word data tensors (32-, 64-, and 128-bit values),
 a runtime Bool vector, an explicit or omitted axis, and empty selections.
 The host resolves output length and selected indices; the GPU copies the data.
+ScatterElements supports FP32 replacement, add, multiply, min, and max,
+plus word-preserving INT32 and UINT32 replacement. The host validates and
+groups indices, and the GPU applies updates in their input order.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

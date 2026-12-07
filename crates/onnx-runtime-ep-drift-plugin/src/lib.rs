@@ -27,6 +27,7 @@ mod reduction;
 mod region;
 mod reverse_sequence;
 mod rotary;
+mod scatter_elements;
 mod slice;
 mod top_k;
 mod transpose;
@@ -104,6 +105,7 @@ struct Backend {
     compile_eye_like: eye_like::Compile,
     compile_dropout: dropout::Compile,
     compile_compress: compress::Compile,
+    compile_scatter_elements: scatter_elements::Compile,
     compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
@@ -172,6 +174,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_reverse_sequence: *library
                     .get(b"nxrt_drift_compile_reverse_sequence")
+                    .map_err(symbol_error)?,
+                compile_scatter_elements: *library
+                    .get(b"nxrt_drift_compile_scatter_elements")
                     .map_err(symbol_error)?,
                 compile_compress: *library
                     .get(b"nxrt_drift_compile_compress")
@@ -992,6 +997,9 @@ impl ExecutionProvider for DriftProvider {
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
+            if let Some(scatter) = scatter_elements::ScatterElements::parse(node, opset, shapes) {
+                return scatter.supports(dtypes);
+            }
             if let Some(compress) = compress::Compress::parse(node, opset, shapes) {
                 return compress.supports(dtypes);
             }
@@ -1222,6 +1230,9 @@ impl ExecutionProvider for DriftProvider {
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if let Some(scatter) = scatter_elements::ScatterElements::parse(node, opset, shapes) {
+            return Ok(scatter.prepare(Arc::clone(&self.backend)));
         }
         if let Some(compress) = compress::Compress::parse(node, opset, shapes) {
             return Ok(compress.prepare(Arc::clone(&self.backend)));

@@ -151,6 +151,97 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_scatter_elements(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let x_shape = [2, 3, 2];
+    let update_shape = [1, 3, 2];
+    let values = [
+        2.,
+        3.,
+        5.,
+        7.,
+        11.,
+        -0.,
+        17.,
+        19.,
+        23.,
+        29.,
+        f32::from_bits(0x7fc0_001f),
+        37.,
+    ];
+    let delta = [-2., 0.5, -3., 4., f32::NAN, -2.];
+    let data = Tensor::from_f32(&x_shape, &values)?;
+    let update = Tensor::from_f32(&update_shape, &delta)?;
+    for reduction in ["none", "add", "mul", "max", "min"] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
+        let idx = graph.create_named_value("index", DataType::Int64, static_shape(update_shape));
+        let src =
+            graph.create_named_value("updates", DataType::Float32, static_shape(update_shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(x_shape));
+        for input in [x, idx, src] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "ScatterElements",
+            vec![Some(x), Some(idx), Some(src)],
+            vec![y],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(-2));
+        node.attributes
+            .insert("reduction".into(), Attribute::String(reduction.into()));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for indices in [[-1, 0, 2, 0, 1, 1], [0, 1, 0, 2, 0, 1]] {
+            let index = Tensor::from_i64(&update_shape, &indices)?;
+            let result = session.run(&[("x", &data), ("index", &index), ("updates", &update)])?;
+            let mut expected = values;
+            for (i, (index, delta)) in indices.into_iter().zip(delta).enumerate() {
+                let target = index.rem_euclid(3) as usize * 2 + i % 2;
+                let old = expected[target];
+                expected[target] = match reduction {
+                    "add" => old + delta,
+                    "mul" => old * delta,
+                    "max" | "min" if old.is_nan() || delta.is_nan() => f32::NAN,
+                    "max" => old.max(delta),
+                    "min" => old.min(delta),
+                    _ => delta,
+                };
+            }
+            let actual = result[0].to_vec_f32();
+            anyhow::ensure!(
+                result[0].shape == x_shape
+                    && actual.len() == expected.len()
+                    && actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())),
+                "strict ScatterElements {reduction} expected {expected:?}, got {actual:?}"
+            );
+            anyhow::ensure!(
+                actual[10].to_bits() == values[10].to_bits(),
+                "ScatterElements changed untouched payload"
+            );
+        }
+        let invalid = Tensor::from_i64(&update_shape, &[3, 0, 2, 0, 1, 1])?;
+        let error = session
+            .run(&[("x", &data), ("index", &invalid), ("updates", &update)])
+            .unwrap_err();
+        anyhow::ensure!(
+            error.to_string().contains("outside"),
+            "unexpected ScatterElements bounds error: {error:#}"
+        );
+        println!(
+            "PASS: strict FP32 ScatterElements reduction={reduction} with ordered repeated updates"
+        );
+    }
+    Ok(())
+}
+
 fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let shape = [2, 3, 2];
     for (axis, dtype, cond_len) in [(Some(-2), DataType::Float32, 4), (None, DataType::Int64, 5)] {
@@ -4534,6 +4625,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_shape_metadata(build)?;
     check_dropout(build)?;
     check_compress(build)?;
+    check_scatter_elements(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

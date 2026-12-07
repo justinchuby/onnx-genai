@@ -304,6 +304,11 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_compress(const int32_t geometry[4], char *error,
                            size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
+                                   int32_t reduction, char *error,
+                                   size_t error_size);
+
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
                                      void *const *outputs, char *error,
