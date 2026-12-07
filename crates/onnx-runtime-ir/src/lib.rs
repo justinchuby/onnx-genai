@@ -67,6 +67,7 @@ mod graph_extraction;
 pub mod graph_io;
 pub mod graph_rewrite;
 mod graph_view;
+pub mod image_decoder;
 pub mod int16_quantization;
 mod layout;
 pub mod linear_attention;

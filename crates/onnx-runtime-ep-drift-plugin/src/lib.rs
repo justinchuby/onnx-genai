@@ -35,6 +35,7 @@ mod fourier;
 mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
+mod image_decoder;
 mod label_encoder;
 mod linear_attention;
 mod loss;
@@ -1203,6 +1204,8 @@ impl ExecutionProvider for DriftProvider {
                     || region::is_cast_view(node)
                     || causal_conv::claims_dilated(node, graph)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
+                    || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
+                        .is_some()
             })
             .map(|node| node.id)
             .collect();
@@ -1234,6 +1237,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if nonzero::claims(request.node, request.graph, opset) {
             return Ok(nonzero::prepare(Arc::clone(&self.backend), opset));
+        }
+        if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {
+            return Ok(Box::new(format));
         }
         if region::is_cast_view(request.node) {
             let [Some(input)] = request.node.inputs.as_slice() else {

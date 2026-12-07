@@ -11,6 +11,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std"] }
+image = { workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 libloading.workspace = true
 rustfft.workspace = true
 onnx-runtime-ep-api.workspace = true

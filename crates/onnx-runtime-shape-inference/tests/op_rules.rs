@@ -775,7 +775,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        265,
+        266,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -784,7 +784,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        330,
+        331,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -3156,6 +3156,26 @@ fn squeeze_and_unsqueeze_static_axes_and_dynamic_axes() {
         24,
     );
     assert!(dynamic_axes[0].type_info.is_none());
+}
+
+#[test]
+fn image_decoder_infers_channel_and_runtime_dimensions() {
+    let mut op = node("ImageDecoder", 1, 1);
+    for (format, channels) in [(b"RGB".as_slice(), 3), (b"BGR", 3), (b"Grayscale", 1)] {
+        op.attributes
+            .insert("pixel_format".into(), Attribute::String(format.to_vec()));
+        let output = run(&op, vec![tin(DataType::Uint8, vec![sym(0)])], 20);
+        let shape = out_shape(&output);
+        assert_eq!(shape.len(), 3);
+        assert!(shape[0].as_symbol().is_some());
+        assert!(shape[1].as_symbol().is_some());
+        assert_ne!(shape[0], shape[1]);
+        assert_eq!(shape[2], c(channels));
+        assert_eq!(out_dtype(&output), DataType::Uint8);
+    }
+    op.attributes
+        .insert("pixel_format".into(), Attribute::String(b"RGBA".to_vec()));
+    assert!(try_run(&op, vec![tin(DataType::Uint8, vec![sym(0)])], 20).is_err());
 }
 
 #[test]
@@ -8376,6 +8396,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "HardSwish", 14),
     ("", "Hardmax", 13),
     ("", "Identity", 1),
+    ("", "ImageDecoder", 20),
     ("", "InstanceNormalization", 6),
     ("", "IsInf", 10),
     ("", "IsNaN", 9),

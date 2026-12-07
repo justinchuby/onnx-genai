@@ -65,8 +65,9 @@ suspension for the GPU output copy while preserving Wasm exception handling.
 The strict test requires the Session to compile one Drift partition per graph
 with CPU fallback disabled. It checks exact Add output and runs QMoE three
 times with immutable packed expert banks, changing router logits, and a
-signed-zero tie. The browser submits hardware WebGPU work and maps output
-buffers asynchronously.
+signed-zero tie. It also decodes a PPM stream through ImageDecoder and checks
+the runtime HWC shape and exact RGB pixels. The GPU graphs submit hardware
+WebGPU work and map output buffers asynchronously.
 
 Application hosts can link `native/emscripten/preload.c`, export
 `_nxrt_drift_browser_open_library` and the `ccall` and `FS` runtime methods,

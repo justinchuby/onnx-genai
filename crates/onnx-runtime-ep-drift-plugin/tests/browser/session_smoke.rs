@@ -1,6 +1,6 @@
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
-    Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
 };
 use onnx_runtime_loader::WeightStore;
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
@@ -79,6 +79,43 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+fn run_image_decoder(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 20);
+    let bytes = graph.intern_symbol("encoded_bytes");
+    let height = graph.intern_symbol("height");
+    let width = graph.intern_symbol("width");
+    let input = graph.create_named_value("encoded", DataType::Uint8, vec![Dim::Symbolic(bytes)]);
+    let output = graph.create_named_value(
+        "pixels",
+        DataType::Uint8,
+        vec![Dim::Symbolic(height), Dim::Symbolic(width), 3.into()],
+    );
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "ImageDecoder",
+        vec![Some(input)],
+        vec![output],
+    ));
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    let image = b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00";
+    let encoded = Tensor::from_raw(DataType::Uint8, vec![image.len()], image)?;
+    let output = &session.run(&[("encoded", &encoded)])?[0];
+    if output.shape != [1, 2, 3] || output.as_bytes() != [255, 0, 0, 0, 255, 0] {
+        return Err("incorrect browser ImageDecoder dimensions or RGB pixels".into());
+    }
+    println!("PASS strict browser Session ImageDecoder with runtime-sized HWC pixels");
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
@@ -131,7 +168,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("incorrect strict WebGPU output {values:?}").into());
     }
     println!("PASS strict nxrt Session WebGPU Add with one Drift partition, CPU fallback disabled");
-    run_qmoe(provider)
+    run_qmoe(provider.clone())?;
+    run_image_decoder(provider)
 }
 
 #[unsafe(no_mangle)]
