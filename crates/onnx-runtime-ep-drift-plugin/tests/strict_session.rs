@@ -28,6 +28,97 @@ fn graph(channels: usize, second_op: &str) -> Graph {
     graph
 }
 
+fn check_metal_shared_tensor_handoff(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    backend_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+    use onnx_runtime_session::ExternalMemorySpec;
+
+    // SAFETY: this is the same explicitly selected library used by the Session plugin.
+    let backend = unsafe { SharedBackend::load(backend_path) }?;
+    let shape = vec![1, 5];
+    let mut previous = backend.allocate(shape.clone())?;
+    let mut present = backend.allocate(shape.clone())?;
+    let left = Tensor::from_f32(&shape, &[1., 2., 3., 4., 5.])?;
+    let right = Tensor::from_f32(&shape, &[2., 2., 2., 2., 2.])?;
+    let mut prefill = build(graph(5, "Mul"))?;
+    {
+        // SAFETY: previous uniquely owns this writable allocation. The run is
+        // synchronous and the binding drops before the tensor is borrowed again.
+        let mut binding = unsafe {
+            prefill.device_binding_from_external_memory(ExternalMemorySpec::output(
+                "result",
+                DataType::Float32,
+                shape.clone(),
+                shape.clone(),
+                previous.as_mut_ptr().cast(),
+                previous.byte_len(),
+            ))
+        }?;
+        let output = prefill.run_with_device_bindings(
+            &[("left", &left), ("right", &right)],
+            std::slice::from_mut(&mut binding),
+        )?;
+        anyhow::ensure!(matches!(output.as_slice(), [None]));
+        anyhow::ensure!(binding.transfer_stats() == Default::default());
+    }
+    drop(prefill);
+
+    let mut decode = build(graph(5, "Mul"))?;
+    {
+        // SAFETY: previous and present are distinct owners, live through the
+        // synchronous call and the lifetimes of both bindings.
+        let input = unsafe {
+            decode.device_binding_from_external_memory(ExternalMemorySpec::input(
+                "left",
+                None::<String>,
+                DataType::Float32,
+                shape.clone(),
+                shape.clone(),
+                previous.as_ptr().cast(),
+                previous.byte_len(),
+            ))
+        }?;
+        let output = unsafe {
+            decode.device_binding_from_external_memory(ExternalMemorySpec::output(
+                "result",
+                DataType::Float32,
+                shape.clone(),
+                shape,
+                present.as_mut_ptr().cast(),
+                present.byte_len(),
+            ))
+        }?;
+        let mut bindings = [input, output];
+        let result = decode.run_with_device_bindings(&[("right", &right)], &mut bindings)?;
+        anyhow::ensure!(matches!(result.as_slice(), [None]));
+        anyhow::ensure!(
+            bindings
+                .iter()
+                .all(|binding| binding.transfer_stats() == Default::default())
+        );
+    }
+
+    anyhow::ensure!(
+        previous.transfers() == (1, 1),
+        "expected one Metal write and one Metal read of the transferred allocation"
+    );
+    anyhow::ensure!(
+        present.transfers() == (0, 1),
+        "expected one Metal write of the final allocation"
+    );
+    // SAFETY: present uniquely owns five initialized FP32 values and both
+    // device commands and writable bindings have completed.
+    let output = unsafe { std::slice::from_raw_parts(present.as_ptr(), 5) };
+    anyhow::ensure!(
+        output == [16., 20., 24., 28., 32.],
+        "unexpected Metal shared output {output:?}"
+    );
+    println!("PASS: Metal shared tensor crosses strict Sessions without host binding transfers");
+    Ok(())
+}
+
 fn check_unary_math(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     region_count: impl Fn() -> usize,
@@ -4216,6 +4307,7 @@ fn strict_session() -> anyhow::Result<()> {
         })?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let is_metal = device == "metal";
     // SAFETY: the diagnostics symbols use the plugin's published ABI.
     let diagnostics = unsafe { libloading::Library::new(&path)? };
     let region_count = unsafe {
@@ -4245,6 +4337,13 @@ fn strict_session() -> anyhow::Result<()> {
             .build()
             .map_err(anyhow::Error::from)
     };
+
+    if is_metal {
+        let backend = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .map(PathBuf::from)
+            .expect("backend path validated above");
+        check_metal_shared_tensor_handoff(build, &backend)?;
+    }
 
     for channels in [5, 16] {
         // SAFETY: diagnostic symbols remain backed by the live library.
