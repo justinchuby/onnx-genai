@@ -15,7 +15,7 @@ pub(super) type Compile =
 pub(super) struct Attention<'a> {
     inputs: &'a [Vec<usize>],
     outputs: Vec<Vec<usize>>,
-    geometry: [i32; 12],
+    geometry: [i32; 16],
     mask: Option<[i32; 4]>,
     has_past: bool,
     external_cache: bool,
@@ -177,6 +177,10 @@ impl<'a> Attention<'a> {
                 scale.to_bits() as i32,
                 softcap.to_bits() as i32,
                 i32::from(mask_present && inputs[3].is_empty()),
+                0,
+                -1,
+                0,
+                0,
             ],
         })
     }

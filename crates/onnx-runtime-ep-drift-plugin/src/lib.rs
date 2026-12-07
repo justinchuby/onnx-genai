@@ -15,6 +15,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout,
 mod affine_quantization;
 mod arg_reduce;
 mod attention;
+mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
 mod reduction;
@@ -917,6 +918,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if node.op_type == "GroupQueryAttention" {
+                return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "Attention" {
                 return attention::Attention::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -1167,6 +1172,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(spec) = group_query_attention::GroupQueryAttention::parse(node, opset, shapes) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

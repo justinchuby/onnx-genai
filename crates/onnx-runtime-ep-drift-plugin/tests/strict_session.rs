@@ -1477,6 +1477,149 @@ fn check_external_attention(
     Ok(())
 }
 
+fn check_group_query_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for packed in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let qshape = vec![2, 1, if packed { 8 } else { 4 }];
+        let past_capacity = if packed { 3 } else { 4 };
+        let past_shape = [2, 1, past_capacity, 2];
+        let mut present_shape = static_shape([2, 1, 4, 2]);
+        if packed {
+            present_shape[2] =
+                onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("present_sequence"));
+        }
+        let q = graph.create_named_value("q", DataType::Float32, static_shape(qshape.clone()));
+        let pk = graph.create_named_value("pk", DataType::Float32, static_shape(past_shape));
+        let pv = graph.create_named_value("pv", DataType::Float32, static_shape(past_shape));
+        let lengths = graph.create_named_value("lengths", DataType::Int32, static_shape([2]));
+        let total = graph.create_named_value("total", DataType::Int32, static_shape([]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1, 4]));
+        let present_k =
+            graph.create_named_value("present_k", DataType::Float32, present_shape.clone());
+        let present_v = graph.create_named_value("present_v", DataType::Float32, present_shape);
+        let mut slots = vec![
+            Some(q),
+            None,
+            None,
+            Some(pk),
+            Some(pv),
+            Some(lengths),
+            Some(total),
+        ];
+        for id in [q, pk, pv, lengths, total] {
+            graph.add_input(id);
+        }
+        if !packed {
+            for (slot, name) in [(1, "k"), (2, "v")] {
+                let id = graph.create_named_value(name, DataType::Float32, static_shape([2, 1, 2]));
+                graph.add_input(id);
+                slots[slot] = Some(id);
+            }
+        }
+        for output in [y, present_k, present_v] {
+            graph.add_output(output);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupQueryAttention",
+            slots,
+            vec![y, present_k, present_v],
+        );
+        node.domain = "com.microsoft".into();
+        for (name, value) in [
+            ("num_heads", 2),
+            ("kv_num_heads", 1),
+            ("local_window_size", 2),
+        ] {
+            node.attributes.insert(name.into(), Attribute::Int(value));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let q = if packed {
+            Tensor::from_f32(&qshape, &[0., 0., 0., 0., 9., 10., 12., 14.].repeat(2))?
+        } else {
+            Tensor::from_f32(&qshape, &[0.; 8])?
+        };
+        let k = Tensor::from_f32(&[2, 1, 2], &[9., 10.].repeat(2))?;
+        let v = Tensor::from_f32(&[2, 1, 2], &[12., 14.].repeat(2))?;
+        let pk = Tensor::from_f32(
+            &past_shape,
+            &[1., 2., 3., 4., 5., 6., 7., 8.][..2 * past_capacity].repeat(2),
+        )?;
+        let pv = Tensor::from_f32(
+            &past_shape,
+            &[2., 4., 6., 8., 14., 16., 18., 20.][..2 * past_capacity].repeat(2),
+        )?;
+        for (last, count, expected, key, value) in [
+            (
+                [0_i32, 2],
+                3_i32,
+                [12., 14., 12., 14., 9., 11., 9., 11.],
+                [
+                    9., 10., 0., 0., 0., 0., 0., 0., 1., 2., 3., 4., 9., 10., 0., 0.,
+                ],
+                [
+                    12., 14., 0., 0., 0., 0., 0., 0., 2., 4., 6., 8., 12., 14., 0., 0.,
+                ],
+            ),
+            (
+                [3, 1],
+                4,
+                [13., 15., 13., 15., 7., 9., 7., 9.],
+                [
+                    1., 2., 3., 4., 5., 6., 9., 10., 1., 2., 9., 10., 0., 0., 0., 0.,
+                ],
+                [
+                    2., 4., 6., 8., 14., 16., 12., 14., 2., 4., 12., 14., 0., 0., 0., 0.,
+                ],
+            ),
+        ] {
+            let bytes = last
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let lengths = Tensor::from_raw(DataType::Int32, vec![2], &bytes)?;
+            let total = Tensor::from_raw(DataType::Int32, vec![], &count.to_le_bytes())?;
+            let mut feeds = vec![
+                ("q", &q),
+                ("pk", &pk),
+                ("pv", &pv),
+                ("lengths", &lengths),
+                ("total", &total),
+            ];
+            if !packed {
+                feeds.extend([("k", &k), ("v", &v)]);
+            }
+            let actual = session.run(&feeds)?;
+            let output = actual[0].to_vec_f32();
+            let capacity = past_capacity.max(count as usize);
+            let expected_cache = |padded: &[f32]| {
+                padded
+                    .chunks_exact(8)
+                    .flat_map(|row| row[..2 * capacity].iter().copied())
+                    .collect::<Vec<_>>()
+            };
+            let key = expected_cache(&key);
+            let value = expected_cache(&value);
+            anyhow::ensure!(
+                output == expected
+                    && actual[1].to_vec_f32() == key
+                    && actual[2].to_vec_f32() == value,
+                "strict packed={packed} GroupQueryAttention lengths={last:?}: got {output:?}, {:?}, {:?}",
+                actual[1].to_vec_f32(),
+                actual[2].to_vec_f32()
+            );
+        }
+        println!(
+            "PASS: strict GroupQueryAttention packed={packed}, ragged cache, zeroed tail and local window"
+        );
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -3127,6 +3270,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_rotary(build)?;
     check_attention(build)?;
     check_external_attention(build)?;
+    check_group_query_attention(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

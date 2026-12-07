@@ -2508,6 +2508,7 @@ fn host_operand_indices(strategy: &ShapeInference) -> &'static [usize] {
         }
         ShapeInference::SliceData => &[1, 2, 3, 4],
         ShapeInference::ReductionFromInput { .. } | ShapeInference::TopK { .. } => &[1],
+        ShapeInference::GroupQueryAttention { .. } => &[6],
         _ => &[],
     }
 }
@@ -6276,28 +6277,46 @@ fn infer_shapes(
             num_heads,
             kv_num_heads,
         } => {
-            if inputs.is_empty() {
-                return Err("GroupQueryAttention: no inputs".into());
-            }
-            let q = inputs[0].shape;
-            if q.len() < 2 {
-                return Err("GroupQueryAttention: query rank must be ≥2".into());
-            }
-            let b = q[0];
-            let s = q[1];
-            let hidden = if q.len() > 2 { q[2] } else { 0 };
-            let head_size = if *num_heads > 0 {
-                hidden / num_heads
-            } else {
-                0
+            let [query, key, _, past, _, _, total, ..] = inputs else {
+                return Err("GroupQueryAttention: expected Q, K, V, past K/V, sequence lengths and total length".into());
             };
-            let attn_out = q.to_vec();
-            let past_seq = inputs
-                .get(3)
-                .map(|v| if v.shape.len() >= 3 { v.shape[2] } else { 0 })
-                .unwrap_or(0);
-            let present_shape = vec![b, *kv_num_heads, past_seq + s, head_size];
-            Ok(vec![attn_out, present_shape.clone(), present_shape])
+            let [batch, sequence, hidden] = query.shape else {
+                return Err("GroupQueryAttention: query must be rank three".into());
+            };
+            let packed = key.is_absent();
+            let packed_heads = if packed {
+                kv_num_heads
+                    .checked_mul(2)
+                    .and_then(|heads| heads.checked_add(*num_heads))
+                    .ok_or("GroupQueryAttention: packed head count exceeds index capacity")?
+            } else {
+                *num_heads
+            };
+            if packed_heads == 0 || !hidden.is_multiple_of(packed_heads) {
+                return Err(format!(
+                    "GroupQueryAttention: hidden width {hidden} is incompatible with head count {packed_heads}"
+                ));
+            }
+            let depth = hidden / packed_heads;
+            let output_width = num_heads
+                .checked_mul(depth)
+                .ok_or("GroupQueryAttention: output width exceeds index capacity")?;
+            if !matches!(total.shape, [] | [1]) {
+                return Err("GroupQueryAttention: total_sequence_length must be a scalar".into());
+            }
+            let value = read_scalar_i64(total, "GroupQueryAttention total_sequence_length")?;
+            let total = usize::try_from(value).map_err(|_| {
+                format!(
+                    "GroupQueryAttention: total_sequence_length must be nonnegative, got {value}"
+                )
+            })?;
+            let past_capacity = past.shape.get(2).copied().unwrap_or(0);
+            let present = vec![*batch, *kv_num_heads, past_capacity.max(total), depth];
+            Ok(vec![
+                vec![*batch, *sequence, output_width],
+                present.clone(),
+                present,
+            ])
         }
 
         ShapeInference::RotaryEmbedding => {
