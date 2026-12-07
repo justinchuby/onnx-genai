@@ -9179,6 +9179,178 @@ fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     Ok(())
 }
 
+fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use onnx_runtime_loader::{Model, encode_model};
+
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?
+        .without_cpu_fallback(),
+    );
+
+    let build = |dtype, opset, axis, largest, wrong_attribute| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape([3, 7]));
+        let mut shape = static_shape([3, 7]);
+        let axis_index = if axis < 0 { 1 } else { 0 };
+        shape[axis_index] = if opset < 10 {
+            Dim::Static(3)
+        } else {
+            Dim::Symbolic(graph.intern_symbol("top_count"))
+        };
+        let values = graph.create_named_value("values", dtype, shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, shape);
+        graph.add_input(x);
+        graph.add_output(values);
+        graph.add_output(indices);
+        let mut inputs = vec![Some(x)];
+        if opset >= 10 {
+            let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+            graph.add_input(k);
+            inputs.push(Some(k));
+        }
+        let mut node = Node::new(NodeId(0), "TopK", inputs, vec![values, indices]);
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        if opset < 10 {
+            node.attributes.insert("k".into(), Attribute::Int(3));
+        }
+        if opset >= 11 || wrong_attribute {
+            node.attributes
+                .insert("largest".into(), Attribute::Int(i64::from(largest)));
+        }
+        graph.insert_node(node);
+        Ok::<_, anyhow::Error>(
+            InferenceSession::builder()
+                .model_bytes(encode_model(&Model::new(&graph))?)
+                .execution_provider(provider.clone())
+                .build()?,
+        )
+    };
+
+    for (dtype, exponent, quiet, one) in [
+        (DataType::Float16, 0x7c00u16, 0x0200, 0x3c00),
+        (DataType::BFloat16, 0x7f80u16, 0x0040, 0x3f80),
+    ] {
+        // Include distinct NaN payloads, subnormals, signed zeros, infinities,
+        // and identical keys at different indices. No host conversion touches values.
+        let sign = 0x8000;
+        let bits = [
+            exponent | 1,
+            0,
+            sign,
+            1,
+            sign | 1,
+            one,
+            one,
+            sign | exponent | quiet | 1,
+            exponent,
+            1,
+            sign | exponent,
+            0,
+            sign,
+            1,
+            exponent | quiet | 2,
+            exponent | 1,
+            sign | 1,
+            0,
+            one,
+            one,
+            sign,
+        ];
+        let raw: Vec<_> = bits.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let data = Tensor::from_raw(dtype, vec![3, 7], &raw)?;
+        let modern_opset = if dtype == DataType::BFloat16 { 24 } else { 14 };
+        let mut cases = vec![(modern_opset, -1, true), (modern_opset, 0, false)];
+        if dtype == DataType::Float16 {
+            cases.extend([(1, -1, true), (9, 0, true), (10, -1, true)]);
+        }
+        for (opset, axis, largest) in cases {
+            let mut session = build(dtype, opset, axis, largest, false)
+                .with_context(|| format!("strict TopK {dtype:?} opset {opset} axis {axis}"))?;
+            let (outer, extent, inner) = if axis < 0 { (3, 7, 1) } else { (1, 3, 7) };
+            let counts = if opset < 10 {
+                vec![3]
+            } else {
+                vec![1, extent, 2]
+            };
+            for count in counts {
+                let k = Tensor::from_raw(DataType::Int64, vec![1], &(count as i64).to_le_bytes())?;
+                let actual = if opset < 10 {
+                    session.run(&[("x", &data)])?
+                } else {
+                    session.run(&[("x", &data), ("k", &k)])?
+                };
+                let mut indices = vec![0; outer * count * inner];
+                let mut expected = vec![0; indices.len() * 2];
+                for out in 0..outer {
+                    for stride in 0..inner {
+                        let source = |index| bits[(out * extent + index) * inner + stride];
+                        let mut order = (0..extent).collect::<Vec<_>>();
+                        order.sort_by(|&i, &j| {
+                            // Reference numeric comparison groups signed zeros.
+                            // Group NaNs after numbers for either selection direction.
+                            let value = |i| match dtype {
+                                DataType::Float16 => half::f16::from_bits(source(i)).to_f32(),
+                                DataType::BFloat16 => half::bf16::from_bits(source(i)).to_f32(),
+                                _ => unreachable!("paired narrow test dtypes"),
+                            };
+                            let (left, right) = (value(i), value(j));
+                            let ordering = match (left.is_nan(), right.is_nan()) {
+                                (true, true) => std::cmp::Ordering::Equal,
+                                (true, false) => std::cmp::Ordering::Greater,
+                                (false, true) => std::cmp::Ordering::Less,
+                                (false, false) if largest => right.partial_cmp(&left).unwrap(),
+                                (false, false) => left.partial_cmp(&right).unwrap(),
+                            };
+                            ordering.then(i.cmp(&j))
+                        });
+                        for (position, &index) in order[..count].iter().enumerate() {
+                            let target = (out * count + position) * inner + stride;
+                            indices[target] = index as i64;
+                            expected[target * 2..target * 2 + 2]
+                                .copy_from_slice(&source(index).to_le_bytes());
+                        }
+                    }
+                }
+                let shape = if axis < 0 { [3, count] } else { [count, 7] };
+                assert_eq!(actual[0].dtype, dtype);
+                assert_eq!(actual[0].shape, shape);
+                assert_eq!(
+                    actual[0].as_bytes(),
+                    expected,
+                    "TopK {dtype:?} opset {opset}, axis {axis}"
+                );
+                assert_eq!(actual[1].shape, shape);
+                assert_eq!(actual[1].to_vec_i64(), indices);
+            }
+            if opset >= 10 {
+                for bad in [0i64, extent as i64 + 1] {
+                    let k = Tensor::from_raw(DataType::Int64, vec![1], &bad.to_le_bytes())?;
+                    assert!(session.run(&[("x", &data), ("k", &k)]).is_err());
+                }
+            }
+        }
+    }
+    let bf16_boundary = build(DataType::BFloat16, 23, -1, true, false)
+        .err()
+        .expect("serialized BF16 TopK must reject opset 23");
+    assert!(
+        format!("{bf16_boundary:#}")
+            .contains("BFloat16 is not valid at opset 23; export at opset 24")
+    );
+    assert!(build(DataType::Float16, 1, -1, false, true).is_err());
+    assert!(build(DataType::Float16, 10, -1, false, true).is_err());
+    println!("PASS: serialized FP16/BF16 TopK preserves raw payloads, ties and both K schemas");
+    Ok(())
+}
+
 fn check_space_depth(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -16731,6 +16903,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_conv2d(build)?;
     check_space_depth(build)?;
+    check_top_k_payloads(&path, &device)?;
     check_range(build)?;
     check_float_range(build)?;
     check_one_hot(build)?;

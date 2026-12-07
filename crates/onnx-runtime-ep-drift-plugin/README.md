@@ -305,6 +305,11 @@ zeros and subnormals.
 SpaceToDepth and DepthToSpace support DCR and CRD from their respective ONNX
 opsets. The GPU permutes raw words for fixed-width floating-point, integer and
 boolean tensors, preserving NaN payloads, signed zeros and integer bits.
+TopK supports FP32 and FP16 values, and BF16 from opset 24, with INT64
+indices. It reads the
+legacy K attribute through opset 9 and the runtime INT64 K input afterward.
+The narrow GPU path preserves selected payload bits, orders NaNs after
+numbers in either direction, and resolves ties by lower input index.
 The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization

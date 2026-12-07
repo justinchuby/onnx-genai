@@ -6,43 +6,82 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
 
-use super::{Backend, DeviceGraph, bhwc, diagnostic};
+use super::{Backend, DeviceGraph, bhwc, diagnostic, word_buffer::with_word_buffers};
+
+enum KSource {
+    Attribute(usize),
+    Input,
+}
 
 pub(super) struct TopK {
     axis: usize,
     largest: bool,
+    k: KSource,
 }
 
 impl TopK {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if node.op_type != "TopK"
             || !node.is_default_domain()
-            || opset < 10
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || opset == 0
             || !matches!(node.outputs.as_slice(), [Some(_), Some(_)])
         {
             return None;
         }
-        let [data, k] = shapes else { return None };
-        bhwc(data)?;
-        if k != &[1] {
+        let data = match (opset < 10, shapes, node.inputs.as_slice()) {
+            (true, [data], [Some(_)]) => data,
+            (false, [data, k], [Some(_), Some(_)]) if k == &[1] => data,
+            _ => return None,
+        };
+        if !(1..=4).contains(&data.len())
+            || data.iter().any(|&extent| extent > i32::MAX as usize)
+            || (!data.contains(&0) && bhwc(data).is_none())
+        {
             return None;
         }
         let mut axis = -1;
         let mut largest = true;
+        let mut k_attr = None;
         for (name, attr) in &node.attributes {
             let value = attr.as_int()?;
             match name.as_str() {
                 "axis" => axis = value,
+                "k" if opset < 10 => k_attr = usize::try_from(value).ok(),
                 "largest" if opset >= 11 && matches!(value, 0 | 1) => largest = value == 1,
                 "sorted" if opset >= 11 && matches!(value, 0 | 1) => {}
                 _ => return None,
             }
         }
-        Some(Self {
-            axis: normalize_axes(&[axis], data.len()).ok()?[0],
-            largest,
-        })
+        let axis = normalize_axes(&[axis], data.len()).ok()?[0];
+        let extent = data[axis];
+        if extent == 0 {
+            return None;
+        }
+        let k = if opset < 10 {
+            KSource::Attribute(k_attr.filter(|k| (1..=extent).contains(k))?)
+        } else {
+            KSource::Input
+        };
+        Some(Self { axis, largest, k })
+    }
+
+    pub(super) fn supports(&self, node: &Node, opset: u64, dtypes: &[DataType]) -> bool {
+        let Some((&data, trailing)) = dtypes.split_first() else {
+            return false;
+        };
+        Self::supports_values(data)
+            && onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, data).is_ok()
+            && match self.k {
+                KSource::Input => trailing == [DataType::Int64],
+                KSource::Attribute(_) => trailing.is_empty(),
+            }
+    }
+
+    fn supports_values(dtype: DataType) -> bool {
+        matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        )
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>, shape: &[usize]) -> Box<dyn Kernel> {
@@ -59,38 +98,37 @@ struct TopKKernel {
     backend: Arc<Backend>,
     spec: TopK,
     input: Vec<usize>,
-    graph: Mutex<Option<(usize, DeviceGraph)>>,
+    graph: Mutex<Option<((usize, i32), DeviceGraph)>>,
 }
 
 impl Kernel for TopKKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let malformed = || {
             EpError::KernelFailed(
-            "ML Drift TopK requires dense host FP32 input and values, a one-element INT64 K and dense INT64 indices".into()
-        )
+                "ML Drift TopK needs matching dense host FP32, FP16 or BF16 data and values, INT64 indices, and a one-element INT64 K for opset 10 or newer".into()
+            )
         };
-        let ([input, k], [values, indices]) = (inputs, outputs) else {
+        let [values, indices] = outputs else {
             return Err(malformed());
         };
         let dense = |view: &TensorView| {
             view.device.is_host_accessible() && view.is_contiguous() && !view.is_absent()
         };
-        let source = input.data_ptr::<f32>();
-        let count = k.data_ptr::<i64>();
-        if input.shape != self.input
-            || input.dtype != DataType::Float32
-            || k.dtype != DataType::Int64
-            || k.shape != [1]
-            || !dense(input)
-            || !dense(k)
-            || source.is_null()
-            || !source.is_aligned()
-            || count.is_null()
-        {
+        let (input, requested) = match (&self.spec.k, inputs) {
+            (KSource::Attribute(k), [input]) => (input, *k as i64),
+            (KSource::Input, [input, k]) => {
+                if k.dtype != DataType::Int64 || k.shape != [1] || !dense(k) {
+                    return Err(malformed());
+                }
+                k.validate()?;
+                // SAFETY: the validated K view contains one live INT64 element.
+                (input, unsafe { k.data_ptr::<i64>().read_unaligned() })
+            }
+            _ => return Err(malformed()),
+        };
+        if input.shape != self.input || !TopK::supports_values(input.dtype) || !dense(input) {
             return Err(malformed());
         }
-        // SAFETY: the validated K view contains one live INT64 element.
-        let requested = unsafe { count.read_unaligned() };
         let extent = self.input[self.spec.axis];
         let k = usize::try_from(requested)
             .ok()
@@ -102,11 +140,10 @@ impl Kernel for TopKKernel {
             })?;
         let mut shape = self.input.clone();
         shape[self.spec.axis] = k;
-        let value_ptr = values.data_ptr_mut::<f32>();
         let index_ptr = indices.data_ptr_mut::<i64>();
         if values.shape != shape
             || indices.shape != shape
-            || values.dtype != DataType::Float32
+            || values.dtype != input.dtype
             || indices.dtype != DataType::Int64
             || !values.device.is_host_accessible()
             || !indices.device.is_host_accessible()
@@ -114,66 +151,91 @@ impl Kernel for TopKKernel {
             || !indices.is_contiguous()
             || values.is_absent()
             || indices.is_absent()
-            || value_ptr.is_null()
-            || !value_ptr.is_aligned()
-            || index_ptr.is_null()
             || !index_ptr.is_aligned()
         {
             return Err(malformed());
         }
+        input.validate()?;
+        values.validate()?;
+        indices.validate()?;
+        if shape.contains(&0) {
+            return Ok(());
+        }
 
+        let storage = match input.dtype {
+            DataType::Float32 => 0,
+            DataType::Float16 => 1,
+            DataType::BFloat16 => 2,
+            _ => return Err(malformed()),
+        };
+        let key = (k, storage);
         let mut compiled = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift TopK compiled graph lock is poisoned".into())
         })?;
-        if compiled.as_ref().is_none_or(|(count, _)| *count != k) {
-            const TOP_K: u32 = 20;
-            let dims = bhwc(&self.input).ok_or_else(malformed)?;
-            let params = [
-                (4 - self.input.len() + self.spec.axis) as i32,
-                k as i32,
-                i32::from(self.spec.largest),
-                0,
-            ];
-            let mut error = [0; 1024];
-            // SAFETY: the descriptors have four live elements each.
-            let handle = unsafe {
-                (self.backend.compile_layout)(
-                    TOP_K,
-                    dims.as_ptr(),
-                    params.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            *compiled = Some((
-                k,
-                DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile TopK", &error))?,
-                    backend: Arc::clone(&self.backend),
-                },
-            ));
-        }
-        let (_, graph) = compiled.as_ref().ok_or_else(malformed)?;
+        let graph = match compiled.as_ref() {
+            Some((cached, graph)) if *cached == key => graph,
+            _ => {
+                const TOP_K: u32 = 20;
+                let dims = bhwc(&self.input).ok_or_else(malformed)?;
+                let params = [
+                    (4 - self.input.len() + self.spec.axis) as i32,
+                    k as i32,
+                    i32::from(self.spec.largest),
+                    storage,
+                ];
+                let mut error = [0; 1024];
+                // SAFETY: the descriptors have four live elements each.
+                let handle = unsafe {
+                    (self.backend.compile_layout)(
+                        TOP_K,
+                        dims.as_ptr(),
+                        params.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &compiled
+                    .insert((
+                        key,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile TopK", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+
         let mut wire_indices = vec![0i32; shape.iter().product()];
         let mut error = [0; 1024];
-        // SAFETY: live buffers match the compiled input and two output ports.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [value_ptr.cast(), wire_indices.as_mut_ptr().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute TopK", &error));
-        }
-        // SAFETY: the checked output has one writable INT64 per wire index.
-        let indices = unsafe { std::slice::from_raw_parts_mut(index_ptr, wire_indices.len()) };
-        for (slot, index) in indices.iter_mut().zip(wire_indices) {
-            *slot = i64::from(index);
+        // SAFETY: validation established the live, disjoint dense ports and lengths.
+        // Word staging pads the final odd FP16/BF16 element without changing its bits.
+        unsafe {
+            let source = std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size());
+            with_word_buffers(
+                source,
+                values.data_ptr_mut::<u8>(),
+                values.byte_size(),
+                |src, dst| {
+                    let status = (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        [src.cast()].as_ptr(),
+                        [dst.cast(), wire_indices.as_mut_ptr().cast()].as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    );
+                    if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(diagnostic("execute TopK", &error))
+                    }
+                },
+            )?;
+            let indices = std::slice::from_raw_parts_mut(index_ptr, wire_indices.len());
+            for (slot, index) in indices.iter_mut().zip(wire_indices) {
+                *slot = i64::from(index);
+            }
         }
         Ok(())
     }

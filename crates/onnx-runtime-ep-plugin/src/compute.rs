@@ -159,8 +159,9 @@ pub enum ShapeInference {
     GlobalPool,
     /// DynamicQuantizeLinear returns codes and two scalar parameters.
     DynamicQuantizeLinear,
-    /// TopK returns two tensors whose selected axis is the runtime K.
-    TopK { axis: i64 },
+    /// TopK returns two tensors whose selected axis is the legacy K
+    /// attribute or the value of the runtime K input.
+    TopK { axis: i64, legacy_k: Option<i64> },
     /// Reduction ops with keepdims / axes.
     Reduction {
         keepdims: bool,
@@ -782,6 +783,11 @@ impl ShapeInference {
             "DynamicQuantizeLinear" => Self::DynamicQuantizeLinear,
             "TopK" if opset >= 10 => Self::TopK {
                 axis: int_attr("axis").unwrap_or(-1),
+                legacy_k: None,
+            },
+            "TopK" if int_attr("k").is_some() => Self::TopK {
+                axis: int_attr("axis").unwrap_or(-1),
+                legacy_k: int_attr("k"),
             },
             "ArgMax" | "ArgMin" => Self::Reduction {
                 keepdims: int_attr("keepdims").unwrap_or(1) != 0,
@@ -2486,7 +2492,9 @@ fn host_operand_indices(strategy: &ShapeInference) -> &'static [usize] {
             &[1]
         }
         ShapeInference::SliceData => &[1, 2, 3, 4],
-        ShapeInference::ReductionFromInput { .. } | ShapeInference::TopK { .. } => &[1],
+        ShapeInference::ReductionFromInput { .. } | ShapeInference::TopK { legacy_k: None, .. } => {
+            &[1]
+        }
         ShapeInference::GroupQueryAttention { .. } => &[6],
         _ => &[],
     }
@@ -6122,15 +6130,22 @@ fn infer_shapes(
             Ok(vec![input.shape.to_vec(), vec![], vec![]])
         }
 
-        ShapeInference::TopK { axis } => {
-            let [data, k] = inputs else {
-                return Err("TopK: expected data and K inputs".into());
+        ShapeInference::TopK { axis, legacy_k } => {
+            let (data, requested) = match (legacy_k, inputs) {
+                (Some(k), [data]) => (data, *k),
+                (None, [data, k]) => {
+                    if k.dtype != DataType::Int64 || k.shape != [1] {
+                        return Err("TopK: K must be a one-element INT64 vector".into());
+                    }
+                    (data, read_scalar_i64(k, "TopK K")?)
+                }
+                _ => {
+                    return Err(
+                        "TopK: provide data and K input, or data with a legacy K attribute".into(),
+                    );
+                }
             };
             let axis = normalize_axis(*axis, data.shape.len(), "TopK axis")?;
-            if k.dtype != DataType::Int64 || k.shape != [1] {
-                return Err("TopK: K must be a one-element INT64 vector".into());
-            }
-            let requested = read_scalar_i64(k, "TopK K")?;
             let extent = data.shape[axis];
             let k = usize::try_from(requested)
                 .ok()

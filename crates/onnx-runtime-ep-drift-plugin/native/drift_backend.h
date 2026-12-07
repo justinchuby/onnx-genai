@@ -178,6 +178,8 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_SHRINK = 27,
 };
 
+// TopK parameters are axis, K, largest and storage (0 = FP32, 1 = packed
+// FP16, 2 = packed BF16). Indices on the wire are INT32 and widen to INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,

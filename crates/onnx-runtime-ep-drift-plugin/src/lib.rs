@@ -2045,8 +2045,8 @@ impl ExecutionProvider for DriftProvider {
                     .is_some_and(|spec| spec.supports(dtypes));
             }
             if node.op_type == "TopK" {
-                return dtypes == [DataType::Float32, DataType::Int64]
-                    && top_k::TopK::parse(node, opset, shapes).is_some();
+                return top_k::TopK::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(node, opset, dtypes));
             }
             if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
                 return float_inputs
