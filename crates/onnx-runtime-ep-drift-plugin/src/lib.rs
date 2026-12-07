@@ -196,7 +196,8 @@ struct Backend {
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
     compile_log_cum_sum_exp: axis_math::Compile,
-    compile_lp_normalization: axis_math::CompileLp,
+    compile_lp_normalization: axis_math::CompilePackedNormalization,
+    compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
     compile_instance_normalization: layer_normalization::Compile,
     compile_group_normalization: layer_normalization::Compile,
@@ -377,6 +378,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layer_normalization: *library
                     .get(b"nxrt_drift_compile_layer_normalization")
+                    .map_err(symbol_error)?,
+                compile_softmax: *library
+                    .get(b"nxrt_drift_compile_softmax")
                     .map_err(symbol_error)?,
                 compile_lp_normalization: *library
                     .get(b"nxrt_drift_compile_lp_normalization")
@@ -1267,8 +1271,12 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     .is_some()
-                    || axis_math::packed_lp(node, graph, graph.effective_opset(node).unwrap_or(0))
-                        .is_some()
+                    || axis_math::packed_normalization(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
+                    .is_some()
                     || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
                         .is_some()
             })
@@ -1311,7 +1319,7 @@ impl ExecutionProvider for DriftProvider {
         {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
-        if let Some(op) = axis_math::packed_lp(request.node, request.graph, opset) {
+        if let Some(op) = axis_math::packed_normalization(request.node, request.graph, opset) {
             return Ok(op.prepare(Arc::clone(&self.backend)));
         }
         if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {

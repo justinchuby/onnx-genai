@@ -417,6 +417,10 @@ Standard LpNormalization supports FLOAT16 from opset 1 and BFLOAT16 from
 opset 22 with either L1 or L2 normalization along any valid axis. It widens
 arithmetic to FP32, emits positive zero for zero norms and rounds the result
 once to the output dtype.
+Standard Softmax and LogSoftmax support FLOAT16 from opset 1 and BFLOAT16
+from opset 13. Earlier opsets normalize a flattened suffix starting at the
+selected axis. From opset 13, normalization is along the selected axis alone.
+Packed inputs use max-shifted FP32 arithmetic with one output cast.
 
 Opset-29 LogCumSumExp runs inclusive GPU prefixes along any valid
 axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates

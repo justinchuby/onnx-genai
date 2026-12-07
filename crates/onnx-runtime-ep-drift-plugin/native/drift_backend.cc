@@ -467,7 +467,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 }
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
-  kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero,
+  kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
   kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
 };
 
@@ -592,6 +592,22 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kShiftedExpNonzero) {
       op->code_ += "  " + result_lane + " = fabs(" + a + ") > 1.0e-7f ? exp(" + a +
                    " - " + b + ") : 0.0f;\n";
+    } else if (action == FloatBinaryAction::kLogWithSmallTail) {
+      op->code_ += "  { float sum = " + a + "; float tail = " + b + ";\n";
+      op->code_ += R"(
+    float normalizer = log(sum);
+    if (sum < 1.5f) {
+      // Only one maximum contributes 1. Recover the small remaining sum.
+      if (tail <= 0.0625f) {
+        // Keep the leading tail term even under backend fast-math reassociation.
+        normalizer = tail * (1.0f + tail * (-0.5f + tail * (0.333333333333f +
+            tail * (-0.25f + tail * (0.2f + tail * (-0.166666666667f + tail * 0.142857142857f))))));
+      } else {
+        normalizer = log(1.0f + tail);
+      }
+    }
+)";
+      op->code_ += "    " + result_lane + " = normalizer;\n  }\n";
     } else if (action == FloatBinaryAction::kNormalizeToZero) {
       op->code_ += "  " + result_lane + " = " + magnitude(b) +
                    " == 0u ? 0.0f : " + a + " / " + b + ";\n";
@@ -1684,6 +1700,69 @@ static ml_drift::TensorHandle Shrink(
   return builder.Elementwise(source, std::move(descriptor), "onnx_shrink");
 }
 
+static ml_drift::TensorHandle MaskInvalidSoftmaxRows(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const ml_drift::TensorHandle &output, ml_drift::Axis axis) {
+  using namespace ml_drift;
+  ElementwiseDescriptor classify;
+  ElementwiseDescriptor invalid;
+  for (const char lane : {'x', 'y', 'z', 'w'}) {
+    const std::string field(1, lane);
+    classify.code += "{ uint bits = ucl::Reinterpret<float, uint>(in_value." + field +
+        "); out_value." + field +
+        " = (bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u) ? 2.0f "
+        ": (bits == 0xff800000u ? 0.0f : 1.0f); }\n";
+    invalid.code += "out_value." + field + " = in_value." + field +
+                    " == 1.0f ? 0.0f : 1.0f;\n";
+  }
+  // A NaN or positive infinity invalidates the entire group. A group of
+  // exclusively negative infinities is invalid too.
+  const auto classes = builder.Elementwise(
+      source, std::move(classify), "onnx_softmax_classify_logits");
+  const auto groups = builder.Reduce(classes, Reduce::Type::kMaximum, {axis});
+  const auto flags = builder.Elementwise(
+      groups, std::move(invalid), "onnx_softmax_invalid_groups");
+  return FloatBinary(builder, output, flags, FloatBinaryAction::kApplyMask);
+}
+
+static ml_drift::TensorHandle AxisSoftmax(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    ml_drift::Axis axis, bool logarithmic, bool packed_input = false) {
+  using namespace ml_drift;
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const auto maximum = builder.Reduce(source, Reduce::Type::kMaximum, {axis});
+  const auto centered = builder.Elementwise(
+      source, builder.Tile(maximum, shape), OperationType::kSub);
+  const auto exponent = builder.Elementwise(centered, OperationType::kExp);
+  const auto sum = builder.Reduce(exponent, Reduce::Type::kSum, {axis});
+  if (!logarithmic) {
+    const auto probabilities =
+        FloatBinary(builder, exponent, sum, FloatBinaryAction::kNormalizeNaNOnZero);
+    return packed_input ? MaskInvalidSoftmaxRows(builder, source, probabilities, axis)
+                        : probabilities;
+  }
+  TensorHandle log_sum;
+  if (packed_input) {
+    // Summing with the maximum's unit weight can round away tiny probabilities.
+    ElementwiseDescriptor exclude_maxima;
+    for (const char lane : {'x', 'y', 'z', 'w'}) {
+      const std::string shifted = std::string("in_value.") + lane;
+      exclude_maxima.code += std::string("out_value.") + lane + " = " + shifted +
+                            " == 0.0f ? 0.0f : exp(" + shifted + ");\n";
+    }
+    const auto tails = builder.Elementwise(
+        centered, std::move(exclude_maxima), "onnx_log_softmax_exclude_maxima");
+    const auto tail_sum = builder.Reduce(tails, Reduce::Type::kSum, {axis});
+    log_sum = FloatBinary(builder, sum, tail_sum, FloatBinaryAction::kLogWithSmallTail);
+  } else {
+    log_sum = builder.Elementwise(sum, OperationType::kLog);
+  }
+  const auto probabilities =
+      builder.Elementwise(centered, builder.Tile(log_sum, shape), OperationType::kSub);
+  return packed_input ? MaskInvalidSoftmaxRows(builder, source, probabilities, axis)
+                      : probabilities;
+}
+
 static ml_drift::TensorHandle LogSoftmax(
     ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &input, const int32_t *parameters) {
@@ -1703,14 +1782,7 @@ static ml_drift::TensorHandle LogSoftmax(
   }
   const auto axis = axes[parameters[0]];
   const auto source = shape == original ? input : builder.Reshape(input, shape);
-  const auto maximum = builder.Reduce(source, Reduce::Type::kMaximum, {axis});
-  const auto centered = builder.Elementwise(
-      source, builder.Tile(maximum, shape), OperationType::kSub);
-  const auto exponent = builder.Elementwise(centered, OperationType::kExp);
-  const auto sum = builder.Reduce(exponent, Reduce::Type::kSum, {axis});
-  const auto log_sum = builder.Elementwise(sum, OperationType::kLog);
-  const auto result = builder.Elementwise(centered, builder.Tile(log_sum, shape),
-                                          OperationType::kSub);
+  const auto result = AxisSoftmax(builder, source, axis, true);
   return shape == original ? result : builder.Reshape(result, original);
 }
 
@@ -9193,16 +9265,21 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_group_normalization(
   return CompileNormalization(g, NormalizationKind::Group, error, error_size);
 }
 
-extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
-    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
-    char *error, size_t error_size) {
+enum class PackedNormalization { Lp, Softmax, LogSoftmax };
+
+static NxrtDriftGraph *CompilePackedNormalization(
+    int32_t count, int32_t length, int32_t inner, int32_t storage,
+    PackedNormalization operation, int32_t power, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
+    const char *name = operation == PackedNormalization::Lp ? "LpNormalization"
+                       : operation == PackedNormalization::Softmax ? "Softmax" : "LogSoftmax";
+    const std::string context = std::string("ML Drift packed ") + name;
     const int64_t stride = int64_t(length) * inner;
     if (count <= 0 || count > std::numeric_limits<int32_t>::max() - 3 ||
         length <= 0 || inner <= 0 || stride > count || count % stride != 0 ||
         (storage != 1 && storage != 2)) {
-      throw std::invalid_argument("ML Drift packed LpNormalization has invalid axis geometry or storage");
+      throw std::invalid_argument(context + " has invalid axis geometry or storage");
     }
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(), CalculationsPrecision::kF32,
@@ -9213,16 +9290,22 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
     const auto values = UnpackFloat16Words(builder, input, count, bfloat);
     const BHWC axis_shape(1, static_cast<int>(count / stride), length, inner);
     const auto shaped = builder.Reshape(values, axis_shape);
-    const int32_t parameters[] = {2, power};
-    const auto normalized = LpNormalization(builder, shaped, parameters,
-                                             FloatBinaryAction::kNormalizeToZero);
+    TensorHandle normalized;
+    if (operation == PackedNormalization::Lp) {
+      const int32_t parameters[] = {2, power};
+      normalized = LpNormalization(builder, shaped, parameters,
+                                    FloatBinaryAction::kNormalizeToZero);
+    } else {
+      normalized = AxisSoftmax(builder, shaped, Axis::kWidth,
+                               operation == PackedNormalization::LogSoftmax, true);
+    }
     const auto output = PackFloat16Words(
         builder, builder.Reshape(normalized, BHWC(1, 1, 1, count)), count, bfloat);
     graph->inputs = {input.id};
     graph->outputs = {output.id};
     graph->input_ports = graph->output_ports = {{packed_shape, DataType::kInt32}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift packed LpNormalization",
+    nxrt_drift::Check(("Finalize " + context).c_str(),
                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -9233,6 +9316,24 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
     SetError(error, error_size, failure.what());
     return nullptr;
   }
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
+    char *error, size_t error_size) {
+  return CompilePackedNormalization(count, length, inner, storage,
+                                    PackedNormalization::Lp, power, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_softmax(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t logarithmic,
+    char *error, size_t error_size) {
+  if (logarithmic != 0 && logarithmic != 1) {
+    SetError(error, error_size, "ML Drift packed Softmax logarithmic flag must be 0 or 1");
+    return nullptr;
+  }
+  const auto op = logarithmic ? PackedNormalization::LogSoftmax : PackedNormalization::Softmax;
+  return CompilePackedNormalization(count, length, inner, storage, op, 0, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *

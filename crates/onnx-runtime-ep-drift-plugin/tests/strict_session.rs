@@ -3142,6 +3142,155 @@ fn check_global_pooling(
     Ok(())
 }
 
+fn check_packed_softmax(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    fn graph(op: &str, dtype: DataType, opset: u64, shape: &[usize], axis: Option<i64>) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        graph.insert_node(node);
+        graph
+    }
+
+    let values = [1000., 1000., 1000., 999., 998., 1000., 995., 998., 999.];
+    for (logarithmic, op) in [(false, "Softmax"), (true, "LogSoftmax")] {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let round = |v| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(v).to_f32()
+                } else {
+                    half::bf16::from_f32(v).to_f32()
+                }
+            };
+            let encode = |values: &[f32]| {
+                values
+                    .iter()
+                    .flat_map(|&v| {
+                        if dtype == DataType::Float16 {
+                            half::f16::from_f32(v).to_bits()
+                        } else {
+                            half::bf16::from_f32(v).to_bits()
+                        }
+                        .to_le_bytes()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let rounded = values.map(round);
+            for (opset, axis, shape, length, inner) in [
+                (1, None, &[1, 3, 3][..], 9, 1),
+                (11, Some(-2), &[1, 3, 3], 9, 1),
+                (13, None, &[1, 3, 3], 3, 1),
+                (13, Some(-3), &[1, 1, 3, 3, 1], 3, 3),
+                (13, Some(1), &[1, 3, 3], 3, 3),
+                (13, Some(1), &[1, 0, 3], 0, 3),
+            ] {
+                if dtype == DataType::BFloat16 && opset < 13 {
+                    continue;
+                }
+                let count: usize = shape.iter().product();
+                let mut expected = vec![0.; count];
+                if length != 0 {
+                    for base in (0..count).step_by(length * inner) {
+                        for j in 0..inner {
+                            let indices = || (0..length).map(|k| base + j + k * inner);
+                            let max = indices()
+                                .map(|k| rounded[k])
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            let sum = indices().map(|k| (rounded[k] - max).exp()).sum::<f32>();
+                            for k in indices() {
+                                let centered = rounded[k] - max;
+                                expected[k] = if logarithmic {
+                                    centered - sum.ln()
+                                } else {
+                                    centered.exp() / sum
+                                };
+                            }
+                        }
+                    }
+                }
+                let mut session = build(graph(op, dtype, opset, shape, axis))?;
+                let input = Tensor::from_raw(dtype, shape.to_vec(), &encode(&values[..count]))?;
+                let outputs = session.run(&[("x", &input)])?;
+                assert_eq!(outputs[0].dtype, dtype);
+                assert_eq!(outputs[0].shape, shape);
+                assert_eq!(
+                    outputs[0].as_bytes(),
+                    encode(&expected),
+                    "{op} {dtype:?} opset {opset} axis {axis:?}"
+                );
+            }
+            let mut session = build(graph(op, dtype, 13, &[4, 3], None))?;
+            let infinities = [
+                0.,
+                f32::NEG_INFINITY,
+                0.,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                1.,
+                f32::NAN,
+                2.,
+                f32::INFINITY,
+                1.,
+                0.,
+            ];
+            let input = Tensor::from_raw(dtype, vec![4, 3], &encode(&infinities))?;
+            let outputs = session.run(&[("x", &input)])?;
+            let finite_row = if logarithmic {
+                [
+                    -std::f32::consts::LN_2,
+                    f32::NEG_INFINITY,
+                    -std::f32::consts::LN_2,
+                ]
+            } else {
+                [0.5, 0., 0.5]
+            };
+            assert_eq!(&outputs[0].as_bytes()[..6], encode(&finite_row));
+            let invalid_rows = outputs[0].as_bytes()[6..]
+                .chunks_exact(2)
+                .map(|word| {
+                    let bits = u16::from_le_bytes([word[0], word[1]]);
+                    if dtype == DataType::Float16 {
+                        half::f16::from_bits(bits).to_f32()
+                    } else {
+                        half::bf16::from_bits(bits).to_f32()
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                invalid_rows.iter().all(|v| v.is_nan()),
+                "{op} {dtype:?} did not propagate invalid rows: {invalid_rows:?}"
+            );
+
+            if logarithmic {
+                let mut session = build(graph(op, dtype, 13, &[2], None))?;
+                let input = Tensor::from_raw(dtype, vec![2], &encode(&[0., -17.]))?;
+                let outputs = session.run(&[("x", &input)])?;
+                assert_eq!(
+                    outputs[0].as_bytes(),
+                    encode(&[-(-17_f32).exp().ln_1p(), -17.]),
+                    "{op} {dtype:?} lost the representable log probability of the maximal input"
+                );
+            }
+            assert!(build(graph(op, dtype, 13, &[2, 3], Some(-3))).is_err());
+            assert!(build(graph(op, dtype, 13, &[], None)).is_err());
+        }
+        assert!(build(graph(op, DataType::BFloat16, 11, &[1, 3, 3], None)).is_err());
+    }
+    println!(
+        "PASS: FP16/BF16 Softmax and LogSoftmax preserve versioned axes and stable accumulation"
+    );
+    Ok(())
+}
+
 fn check_packed_lp_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -17255,6 +17404,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_skip_normalization(build)?;
     check_lp_normalization(build)?;
     check_packed_lp_normalization(build)?;
+    check_packed_softmax(build)?;
     check_mean_variance_normalization(build)?;
     check_lrn(build)?;
     check_dequantize(build)?;

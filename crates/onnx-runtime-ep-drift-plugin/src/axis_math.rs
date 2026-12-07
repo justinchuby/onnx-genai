@@ -17,7 +17,7 @@ use super::{
 pub(super) type Compile =
     unsafe extern "C" fn(i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
-pub(super) type CompileLp =
+pub(super) type CompilePackedNormalization =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches_scan(node: &Node) -> bool {
@@ -27,7 +27,15 @@ pub(super) fn matches_scan(node: &Node) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Scan(Math),
-    Lp { axis: i64, power: i32 },
+    Lp {
+        axis: i64,
+        power: i32,
+    },
+    Softmax {
+        axis: i64,
+        logarithmic: bool,
+        flatten_suffix: bool,
+    },
 }
 
 impl Operation {
@@ -35,6 +43,12 @@ impl Operation {
         match self {
             Self::Scan(_) => "LogCumSumExp",
             Self::Lp { .. } => "LpNormalization",
+            Self::Softmax {
+                logarithmic: false, ..
+            } => "Softmax",
+            Self::Softmax {
+                logarithmic: true, ..
+            } => "LogSoftmax",
         }
     }
 
@@ -45,9 +59,11 @@ impl Operation {
                 .axis(rank)
                 .map_err(failure)?
                 .ok_or_else(|| failure("scan axis is missing".into())),
-            Self::Lp { axis, .. } => onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank)
-                .map(|axes| axes[0])
-                .map_err(|error| failure(error.to_string())),
+            Self::Lp { axis, .. } | Self::Softmax { axis, .. } => {
+                onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank)
+                    .map(|axes| axes[0])
+                    .map_err(|error| failure(error.to_string()))
+            }
         }
     }
 
@@ -64,14 +80,19 @@ fn failure(op: &str, detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift {op}: {detail}"))
 }
 
-pub(super) fn packed_lp(node: &Node, graph: &Graph, opset: u64) -> Option<Operation> {
-    if !node.is_default_domain()
-        || node.op_type != "LpNormalization"
-        || opset < 1
-        || node
-            .attributes
-            .keys()
-            .any(|key| !matches!(key.as_str(), "axis" | "p"))
+pub(super) fn packed_normalization(node: &Node, graph: &Graph, opset: u64) -> Option<Operation> {
+    if !node.is_default_domain() || opset < 1 {
+        return None;
+    }
+    let (softmax, bf16_opset) = match node.op_type.as_str() {
+        "LpNormalization" => (false, 22),
+        "Softmax" | "LogSoftmax" => (true, 13),
+        _ => return None,
+    };
+    if node
+        .attributes
+        .keys()
+        .any(|key| key != "axis" && (softmax || key != "p"))
     {
         return None;
     }
@@ -80,23 +101,33 @@ pub(super) fn packed_lp(node: &Node, graph: &Graph, opset: u64) -> Option<Operat
     };
     let x = graph.value(*x);
     if !matches!(storage(x.dtype), Some(1 | 2))
-        || (x.dtype == DataType::BFloat16 && opset < 22)
+        || (x.dtype == DataType::BFloat16 && opset < bf16_opset)
         || x.dtype != graph.value(*y).dtype
     {
         return None;
     }
+    let flatten_suffix = softmax && opset < 13;
     let axis = match node.attr("axis") {
         Some(axis) => axis.as_int()?,
+        None if flatten_suffix => 1,
         None => -1,
     };
-    let power = match node.attr("p") {
-        Some(power) => i32::try_from(power.as_int()?).ok()?,
-        None => 2,
+    let op = if softmax {
+        Operation::Softmax {
+            axis,
+            logarithmic: node.op_type == "LogSoftmax",
+            flatten_suffix,
+        }
+    } else {
+        let power = match node.attr("p") {
+            Some(power) => i32::try_from(power.as_int()?).ok()?,
+            None => 2,
+        };
+        if !matches!(power, 1 | 2) {
+            return None;
+        }
+        Operation::Lp { axis, power }
     };
-    if !matches!(power, 1 | 2) {
-        return None;
-    }
-    let op = Operation::Lp { axis, power };
     op.axis(x.shape.len()).ok()?;
     Some(op)
 }
@@ -198,12 +229,25 @@ impl Kernel for AxisMath {
             .ok()
             .filter(|&count| count <= i32::MAX - 3)
             .ok_or_else(|| failure("tensor size exceeds signed GPU indexing limits"))?;
-        let inner = checked_numel(&input.shape[axis + 1..])
-            .and_then(|count| i32::try_from(count).ok())
-            .ok_or_else(|| failure("axis stride exceeds signed GPU indexing limits"))?;
+        let extent = |dims: &[usize]| {
+            checked_numel(dims)
+                .and_then(|count| i32::try_from(count).ok())
+                .ok_or_else(|| failure("axis extent exceeds signed GPU indexing limits"))
+        };
+        let (axis_length, inner) = if matches!(
+            self.op,
+            Operation::Softmax {
+                flatten_suffix: true,
+                ..
+            }
+        ) {
+            (extent(&input.shape[axis..])?, 1)
+        } else {
+            (input.shape[axis] as i32, extent(&input.shape[axis + 1..])?)
+        };
         let geometry = Geometry {
             elements,
-            axis_length: input.shape[axis] as i32,
+            axis_length,
             inner,
             storage,
         };
@@ -233,6 +277,15 @@ impl Kernel for AxisMath {
                             geometry.inner,
                             geometry.storage,
                             power,
+                            diagnostics.as_mut_ptr(),
+                            diagnostics.len(),
+                        ),
+                        Operation::Softmax { logarithmic, .. } => (self.backend.compile_softmax)(
+                            geometry.elements,
+                            geometry.axis_length,
+                            geometry.inner,
+                            geometry.storage,
+                            i32::from(logarithmic),
                             diagnostics.as_mut_ptr(),
                             diagnostics.len(),
                         ),
