@@ -1072,6 +1072,124 @@ fn check_variadic(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     Ok(())
 }
 
+fn check_skip_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [2, 2, 3];
+    let x = Tensor::from_f32(&shape, &[1., 2., 3., 4., 5., 6., -1., 2., 4., 4., 4., 4.])?;
+    let skip_data = [-1., 0., 1., 2., 0., -2., 0., 1., 1., 0., -1., 1.];
+    let gamma = Tensor::from_f32(&[3], &[0.5, 2., -1.])?;
+    let beta = Tensor::from_f32(&[3], &[1., 0., -1.])?;
+    let bias = Tensor::from_f32(&[3], &[1., 2., -3.])?;
+    for (rms, sparse) in [(true, false), (true, true), (false, false), (false, true)] {
+        let op = if rms {
+            "SkipSimplifiedLayerNormalization"
+        } else {
+            "SkipLayerNormalization"
+        };
+        let skip_shape = if rms { &[2, 3][..] } else { &shape[..] };
+        let skip = Tensor::from_f32(skip_shape, &skip_data[..skip_shape.iter().product()])?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let x_id = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let skip_id = graph.create_named_value(
+            "skip",
+            DataType::Float32,
+            static_shape(skip_shape.iter().copied()),
+        );
+        let gamma_id = graph.create_named_value("gamma", DataType::Float32, static_shape([3]));
+        let bias_id = graph.create_named_value("bias", DataType::Float32, static_shape([3]));
+        let mut inputs = vec![Some(x_id), Some(skip_id), Some(gamma_id)];
+        let mut feeds = vec![
+            ("x", &x),
+            ("skip", &skip),
+            ("gamma", &gamma),
+            ("bias", &bias),
+        ];
+        for value in [x_id, skip_id, gamma_id, bias_id] {
+            graph.add_input(value);
+        }
+        if !rms {
+            if sparse {
+                inputs.push(None);
+            } else {
+                let beta_id =
+                    graph.create_named_value("beta", DataType::Float32, static_shape([3]));
+                graph.add_input(beta_id);
+                inputs.push(Some(beta_id));
+                feeds.push(("beta", &beta));
+            }
+        }
+        inputs.push(Some(bias_id));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        let mean = graph.create_named_value("mean", DataType::Float32, static_shape([2, 2, 1]));
+        let inverse = graph.create_named_value("inv", DataType::Float32, static_shape([2, 2, 1]));
+        let sum = graph.create_named_value("sum", DataType::Float32, static_shape(shape));
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y, mean, inverse, sum]);
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        if sparse {
+            node.outputs[1] = None;
+        }
+        for output in node.outputs.iter().flatten() {
+            graph.add_output(*output);
+        }
+        graph.insert_node(node);
+        let output = build(graph)?.run(&feeds)?;
+        let sum_values = output[if sparse { 2 } else { 3 }].to_vec_f32();
+        let inv_values = output[if sparse { 1 } else { 2 }].to_vec_f32();
+        let y_values = output[0].to_vec_f32();
+        let x_values = x.to_vec_f32();
+        for (row, raw) in x_values.chunks_exact(3).enumerate() {
+            let skip_row = if rms { row % 2 } else { row };
+            let sum: Vec<_> = raw
+                .iter()
+                .zip(&skip_data[skip_row * 3..])
+                .zip([1., 2., -3.])
+                .map(|((&x, &skip), bias)| x + skip + bias)
+                .collect();
+            let mean = if rms {
+                0.
+            } else {
+                sum.iter().sum::<f32>() / 3.
+            };
+            let variance = sum.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 3.;
+            let inv = (variance + 0.25).sqrt().recip();
+            anyhow::ensure!(
+                (inv_values[row] - inv).abs() < 1e-6,
+                "{op} incorrect inverse at row {row}: expected {inv}, got {:?}; sums={sum_values:?}",
+                inv_values[row]
+            );
+            if !sparse {
+                anyhow::ensure!(
+                    (output[1].to_vec_f32()[row] - mean).abs() < 1e-6,
+                    "{op} incorrect mean at row {row}"
+                );
+            }
+            anyhow::ensure!(
+                sum_values[row * 3..row * 3 + 3] == sum,
+                "{op} incorrect sum at row {row}"
+            );
+            for (lane, value) in sum.into_iter().enumerate() {
+                let offset = if rms || sparse {
+                    0.
+                } else {
+                    [1., 0., -1.][lane]
+                };
+                let expected = (value - mean) * inv * [0.5, 2., -1.][lane] + offset;
+                anyhow::ensure!(
+                    (y_values[row * 3 + lane] - expected).abs() < 1e-5,
+                    "{op} incorrect normalized output at row {row} lane {lane}"
+                );
+            }
+        }
+        println!("PASS: strict FP32 {op} with optional outputs sparse={sparse}");
+    }
+    Ok(())
+}
+
 fn check_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4122,6 +4240,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_gemm(build)?;
     check_variadic(build)?;
     check_normalization(build)?;
+    check_skip_normalization(build)?;
     check_lp_normalization(build)?;
     check_mean_variance_normalization(build)?;
     check_lrn(build)?;

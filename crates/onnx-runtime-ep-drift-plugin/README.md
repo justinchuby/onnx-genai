@@ -64,6 +64,8 @@ InstanceNormalization and inference-mode BatchNormalization. GroupNormalization
 uses per-group scale and bias in opsets 18–20 and per-channel scale and bias
 from opset 21. SimplifiedLayerNormalization supports the default and
 `com.microsoft` domains, arbitrary axes, and optional inverse RMS output.
+FP32 SkipLayerNormalization and SkipSimplifiedLayerNormalization run the
+residual sum, affine transform, and requested statistics in one Drift graph.
 LpNormalization
 supports L1 and L2 normalization along any valid axis. FP32 LRN supports
 rank-two through rank-four inputs and odd or even channel windows. FP32 CumSum and

@@ -845,6 +845,26 @@ impl RegionProgram {
         self.emit(op, left, right, output, [0; 8])
     }
 
+    fn normalize_rows(
+        &mut self,
+        x: u32,
+        matrix: [i32; 4],
+        epsilon: u32,
+        one: u32,
+        rms: bool,
+    ) -> (u32, Option<u32>, u32) {
+        let reduced = [matrix[0], matrix[1], matrix[2], 1];
+        let mean = (!rms).then(|| self.pointwise(MEAN, x, 0, reduced));
+        let centered = mean.map_or(x, |mean| self.pointwise(SUB_CODE, x, mean, matrix));
+        let squared = self.pointwise(1, centered, centered, matrix);
+        let variance = self.pointwise(MEAN, squared, 0, reduced);
+        let stable = self.pointwise(0, variance, epsilon, reduced);
+        let stdev = self.pointwise(8, stable, 0, reduced);
+        let inverse = self.pointwise(2, one, stdev, reduced);
+        let normalized = self.pointwise(1, centered, inverse, matrix);
+        (normalized, mean, inverse)
+    }
+
     fn compile(
         &self,
         backend: &Arc<Backend>,
@@ -1255,24 +1275,14 @@ impl Normalization {
             program.pointwise(2, centered, stdev, out)
         } else {
             let numerator = program.constant(1.0);
-            let exponent = (self.kind == NormKind::Rms).then(|| program.constant(2.0));
-            let reduced = [self.matrix[0], self.matrix[1], self.matrix[2], 1];
             let x = program.pointwise(RESHAPE, 0, 0, self.matrix);
-            let centered = if self.kind == NormKind::Rms {
-                x
-            } else {
-                let mean = program.pointwise(MEAN, x, 0, reduced);
-                program.pointwise(SUB_CODE, x, mean, self.matrix)
-            };
-            let squared = if let Some(exponent) = exponent {
-                program.pointwise(3, centered, exponent, self.matrix)
-            } else {
-                program.pointwise(1, centered, centered, self.matrix)
-            };
-            let variance = program.pointwise(MEAN, squared, 0, reduced);
-            let stable = program.pointwise(0, variance, epsilon, reduced);
-            let stdev = program.pointwise(8, stable, 0, reduced);
-            let reciprocal = program.pointwise(2, numerator, stdev, reduced);
+            let (normalized, _, reciprocal) = program.normalize_rows(
+                x,
+                self.matrix,
+                epsilon,
+                numerator,
+                self.kind == NormKind::Rms,
+            );
             if let Some(shape) = &self.stats_shape {
                 let stats_dims = bhwc(shape).ok_or_else(|| {
                     EpError::KernelFailed(
@@ -1281,7 +1291,6 @@ impl Normalization {
                 })?;
                 stats = Some(program.pointwise(RESHAPE, reciprocal, 0, stats_dims));
             }
-            let normalized = program.pointwise(1, centered, reciprocal, self.matrix);
             program.pointwise(RESHAPE, normalized, 0, affine_shape)
         };
         let channel_params = matches!(
@@ -1326,6 +1335,207 @@ impl Normalization {
             input_shapes: shapes.to_vec(),
             backend: Arc::clone(backend),
         }))
+    }
+}
+
+pub(super) struct SkipNormalization {
+    rms: bool,
+    epsilon: f32,
+    slots: Vec<usize>,
+    slot_count: usize,
+    shapes: Vec<Vec<usize>>,
+    inputs: Vec<[i32; 4]>,
+    output_shapes: Vec<Option<Vec<usize>>>,
+    matrix: [i32; 4],
+    reduced: [i32; 4],
+}
+
+impl SkipNormalization {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let rms = match node.op_type.as_str() {
+            "SkipLayerNormalization" => false,
+            "SkipSimplifiedLayerNormalization" => true,
+            _ => return None,
+        };
+        if node.domain != "com.microsoft"
+            || opset != 1
+            || !(3..=if rms { 4 } else { 5 }).contains(&node.inputs.len())
+            || node.inputs[..3].iter().any(Option::is_none)
+            || !(1..=4).contains(&node.outputs.len())
+            || node.outputs[0].is_none()
+            || node.attributes.keys().any(|key| key != "epsilon")
+        {
+            return None;
+        }
+        let epsilon = match node.attr("epsilon") {
+            Some(value) => value.as_float()?,
+            None if rms => 1e-5,
+            None => 1e-12,
+        };
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return None;
+        }
+        let slots: Vec<_> = node
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, value)| value.is_some().then_some(slot))
+            .collect();
+        let shapes = if shapes.len() == node.inputs.len() {
+            slots
+                .iter()
+                .map(|&slot| shapes[slot].clone())
+                .collect::<Vec<_>>()
+        } else if shapes.len() == slots.len() {
+            shapes.to_vec()
+        } else {
+            return None;
+        };
+        let [activation, skip, params @ ..] = shapes.as_slice() else {
+            return None;
+        };
+        let (&width, outer) = activation.split_last()?;
+        if (rms && onnx_runtime_ir::broadcast_shapes(activation, skip).ok()? != *activation)
+            || (!rms && skip != activation)
+            || params
+                .iter()
+                .any(|shape| onnx_runtime_ir::checked_numel(shape) != Some(width))
+            || (rms && params.iter().any(|shape| shape.as_slice() != [width]))
+        {
+            return None;
+        }
+        let matrix = bhwc(&[onnx_runtime_ir::checked_numel(outer)?, width])?;
+        let mut stats_shape = outer.to_vec();
+        stats_shape.push(1);
+        let reduced = bhwc(&stats_shape)?;
+        let mut inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<Vec<_>>>()?;
+        // The skip-layer schema treats affine inputs as dense hidden vectors.
+        for input in &mut inputs[2..] {
+            *input = bhwc(&[width])?;
+        }
+        let output_shapes = node
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(slot, value)| {
+                value.map(|_| {
+                    if matches!(slot, 0 | 3) {
+                        activation.clone()
+                    } else {
+                        stats_shape.clone()
+                    }
+                })
+            })
+            .collect();
+        Some(Self {
+            rms,
+            epsilon,
+            slots,
+            slot_count: node.inputs.len(),
+            shapes,
+            inputs,
+            output_shapes,
+            matrix,
+            reduced,
+        })
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        if dtypes.len() == self.slot_count {
+            self.slots
+                .iter()
+                .all(|&slot| dtypes[slot] == DataType::Float32)
+        } else {
+            dtypes.len() == self.slots.len()
+                && dtypes.iter().all(|&dtype| dtype == DataType::Float32)
+        }
+    }
+
+    pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let out = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let epsilon = program.constant(self.epsilon);
+        let one = program.constant(1.0);
+        let zero = program.constant(0.0);
+        let position = |slot| {
+            self.slots
+                .iter()
+                .position(|&input| input == slot)
+                .map(|i| i as u32)
+        };
+        let residual = program.pointwise(0, 0, 1, out);
+        let bias = position(if self.rms { 3 } else { 4 });
+        let residual = if !self.rms || bias.is_some() {
+            program.pointwise(0, residual, bias.unwrap_or(zero), out)
+        } else {
+            residual
+        };
+        let data = program.pointwise(RESHAPE, residual, 0, self.matrix);
+        let (normalized, mean, inverse) =
+            program.normalize_rows(data, self.matrix, epsilon, one, self.rms);
+        let normalized = program.pointwise(RESHAPE, normalized, 0, out);
+        let scaled = program.pointwise(1, normalized, 2, out);
+        let result = if let Some(beta) = (!self.rms).then(|| position(3)).flatten() {
+            program.pointwise(0, scaled, beta, out)
+        } else {
+            scaled
+        };
+        let results = self
+            .output_shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, shape)| {
+                shape.as_ref().map(|_| match slot {
+                    0 => result,
+                    1 => match mean {
+                        Some(mean) => program.pointwise(RESHAPE, mean, 0, self.reduced),
+                        None => program.pointwise(EXPAND, zero, 0, self.reduced),
+                    },
+                    2 => program.pointwise(RESHAPE, inverse, 0, self.reduced),
+                    _ => residual,
+                })
+            })
+            .collect::<Vec<_>>();
+        let handle = program.compile_handle(backend, &results, "compile skip normalization")?;
+        Ok(Box::new(SkipNormalizationKernel {
+            slots: self.slots,
+            slot_count: self.slot_count,
+            inner: super::DriftKernel {
+                handle,
+                output_shapes: self.output_shapes,
+                input_shapes: self.shapes,
+                backend: Arc::clone(backend),
+            },
+        }))
+    }
+}
+
+struct SkipNormalizationKernel {
+    slots: Vec<usize>,
+    slot_count: usize,
+    inner: super::DriftKernel,
+}
+
+impl Kernel for SkipNormalizationKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() == self.slots.len() {
+            return self.inner.execute(inputs, outputs);
+        }
+        if inputs.len() != self.slot_count
+            || inputs
+                .iter()
+                .enumerate()
+                .any(|(slot, input)| !self.slots.contains(&slot) && !input.is_absent())
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift skip normalization input slots differ from the compiled signature".into(),
+            ));
+        }
+        let present: Vec<_> = self.slots.iter().map(|&slot| inputs[slot]).collect();
+        self.inner.execute(&present, outputs)
     }
 }
 

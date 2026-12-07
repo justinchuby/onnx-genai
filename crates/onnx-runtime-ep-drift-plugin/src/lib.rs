@@ -1065,6 +1065,9 @@ impl ExecutionProvider for DriftProvider {
             if matches!(node.op_type.as_str(), "Sum" | "Mean" | "Max" | "Min") {
                 return float_inputs && region::Variadic::new(node, opset, shapes).is_some();
             }
+            if let Some(skip) = region::SkipNormalization::parse(node, opset, shapes) {
+                return skip.supports(dtypes);
+            }
             if matches!(
                 node.op_type.as_str(),
                 "LayerNormalization"
@@ -1353,6 +1356,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(variadic) = region::Variadic::new(node, opset, shapes) {
             return variadic.compile(&self.backend, shapes);
+        }
+        if let Some(skip) = region::SkipNormalization::parse(node, opset, shapes) {
+            return skip.compile(&self.backend);
         }
         if let Some(normalization) = region::Normalization::new(node, opset, shapes) {
             return normalization.compile(&self.backend, shapes);

@@ -1445,17 +1445,28 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       *value = constant_data[id][0];
       return true;
     };
+    // An exposed reciprocal must come from the same arithmetic as Y.
+    std::vector<size_t> uses(input_count + node_count, 0);
+    for (const auto &instruction : program) {
+      if (instruction.node.left < uses.size()) ++uses[instruction.node.left];
+      if (instruction.node.right < uses.size()) ++uses[instruction.node.right];
+    }
+    for (size_t i = 0; i < output_count; ++i) {
+      if (outputs[i] < uses.size()) ++uses[outputs[i]];
+    }
     for (auto &instruction : program) {
       auto &node = instruction.node;
       if (node.op != NXRT_DRIFT_MUL)
         continue;
       uint32_t source = node.left;
-      const auto *divide = producer(node.right, NXRT_DRIFT_DIV);
+      uint32_t reciprocal = node.right;
+      const auto *divide = producer(reciprocal, NXRT_DRIFT_DIV);
       if (!divide) {
         source = node.right;
-        divide = producer(node.left, NXRT_DRIFT_DIV);
+        reciprocal = node.left;
+        divide = producer(reciprocal, NXRT_DRIFT_DIV);
       }
-      if (!divide)
+      if (!divide || uses[reciprocal] != 1)
         continue;
       float numerator;
       if (!scalar(divide->node.left, &numerator) || numerator != 1.0f)
@@ -1477,10 +1488,16 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       if (!scalar(epsilon_id, &epsilon) || !(epsilon > 0.0f) ||
           !std::isfinite(epsilon))
         continue;
-      const auto *square = producer(mean->node.left, NXRT_DRIFT_POW);
-      if (!square || square->node.left != source ||
-          !scalar(square->node.right, &exponent) || exponent != 2.0f)
-        continue;
+      const auto *square = producer(mean->node.left, NXRT_DRIFT_MUL);
+      if (square) {
+        if (square->node.left != source || square->node.right != source)
+          continue;
+      } else {
+        square = producer(mean->node.left, NXRT_DRIFT_POW);
+        if (!square || square->node.left != source ||
+            !scalar(square->node.right, &exponent) || exponent != 2.0f)
+          continue;
+      }
       const auto source_shape = shape_of(dims_of(source));
       const BHWC reduced(source_shape.b, source_shape.h, source_shape.w, 1);
       if (shape_of(square->output) != source_shape ||
