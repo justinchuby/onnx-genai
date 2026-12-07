@@ -61,6 +61,32 @@ const CONCAT: u32 = 15;
 const SLICE: u32 = 16;
 const RECORD_WORDS: usize = 15;
 
+const FP32_REGION_INPUT: u32 = 0;
+const I64_CAST_REGION_INPUT: u32 = 1;
+
+#[repr(C)]
+pub(super) struct RegionInput {
+    shape: [i32; 4],
+    storage: u32,
+}
+
+impl RegionInput {
+    fn float(shape: [i32; 4]) -> Self {
+        Self {
+            shape,
+            storage: FP32_REGION_INPUT,
+        }
+    }
+
+    fn dtype(&self) -> DataType {
+        if self.storage == I64_CAST_REGION_INPUT {
+            DataType::Int64
+        } else {
+            DataType::Float32
+        }
+    }
+}
+
 #[repr(C)]
 pub(super) struct RegionNode {
     node: DriftNode,
@@ -493,8 +519,9 @@ impl OptimizationPass for FuseRegions {
             if members.len() == 1 && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE) {
                 continue;
             }
-            if let Some(replacement) = make_node(graph, &supported, members) {
-                groups.push((members.to_vec(), replacement));
+            if let Some((replacement, imports)) = make_node(graph, &supported, members, &captured) {
+                let group = imports.into_iter().chain(members.iter().copied()).collect();
+                groups.push((group, replacement));
             }
         }
         let outputs = graph.outputs.iter().copied().collect();
@@ -503,13 +530,60 @@ impl OptimizationPass for FuseRegions {
     }
 }
 
+/// Absorb an internal CastView used by a region MatMul even when the cast
+/// comes before the region's contiguous source interval.
+fn cast_import(
+    graph: &Graph,
+    instructions: &HashMap<NodeId, Instruction>,
+    internal: &HashSet<NodeId>,
+    captured: &HashSet<ValueId>,
+    operand: ValueId,
+) -> Option<(NodeId, ValueId, [i32; 4])> {
+    let value = graph.try_value(operand)?;
+    let producer = value.producer?;
+    let cast = graph.node(producer);
+    if !cfg!(target_endian = "little")
+        || !is_cast_view(cast)
+        || cast.has_runtime_artifact()
+        || cast.outputs.as_slice() != [Some(operand)]
+        || value.dtype != DataType::Float32
+        || value.is_graph_output
+        || captured.contains(&operand)
+    {
+        return None;
+    }
+    let users = graph.consumers(operand);
+    if !users.iter().all(|id| internal.contains(id))
+        || !users.iter().any(|id| instructions[id].op == MATMUL)
+    {
+        return None;
+    }
+    let [Some(source)] = cast.inputs.as_slice() else {
+        return None;
+    };
+    let raw = graph.try_value(*source)?;
+    if raw.dtype != DataType::Int64
+        || graph.is_constant_initializer(*source)
+        || raw.producer.is_some_and(|id| internal.contains(&id))
+    {
+        return None;
+    }
+    let raw_shape = as_static_shape(raw.tensor_shape()?)?;
+    let elements = super::cast_elements(std::slice::from_ref(&raw_shape))?;
+    let view = expand_bhwc(&as_static_shape(value.tensor_shape()?)?)?;
+    (view.iter().product::<i32>() == elements).then_some((producer, *source, view))
+}
+
 fn make_node(
     graph: &Graph,
     instructions: &HashMap<NodeId, Instruction>,
     members: &[NodeId],
-) -> Option<Node> {
+    captured: &HashSet<ValueId>,
+) -> Option<(Node, Vec<NodeId>)> {
     let internal: HashSet<_> = members.iter().copied().collect();
     let mut boundary = Vec::new();
+    let mut imports = Vec::new();
+    let mut cast_slots = Vec::new();
     let mut slots = HashMap::new();
     for &id in members {
         for operand in graph
@@ -525,7 +599,16 @@ fn make_node(
             {
                 let next = boundary.len();
                 slots.entry(operand).or_insert_with(|| {
-                    boundary.push(Some(operand));
+                    if let Some((cast, source, shape)) =
+                        cast_import(graph, instructions, &internal, captured, operand)
+                    {
+                        boundary.push(Some(source));
+                        imports.push(cast);
+                        cast_slots.push(next as i64);
+                        cast_slots.extend(shape.map(i64::from));
+                    } else {
+                        boundary.push(Some(operand));
+                    }
                     next
                 });
             }
@@ -583,7 +666,11 @@ fn make_node(
         .insert("instructions".into(), Attribute::Ints(program));
     node.attributes
         .insert("output_slots".into(), Attribute::Ints(output_slots));
-    Some(node)
+    if !cast_slots.is_empty() {
+        node.attributes
+            .insert("cast_imports".into(), Attribute::Ints(cast_slots));
+    }
+    Some((node, imports))
 }
 
 pub(super) fn compile(
@@ -594,7 +681,7 @@ pub(super) fn compile(
 ) -> Result<Box<dyn Kernel>> {
     let invalid = || {
         EpError::KernelFailed(format!(
-            "ML Drift region '{}' needs well-formed static FP32 inputs, instructions and output",
+            "ML Drift region '{}' needs well-formed static inputs, FP32 instructions and outputs",
             node.name
         ))
     };
@@ -602,19 +689,49 @@ pub(super) fn compile(
         .attr("instructions")
         .and_then(Attribute::as_ints)
         .ok_or_else(invalid)?;
-    let dimensions = shapes
+    let mut dimensions = shapes
         .iter()
-        .map(|shape| expand_bhwc(shape))
+        .map(|shape| expand_bhwc(shape).map(RegionInput::float))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(invalid)?;
     if dimensions.is_empty()
         || dimensions.len() != node.inputs.len()
-        || node
-            .input_values()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
         || data.len() < RECORD_WORDS
         || data.len() % RECORD_WORDS != 0
     {
+        return Err(invalid());
+    }
+    if let Some(imports) = node.attr("cast_imports") {
+        let imports = imports.as_ints().ok_or_else(invalid)?;
+        if !cfg!(target_endian = "little") || imports.len() % 5 != 0 {
+            return Err(invalid());
+        }
+        for record in imports.chunks_exact(5) {
+            let slot = usize::try_from(record[0]).map_err(|_| invalid())?;
+            let port = dimensions.get_mut(slot).ok_or_else(invalid)?;
+            let source_shape = shapes.get(slot).ok_or_else(invalid)?;
+            let count =
+                super::cast_elements(std::slice::from_ref(source_shape)).ok_or_else(invalid)?;
+            let logical_shape = record[1..]
+                .iter()
+                .map(|&dim| usize::try_from(dim))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?;
+            let logical = expand_bhwc(&logical_shape).ok_or_else(invalid)?;
+            if port.storage != FP32_REGION_INPUT || logical.iter().product::<i32>() != count {
+                return Err(invalid());
+            }
+            *port = RegionInput {
+                shape: logical,
+                storage: I64_CAST_REGION_INPUT,
+            };
+        }
+    }
+    if node.inputs.iter().zip(&dimensions).any(|(value, port)| {
+        value
+            .and_then(|id| graph.try_value(id))
+            .is_none_or(|input| input.dtype != port.dtype())
+    }) {
         return Err(invalid());
     }
     let output_shapes = node
@@ -679,7 +796,7 @@ pub(super) fn compile(
 
 struct RegionKernel {
     backend: Arc<Backend>,
-    dimensions: Vec<[i32; 4]>,
+    dimensions: Vec<RegionInput>,
     instructions: Vec<RegionNode>,
     output_shapes: Vec<Vec<usize>>,
     output_slots: Vec<u32>,
@@ -692,6 +809,9 @@ impl Kernel for RegionKernel {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         if constants.len() == self.constants.len() {
             self.constants.copy_from_slice(constants);
+            for (constant, port) in self.constants.iter_mut().zip(&self.dimensions) {
+                *constant &= port.storage == FP32_REGION_INPUT;
+            }
             // The native graph carries at least one runtime argument.
             if self.constants.iter().all(|&constant| constant) {
                 self.constants[0] = false;
@@ -701,13 +821,16 @@ impl Kernel for RegionKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != self.input_shapes.len()
-            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
-                input.dtype != DataType::Float32
-                    || input.shape != shape
-                    || !input.device.device_type.is_host_accessible()
-                    || !input.is_contiguous()
-                    || input.is_absent()
-            })
+            || inputs
+                .iter()
+                .zip(self.input_shapes.iter().zip(&self.dimensions))
+                .any(|(input, (shape, port))| {
+                    input.dtype != port.dtype()
+                        || input.shape != shape
+                        || !input.device.device_type.is_host_accessible()
+                        || !input.is_contiguous()
+                        || input.is_absent()
+                })
             || outputs.len() != self.output_shapes.len()
             || outputs
                 .iter()
@@ -721,7 +844,7 @@ impl Kernel for RegionKernel {
                 })
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift region requires dense host FP32 inputs {:?} and outputs {:?}",
+                "ML Drift region requires compatible dense host inputs {:?} and FP32 outputs {:?}",
                 self.input_shapes, self.output_shapes
             )));
         }
@@ -740,8 +863,12 @@ impl Kernel for RegionKernel {
         let mut sources = Vec::with_capacity(inputs.len());
         let mut constant_data = Vec::with_capacity(inputs.len());
         for (input, &constant) in inputs.iter().zip(&self.constants) {
+            input.validate()?;
             let source = input.data_ptr::<f32>();
-            if source.is_null() || !source.is_aligned() {
+            if source.is_null()
+                || !source.is_aligned()
+                || (input.dtype == DataType::Int64 && !source.cast::<i64>().is_aligned())
+            {
                 return Err(EpError::KernelFailed(
                     "ML Drift region input is null or unaligned".into(),
                 ));
@@ -763,7 +890,7 @@ impl Kernel for RegionKernel {
                 // The native compiler copies initializer contents before returning.
                 let handle = unsafe {
                     (self.backend.compile_region)(
-                        self.dimensions.as_ptr().cast(),
+                        self.dimensions.as_ptr(),
                         self.dimensions.len(),
                         constant_data.as_ptr(),
                         self.instructions.as_ptr(),
@@ -1105,13 +1232,19 @@ impl RegionProgram {
             .iter()
             .map(|value| value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref))
             .collect();
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .copied()
+            .map(RegionInput::float)
+            .collect();
         let mut error = [0; 1024];
         // SAFETY: the validated program descriptors and scalar constants remain live until
         // native compilation finishes copying them into a new owned graph.
         let handle = unsafe {
             (backend.compile_region)(
-                self.inputs.as_ptr().cast(),
-                self.inputs.len(),
+                inputs.as_ptr(),
+                inputs.len(),
                 constants.as_ptr(),
                 self.nodes.as_ptr(),
                 self.nodes.len(),

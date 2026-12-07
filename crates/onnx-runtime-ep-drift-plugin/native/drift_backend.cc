@@ -1714,8 +1714,11 @@ static ml_drift::TensorHandle LogSoftmax(
   return shape == original ? result : builder.Reshape(result, original);
 }
 
+static ml_drift::TensorHandle LowerI64ToF32(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source);
+
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+nxrt_drift_compile_typed_region(const NxrtDriftRegionInput *inputs, size_t input_count,
                           const float *const *constant_data,
                           const NxrtDriftRegionNode *nodes, size_t node_count,
                           const uint32_t *outputs, size_t output_count,
@@ -1728,6 +1731,19 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         input_count > std::numeric_limits<uint32_t>::max() - node_count) {
       throw std::invalid_argument(
           "ML Drift region requires inputs and operations");
+    }
+    for (size_t i = 0; i < input_count; ++i) {
+      switch (inputs[i].storage) {
+        case NXRT_DRIFT_REGION_INPUT_FP32:
+          break;
+        case NXRT_DRIFT_REGION_INPUT_I64_TO_F32:
+          if (constant_data[i]) {
+            throw std::invalid_argument("ML Drift region INT64 imports require a runtime input binding");
+          }
+          break;
+        default:
+          throw std::invalid_argument("ML Drift region has an unsupported input storage type");
+      }
     }
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
@@ -1793,7 +1809,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
       return instruction.node.op == operation ? &instruction : nullptr;
     };
     const auto dims_of = [&](uint32_t id) {
-      return id < input_count ? inputs + id * 4
+      return id < input_count ? inputs[id].shape
                               : program[id - input_count].output;
     };
     const auto scalar = [&](uint32_t id, float *value) {
@@ -1949,7 +1965,21 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
     std::vector<TensorHandle> values;
     values.reserve(input_count + node_count);
     for (size_t i = 0; i < input_count; ++i) {
-      const auto shape = shape_of(inputs + 4 * i);
+      const auto shape = shape_of(inputs[i].shape);
+      if (inputs[i].storage == NXRT_DRIFT_REGION_INPUT_I64_TO_F32) {
+        const int elements = shape.DimensionsProduct();
+        if (elements > (INT32_MAX - 3) / 4) {
+          throw std::invalid_argument("ML Drift region INT64 import exceeds the cast index capacity");
+        }
+        const BHWC wire_shape(1, 1, elements, 2);
+        const auto source = builder.AddTensor(wire_shape, DataType::kInt32);
+        graph->inputs.push_back(source.id);
+        graph->input_ports.push_back({wire_shape, DataType::kInt32});
+        const auto cast = LowerI64ToF32(builder, source);
+        values.push_back(cast.tensor_desc.GetBHWCShape() == shape
+                             ? cast : builder.Reshape(cast, shape));
+        continue;
+      }
       if (constant_data[i]) {
         if (!live[i]) {
           values.emplace_back();

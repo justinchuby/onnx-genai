@@ -16986,6 +16986,95 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict INT64 view followed by Cast uses the declared output geometry");
     println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
 
+    let mut rotary = Graph::new();
+    rotary.opset_imports.insert(String::new(), 14);
+    let positions = rotary.create_named_value("positions", DataType::Int64, static_shape([2, 3]));
+    let axes = rotary.create_named_value("axes", DataType::Int64, static_shape([1]));
+    let expanded = rotary.create_named_value("expanded", DataType::Int64, static_shape([2, 1, 3]));
+    let converted =
+        rotary.create_named_value("converted", DataType::Float32, static_shape([2, 1, 3]));
+    let rotary_weights =
+        rotary.create_named_value("weights", DataType::Float32, static_shape([2, 2, 1]));
+    let output = rotary.create_named_value("output", DataType::Float32, static_shape([2, 2, 3]));
+    rotary.add_input(positions);
+    rotary.add_input(rotary_weights);
+    rotary.add_output(output);
+    rotary.set_initializer(
+        axes,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                1_i64.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    rotary.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(positions), Some(axes)],
+        vec![expanded],
+    ));
+    let mut cast = Node::new(NodeId(1), "Cast", vec![Some(expanded)], vec![converted]);
+    cast.attributes
+        .insert("to".into(), onnx_runtime_ir::Attribute::Int(1));
+    rotary.insert_node(cast);
+    rotary.insert_node(Node::new(
+        NodeId(2),
+        "MatMul",
+        vec![Some(rotary_weights), Some(converted)],
+        vec![output],
+    ));
+    let positions = [
+        i64::MIN,
+        16_777_217,
+        16_777_219,
+        i64::MAX,
+        -16_777_217,
+        -16_777_219,
+    ];
+    let raw = Tensor::from_i64(&[2, 3], &positions)?;
+    let rotary_weights = Tensor::from_f32(&[2, 2, 1], &[1.0, -1.0, 1.0, -1.0])?;
+    let expected: Vec<_> = positions
+        .chunks_exact(3)
+        .flat_map(|batch| {
+            [1.0, -1.0].into_iter().flat_map(move |weight| {
+                batch
+                    .iter()
+                    .map(move |&position| (position as f32 * weight).to_bits())
+            })
+        })
+        .collect();
+    let before = unsafe { region_count() };
+    let result =
+        build(rotary.clone())?.run(&[("positions", &raw), ("weights", &rotary_weights)])?;
+    anyhow::ensure!(
+        unsafe { region_count() } > before,
+        "INT64 CastView feeding MatMul was not compiled as a Drift region"
+    );
+    anyhow::ensure!(
+        result[0].shape == [2, 2, 3]
+            && result[0]
+                .to_vec_f32()
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(expected),
+        "strict INT64 CastView MatMul changed shape or FP32 rounding"
+    );
+    rotary.add_output(converted);
+    let result = build(rotary)?.run(&[("positions", &raw), ("weights", &rotary_weights)])?;
+    anyhow::ensure!(
+        result[1].shape == [2, 1, 3]
+            && result[1]
+                .to_vec_f32()
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(positions.map(|position| (position as f32).to_bits())),
+        "shared INT64 CastView output was lost or rounded incorrectly"
+    );
+    println!("PASS: strict typed INT64 CastView MatMul region and exposed CastView control");
+
     for (input_shape, target_shape, result_shape) in [
         (&[2, 1][..], &[3, 1, 2][..], &[3, 2, 2][..]),
         (

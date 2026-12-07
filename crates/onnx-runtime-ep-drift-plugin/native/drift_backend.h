@@ -129,6 +129,18 @@ enum {
   NXRT_DRIFT_REGION_SHRINK = 69,
   NXRT_DRIFT_REGION_LP_POOL = 70,
 };
+enum NxrtDriftRegionInputStorage {
+  NXRT_DRIFT_REGION_INPUT_FP32 = 0,
+  NXRT_DRIFT_REGION_INPUT_I64_TO_F32 = 1,
+};
+
+typedef struct NxrtDriftRegionInput {
+  // Logical FP32 shape used by the region. An INT64 wire import stores
+  // the same number of elements, each in two INT32 words.
+  int32_t shape[4];
+  uint32_t storage;
+} NxrtDriftRegionInput;
+
 typedef struct NxrtDriftRegionNode {
   NxrtDriftNode node;
   int32_t output[4];
@@ -136,7 +148,7 @@ typedef struct NxrtDriftRegionNode {
 } NxrtDriftRegionNode;
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
+nxrt_drift_compile_typed_region(const NxrtDriftRegionInput *inputs, size_t input_count,
                           const float *const *constant_data,
                           const NxrtDriftRegionNode *nodes, size_t node_count,
                           const uint32_t *outputs, size_t output_count,

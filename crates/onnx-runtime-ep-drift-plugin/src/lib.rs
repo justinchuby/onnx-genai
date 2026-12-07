@@ -135,7 +135,7 @@ type Run = unsafe extern "C" fn(
 type Release = unsafe extern "C" fn(*mut c_void);
 
 type CompileRegion = unsafe extern "C" fn(
-    *const i32,
+    *const region::RegionInput,
     usize,
     *const *const f32,
     *const region::RegionNode,
@@ -267,7 +267,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_region")
+                    .get(b"nxrt_drift_compile_typed_region")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
