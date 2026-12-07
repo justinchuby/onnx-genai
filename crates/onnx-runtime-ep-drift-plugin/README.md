@@ -1,19 +1,19 @@
 # ML Drift execution provider
 
-The plugin uses the nxrt Session plugin bridge. Set
+ML Drift runs ONNX operators through the nxrt Session plugin bridge. Set
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` to a backend library exposing the ABI in
-[`drift_backend.h`](native/drift_backend.h). The bridge uses host
-allocations at the boundary. The backend manages GPU allocations, dispatch,
-and completion. Current operator coverage includes static FP32 elementwise operations, including broadcasting for rank at most four, FP32 MatMul with equal batch prefixes or a shared right matrix,
-and Gather of 32-, 64-, and 128-bit elements along any axis with INT32 or INT64 indices.
-FP32 row-wise embedding lookups retain their specialized lowering.
+[`drift_backend.h`](native/drift_backend.h). Drift compiles claimed nodes into
+GPU graphs and manages device allocations, dispatch, and completion. Sessions
+can use ordinary host bindings or Metal shared bindings for supported dense
+FP32 tensors. See [platform evidence](native/README.md#platform-evidence) for
+validated backend and device combinations.
 
 Native GenAI callers can set `require_full_graph: true` on
 `NativeDecodeDevice::Plugin` and use the
 registration name `ml_drift:<backend>`. The Session then rejects a graph
 containing executable nodes the plugin cannot claim. For a plugin resolved
 from model configuration, `session.disable_cpu_ep_fallback=1` selects the
-same placement policy. Drift requires concrete shapes for its GPU kernels.
+same placement policy. Drift specializes GPU kernels for concrete shapes.
 For a fixed workload, native decoder callers can supply
 `dimension_overrides` as model port, axis and extent triples. Use
 `NativeDecodeSession::load_with_io` to pass explicit decoder port roles
