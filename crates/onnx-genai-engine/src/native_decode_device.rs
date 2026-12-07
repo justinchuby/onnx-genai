@@ -373,6 +373,76 @@ mod tests {
         Ok(())
     }
 
+    fn check_smol_engine_package(
+        model: &std::path::Path,
+        tokenizer: &std::path::Path,
+        device: NativeDecodeDevice,
+        abi: &onnx_genai_metadata::DecoderAbi,
+        axes: Vec<(String, usize, crate::NativeDecodeExtent)>,
+        prompt: &[crate::TokenId],
+        expected: &[crate::TokenId],
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use onnx_genai_metadata::{
+            ComponentImplementation,
+            decoder_workflow::{DecoderFacts, decoder_workflow},
+        };
+
+        let package = tempfile::tempdir()?;
+        let artifact = "decoder.onnx";
+        let destination = package.path().join(artifact);
+        if std::fs::hard_link(model, &destination).is_err() {
+            std::fs::copy(model, &destination)
+                .context("copy SmolLM2 ONNX into the test package")?;
+        }
+        std::fs::copy(tokenizer, package.path().join("tokenizer.json"))
+            .context("copy the pinned SmolLM2 tokenizer into the test package")?;
+        let workflow = decoder_workflow(
+            abi,
+            ComponentImplementation::Onnx {
+                artifact: artifact.into(),
+            },
+            &DecoderFacts {
+                max_sequence_length: None,
+                port_contracts: crate::graph_port_contracts(
+                    &destination,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )?,
+            },
+        )?;
+        let metadata = serde_yaml::to_string(&serde_json::json!({
+            "pipeline": { "workflow": workflow },
+        }))?;
+        std::fs::write(package.path().join("inference_metadata.yaml"), metadata)?;
+
+        let mut engine = crate::Engine::from_dir(
+            package.path(),
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Native,
+                native_device: Some(device),
+                native_shared_kv_axes: Some(axes),
+                ..Default::default()
+            },
+        )
+        .context("load the SmolLM2 package with strict Drift shared KV")?;
+        assert!(engine.external_kv_request.is_some());
+        let mut request =
+            crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(prompt.to_vec()));
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        request.options.max_new_tokens = expected.len();
+        let output = engine
+            .generate(request)
+            .context("generate SmolLM2 through the standard Engine")?;
+        assert_eq!(output.token_ids, expected);
+        assert_eq!(engine.scheduler.running_count(), 0);
+        println!(
+            "Drift Metal Engine SmolLM2 matched CPU tokens {:?}",
+            output.token_ids
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a configured backend"]
     fn drift_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> {
@@ -524,6 +594,7 @@ mod tests {
         let mut previous = None;
         let mut query = tokens.to_vec();
         let mut past = 0;
+        let mut selected_tokens = Vec::new();
         for stage in ["prefill", "decode 1", "decode 2"] {
             let actual = if let Some((cursor, allocator)) =
                 external.as_mut().zip(shared_backend.as_ref())
@@ -636,7 +707,24 @@ mod tests {
                 "Drift {backend} {stage}: one partition, greedy token {token}, max logit error {max_error}"
             );
             past += query.len();
-            query = vec![u32::try_from(token)?];
+            let token = u32::try_from(token)?;
+            selected_tokens.push(token);
+            query = vec![token];
+        }
+        if let Some(tokenizer) = std::env::var_os("NXRT_ML_DRIFT_TEST_TOKENIZER") {
+            anyhow::ensure!(
+                shared_backend.is_some(),
+                "set NXRT_ML_DRIFT_TEST_SHARED_KV=1 for the Metal Engine package test"
+            );
+            check_smol_engine_package(
+                std::path::Path::new(&model),
+                std::path::Path::new(&tokenizer),
+                template,
+                &abi,
+                ports,
+                &tokens,
+                &selected_tokens,
+            )?;
         }
         Ok(())
     }

@@ -90,6 +90,13 @@ NXRT_ML_DRIFT_TEST_DECODER=/absolute/path/model-inferred.onnx \
   cargo test -p onnx-genai-engine --lib drift_native_decoder_runs_prefill_and_cached_decode -- --ignored --nocapture
 ```
 
+Set `NXRT_ML_DRIFT_TEST_TOKENIZER` to the matching SmolLM2 tokenizer JSON
+along with `NXRT_ML_DRIFT_TEST_SHARED_KV=1` to also run the standard Engine
+entry point. The test authors a temporary package workflow from the ONNX port
+contracts, enables shared KV at package load, and compares the emitted tokens
+against the native CPU decoder from the same test run. Use the tokenizer from
+the [pinned ONNX export revision](https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX/blob/b8a5c0f183b78c55955a5364f610c36668b5e681/tokenizer.json).
+
 Each phase must compile into one Drift partition. The test transfers
 host KV snapshots between fixed-shape executors and compares prefill
 and both cached decode steps against the native CPU decoder. Set
