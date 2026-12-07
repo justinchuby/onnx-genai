@@ -244,6 +244,226 @@ fn check_metal_shared_tensor_batch(
     Ok(())
 }
 
+fn check_grouped_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let make = |dtype, route_dtype, dims: [usize; 4], transposed, bias: Option<bool>| {
+        let [m, k, n, groups] = dims;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let route_count = Dim::Symbolic(graph.intern_symbol("routes_per_token"));
+        let x = graph.create_named_value("x", dtype, static_shape([m, k]));
+        let weights = if transposed {
+            [groups, n, k]
+        } else {
+            [groups, k, n]
+        };
+        let w = graph.create_named_value("w", dtype, static_shape(weights));
+        let indices =
+            graph.create_named_value("routes", route_dtype, vec![Dim::Static(m), route_count]);
+        let y = graph.create_named_value(
+            "y",
+            dtype,
+            vec![Dim::Static(m), route_count, Dim::Static(n)],
+        );
+        let mut inputs = vec![Some(x), Some(w), Some(indices)];
+        for value in [x, w, indices] {
+            graph.add_input(value);
+        }
+        if let Some(present) = bias {
+            inputs.push(present.then(|| {
+                let id = graph.create_named_value("bias", dtype, static_shape([groups, n]));
+                graph.add_input(id);
+                id
+            }));
+        }
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "GroupedMatMul", inputs, vec![y]);
+        if transposed {
+            node.attributes.insert("transB".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        graph
+    };
+    let tensor = |dtype, shape: &[usize], values: &[f32]| -> anyhow::Result<Tensor> {
+        let data: Vec<_> = match dtype {
+            DataType::Float16 => values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+                .collect(),
+            DataType::BFloat16 => values
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+                .collect(),
+            _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        Ok(Tensor::from_raw(dtype, shape.to_vec(), &data)?)
+    };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let midpoint = match dtype {
+            DataType::Float16 => 2f32.powi(-11),
+            DataType::BFloat16 => 2f32.powi(-8),
+            _ => 2f32.powi(-24),
+        };
+        for transposed in [false, true] {
+            let (m, k, n, groups) = (2, 2, 5, 3);
+            let route_dtype = if transposed {
+                DataType::Int64
+            } else {
+                DataType::Int32
+            };
+            let b = tensor(
+                dtype,
+                &[groups, n],
+                &[
+                    -1., 1., -1., -1., 1., 1., -2., 0., 1., 2., 1., 2., 4., -2., -4.,
+                ],
+            )?;
+            let x_data = [1., 1., 2., -1.];
+            let w_data = [
+                1., 2., 3., 4., 5., midpoint, 1., 1., 1., 1., 2., 3., 4., 5., 6., 0., 1., 0., 1.,
+                0., -1., -2., -3., -4., -5., 1., 1., 1., 1., 1.,
+            ];
+            let x = tensor(dtype, &[m, k], &x_data)?;
+            let weights = if transposed {
+                let mut data = Vec::new();
+                for g in 0..groups {
+                    for col in 0..n {
+                        for inner in 0..k {
+                            data.push(w_data[(g * k + inner) * n + col]);
+                        }
+                    }
+                }
+                tensor(dtype, &[groups, n, k], &data)?
+            } else {
+                tensor(dtype, &[groups, k, n], &w_data)?
+            };
+            let mut session = build(make(
+                dtype,
+                route_dtype,
+                [m, k, n, groups],
+                transposed,
+                Some(true),
+            ))?;
+            for (slots, ids) in [(2, vec![0i64, 2, 1, 0]), (1, vec![1i64, 2]), (0, vec![])] {
+                let indices = if route_dtype == DataType::Int64 {
+                    Tensor::from_i64(&[m, slots], &ids)?
+                } else {
+                    let routes = ids
+                        .iter()
+                        .flat_map(|&g| (g as i32).to_le_bytes())
+                        .collect::<Vec<_>>();
+                    Tensor::from_raw(route_dtype, vec![m, slots], &routes)?
+                };
+                let result = session.run(&[
+                    ("x", &x),
+                    ("w", &weights),
+                    ("routes", &indices),
+                    ("bias", &b),
+                ])?;
+                let bis = [
+                    -1., 1., -1., -1., 1., 1., -2., 0., 1., 2., 1., 2., 4., -2., -4.,
+                ];
+                let round = |v| match dtype {
+                    DataType::Float16 => half::f16::from_f32(v).to_f32(),
+                    DataType::BFloat16 => half::bf16::from_f32(v).to_f32(),
+                    _ => v,
+                };
+                let mut expected = Vec::new();
+                for (route, &group) in ids.iter().enumerate() {
+                    let token = route / slots;
+                    let group = group as usize;
+                    for col in 0..n {
+                        let sum = (0..k)
+                            .map(|j| x_data[token * k + j] * w_data[(group * k + j) * n + col])
+                            .sum::<f32>();
+                        expected.push(round(sum) + bis[group * n + col]);
+                    }
+                }
+                let want = tensor(dtype, &[m, slots, n], &expected)?;
+                assert_eq!(result[0].shape, [m, slots, n]);
+                assert_eq!(
+                    result[0].as_bytes(),
+                    want.as_bytes(),
+                    "{dtype:?} {transposed} {slots}"
+                );
+            }
+            if transposed {
+                for bad in [-1, groups as i64, 1i64 << 32] {
+                    let indices = Tensor::from_i64(&[m, 1], &[bad, 0])?;
+                    // An execution error retires the plugin workspace lane.
+                    let mut invalid = build(make(
+                        dtype,
+                        route_dtype,
+                        [m, k, n, groups],
+                        transposed,
+                        Some(true),
+                    ))?;
+                    let error = invalid
+                        .run(&[
+                            ("x", &x),
+                            ("w", &weights),
+                            ("routes", &indices),
+                            ("bias", &b),
+                        ])
+                        .unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains(&format!("group_indices[0] is {bad}")),
+                        "{error:#}"
+                    );
+                }
+            }
+        }
+    }
+    for bias in [None, Some(false), Some(true)] {
+        let x = tensor(DataType::Float32, &[2, 0], &[])?;
+        let w = tensor(DataType::Float32, &[2, 0, 3], &[])?;
+        let indices = Tensor::from_i64(&[2, 1], &[1, 0])?;
+        let b = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+        let mut session = build(make(
+            DataType::Float32,
+            DataType::Int64,
+            [2, 0, 3, 2],
+            false,
+            bias,
+        ))?;
+        let mut feeds = vec![("x", &x), ("w", &w), ("routes", &indices)];
+        if bias == Some(true) {
+            feeds.push(("bias", &b));
+        }
+        let result = session.run(&feeds)?;
+        assert_eq!(
+            result[0].to_vec_f32(),
+            if bias == Some(true) {
+                [4., 5., 6., 1., 2., 3.]
+            } else {
+                [0.; 6]
+            }
+        );
+    }
+    let x = tensor(DataType::Float32, &[1, 2], &[1., 1.])?;
+    let w = tensor(DataType::Float32, &[1, 2, 0], &[])?;
+    let indices = Tensor::from_i64(&[1, 1], &[1])?;
+    let mut session = build(make(
+        DataType::Float32,
+        DataType::Int64,
+        [1, 2, 0, 1],
+        false,
+        None,
+    ))?;
+    let error = session
+        .run(&[("x", &x), ("w", &w), ("routes", &indices)])
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("group_indices[0] is 1"),
+        "{error:#}"
+    );
+    println!(
+        "PASS: strict GroupedMatMul route replay, both layouts, packed rounding and empty operands"
+    );
+    Ok(())
+}
+
 fn check_log_cum_sum_exp(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -14451,6 +14671,7 @@ fn strict_session() -> anyhow::Result<()> {
     // SAFETY: the region diagnostic remains backed by the live library.
     check_stable_unary(build)?;
     check_log_cum_sum_exp(build)?;
+    check_grouped_matmul(build)?;
     check_unary_math(build, || unsafe { region_count() })?;
     let mut squeeze = Graph::new();
     squeeze.opset_imports.insert(String::new(), 13);

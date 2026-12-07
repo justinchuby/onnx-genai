@@ -37,6 +37,7 @@ mod fused_matmul;
 mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
+mod grouped_matmul;
 mod image_decoder;
 mod label_encoder;
 mod linear_attention;
@@ -152,6 +153,7 @@ struct Backend {
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
     compile_dequantize_packed: packed_codecs::CompileDequantize,
     compile_packing: packed_codecs::CompilePacking,
+    compile_grouped_matmul: grouped_matmul::Compile,
     compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
@@ -282,6 +284,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_block_fp4_matmul: *library
                     .get(b"nxrt_drift_compile_block_fp4_matmul")
+                    .map_err(symbol_error)?,
+                compile_grouped_matmul: *library
+                    .get(b"nxrt_drift_compile_grouped_matmul")
                     .map_err(symbol_error)?,
                 compile_packing: *library
                     .get(b"nxrt_drift_compile_packing")
@@ -1517,6 +1522,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if grouped_matmul::matches(node) {
+            if let Err(error) = grouped_matmul::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if packed_codecs::is_packing(node, opset) {
             if !packed_codecs::packing_admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(
@@ -2175,6 +2191,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if grouped_matmul::matches(node) {
+            return grouped_matmul::prepare(node, opset, Arc::clone(&self.backend));
         }
         if packed_codecs::is_packing(node, opset) {
             return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));

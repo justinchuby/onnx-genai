@@ -252,6 +252,9 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_grouped_matmul(const int32_t geometry[8], char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_packing(const int32_t *geometry, char *error, size_t error_size);
 
 // QMoE routes tokens and projects selected symmetric packed integer experts.

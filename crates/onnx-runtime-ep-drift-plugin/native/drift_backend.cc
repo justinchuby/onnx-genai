@@ -8613,6 +8613,139 @@ nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_grouped_matmul(const int32_t g[8], char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!g || g[0] < 0 || g[1] <= 0 || g[2] <= 0 || g[3] <= 0 || g[4] <= 0 ||
+        g[4] % g[3] != 0 || g[5] < 0 || g[5] > 1 || g[6] < 0 || g[6] > 1 ||
+        g[7] < 0 || g[7] > 2) {
+      throw std::invalid_argument("ML Drift GroupedMatMul requires valid routed geometry");
+    }
+    const int reduction = g[0], width = g[1], groups = g[2], selections = g[3],
+              routes = g[4], storage = g[7];
+    const bool transposed = g[5] != 0, bias = g[6] != 0, packed = storage != 0;
+    const bool bfloat = storage == 2;
+    const int32_t output_dims[] = {routes, width};
+    const int lanes = Channels(output_dims, 2);
+    const auto dtype = packed ? DataType::kInt32 : DataType::kFloat32;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind_words = [&](int count, DataType type) {
+      const BHWC shape(1, 1, 1, count);
+      const auto input = builder.AddTensor(shape, type);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({shape, type});
+      return input;
+    };
+    const auto bind = [&](int count) {
+      auto input = bind_words(packed ? (count + 1) / 2 : count, dtype);
+      return packed ? UnpackFloat16Words(builder, input, count, bfloat) : input;
+    };
+    const auto indices = bind_words(routes, DataType::kInt32);
+    const BHWC output_shape(1, 1, 1, lanes);
+    auto result = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto dot = FlatOutputProgram(result);
+    std::vector<TensorHandle> inputs{indices};
+    if (reduction != 0) {
+      const int32_t input_dims[] = {routes / selections, reduction};
+      const int32_t weight_dims[] = {groups, reduction, width};
+      auto x = bind(Channels(input_dims, 2));
+      auto w = bind(Channels(weight_dims, 3));
+      dot->AddSrcTensor("indices", indices.tensor_desc);
+      dot->AddSrcTensor("x", x.tensor_desc);
+      dot->AddSrcTensor("weights", w.tensor_desc);
+      dot->args_.AddInt("selections", selections);
+      dot->args_.AddInt("width", width);
+      dot->args_.AddInt("reduction", reduction);
+      inputs.insert(inputs.end(), {x, w});
+    }
+    dot->code_ += R"(
+  float4 value = ucl::Init<float4>(0.0f);
+)";
+    if (reduction != 0) {
+      dot->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int route = index / args.width;
+    int column = index % args.width;
+    int token = route / args.selections;
+    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int weight_base = group * args.width * args.reduction;
+    float sum = 0.0f;
+    for (int k = 0; k < args.reduction; ++k) {
+      int x_index = token * args.reduction + k;
+)";
+      if (transposed) {
+        dot->code_ += "      int w_index = weight_base + column * args.reduction + k;\n";
+      } else {
+        dot->code_ += "      int w_index = weight_base + k * args.width + column;\n";
+      }
+      dot->code_ += R"(
+      float x = args.x.Read(0, 0, x_index / 4)[x_index % 4];
+      float w = args.weights.Read(0, 0, w_index / 4)[w_index % 4];
+      sum += x * w;
+    }
+    value[lane] = sum;
+  }
+)";
+    }
+    dot->code_ += "  args.dst.Write(value, 0, 0, slice);\n}\n";
+    if (reduction == 0) {
+      // Declare the runtime routing port even when only the optional bias uses it.
+      dot->AddSrcTensor("indices", indices.tensor_desc);
+    }
+    builder.AddGpuOperation(inputs, result, std::move(dot), "onnx_grouped_matmul");
+    if (bias) {
+      const int32_t bias_dims[] = {groups, width};
+      auto bank = bind(Channels(bias_dims, 2));
+      if (packed && reduction != 0) {
+        // The MatMul result is stored in T before the optional ONNX Add.
+        result = UnpackFloat16Words(
+            builder, PackFloat16Words(builder, result, lanes, bfloat), lanes, bfloat);
+      }
+      auto added = builder.AddTensor(output_shape, DataType::kFloat32);
+      auto add = FlatOutputProgram(added);
+      add->AddSrcTensor("x", result.tensor_desc);
+      add->AddSrcTensor("indices", indices.tensor_desc);
+      add->AddSrcTensor("bias", bank.tensor_desc);
+      add->args_.AddInt("width", width);
+      add->code_ += R"(
+  float4 result = args.x.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int route = index / args.width;
+    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int b = group * args.width + index % args.width;
+    result[lane] += args.bias.Read(0, 0, b / 4)[b % 4];
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({result, indices, bank}, added, std::move(add),
+                              "onnx_grouped_matmul_bias");
+      result = added;
+    }
+    if (packed) result = PackFloat16Words(builder, result, lanes, bfloat);
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(), dtype}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift GroupedMatMul",
+                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
                                  int32_t storage, char *error, size_t error_size) {
   try {
