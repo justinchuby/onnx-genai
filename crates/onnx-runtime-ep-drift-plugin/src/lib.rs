@@ -23,6 +23,7 @@ mod compress;
 mod dft;
 mod dropout;
 mod eye_like;
+mod fourier;
 mod grid_sample;
 mod group_query_attention;
 mod matmul_integer;
@@ -43,6 +44,7 @@ mod rotary;
 mod scatter;
 mod semantic_state;
 mod slice;
+mod stft;
 mod top_k;
 mod transpose;
 mod unique;
@@ -132,7 +134,7 @@ struct Backend {
     compile_word_gather: word_gather::Compile,
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
-    compile_dft: dft::Compile,
+    compile_fourier: fourier::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -219,8 +221,8 @@ impl Backend {
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
                     .map_err(symbol_error)?,
-                compile_dft: *library
-                    .get(b"nxrt_drift_compile_dft")
+                compile_fourier: *library
+                    .get(b"nxrt_drift_compile_fourier")
                     .map_err(symbol_error)?,
                 compile_nms: *library
                     .get(b"nxrt_drift_compile_nms")
@@ -1097,6 +1099,21 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "STFT" {
+            if !stft::supports(node, dtypes)
+                || stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift STFT needs a rank-3 FP32 signal, a positive integer frame step and valid frame controls",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "DFT" {
             if !dft::Dft::supports(node, dtypes)
                 || shapes
@@ -1500,6 +1517,15 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "STFT" {
+            let mode =
+                stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift STFT needs valid attributes and rank-3 signal".into(),
+                    )
+                })?;
+            return Ok(stft::prepare(mode, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "DFT" {
             let spec = dft::Dft::parse(node, opset, shapes.first().map_or(0, Vec::len))

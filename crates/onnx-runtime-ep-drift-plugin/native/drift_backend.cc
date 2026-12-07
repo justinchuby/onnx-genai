@@ -4643,17 +4643,30 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_dft(const int32_t geometry[8], int32_t inverse,
+nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
+                           int32_t inverse,
                        int32_t real_inverse, const float *twiddles,
                        const float *chirp, const float *spectrum,
                        char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!geometry) throw std::invalid_argument("ML Drift DFT requires a geometry descriptor");
+    if (!geometry || !framing) {
+      throw std::invalid_argument("ML Drift Fourier transform requires geometry descriptors");
+    }
     const auto [outer, inner, signal_len, components, length, output_len,
                 output_components, fft_len] = std::array<int32_t, 8>{
         geometry[0], geometry[1], geometry[2], geometry[3], geometry[4],
         geometry[5], geometry[6], geometry[7]};
+    const int frames = framing[0];
+    const int frame_step = framing[1];
+    const bool windowed = framing[2] != 0;
+    if (frames < 0 || framing[2] < 0 || framing[2] > 1 ||
+        (frames == 0 && (windowed || frame_step != 0)) ||
+        (frames > 0 && (inner != 1 || outer % frames != 0 ||
+                       frame_step <= 0 || inverse != 0 || real_inverse != 0 ||
+                       int64_t{frames - 1} * frame_step + length > signal_len))) {
+      throw std::invalid_argument("ML Drift Fourier transform has invalid frame geometry");
+    }
     const bool convolution = fft_len != length;
     if (fft_len <= 0 || (fft_len & (fft_len - 1)) != 0 || length <= 0 ||
         signal_len < 0 || (components != 1 && components != 2) ||
@@ -4662,7 +4675,7 @@ nxrt_drift_compile_dft(const int32_t geometry[8], int32_t inverse,
         !twiddles || (convolution && (!chirp || !spectrum))) {
       throw std::invalid_argument("ML Drift DFT has invalid FFT workspace geometry");
     }
-    const int32_t signal_factors[] = {outer, inner, signal_len, components};
+    const int32_t signal_factors[] = {frames == 0 ? outer : outer / frames, inner, signal_len, components};
     const int32_t work_factors[] = {outer, inner, fft_len, 2};
     const int32_t result_factors[] = {outer, inner, output_len, output_components};
     const BHWC signal_shape(1, 1, 1, signal_len == 0 ? 1 : Channels(signal_factors, 4));
@@ -4673,6 +4686,11 @@ nxrt_drift_compile_dft(const int32_t geometry[8], int32_t inverse,
     GpuModelBuilder builder(info, ModelHints(), CalculationsPrecision::kF32,
                             TensorStorageType::kBuffer);
     const auto signal = builder.AddTensor(signal_shape, DataType::kFloat32);
+    const BHWC window_shape(1, 1, 1, length);
+    std::vector<TensorHandle> runtime_inputs = {signal};
+    if (windowed) {
+      runtime_inputs.push_back(builder.AddTensor(window_shape, DataType::kFloat32));
+    }
     const auto twiddle = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, std::max(2, fft_len)),
                                             twiddles);
     int stages = 0;
@@ -4710,8 +4728,17 @@ MAIN_FUNCTION($0) {
     auto work = builder.AddTensor(work_shape, DataType::kFloat32);
     TensorHandle chirp_table, convolution_spectrum;
     auto load = program(work, work_shape.c);
-    std::vector<TensorHandle> load_inputs = {signal};
+    auto load_inputs = runtime_inputs;
     load->AddSrcTensor("signal", signal.tensor_desc);
+    if (windowed) {
+      load->AddSrcTensor("window", runtime_inputs[1].tensor_desc);
+    }
+    if (frames > 0) {
+      load->args_.AddInt("frames", frames);
+      load->args_.AddInt("frame_step", frame_step);
+    } else {
+      load->args_.AddInt("inner", inner);
+    }
     if (convolution) {
       chirp_table = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 2 * length), chirp);
       convolution_spectrum = nxrt_drift::AddBufferConstant(builder, info, BHWC(1, 1, 1, 2 * fft_len),
@@ -4719,7 +4746,6 @@ MAIN_FUNCTION($0) {
       load->AddSrcTensor("chirp", chirp_table.tensor_desc);
       load_inputs.push_back(chirp_table);
     }
-    load->args_.AddInt("inner", inner);
     load->args_.AddInt("signal_len", signal_len);
     load->args_.AddInt("components", components);
     load->args_.AddInt("length", length);
@@ -4746,8 +4772,19 @@ MAIN_FUNCTION($0) {
       conjugate = -1.0f;
     }
     if (k >= args.signal_len) continue;
+)";
+    if (frames > 0) {
+      load->code_ += R"(
+    int source = (batch / args.frames * args.signal_len +
+                  (batch % args.frames) * args.frame_step + k) * args.components;
+)";
+    } else {
+      load->code_ += R"(
     int source = ((batch / args.inner * args.signal_len + k) * args.inner +
                   batch % args.inner) * args.components;
+)";
+    }
+    load->code_ += R"(
     float4 data = args.signal.Read(0, 0, source / 4);
     float re = data[source % 4];
     float im = 0.0f;
@@ -4756,6 +4793,13 @@ MAIN_FUNCTION($0) {
       if (args.real_inverse != 0 && (k == 0 || k * 2 == args.length)) im = 0.0f;
     }
 )";
+    if (windowed) {
+      load->code_ += R"(
+    float weight = args.window.Read(0, 0, j / 4)[j % 4];
+    re *= weight;
+    im *= weight;
+)";
+    }
     if (convolution) {
       load->code_ += R"(
     float4 phase = args.chirp.Read(0, 0, j / 2);
@@ -4884,6 +4928,10 @@ MAIN_FUNCTION($0) {
 
     graph->inputs = {signal.id};
     graph->input_ports = {{signal_shape}};
+    if (windowed) {
+      graph->inputs.push_back(runtime_inputs[1].id);
+      graph->input_ports.push_back({window_shape});
+    }
     graph->outputs = {output.id};
     graph->output_ports = {{result_shape}};
     GpuModel model;

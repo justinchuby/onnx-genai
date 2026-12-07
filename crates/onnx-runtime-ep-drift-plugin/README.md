@@ -84,6 +84,8 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+STFT frames and windows FP32 real or complex signals in the same GPU graph
+as the Fourier transform. It accepts runtime step, window and length controls.
 DFT runs FP32 real and complex transforms on the GPU with radix-2 FFT for
 power-of-two lengths and Bluestein convolution for other lengths. It accepts
 runtime axis and length controls and supports one-sided forward and inverse modes.

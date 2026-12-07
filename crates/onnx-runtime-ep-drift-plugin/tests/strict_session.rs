@@ -3868,6 +3868,122 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_stft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (batch, components, onesided, windowed, explicit) in [
+        (2, 1, true, false, false),
+        (2, 1, true, true, false),
+        (2, 2, false, true, true),
+        (2, 2, false, false, true),
+        (0, 1, true, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let signal_shape = [batch, 11, components];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(signal_shape));
+        let step = graph.create_named_value("step", DataType::Int64, vec![]);
+        graph.add_input(x);
+        graph.add_input(step);
+        let mut ports = vec![Some(x), Some(step)];
+        if windowed || explicit {
+            let window = windowed.then(|| {
+                let extent = Dim::Symbolic(graph.intern_symbol("window_size"));
+                let window = graph.create_named_value("window", DataType::Float32, vec![extent]);
+                graph.add_input(window);
+                window
+            });
+            ports.push(window);
+        }
+        if explicit {
+            let length = graph.create_named_value("length", DataType::Int32, vec![]);
+            graph.add_input(length);
+            ports.push(Some(length));
+        }
+        let frame_count = Dim::Symbolic(graph.intern_symbol("stft_frames"));
+        let frequency_bins = Dim::Symbolic(graph.intern_symbol("stft_bins"));
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![
+                Dim::Static(batch),
+                frame_count,
+                frequency_bins,
+                Dim::Static(2),
+            ],
+        );
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "STFT", ports, vec![y]);
+        node.attributes
+            .insert("onesided".into(), Attribute::Int(i64::from(onesided)));
+        graph.insert_node(node);
+
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph.clone())?;
+        let data: Vec<_> = (0..signal_shape.iter().product::<usize>())
+            .map(|i| ((i * 7 % 31) as f32 - 15.0) * 0.125)
+            .collect();
+        let x = Tensor::from_f32(&signal_shape, &data)?;
+        for (step, length) in [(2i64, 4i32), (3, 5), (1, 1), (4, 11), (2, 4)] {
+            let step_tensor = Tensor::from_i64(&[], &[step])?;
+            let length_tensor = Tensor::from_raw(DataType::Int32, vec![], &length.to_le_bytes())?;
+            let window: Vec<_> = (0..length)
+                .map(|index| 0.25 + 0.125 * index as f32)
+                .collect();
+            let window_tensor = Tensor::from_f32(&[length as usize], &window)?;
+            let mut feeds = vec![("x", &x), ("step", &step_tensor)];
+            if windowed {
+                feeds.push(("window", &window_tensor));
+            }
+            if explicit {
+                feeds.push(("length", &length_tensor));
+            }
+            let expected = cpu.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            let length = if windowed || explicit {
+                length as usize
+            } else {
+                11
+            };
+            let bins = if onesided { length / 2 + 1 } else { length };
+            assert_eq!(
+                actual[0].shape,
+                [batch, (11 - length) / step as usize + 1, bins, 2]
+            );
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    (actual - expected).abs() <= 3e-5 * expected.abs().max(1.0),
+                    "STFT step={step} length={length} components={components}: {actual} != {expected}"
+                );
+            }
+        }
+        if windowed && explicit && batch != 0 {
+            let step = Tensor::from_i64(&[], &[1])?;
+            let length = Tensor::from_raw(DataType::Int32, vec![], &5i32.to_le_bytes())?;
+            let window = Tensor::from_f32(&[4], &[1.; 4])?;
+            let error = build(graph)?
+                .run(&[
+                    ("x", &x),
+                    ("step", &step),
+                    ("window", &window),
+                    ("length", &length),
+                ])
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("must equal frame_length"),
+                "{error:#}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict STFT runtime frames and window, real and complex modes, omitted controls and empty batches"
+    );
+    Ok(())
+}
+
 fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (opset, inverse, onesided, shape, runs) in [
         (17, false, false, [2, 4, 3, 1], &[(1, 4), (1, 5)][..]),
@@ -6860,6 +6976,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_stft(build)?;
     check_dft(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;

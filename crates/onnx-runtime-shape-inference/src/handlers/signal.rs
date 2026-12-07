@@ -210,13 +210,6 @@ fn stft(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
     let has_window = ctx.has_input(2);
     let has_frame_length = ctx.has_input(3);
-    if !has_window && !has_frame_length {
-        return Err(ShapeInferError::Invalid {
-            op: "STFT".into(),
-            detail: "either optional window or frame_length must be provided".into(),
-        });
-    }
-
     let window_length = if has_window {
         let shape = ctx.input_shape(2).ok_or_else(|| ShapeInferError::Invalid {
             op: "STFT".into(),
@@ -281,9 +274,17 @@ fn stft(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     // validated once the scalar value arrives.
     let dft_size = if has_frame_length {
         frame_length
-    } else {
+    } else if has_window {
         window_length
+    } else {
+        signal_length
     };
+    if dft_size == Some(0) {
+        return Err(ShapeInferError::Invalid {
+            op: "STFT".into(),
+            detail: "frame length must be greater than zero".into(),
+        });
+    }
 
     // STFT's `onesided` defaults to 1, unlike DFT.
     let onesided = ctx

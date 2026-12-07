@@ -113,6 +113,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             ("Resize", 10) => return Some(&[1]),
             ("Resize", 11..) => return Some(&[2, 3]),
             ("Col2Im", 18..) => return Some(&[1, 2]),
+            ("STFT", 17..) => return Some(&[1, 3]),
             ("MelWeightMatrix", 17..) => return Some(&[0, 1]),
             ("Range", 11..) => return Some(&[0, 1, 2]),
             ("Size", 1..) | ("Dropout", 13..) => return Some(&[]),

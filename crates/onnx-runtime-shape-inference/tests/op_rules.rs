@@ -6964,6 +6964,13 @@ fn dft_v20_irfft_int32_length_on_nondefault_axis_and_dynamic_length() {
 
 #[test]
 fn stft_frame_length_window_and_onesided_default() {
+    let full_signal = run(
+        &node("STFT", 2, 1),
+        vec![f32in(vec![c(2), c(64), c(1)]), i64_scalar(4)],
+        17,
+    );
+    assert_eq!(out_shape(&full_signal), vec![c(2), c(1), c(33), c(2)]);
+
     // frame_length = 16, frame_step = 4, signal_length = 64, onesided default 1
     // -> frames = (64-16)/4 + 1 = 13, bins = 16/2 + 1 = 9.
     let mut frame_length_node = node("STFT", 4, 1);
