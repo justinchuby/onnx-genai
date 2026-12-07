@@ -10,10 +10,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: drift-ep-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
-
 env:
   BAZEL: bazelisk
   DRIFT_CRATE: crates/onnx-runtime-ep-drift-plugin
@@ -23,6 +19,9 @@ env:
 jobs:
   desktop:
     name: Drift desktop (${{ matrix.os }})
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -110,6 +109,9 @@ jobs:
 
   android:
     name: Drift Android ARM64 (cross-build)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-android-arm64
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
