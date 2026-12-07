@@ -28,11 +28,11 @@ that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
 
 The FP32 unary kernels include Abs, Acos, Acosh, Asin, Asinh, Atan, Atanh,
-Ceil, Cosh, Exp, Floor, Gelu (including its tanh approximation), HardSwish,
-Log, Mish, Reciprocal, Relu, Sign, Sinh, Softsign, Tan and Tanh. Each can run as a
-standalone Drift kernel or inside a compiled region. The layout kernels cover
-Flatten, Identity, and Squeeze, including Squeeze with omitted axes or an explicit
-runtime INT64 axes input from opset 13.
+Ceil, Cosh, Erf, Exp, Floor, Gelu (including its tanh approximation), HardSwish,
+Log, Mish, Reciprocal, Relu, Shrink, Sign, Sinh, Softsign, Tan and Tanh. Each can
+run as a standalone Drift kernel or inside a compiled region. The layout
+kernels cover Flatten, Identity, and Squeeze, including Squeeze with omitted
+axes or an explicit runtime INT64 axes input from opset 13.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
@@ -48,7 +48,9 @@ and exclusive flags.
 FP32 MeanVarianceNormalization-29 uses centered variance and supports explicit
 or default axes with scalar epsilon.
 Tile accepts positive runtime repeats. HardSigmoid, Swish and SwiGLU
-support their scalar attributes and run inside a single Drift graph.
+support their scalar attributes and run inside a single Drift graph. FP32
+`com.microsoft::BiasGelu` broadcasts a runtime bias over the last axis and
+applies the standard GELU in that graph.
 
 The FP32 spatial kernels include NCHW Conv with explicit padding, grouped
 runtime weights, stride, dilation and optional bias. Windowed AveragePool

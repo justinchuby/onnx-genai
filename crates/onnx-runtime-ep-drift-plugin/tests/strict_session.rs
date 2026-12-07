@@ -52,6 +52,15 @@ fn check_unary_math(
         ("Asinh", f32::asinh),
         ("Asin", f32::asin),
         ("Acos", f32::acos),
+        ("Erf", |x| {
+            if x.is_infinite() {
+                x.signum()
+            } else if x.abs() == 1.0 {
+                x.signum() * 0.8427008
+            } else {
+                x * std::f32::consts::FRAC_2_SQRT_PI
+            }
+        }),
         ("Acosh", f32::acosh),
         ("Atanh", f32::atanh),
         ("Round", f32::round_ties_even),
@@ -73,6 +82,8 @@ fn check_unary_math(
             [0.0, -0.0, -1.0, 0.125, f32::INFINITY]
         } else if matches!(op, "Asin" | "Acos") {
             [-1., -0.5, -0., 1., 1.5]
+        } else if op == "Erf" {
+            [f32::NEG_INFINITY, -1., -0., 0.0001, 1.]
         } else if op == "Acosh" {
             [0.5, 1., 2., f32::MAX, f32::INFINITY]
         } else if op == "Atanh" {
@@ -2046,6 +2057,76 @@ fn check_attr_activations(
     Ok(())
 }
 
+fn check_shrink_and_bias_gelu(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for custom in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([7]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([7]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([7]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Shrink", vec![Some(x)], vec![y]);
+        if custom {
+            node.attributes.insert("lambd".into(), Attribute::Float(1.));
+            node.attributes
+                .insert("bias".into(), Attribute::Float(0.25));
+        }
+        graph.insert_node(node);
+        if custom {
+            graph.add_output(z);
+            graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![z]));
+        }
+        let input = Tensor::from_f32(&[7], &[-2., -1., -0.5, f32::NAN, 0.5, 1., 2.])?;
+        let result = build(graph)?.run(&[("x", &input)])?;
+        let expected = if custom {
+            [-1.75, 0., 0., 0., 0., 0., 1.75]
+        } else {
+            [-2., -1., 0., 0., 0., 1., 2.]
+        };
+        anyhow::ensure!(
+            result[0].to_vec_f32() == expected,
+            "strict Shrink failed (custom={custom})"
+        );
+        if custom {
+            anyhow::ensure!(
+                result[1].to_vec_f32() == expected.map(|x| -x),
+                "strict Shrink followed by Neg failed"
+            );
+        }
+    }
+    println!("PASS: strict FP32 Shrink with default and explicit thresholds");
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let bias = graph.create_named_value("bias", DataType::Float32, static_shape([3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_input(bias);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "BiasGelu", vec![Some(x), Some(bias)], vec![y]);
+    node.domain = "com.microsoft".into();
+    graph.insert_node(node);
+    let x = Tensor::from_f32(&[2, 3], &[0., 0., 0., 1., 1., 1.])?;
+    let bias = Tensor::from_f32(&[3], &[-1., 0., 1.])?;
+    let actual = build(graph)?.run(&[("x", &x), ("bias", &bias)])?[0].to_vec_f32();
+    let expected = [-0.15865526, 0., 0.8413447, 0., 0.8413447, 1.9544997];
+    anyhow::ensure!(
+        actual.len() == expected.len()
+            && actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-6),
+        "strict BiasGelu expected {expected:?}, got {actual:?}"
+    );
+    println!("PASS: strict FP32 BiasGelu with runtime bias broadcast across rows");
+    Ok(())
+}
+
 fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let input_shape = [1, 2, 3, 3];
     let data = Tensor::from_f32(
@@ -3371,6 +3452,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_cumsum(build)?;
     check_cumprod(build)?;
     check_attr_activations(build)?;
+    check_shrink_and_bias_gelu(build)?;
     let mut tile = Graph::new();
     tile.opset_imports.insert(String::new(), 18);
     let source = tile.create_named_value("x", DataType::Float32, static_shape([2, 2]));

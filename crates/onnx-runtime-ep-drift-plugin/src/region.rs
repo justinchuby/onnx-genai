@@ -50,6 +50,7 @@ const LRN_HEIGHT: u32 = 60;
 const LRN_WIDTH: u32 = 61;
 const LRN_CHANNELS: u32 = 62;
 const MEAN_VARIANCE_NORMALIZATION: u32 = 63;
+const SHRINK: u32 = 69;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
@@ -287,6 +288,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
                 LayoutOp::LrnChannels => LRN_CHANNELS,
                 LayoutOp::Mean => MEAN,
                 LayoutOp::MeanVarianceNormalization => MEAN_VARIANCE_NORMALIZATION,
+                LayoutOp::Shrink => SHRINK,
             };
             (output == layout.output).then_some(Instruction {
                 op: code,
@@ -1518,6 +1520,52 @@ impl Activation {
             }
         };
         program.compile(backend, shapes, self.output, result, "compile activation")
+    }
+}
+
+pub(super) struct BiasGelu {
+    inputs: [[i32; 4]; 2],
+}
+
+impl BiasGelu {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "BiasGelu"
+            || node.domain != "com.microsoft"
+            || opset != 1
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [input, bias] = shapes else { return None };
+        let [width] = bias.as_slice() else {
+            return None;
+        };
+        if input.last()? != width {
+            return None;
+        }
+        Some(Self {
+            inputs: [bhwc(input)?, bhwc(bias)?],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs.into());
+        let shifted = program.pointwise(0, 0, 1, output);
+        let result = program.pointwise(38, shifted, shifted, output);
+        program.compile(
+            backend,
+            shapes,
+            shapes[0].clone(),
+            result,
+            "compile BiasGelu",
+        )
     }
 }
 

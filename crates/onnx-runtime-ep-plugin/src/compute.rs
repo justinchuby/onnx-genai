@@ -551,6 +551,7 @@ impl ShapeInference {
             | "Mish"
             | "Softplus"
             | "Softsign"
+            | "Shrink"
             // Trigonometric and hyperbolic unaries, plus the remaining
             // shape-preserving activations. Every one is registered by the
             // CPU EP (`onnx-runtime-ep-cpu`'s `kernels/mod.rs`) and every one

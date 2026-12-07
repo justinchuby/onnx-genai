@@ -121,7 +121,8 @@ bool IsUnary(uint32_t op) {
          (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN) ||
          (op >= NXRT_DRIFT_MISH && op <= NXRT_DRIFT_GELU_TANH) ||
          op == NXRT_DRIFT_ROUND_EVEN || op == NXRT_DRIFT_SOFTPLUS ||
-         (op >= NXRT_DRIFT_ASIN && op <= NXRT_DRIFT_ATANH);
+         (op >= NXRT_DRIFT_ASIN && op <= NXRT_DRIFT_ATANH) ||
+         op == NXRT_DRIFT_ERF;
 }
 
 bool IsBinary(uint32_t op) {
@@ -250,6 +251,38 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
       descriptor.code += std::string("\n  out_value.") + lane + " = value; }\n";
     }
     return builder.Elementwise(source, std::move(descriptor), "onnx_inverse_trig");
+  }
+  if (opcode == NXRT_DRIFT_ERF) {
+    ElementwiseDescriptor descriptor;
+    for (const char lane : {'x', 'y', 'z', 'w'}) {
+      descriptor.code += std::string("{ float value = in_value.") + lane + ";\n";
+      descriptor.code += R"(
+  uint bits = ucl::Reinterpret<float, uint>(value);
+  uint magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0u && magnitude <= 0x7f800000u) {
+    float x = fabs(value);
+    float y;
+    if (x < 0.25f) {
+      float squared = x * x;
+      y = 1.12837916710f * x *
+          (1.0f + squared * (-1.0f / 3.0f + squared *
+          (1.0f / 10.0f + squared * (-1.0f / 42.0f + squared / 216.0f))));
+    } else if (x < 6.0f) {
+      // Abramowitz and Stegun 7.1.26.
+      float t = 1.0f / (1.0f + 0.3275911f * x);
+      float polynomial = ((((1.061405429f * t - 1.453152027f) * t
+          + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+      y = 1.0f - polynomial * exp(-x * x);
+    } else {
+      y = 1.0f;
+    }
+    value = ucl::Reinterpret<uint, float>(
+        ucl::Reinterpret<float, uint>(y) | (bits & 0x80000000u));
+  }
+)";
+      descriptor.code += std::string("  out_value.") + lane + " = value; }\n";
+    }
+    return builder.Elementwise(source, std::move(descriptor), "onnx_erf");
   }
   if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
     return builder.Elementwise(source, UnaryOperation(opcode));
@@ -1196,6 +1229,30 @@ static ml_drift::TensorHandle MeanVarianceNormalization(
       centered, builder.Tile(denominator, shape), OperationType::kDiv);
 }
 
+static ml_drift::TensorHandle Shrink(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const int32_t *parameters) {
+  if (!parameters) {
+    throw std::invalid_argument("ML Drift Shrink requires bias and lambd");
+  }
+  ml_drift::ElementwiseDescriptor descriptor;
+  descriptor.args.AddFloat("bias", std::bit_cast<float>(parameters[0]));
+  descriptor.args.AddFloat("lambd", std::bit_cast<float>(parameters[1]));
+  for (const char lane : {'x', 'y', 'z', 'w'}) {
+    descriptor.code += std::string("{ float x = in_value.") + lane + ";\n";
+    descriptor.code += R"(
+  float y = 0.0f;
+  if (x < -args.lambd) {
+    y = x + args.bias;
+  } else if (x > args.lambd) {
+    y = x - args.bias;
+  }
+)";
+    descriptor.code += std::string("  out_value.") + lane + " = y; }\n";
+  }
+  return builder.Elementwise(source, std::move(descriptor), "onnx_shrink");
+}
+
 static ml_drift::TensorHandle LogSoftmax(
     ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &input, const int32_t *parameters) {
@@ -1288,6 +1345,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           node.op != NXRT_DRIFT_REGION_HARDMAX &&
           node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION &&
           node.op != NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION &&
+          node.op != NXRT_DRIFT_REGION_SHRINK &&
           (node.op < NXRT_DRIFT_REGION_LRN_HEIGHT ||
            node.op > NXRT_DRIFT_REGION_LRN_CHANNELS)) {
         throw std::invalid_argument(
@@ -1726,6 +1784,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
         values.push_back(LpNormalization(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION) {
         values.push_back(MeanVarianceNormalization(builder, left, instruction.geometry));
+      } else if (node.op == NXRT_DRIFT_REGION_SHRINK) {
+        values.push_back(Shrink(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {
         values.push_back(Hardmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LOG_SOFTMAX) {
@@ -2159,6 +2219,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         break;
       case NXRT_DRIFT_MEAN_VARIANCE_NORMALIZATION:
         result = MeanVarianceNormalization(builder, value, permutation);
+        break;
+      case NXRT_DRIFT_SHRINK:
+        result = Shrink(builder, value, permutation);
         break;
       case NXRT_DRIFT_HARDMAX:
         result = Hardmax(builder, value, permutation);

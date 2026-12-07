@@ -227,6 +227,7 @@ enum LayoutOp {
     LrnWidth = 23,
     LrnChannels = 24,
     MeanVarianceNormalization = 26,
+    Shrink = 27,
 }
 
 #[cfg(test)]
@@ -399,6 +400,20 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             9,
         ),
+        "Erf" => (
+            Lowering::Elementwise {
+                code: 68,
+                inputs: 1,
+            },
+            9,
+        ),
+        "Shrink"
+            if node.attributes.iter().all(|(name, value)| {
+                matches!(name.as_str(), "bias" | "lambd") && value.as_float().is_some()
+            }) =>
+        {
+            (Lowering::Layout(LayoutOp::Shrink), 9)
+        }
         "Round" => (
             Lowering::Elementwise {
                 code: 50,
@@ -702,6 +717,17 @@ fn layout_shape(
             // The scalar's single element is its own reduction group.
             permutation = [mask.max(1), attributes.epsilon.to_bits() as i32, 0, 0];
         }
+        LayoutOp::Shrink => {
+            let bias = node
+                .attr("bias")
+                .and_then(Attribute::as_float)
+                .unwrap_or(0.0);
+            let lambd = node
+                .attr("lambd")
+                .and_then(Attribute::as_float)
+                .unwrap_or(0.5);
+            permutation = [bias.to_bits() as i32, lambd.to_bits() as i32, 0, 0];
+        }
         LayoutOp::Mean => {
             match node.attr("axes") {
                 Some(Attribute::Ints(axes)) if axes.len() == 1 && is_last(axes[0]) => {}
@@ -1002,6 +1028,9 @@ impl ExecutionProvider for DriftProvider {
                 return float_inputs
                     && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
             }
+            if node.op_type == "BiasGelu" {
+                return float_inputs && region::BiasGelu::new(node, opset, shapes).is_some();
+            }
             if node.op_type == "Gemm" {
                 return float_inputs && region::Gemm::new(node, opset, shapes).is_some();
             }
@@ -1247,6 +1276,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
             return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
+        }
+        if let Some(bias_gelu) = region::BiasGelu::new(node, opset, shapes) {
+            return bias_gelu.compile(&self.backend, shapes);
         }
         if let Some(gemm) = region::Gemm::new(node, opset, shapes) {
             return gemm.compile(&self.backend, shapes);
