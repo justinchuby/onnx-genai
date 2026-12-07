@@ -152,6 +152,10 @@ If, Loop and Scan use the native Session graph compiler for control decisions.
 With fallback disabled, their subgraphs use Drift for admitted tensor
 kernels. Values crossing the graph-kernel ABI boundary must be fixed-width
 tensors. Scan-8 and unbound external initializers are outside that ABI path.
+ONNX ML Binarizer, Normalizer and Scaler support FP32, INT32 and INT64 inputs.
+Binarizer preserves the input type and compares integral thresholds exactly
+for integer data. Normalizer supports MAX, L1 and L2 row normalization, and
+Scaler applies scalar or per-feature offset and scale to produce FP32 output.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.
