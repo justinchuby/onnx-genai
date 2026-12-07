@@ -5295,7 +5295,7 @@ MAIN_FUNCTION($0) {
 } // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_paged_attention_stage(const int32_t geometry[17],
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
                                         const int32_t *sequence_lengths,
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size) {
@@ -5312,11 +5312,14 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[17],
     const int rotary_rows = geometry[11], half = geometry[12], offset = geometry[13];
     const int interleaved = geometry[14], has_sink = geometry[15];
     const float norm_epsilon = std::bit_cast<float>(geometry[16]);
+    const int window = geometry[17];
+    const float softcap = std::bit_cast<float>(geometry[18]);
     if (tokens <= 0 || sequences <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
         depth <= 0 || value_depth <= 0 || blocks <= 0 || block_size <= 0 ||
         (storage != 1 && storage != 2) || scale <= 0.0f || !std::isfinite(scale) ||
         (latent != 0 && latent != 1) || (latent && (kv_heads != 1 || value_depth > depth)) ||
         (has_sink != 0 && has_sink != 1) || norm_epsilon < 0 || !std::isfinite(norm_epsilon) ||
+        (window != -1 && window <= 0) || softcap < 0 || !std::isfinite(softcap) ||
         rotary_rows < 0 || (rotary_rows != 0 &&
           (half <= 0 || offset < 0 || offset > depth || half > (depth - offset) / 2 ||
            (interleaved != 0 && interleaved != 1)))) {
@@ -5457,7 +5460,7 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[17],
       }();
       const auto scores = AttentionScores(builder, qr, kr, nullptr, nullptr,
                                           heads, nullptr, false, true, past, scale,
-                                          0.0f, false, -1, nullptr, false, bfloat);
+                                          softcap, false, window, nullptr, false, bfloat);
       const auto result = AttentionValues(
           builder, AttentionSoftmax(builder, scores, sink ? &*sink : nullptr), vr, bfloat);
       const auto rows = builder.Transpose(result, BHWC(0, 2, 1, 3));

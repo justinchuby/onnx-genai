@@ -4675,11 +4675,13 @@ fn check_paged_attention_options(
     const DEPTH: usize = 13;
     const OFFSET: usize = 8;
     const EPSILON: f32 = 0.125;
+    const SOFTCAP: f32 = 0.5;
     let int = DataType::Int32;
     for (dtype, interleaved, norm, latent) in [
         (DataType::Float16, false, false, true),
         (DataType::BFloat16, true, true, false),
     ] {
+        let window = if latent { 0 } else { 1 };
         let narrow = |x: f32| {
             if dtype == DataType::Float16 {
                 half::f16::from_f32(x).to_bits()
@@ -4778,6 +4780,8 @@ fn check_paged_attention_options(
             ("rotary_offset", Attribute::Int(OFFSET as i64)),
             ("rotary_interleaved", Attribute::Int(i64::from(interleaved))),
             ("qk_norm_epsilon", Attribute::Float(EPSILON)),
+            ("local_window_size", Attribute::Int(window)),
+            ("softcap", Attribute::Float(SOFTCAP)),
             ("scale", Attribute::Float(0.5)),
         ] {
             node.attributes.insert(key.into(), value);
@@ -4852,9 +4856,14 @@ fn check_paged_attention_options(
             let rotated_k = rotate(normalize(k, &k_weights)).map(|x| widen(narrow(x)));
             let preserved_prefix = cache[physical_block * 16];
             let score = |row: [f32; DEPTH]| {
-                rotated_q.iter().zip(row).map(|(q, k)| q * k).sum::<f32>() * 0.5
+                let scaled = rotated_q.iter().zip(row).map(|(q, k)| q * k).sum::<f32>() * 0.5;
+                SOFTCAP * (scaled / SOFTCAP).tanh()
             };
-            let w0 = score(preserved_prefix).exp();
+            let w0 = if window == 0 {
+                0.0
+            } else {
+                score(preserved_prefix).exp()
+            };
             let w1 = score(rotated_k).exp();
             let ws = 0.5f32.exp();
             let expected = [0, 1].map(|i| {
@@ -4942,7 +4951,7 @@ fn check_paged_attention_options(
         }
     }
     println!(
-        "PASS: strict PagedAttention offset rotary, head sinks, Q/K normalization, and symbolic cache pages"
+        "PASS: strict PagedAttention offset rotary, head sinks, Q/K normalization, symbolic cache pages, window and softcap"
     );
     Ok(())
 }

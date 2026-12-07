@@ -41,6 +41,8 @@ struct Attributes {
     sink: bool,
     norm: Option<f32>,
     metadata: bool,
+    window: i32,
+    softcap: f32,
 }
 
 struct Rotary {
@@ -92,6 +94,8 @@ impl Attributes {
         let mut rotary_offset = 0;
         let mut interleaved = false;
         let mut norm_epsilon = 1e-6;
+        let mut window = -1;
+        let mut softcap = 0.0;
         for (name, attribute) in &node.attributes {
             let valid_size = || attribute.as_int().and_then(|v| usize::try_from(v).ok());
             match name.as_str() {
@@ -132,8 +136,23 @@ impl Attributes {
                         .filter(|&epsilon| epsilon > 0.0 && epsilon.is_finite())
                         .ok_or_else(|| failure("qk_norm_epsilon must be positive and finite"))?;
                 }
-                "local_window_size" if attribute.as_int() == Some(-1) => {}
-                "softcap" if attribute.as_float() == Some(0.0) => {}
+                "local_window_size" => {
+                    let preceding = attribute
+                        .as_int()
+                        .filter(|&size| size >= -1)
+                        .ok_or_else(|| failure("local_window_size must be -1 or nonnegative"))?;
+                    // PagedAttention counts preceding tokens. The generic score
+                    // kernel's window also counts the current token.
+                    if preceding >= 0 {
+                        window = preceding.min(i64::from(i32::MAX - 1)) as i32 + 1;
+                    }
+                }
+                "softcap" => {
+                    softcap = attribute
+                        .as_float()
+                        .filter(|&cap| cap.is_finite() && cap >= 0.0)
+                        .ok_or_else(|| failure("softcap must be finite and nonnegative"))?;
+                }
                 "k_quant_type" | "v_quant_type" if attribute.as_str() == Some("NONE") => {}
                 "k_cache_dtype" | "v_cache_dtype" if attribute.as_str() == Some("") => {}
                 _ => {
@@ -183,6 +202,8 @@ impl Attributes {
             sink: has_input(11),
             norm: has_input(12).then_some(norm_epsilon),
             metadata: has_input(16),
+            window,
+            softcap,
         })
     }
 
@@ -381,6 +402,8 @@ impl Attributes {
                 interleaved,
                 i32::from(self.sink),
                 self.norm.unwrap_or(0.0).to_bits() as i32,
+                self.window,
+                self.softcap.to_bits() as i32,
             ],
             table_width,
             output_shape: [tokens, self.heads * value_depth],
@@ -390,7 +413,7 @@ impl Attributes {
 
 #[derive(PartialEq, Eq)]
 struct Geometry {
-    descriptor: [i32; 17],
+    descriptor: [i32; 19],
     table_width: usize,
     output_shape: [usize; 2],
 }

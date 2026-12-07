@@ -394,8 +394,9 @@ from its leading `v_head_size` channels. An asymmetric LATENT configuration
 requires an explicit scale. Drift validates writable aliases before running
 and commits staged cache updates after device completion. Optional slot
 mapping, fused rotary with an offset, head sinks and paired Q/K RMS weights
-are supported. Cache quantization, local windows and softcap are outside this
-kernel's admission.
+are supported. Sliding-window size counts the number of preceding tokens and
+softcap is applied to scaled QK logits before softmax. Cache quantization is
+outside this kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.
