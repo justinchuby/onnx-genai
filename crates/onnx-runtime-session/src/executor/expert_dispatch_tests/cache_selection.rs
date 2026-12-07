@@ -218,8 +218,6 @@ impl ExecutionProvider for Target {
         self.inner.sync()
     }
 }
-/// Keep inline fixture weights eligible for the executor's zero-copy path
-/// independently of the alignment returned by the system allocator.
 #[derive(Debug)]
 struct AlignedFixtureBytes {
     storage: Vec<u8>,
@@ -230,6 +228,27 @@ impl onnx_runtime_ir::TensorByteStorage for AlignedFixtureBytes {
     fn as_bytes(&self) -> &[u8] {
         &self.storage[self.range.clone()]
     }
+}
+
+/// Keep inline fixture weights eligible for the executor's zero-copy path
+/// independently of the alignment returned by the system allocator.
+fn aligned_fixture_weight(
+    dtype: DataType,
+    dims: Vec<usize>,
+    bytes: &[u8],
+) -> onnx_runtime_ir::WeightRef {
+    let alignment = onnx_runtime_ir::TensorLayout::contiguous().alignment;
+    let mut storage = vec![0; bytes.len() + alignment - 1];
+    let offset = storage.as_ptr().align_offset(alignment);
+    let range = offset..offset + bytes.len();
+    storage[range.clone()].copy_from_slice(bytes);
+    onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData {
+        name: None,
+        dtype,
+        dims,
+        data: onnx_runtime_ir::TensorBytes::from_storage(AlignedFixtureBytes { storage, range }),
+        strings: Default::default(),
+    }))
 }
 
 fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
@@ -268,22 +287,7 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
                 })
                 .collect()
         };
-        let alignment = onnx_runtime_ir::TensorLayout::contiguous().alignment;
-        let mut storage = vec![0; bytes.len() + alignment - 1];
-        let offset = storage.as_ptr().align_offset(alignment);
-        let range = offset..offset + bytes.len();
-        storage[range.clone()].copy_from_slice(&bytes);
-        let tensor = TensorData {
-            name: None,
-            dtype: v.dtype,
-            dims: shape,
-            data: onnx_runtime_ir::TensorBytes::from_storage(AlignedFixtureBytes {
-                storage,
-                range,
-            }),
-            strings: Default::default(),
-        };
-        graph.set_initializer(id, onnx_runtime_ir::WeightRef::Inline(Arc::new(tensor)));
+        graph.set_initializer(id, aligned_fixture_weight(v.dtype, shape, &bytes));
     }
     let reference = unfused_reference(&graph, fixture.banks);
     onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion

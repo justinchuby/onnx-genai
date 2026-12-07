@@ -70,11 +70,7 @@ fn fixture_layout(rows: usize, lanes: usize, experts: usize, transpose_input: bo
     assert_eq!(bank.len(), experts * EXPERT_BYTES);
     graph.set_initializer(
         bank_id,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
-            DataType::Uint8,
-            vec![bank.len()],
-            bank.clone(),
-        ))),
+        aligned_fixture_weight(DataType::Uint8, vec![bank.len()], &bank),
     );
     let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, lanes, WIDTH]));
     graph.add_output(y);
