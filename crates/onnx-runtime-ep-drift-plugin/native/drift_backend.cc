@@ -11259,6 +11259,506 @@ MAIN_FUNCTION($0) {
   }
 }
 
+namespace {
+
+struct PackedSsmGraph {
+  std::unique_ptr<NxrtDriftGraph> graph =
+      std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+  GpuModelBuilder builder{graph->backend->Info(), ModelHints(),
+                          CalculationsPrecision::kF32, TensorStorageType::kBuffer};
+
+  static BHWC Flat(int n) { return BHWC(1, 1, 1, n); }
+
+  TensorHandle Bind(const BHWC &shape, DataType dtype) {
+    auto value = builder.AddTensor(shape, dtype);
+    graph->inputs.push_back(value.id);
+    graph->input_ports.push_back({shape, dtype});
+    return value;
+  }
+
+  std::pair<TensorHandle, TensorHandle> FloatInput(const BHWC &shape, int storage) {
+    const int count = shape.DimensionsProduct();
+    if (!storage) {
+      auto value = Bind(shape, DataType::kFloat32);
+      return {value, value};
+    }
+    auto bits = Bind(Flat((count + 1) / 2), DataType::kInt32);
+    auto value = UnpackFloat16Words(builder, bits, count, storage == 2);
+    return {bits, shape == Flat(count) ? value : builder.Reshape(value, shape)};
+  }
+
+  void Output(TensorHandle value, bool packed) {
+    graph->outputs.push_back(value.id);
+    graph->output_ports.push_back({value.tensor_desc.GetBHWCShape(),
+                                   packed ? DataType::kInt32 : DataType::kFloat32});
+  }
+
+  void FloatOutput(TensorHandle value, int storage) {
+    if (storage) {
+      const int count = value.tensor_desc.GetBHWCShape().DimensionsProduct();
+      value = PackFloat16Words(builder, builder.Reshape(value, Flat(count)), count, storage == 2);
+    }
+    Output(value, storage != 0);
+  }
+
+  NxrtDriftGraph *Compile(const char *description) {
+    GpuModel model;
+    nxrt_drift::Check(description, builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  }
+};
+
+int PackedCount(std::initializer_list<int32_t> dims) {
+  return Channels(dims.begin(), dims.size());
+}
+
+std::string FlatRead(const std::string &name, const std::string &index) {
+  return "args." + name + ".Read(0, 0, (" + index + ") / 4)[(" + index + ") % 4]";
+}
+
+std::string PackedStateRead(const std::string &name, const std::string &index, bool packed) {
+  if (!packed) return FlatRead(name, index);
+  return "((ucl::Reinterpret<int, uint>(" + FlatRead(name, "(" + index + ") / 2") +
+      ") >> ucl::Convert<uint>(16 * ((" + index + ") % 2))) & 65535u)";
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_varlen_conv(const int32_t *d, float, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!d) throw std::invalid_argument("missing VarlenCausalConvWithState geometry");
+    const int tokens = d[0], batch = d[1], channels = d[2], taps = d[3];
+    const int history = d[4], dilation = d[5], storage = d[6], capacity = d[7];
+    const bool has_bias = d[8] != 0, silu = d[9] != 0;
+    if (batch <= 0 || batch >= INT32_MAX - 3 || taps <= 0 || dilation <= 0 ||
+        history != int64_t(taps - 1) * dilation || int64_t(tokens) + history >= INT32_MAX ||
+        storage < 0 || storage > 2 || capacity < 0 || capacity > 8) {
+      throw std::invalid_argument("invalid VarlenCausalConvWithState geometry");
+    }
+    PackedSsmGraph plan;
+    auto &builder = plan.builder;
+    const int x_count = PackedCount({tokens, channels});
+    const int weight_count = PackedCount({channels, taps});
+    const auto x = plan.FloatInput(plan.Flat(x_count), storage);
+    const auto w = plan.FloatInput(plan.Flat(weight_count), storage).second;
+    const auto offsets = plan.Bind(plan.Flat(batch + 1), DataType::kInt32);
+    std::optional<TensorHandle> bias, counts;
+    std::optional<std::pair<TensorHandle, TensorHandle>> past;
+    if (has_bias) bias = plan.FloatInput(plan.Flat(channels), storage).second;
+    if (history) past = plan.FloatInput(plan.Flat(PackedCount({batch, channels, history})), storage);
+    if (capacity) counts = plan.Bind(plan.Flat(batch), DataType::kInt32);
+    const auto y = builder.AddTensor(plan.Flat(x_count), DataType::kFloat32);
+    auto conv = FlatOutputProgram(y);
+    std::vector<TensorHandle> operands;
+    const auto bind = [&](FixedGridOperation &op, const std::string &name, const TensorHandle &input) {
+      op.AddSrcTensor(name, input.tensor_desc);
+      operands.push_back(input);
+    };
+    bind(*conv, "x", x.second);
+    bind(*conv, "w", w);
+    bind(*conv, "offsets", offsets);
+    if (bias) bind(*conv, "bias", *bias);
+    if (past) bind(*conv, "past", past->second);
+    conv->args_.AddInt("batch_count", batch);
+    conv->args_.AddInt("channels", channels);
+    conv->args_.AddInt("history", history);
+    conv->args_.AddInt("taps", taps);
+    conv->args_.AddInt("dilation", dilation);
+    conv->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int token = index / args.channels;
+    int channel = index % args.channels;
+    int first = 0;
+    int last = args.batch_count;
+    while (first < last) {
+      int mid = first + (last - first) / 2;
+      int next = mid + 1;
+      if ()" + FlatRead("offsets", "next") + R"( <= token) {
+        first = mid + 1;
+      } else {
+        last = mid;
+      }
+    }
+    int start = )" + FlatRead("offsets", "first") + R"(;
+    float sum = )" + (bias ? FlatRead("bias", "channel") : "0.0f") + R"(;
+    for (int tap = 0; tap < args.taps; ++tap) {
+      int relative = token - start + tap * args.dilation;
+      float value = 0.0f;
+      if (relative >= args.history) {
+        int x_index = (start + relative - args.history) * args.channels + channel;
+        value = )" + FlatRead("x", "x_index") + R"(;
+      }
+)";
+    if (past) conv->code_ += "      else {\n"
+        "        int past_index = (first * args.channels + channel) * args.history + relative;\n"
+        "        value = " + FlatRead("past", "past_index") + ";\n      }\n";
+    conv->code_ += "      int w_index = channel * args.taps + tap;\n"
+        "      sum += value * " + FlatRead("w", "w_index") + ";\n    }\n";
+    if (silu) conv->code_ += "    sum = sum / (1.0f + exp(-sum));\n";
+    conv->code_ += "    result[lane] = sum;\n  }\n  args.dst.Write(result, 0, 0, slice);\n}\n";
+    builder.AddGpuOperation(operands, y, std::move(conv), "onnx_varlen_causal_conv");
+    plan.FloatOutput(y, storage);
+
+    for (const bool capture : {false, true}) {
+      const int extent = capture ? capacity : history;
+      if (!extent) continue;
+      const int count = PackedCount({batch, channels, extent});
+      const bool packed = storage != 0;
+      const auto state = builder.AddTensor(plan.Flat(packed ? (count + 1) / 2 : count),
+                                           packed ? DataType::kInt32 : DataType::kFloat32);
+      auto copy = FlatOutputProgram(state);
+      operands.clear();
+      bind(*copy, "x", x.first);
+      bind(*copy, "offsets", offsets);
+      if (capture) bind(*copy, "counts", *counts);
+      else bind(*copy, "past", past->first);
+      copy->args_.AddInt("channels", channels);
+      copy->args_.AddInt("extent", extent);
+      copy->args_.AddInt("count", count);
+      copy->code_ += packed ? "  int4 result = ucl::Init<int4>(0);\n"
+          : "  float4 result = ucl::Init<float4>(0.0f);\n";
+      copy->code_ += "  for (int lane = 0; lane < 4; ++lane) {\n    int word = slice * 4 + lane;\n";
+      if (packed) copy->code_ += "    uint combined = 0u;\n    for (int part = 0; part < 2; ++part) {\n"
+          "      int index = 2 * word + part;\n";
+      else copy->code_ += "      int index = word;\n";
+      copy->code_ += "      if (index >= args.count) continue;\n"
+          "      int batch_index = index / (args.channels * args.extent);\n"
+          "      int end_index = batch_index + 1;\n"
+          "      int start = " + FlatRead("offsets", "batch_index") + ";\n"
+          "      int end = " + FlatRead("offsets", "end_index") + ";\n";
+      copy->code_ += packed ? "      uint item = 0u;\n" : "      float item = 0.0f;\n";
+      if (capture) {
+        copy->code_ += "      int token = index / args.channels % args.extent;\n"
+            "      int channel = index % args.channels;\n"
+            "      int limit = min(end - start, " + FlatRead("counts", "batch_index") + ");\n"
+            "      if (token < limit) {\n"
+            "        int x_index = (start + token) * args.channels + channel;\n"
+            "        item = " + PackedStateRead("x", "x_index", packed) + ";\n      }\n";
+      } else {
+        copy->code_ += "      int channel = index / args.extent % args.channels;\n"
+            "      int relative = end - start - args.extent + index % args.extent;\n"
+            "      if (relative >= 0) {\n"
+            "        int x_index = (start + relative) * args.channels + channel;\n"
+            "        item = " + PackedStateRead("x", "x_index", packed) + ";\n"
+            "      } else {\n"
+            "        int past_index = (batch_index * args.channels + channel) * args.extent + args.extent + relative;\n"
+            "        item = " + PackedStateRead("past", "past_index", packed) + ";\n      }\n";
+      }
+      copy->code_ += packed ? "      combined |= item << ucl::Convert<uint>(16 * part);\n    }\n"
+          "    result[lane] = ucl::Reinterpret<uint, int>(combined);\n" : "    result[lane] = item;\n";
+      copy->code_ += "  }\n  args.dst.Write(result, 0, 0, slice);\n}\n";
+      builder.AddGpuOperation(operands, state, std::move(copy), capture ? "onnx_varlen_conv_capture"
+                                                                      : "onnx_varlen_conv_state");
+      plan.Output(state, packed);
+    }
+    return plan.Compile("Finalize ML Drift VarlenCausalConvWithState");
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_gated_delta(const int32_t *d, float scale, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!d) throw std::invalid_argument("missing GatedDeltaNet geometry");
+    const int tokens = d[0], batch = d[1], heads = d[2], q_heads = d[3];
+    const int dv = d[4], dk = d[5], width = d[6], storage = d[7], capacity = d[8], flags = d[9];
+    const int capsule_width = d[10], decay_type = ((flags >> 6) & 3) - 1;
+    const int beta_type = ((flags >> 8) & 3) - 1;
+    const bool retrieve = flags & 1, norm = flags & 2, sigmoid = flags & 4;
+    const bool softplus = (flags & 8) && decay_type >= 0;
+    const bool state_output = flags & 16, active_input = flags & 32;
+    if (tokens <= 0 || batch <= 0 || batch >= INT32_MAX - 3 || heads <= 0 || q_heads <= 0 ||
+        heads % q_heads || dv <= 0 || dk <= 0 || dk > 256 || storage < 0 || storage > 2 ||
+        capacity < 0 || capacity > 8 || (active_input && !capacity) || !std::isfinite(scale) ||
+        width != int64_t(2) * q_heads * dk + int64_t(heads) * dv ||
+        capsule_width != int64_t(capacity) * (heads + int64_t(q_heads) * dk + int64_t(heads) * dv)) {
+      throw std::invalid_argument("invalid GatedDeltaNet geometry");
+    }
+    PackedCount({tokens, width});
+    PackedCount({tokens, heads, dv});
+    PackedCount({tokens, q_heads, dk});
+    PackedCount({tokens, heads, 4});
+    PackedCount({batch, heads, dv, dk});
+    if (capacity) PackedCount({batch, capsule_width});
+    PackedSsmGraph plan;
+    auto &builder = plan.builder;
+    const auto packed = plan.FloatInput(plan.Flat(tokens * width), storage).second;
+    const auto offsets = plan.Bind(plan.Flat(batch + 1), DataType::kInt32);
+    const auto initial = plan.Bind(BHWC(1, batch * heads, dv, dk), DataType::kFloat32);
+    const auto initial_k_major = builder.Transpose(initial, BHWC(0, 1, 3, 2));
+    std::optional<TensorHandle> decay, beta, a_log, dt_bias, counts, active;
+    const auto gate_shape = plan.Flat(tokens * heads);
+    if (decay_type >= 0) decay = plan.FloatInput(gate_shape, decay_type).second;
+    if (beta_type >= 0) beta = plan.FloatInput(gate_shape, beta_type).second;
+    if (softplus) {
+      a_log = plan.FloatInput(plan.Flat(heads), 0).second;
+      dt_bias = plan.FloatInput(plan.Flat(heads), 0).second;
+    }
+    if (capacity) {
+      counts = plan.Bind(plan.Flat(batch), DataType::kInt32);
+      if (active_input) active = plan.Bind(plan.Flat(1), DataType::kInt32);
+    }
+
+    const BHWC qk_shape(1, tokens, q_heads, dk);
+    const auto q = builder.AddTensor(qk_shape, DataType::kFloat32);
+    const auto k = builder.AddTensor(qk_shape, DataType::kFloat32);
+    const int qk_work = tokens * q_heads, qk_grid = std::min(qk_work, 1024);
+    auto qk = std::make_unique<FixedGridOperation>(int3(qk_grid, (qk_work - 1) / qk_grid + 1, 1));
+    qk->AddSrcTensor("packed_qkv", packed.tensor_desc);
+    qk->AddDstTensor("q", q.tensor_desc);
+    qk->AddDstTensor("k", k.tensor_desc);
+    qk->args_.AddInt("grid", qk_grid);
+    qk->args_.AddInt("work", qk_work);
+    qk->args_.AddInt("heads", q_heads);
+    qk->args_.AddInt("keys", dk);
+    qk->args_.AddInt("width", width);
+    qk->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.grid) return;
+  int at = ucl::GetGlobalId<1>() * args.grid + x;
+  if (at >= args.work) return;
+  int token = at / args.heads;
+  int head = at % args.heads;
+  int q_start = token * args.width + head * args.keys;
+  int k_start = q_start + args.heads * args.keys;
+  float q_scale = 1.0f;
+  float k_scale = 1.0f;
+)";
+    if (norm) qk->code_ += R"(
+  float q_square = 0.0f;
+  float k_square = 0.0f;
+  for (int i = 0; i < args.keys; ++i) {
+    float query = )" + FlatRead("packed_qkv", "q_start + i") + R"(;
+    float key = )" + FlatRead("packed_qkv", "k_start + i") + R"(;
+    q_square += query * query;
+    k_square += key * key;
+  }
+  q_scale = 1.0f / sqrt(q_square + 1.0e-12f);
+  k_scale = 1.0f / sqrt(k_square + 1.0e-12f);
+)";
+    qk->code_ += R"(
+  for (int slice = 0; slice < args.q.Slices(); ++slice) {
+    float4 queries = ucl::Init<float4>(0.0f);
+    float4 keys = ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {
+      int i = slice * 4 + lane;
+      if (i < args.keys) {
+        queries[lane] = q_scale * )" + FlatRead("packed_qkv", "q_start + i") + R"(;
+        keys[lane] = k_scale * )" + FlatRead("packed_qkv", "k_start + i") + R"(;
+      }
+    }
+    args.q.Write(queries, head, token, slice);
+    args.k.Write(keys, head, token, slice);
+  }
+}
+)";
+    builder.AddGpuOperation({packed}, std::vector<TensorHandle>{q, k}, std::move(qk),
+                            "onnx_gated_delta_qk");
+
+    // One dense scalar record per token/head avoids repeating the nonlinear
+    // gate work in every vector of the recurrence.
+    const auto gate_rates = builder.AddTensor(plan.Flat(tokens * heads * 4), DataType::kFloat32);
+    auto gates = FlatOutputProgram(gate_rates);
+    gates->args_.AddInt("heads", heads);
+    std::vector<TensorHandle> gate_sources;
+    const auto attach = [](FixedGridOperation &op, std::vector<TensorHandle> &srcs,
+                           const char *name, const TensorHandle &tensor) {
+      srcs.push_back(tensor);
+      op.AddSrcTensor(name, tensor.tensor_desc);
+    };
+    if (decay) attach(*gates, gate_sources, "decay", *decay);
+    if (beta) attach(*gates, gate_sources, "beta", *beta);
+    if (a_log) {
+      attach(*gates, gate_sources, "a_log", *a_log);
+      attach(*gates, gate_sources, "dt_bias", *dt_bias);
+    }
+    if (gate_sources.empty()) attach(*gates, gate_sources, "packed_qkv", packed);
+    gates->code_ += "  float4 result = ucl::Init<float4>(1.0f);\n";
+    if (decay) gates->code_ += "  float log_decay = " + FlatRead("decay", "slice") + ";\n";
+    if (softplus) gates->code_ += "  int head = slice % args.heads;\n"
+        "  log_decay += " + FlatRead("dt_bias", "head") + ";\n"
+        "  float tail = exp(-fabs(log_decay));\n"
+        "  float activated = tail;\n"
+        "  if (tail >= 0.0001f) { activated = log(1.0f + tail); }\n"
+        "  log_decay = -exp(" + FlatRead("a_log", "head") + ") * (max(log_decay, 0.0f) + activated);\n";
+    if (decay) gates->code_ += "  result.x = exp(log_decay);\n";
+    if (beta) {
+      gates->code_ += "  float rate = " + FlatRead("beta", "slice") + ";\n";
+      gates->code_ += sigmoid ? "  result.y = 1.0f / (1.0f + exp(-rate));\n" : "  result.y = rate;\n";
+    }
+    gates->code_ += "  args.dst.Write(result, 0, 0, slice);\n}\n";
+    builder.AddGpuOperation(gate_sources, gate_rates, std::move(gates), "onnx_gated_delta_gates");
+
+    const BHWC y_shape(1, tokens, heads, dv);
+    const auto y = builder.AddTensor(y_shape, DataType::kFloat32);
+    const int rows = batch * heads, slices = (dv + 3) / 4;
+    const int grid_x = std::min(rows, 1024);
+    auto delta = std::make_unique<FixedGridOperation>(int3(grid_x, (rows - 1) / grid_x + 1, slices));
+    std::vector<TensorHandle> delta_sources, delta_outputs{y};
+    attach(*delta, delta_sources, "q", q);
+    attach(*delta, delta_sources, "k", k);
+    attach(*delta, delta_sources, "packed_qkv", packed);
+    attach(*delta, delta_sources, "initial", initial_k_major);
+    attach(*delta, delta_sources, "offsets", offsets);
+    attach(*delta, delta_sources, "rates", gate_rates);
+    delta->AddDstTensor("dst", y.tensor_desc);
+    std::optional<TensorHandle> final, changes;
+    if (state_output) {
+      final = builder.AddTensor(initial_k_major.tensor_desc.GetBHWCShape(), DataType::kFloat32);
+      delta_outputs.push_back(*final);
+      delta->AddDstTensor("final_state", final->tensor_desc);
+    }
+    if (capacity) {
+      changes = builder.AddTensor(y_shape, DataType::kFloat32);
+      delta_outputs.push_back(*changes);
+      delta->AddDstTensor("changes", changes->tensor_desc);
+    }
+    delta->args_.AddInt("grid", grid_x);
+    delta->args_.AddInt("rows", rows);
+    delta->args_.AddInt("heads", heads);
+    delta->args_.AddInt("repeat", heads / q_heads);
+    delta->args_.AddInt("width", width);
+    delta->args_.AddInt("value_start", 2 * q_heads * dk);
+    delta->args_.AddInt("values", dv);
+    delta->args_.AddFloat("scale", scale);
+    delta->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.grid || slice >= args.dst.Slices()) return;
+  int row = ucl::GetGlobalId<1>() * args.grid + x;
+  if (row >= args.rows) return;
+  int batch_index = row / args.heads;
+  int head = row % args.heads;
+  int key_head = head / args.repeat;
+  int end_index = batch_index + 1;
+  int start = )" + FlatRead("offsets", "batch_index") + R"(;
+  int end = )" + FlatRead("offsets", "end_index") + R"(;
+  float4 state[)" + std::to_string(dk) + R"(];
+  for (int i = 0; i < args.k.Channels(); ++i) {
+    state[i] = args.initial.Read(i, row, slice);
+  }
+  for (int token = start; token < end; ++token) {
+    float4 rates = args.rates.Read(0, 0, token * args.heads + head);
+    float4 fetched = ucl::Init<float4>(0.0f);
+    for (int i = 0; i < args.k.Channels(); ++i) {
+      state[i] *= rates.x;
+)" + (retrieve ? std::string("      fetched += state[i] * args.k.Read(key_head, token, i / 4)[i % 4];\n")
+               : std::string()) + R"(
+    }
+    float4 change = ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {
+      int value = slice * 4 + lane;
+      if (value < args.values) {
+        int packed_index = token * args.width + args.value_start + head * args.values + value;
+        change[lane] = ()" + FlatRead("packed_qkv", "packed_index") + R"( - fetched[lane]) * rates.y;
+      }
+    }
+    float4 readout = ucl::Init<float4>(0.0f);
+    for (int i = 0; i < args.k.Channels(); ++i) {
+      state[i] += change * args.k.Read(key_head, token, i / 4)[i % 4];
+      readout += state[i] * args.q.Read(key_head, token, i / 4)[i % 4];
+    }
+    args.dst.Write(readout * args.scale, head, token, slice);
+)";
+    if (changes) delta->code_ += "    args.changes.Write(change, head, token, slice);\n";
+    delta->code_ += "  }\n";
+    if (final) delta->code_ += R"(
+  for (int i = 0; i < args.k.Channels(); ++i) {
+    args.final_state.Write(state[i], i, row, slice);
+  }
+)";
+    delta->code_ += "}\n";
+    builder.AddGpuOperation(delta_sources, delta_outputs, std::move(delta), "onnx_gated_delta_scan");
+    plan.FloatOutput(y, storage);
+    if (final) plan.Output(builder.Transpose(*final, BHWC(0, 1, 3, 2)), false);
+
+    if (capacity) {
+      const auto capsule = builder.AddTensor(plan.Flat(batch * capsule_width), DataType::kFloat32);
+      auto capture = FlatOutputProgram(capsule);
+      std::vector<TensorHandle> capture_sources;
+      attach(*capture, capture_sources, "offsets", offsets);
+      attach(*capture, capture_sources, "counts", *counts);
+      attach(*capture, capture_sources, "rates", gate_rates);
+      attach(*capture, capture_sources, "k", k);
+      attach(*capture, capture_sources, "changes", *changes);
+      if (active) attach(*capture, capture_sources, "enabled", *active);
+      capture->args_.AddInt("capacity", capacity);
+      capture->args_.AddInt("capsule", capsule_width);
+      capture->args_.AddInt("heads", heads);
+      capture->args_.AddInt("key_span", q_heads * dk);
+      capture->args_.AddInt("value_span", heads * dv);
+      capture->args_.AddInt("keys", dk);
+      capture->args_.AddInt("values", dv);
+      capture->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+)";
+      if (active) capture->code_ += R"(
+  if (args.enabled.Read(0, 0, 0).x == 0) {
+    args.dst.Write(result, 0, 0, slice);
+    return;
+  }
+)";
+      capture->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    int at = slice * 4 + lane;
+    if (at >= args.dst.Channels()) continue;
+    int batch_index = at / args.capsule;
+    int column = at % args.capsule;
+    int end_index = batch_index + 1;
+    int start = )" + FlatRead("offsets", "batch_index") + R"(;
+    int end = )" + FlatRead("offsets", "end_index") + R"(;
+    int captured = min(end - start, )" + FlatRead("counts", "batch_index") + R"();
+    int gate_limit = args.capacity * args.heads;
+    int key_limit = gate_limit + args.capacity * args.key_span;
+    if (column < gate_limit) {
+      int slot = column / args.heads;
+      if (slot < captured) {
+        int head = column % args.heads;
+        result[lane] = args.rates.Read(0, 0, (start + slot) * args.heads + head).x;
+      }
+    } else if (column < key_limit) {
+      int slot = (column - gate_limit) / args.key_span;
+      if (slot < captured) {
+        int key = (column - gate_limit) % args.key_span;
+        int feature = key % args.keys;
+        result[lane] = args.k.Read(key / args.keys, start + slot, feature / 4)[feature % 4];
+      }
+    } else {
+      int slot = (column - key_limit) / args.value_span;
+      if (slot < captured) {
+        int value = (column - key_limit) % args.value_span;
+        int feature = value % args.values;
+        result[lane] = args.changes.Read(value / args.values, start + slot, feature / 4)[feature % 4];
+      }
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation(capture_sources, capsule, std::move(capture), "onnx_gated_delta_capsule");
+      plan.Output(capsule, false);
+    }
+    return plan.Compile("Finalize ML Drift GatedDeltaNet");
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
                               size_t error_size) {

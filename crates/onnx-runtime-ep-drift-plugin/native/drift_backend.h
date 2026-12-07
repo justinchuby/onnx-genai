@@ -553,6 +553,12 @@ nxrt_drift_compile_linear_attention(const int32_t geometry[15], float scale,
                                     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_varlen_conv(const int32_t *geometry, float scale, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gated_delta(const int32_t *geometry, float scale, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
                               size_t error_size);
 

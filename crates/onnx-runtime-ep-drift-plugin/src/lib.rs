@@ -57,6 +57,7 @@ mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
 mod packed_codecs;
+mod packed_ssm;
 mod paged_attention;
 mod qmoe;
 mod quantized_conv;
@@ -191,6 +192,8 @@ struct Backend {
     compile_stable_unary: stable_unary::Compile,
     compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
     compile_det: det::Compile,
+    compile_varlen_conv: packed_ssm::Compile,
+    compile_gated_delta: packed_ssm::Compile,
     compile_cdist: matrix_ops::Compile,
     compile_inverse: matrix_ops::Compile,
     compile_causal_conv: causal_conv::Compile,
@@ -369,6 +372,12 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_linear_attention: *library
                     .get(b"nxrt_drift_compile_linear_attention")
+                    .map_err(symbol_error)?,
+                compile_varlen_conv: *library
+                    .get(b"nxrt_drift_compile_varlen_conv")
+                    .map_err(symbol_error)?,
+                compile_gated_delta: *library
+                    .get(b"nxrt_drift_compile_gated_delta")
                     .map_err(symbol_error)?,
                 compile_causal_conv: *library
                     .get(b"nxrt_drift_compile_causal_conv")
@@ -1397,6 +1406,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if packed_ssm::matches(node, opset) {
+            if let Err(error) = packed_ssm::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if causal_conv::matches(node, opset) {
             if let Err(error) =
                 causal_conv::Spec::parse(node, opset).and_then(|spec| spec.validate(shapes, dtypes))
@@ -2098,6 +2118,9 @@ impl ExecutionProvider for DriftProvider {
             return Ok(
                 linear_attention::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend))
             );
+        }
+        if packed_ssm::matches(node, opset) {
+            return packed_ssm::prepare(node, Arc::clone(&self.backend));
         }
         if causal_conv::matches(node, opset) {
             return Ok(causal_conv::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend)));

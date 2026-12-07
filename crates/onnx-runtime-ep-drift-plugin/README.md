@@ -430,6 +430,13 @@ outside this kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.
+The com.microsoft packed state operators accept INT32 cumulative offsets for
+variable-length batches. VarlenCausalConvWithState supports depthwise dilation,
+optional bias and SiLU, and retains raw FP32, FP16 or BF16 state bits in history
+and optional transition captures. GatedDeltaNet supports packed QKV with
+inverse-grouped heads, optional Q/K L2 normalization, scalar per-head gates,
+four recurrence rules, FP32 V-major state, and compact transition capture.
+Both operators handle empty sequences and changing token counts in a Session.
 LinearAttention supports the `linear`, `gated`, `delta`, and `gated_delta`
 updates for FP32, FP16, and BF16 inputs. The GPU accumulates in FP32 and accepts
 dense packed Q/K/V with runtime batch and sequence lengths. Contrib inputs can

@@ -543,7 +543,7 @@ impl Kernel for LinearAttention {
     }
 }
 
-fn stage_outputs(
+pub(super) fn stage_outputs(
     buffers: &[(*mut u8, usize)],
     pointers: &mut Vec<*mut c_void>,
     run: &mut impl FnMut(&[*mut c_void]) -> Result<()>,

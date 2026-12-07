@@ -86,6 +86,7 @@ pub mod packed_arithmetic;
 pub mod packed_integer;
 pub mod packed_matmul;
 pub mod packed_routed;
+pub mod packed_ssm;
 pub mod pad;
 pub mod parameter_overlay;
 pub mod pattern;

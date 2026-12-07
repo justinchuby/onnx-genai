@@ -797,11 +797,65 @@ fn contrib_cdist_and_inverse_validate_matrix_geometry() {
 }
 
 #[test]
+fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
+    let mut conv = node("VarlenCausalConvWithState", 6, 3);
+    conv.domain = "com.microsoft".into();
+    conv.inputs[3] = None;
+    conv.attributes
+        .insert("state_update_capacity".into(), Attribute::Int(3));
+    let shapes = run(
+        &conv,
+        vec![
+            tin(DataType::BFloat16, vec![sym(10), c(5)]),
+            tin(DataType::BFloat16, vec![c(5), c(1), c(4)]),
+            tin(DataType::Int32, vec![c(3)]),
+            NodeIo::default(),
+            tin(DataType::BFloat16, vec![c(2), c(5), c(3)]),
+            tin(DataType::Int32, vec![c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&shapes), [sym(10), c(5)]);
+    assert_eq!(out_shape(&shapes[1..]), [c(2), c(5), c(3)]);
+    assert_eq!(out_shape(&shapes[2..]), [c(2), c(3), c(5)]);
+    assert_eq!(out_dtype(&shapes[2..]), DataType::BFloat16);
+
+    let mut delta = node("GatedDeltaNet", 10, 3);
+    delta.domain = "com.microsoft".into();
+    for slot in [1, 2, 4, 5, 7, 8] {
+        delta.inputs[slot] = None;
+    }
+    delta
+        .attributes
+        .insert("state_update_capacity".into(), Attribute::Int(2));
+    let shapes = run(
+        &delta,
+        vec![
+            tin(DataType::Float16, vec![sym(11), c(24)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            tin(DataType::Int32, vec![c(3)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            f32in(vec![c(2), c(4), c(4), c(2)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            tin(DataType::Int32, vec![c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&shapes), [sym(11), c(4), c(4)]);
+    assert_eq!(out_shape(&shapes[1..]), [c(2), c(4), c(4), c(2)]);
+    assert_eq!(out_shape(&shapes[2..]), [c(2), c(48)]);
+    assert_eq!(out_dtype(&shapes[2..]), DataType::Float32);
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        271,
+        273,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -810,7 +864,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        336,
+        338,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8639,6 +8693,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "FusedMatMul", 1),
     ("com.microsoft", "FusedMatMulBias", 1),
     ("com.microsoft", "GatedAdd", 1),
+    ("com.microsoft", "GatedDeltaNet", 1),
     ("com.microsoft", "GatedRMSNorm", 1),
     ("com.microsoft", "GatherBlockQuantized", 1),
     ("com.microsoft", "Gelu", 1),
@@ -8664,6 +8719,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "SimplifiedLayerNormalization", 1),
     ("com.microsoft", "SkipLayerNormalization", 1),
     ("com.microsoft", "SkipSimplifiedLayerNormalization", 1),
+    ("com.microsoft", "VarlenCausalConvWithState", 1),
     ("pkg.nxrt._private", "AffineQuantizedGather", 1),
     ("pkg.nxrt._private", "AffineQuantizedGroupedMatMul", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMul", 1),

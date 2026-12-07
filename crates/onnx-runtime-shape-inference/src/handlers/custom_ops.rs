@@ -906,10 +906,85 @@ pub fn gather_block_quantized(ctx: &mut InferenceContext) -> Result<(), ShapeInf
     Ok(())
 }
 
+fn packed_ssm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::packed_ssm::{GATED_DELTA, GatedDelta, VarlenConv};
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let Some(dtype) = ctx.input_dtype(0) else {
+        return Ok(());
+    };
+    if ctx.node.op_type == GATED_DELTA {
+        let spec = GatedDelta::parse(ctx.node).map_err(&invalid)?;
+        if let (Some([tokens, packed]), Some([batch, heads, value, key])) =
+            (ctx.input_shape(0), ctx.input_shape(6))
+        {
+            let (tokens, packed, batch, heads, value, key) = (
+                tokens.clone(),
+                packed.clone(),
+                batch.clone(),
+                heads.clone(),
+                value.clone(),
+                key.clone(),
+            );
+            if spec.capacity > 0 {
+                let width = match packed
+                    .as_const()
+                    .zip(heads.as_const())
+                    .zip(value.as_const())
+                    .zip(key.as_const())
+                {
+                    Some((((p, h), v), k)) => spec
+                        .head_geometry(p as usize, h as usize, v as usize, k as usize)
+                        .map(|(_, width)| c(width as i64))
+                        .ok_or_else(|| {
+                            invalid("packed QKV/state head dimensions disagree".into())
+                        })?,
+                    None => ctx.fresh_dim(),
+                };
+                ctx.set_output(2, DataType::Float32, vec![batch.clone(), width]);
+            }
+            ctx.set_output(0, dtype, vec![tokens, heads.clone(), value.clone()]);
+            if spec.state_output {
+                ctx.set_output(1, DataType::Float32, vec![batch, heads, value, key]);
+            }
+        }
+    } else {
+        let spec = VarlenConv::parse(ctx.node).map_err(invalid)?;
+        if let (Some([tokens, channels]), Some([batch, _, history])) =
+            (ctx.input_shape(0), ctx.input_shape(4))
+        {
+            let (tokens, channels, batch, history) = (
+                tokens.clone(),
+                channels.clone(),
+                batch.clone(),
+                history.clone(),
+            );
+            if spec.capacity > 0 {
+                ctx.set_output(
+                    2,
+                    dtype,
+                    vec![batch.clone(), c(spec.capacity as i64), channels.clone()],
+                );
+            }
+            ctx.set_output(0, dtype, vec![tokens, channels.clone()]);
+            ctx.set_output(1, dtype, vec![batch, channels, history]);
+        }
+    }
+    Ok(())
+}
+
 /// Register custom runtime and ORT contrib operators.
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "MoE", 1, moe);
     reg.register("com.microsoft", "QMoE", 1, moe);
+    for operation in [
+        onnx_runtime_ir::packed_ssm::VARLEN_CONV,
+        onnx_runtime_ir::packed_ssm::GATED_DELTA,
+    ] {
+        reg.register("com.microsoft", operation, 1, packed_ssm);
+    }
     reg.register(
         "com.microsoft",
         "CausalConvWithState",

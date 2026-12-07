@@ -190,7 +190,15 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         if opset >= 29 && onnx_runtime_ir::packed_routed::OPS.contains(&op) {
             return Some(if op == "Unpack" { &[1] } else { &[] });
         }
-    } else if node.domain == "com.microsoft" && op == "GatherBlockQuantized" && opset >= 1 {
+    } else if node.domain == "com.microsoft"
+        && matches!(
+            op,
+            "GatherBlockQuantized"
+                | onnx_runtime_ir::packed_ssm::VARLEN_CONV
+                | onnx_runtime_ir::packed_ssm::GATED_DELTA
+        )
+        && opset >= 1
+    {
         return Some(&[]);
     } else if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && matches!(

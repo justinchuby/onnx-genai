@@ -3506,6 +3506,308 @@ fn check_resident_gather_block_quantized(
     Ok(())
 }
 
+fn check_packed_ssm(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let i32_tensor = |values: &[i32]| {
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Int32, vec![values.len()], &bytes)
+    };
+    let offsets = i32_tensor(&[0, 2, 2, 3])?;
+    let counts = i32_tensor(&[1, 2, 1])?;
+    let make_value = |graph: &mut Graph, name, dtype, shape, input| {
+        let id = graph.create_named_value(name, dtype, shape);
+        if input {
+            graph.add_input(id);
+        } else {
+            graph.add_output(id);
+        }
+        id
+    };
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let tokens = Dim::Symbolic(graph.intern_symbol("tokens"));
+    let x = make_value(
+        &mut graph,
+        "x",
+        DataType::Float32,
+        vec![tokens, 3.into()],
+        true,
+    );
+    let w = make_value(
+        &mut graph,
+        "w",
+        DataType::Float32,
+        static_shape([3, 1, 2]),
+        true,
+    );
+    let cu = make_value(
+        &mut graph,
+        "offsets",
+        DataType::Int32,
+        static_shape([4]),
+        true,
+    );
+    let past = make_value(
+        &mut graph,
+        "past",
+        DataType::Float32,
+        static_shape([3, 3, 2]),
+        true,
+    );
+    let count = make_value(
+        &mut graph,
+        "counts",
+        DataType::Int32,
+        static_shape([3]),
+        true,
+    );
+    let y = make_value(
+        &mut graph,
+        "y",
+        DataType::Float32,
+        vec![tokens, 3.into()],
+        false,
+    );
+    let state = make_value(
+        &mut graph,
+        "state",
+        DataType::Float32,
+        static_shape([3, 3, 2]),
+        false,
+    );
+    let capsule = make_value(
+        &mut graph,
+        "capsule",
+        DataType::Float32,
+        static_shape([3, 2, 3]),
+        false,
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "VarlenCausalConvWithState",
+        vec![Some(x), Some(w), Some(cu), None, Some(past), Some(count)],
+        vec![y, state, capsule],
+    );
+    node.domain = "com.microsoft".into();
+    node.attributes.insert("dilation".into(), Attribute::Int(2));
+    node.attributes
+        .insert("state_update_capacity".into(), Attribute::Int(2));
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let x = Tensor::from_f32(&[3, 3], &[1., 2., 3., 4., 5., 6., 7., 8., 9.])?;
+    let w = Tensor::from_f32(&[3, 1, 2], &[1., 2., 1., 2., 1., 2.])?;
+    let history = (1..=18).map(|i| i as f32).collect::<Vec<_>>();
+    let past = Tensor::from_f32(&[3, 3, 2], &history)?;
+    let outputs = session.run(&[
+        ("x", &x),
+        ("w", &w),
+        ("offsets", &offsets),
+        ("past", &past),
+        ("counts", &counts),
+    ])?;
+    assert_eq!(
+        outputs[0].to_vec_f32(),
+        [3., 7., 11., 10., 14., 18., 27., 31., 35.]
+    );
+    assert_eq!(
+        outputs[1].to_vec_f32(),
+        [
+            1., 4., 2., 5., 3., 6., 7., 8., 9., 10., 11., 12., 14., 7., 16., 8., 18., 9.
+        ]
+    );
+    assert_eq!(
+        outputs[2].to_vec_f32(),
+        [
+            1., 2., 3., 0., 0., 0., 0., 0., 0., 0., 0., 0., 7., 8., 9., 0., 0., 0.
+        ]
+    );
+    let empty = Tensor::from_f32(&[0, 3], &[])?;
+    let empty_offsets = i32_tensor(&[0, 0, 0, 0])?;
+    let empty_output = session.run(&[
+        ("x", &empty),
+        ("w", &w),
+        ("offsets", &empty_offsets),
+        ("past", &past),
+        ("counts", &counts),
+    ])?;
+    assert_eq!(empty_output[0].shape, [0, 3]);
+    assert_eq!(empty_output[1].to_vec_f32(), history);
+    assert_eq!(empty_output[2].to_vec_f32(), vec![0.; 18]);
+    let bad = i32_tensor(&[0, 2, 1, 3])?;
+    anyhow::ensure!(
+        session
+            .run(&[
+                ("x", &x),
+                ("w", &w),
+                ("offsets", &bad),
+                ("past", &past),
+                ("counts", &counts)
+            ])
+            .is_err()
+    );
+    println!(
+        "PASS: strict VarlenCausalConvWithState dilation, empty lane, empty token batch and compact state"
+    );
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let tokens = Dim::Symbolic(graph.intern_symbol("tokens"));
+    let qkv = make_value(
+        &mut graph,
+        "qkv",
+        DataType::Float32,
+        vec![tokens, 10.into()],
+        true,
+    );
+    let cu = make_value(
+        &mut graph,
+        "offsets",
+        DataType::Int32,
+        static_shape([4]),
+        true,
+    );
+    let rate = make_value(
+        &mut graph,
+        "beta",
+        DataType::Float32,
+        vec![tokens, 2.into()],
+        true,
+    );
+    let past = make_value(
+        &mut graph,
+        "past",
+        DataType::Float32,
+        static_shape([3, 2, 3, 2]),
+        true,
+    );
+    let count = make_value(
+        &mut graph,
+        "counts",
+        DataType::Int32,
+        static_shape([3]),
+        true,
+    );
+    let active = make_value(
+        &mut graph,
+        "active",
+        DataType::Int32,
+        static_shape([1]),
+        true,
+    );
+    let y = make_value(
+        &mut graph,
+        "y",
+        DataType::Float32,
+        vec![tokens, 2.into(), 3.into()],
+        false,
+    );
+    let state = make_value(
+        &mut graph,
+        "state",
+        DataType::Float32,
+        static_shape([3, 2, 3, 2]),
+        false,
+    );
+    let capsule = make_value(
+        &mut graph,
+        "capsule",
+        DataType::Float32,
+        static_shape([3, 20]),
+        false,
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "GatedDeltaNet",
+        vec![
+            Some(qkv),
+            None,
+            None,
+            Some(cu),
+            None,
+            Some(rate),
+            Some(past),
+            None,
+            None,
+            Some(count),
+            Some(active),
+        ],
+        vec![y, state, capsule],
+    );
+    node.domain = "com.microsoft".into();
+    node.attributes
+        .insert("scale".into(), Attribute::Float(1.0));
+    node.attributes
+        .insert("qk_l2_norm".into(), Attribute::Int(1));
+    node.attributes.insert(
+        "beta_activation".into(),
+        Attribute::String("sigmoid".into()),
+    );
+    node.attributes
+        .insert("state_update_capacity".into(), Attribute::Int(2));
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let mut packed = Vec::new();
+    let mut expected_y = Vec::new();
+    let mut expected_state = [1.0; 36];
+    let mut expected_capsule = [0.0; 60];
+    for (token, batch) in [0usize, 0, 2].into_iter().enumerate() {
+        packed.extend([2.0, 0.0, 3.0, 0.0]);
+        for value in 0..6 {
+            let data = (token + value) as f32 * 0.25;
+            packed.push(data);
+            let state = &mut expected_state[batch * 12 + value * 2];
+            let update = (data - *state) * 0.5;
+            *state += update;
+            expected_y.push(*state);
+            if token != 1 {
+                expected_capsule[batch * 20 + 8 + value] = update;
+            }
+        }
+        if token != 1 {
+            expected_capsule[batch * 20..batch * 20 + 2].fill(1.0);
+            expected_capsule[batch * 20 + 4] = 1.0;
+        }
+    }
+    let qkv = Tensor::from_f32(&[3, 10], &packed)?;
+    let past = Tensor::from_f32(&[3, 2, 3, 2], &[1.; 36])?;
+    let beta = Tensor::from_f32(&[3, 2], &[0.; 6])?;
+    for mask in [1, 0] {
+        let active = i32_tensor(&[mask])?;
+        let outputs = session.run(&[
+            ("qkv", &qkv),
+            ("offsets", &offsets),
+            ("beta", &beta),
+            ("past", &past),
+            ("counts", &counts),
+            ("active", &active),
+        ])?;
+        assert_eq!(outputs[0].shape, [3, 2, 3]);
+        for (result, reference) in outputs.iter().zip([
+            expected_y.as_slice(),
+            expected_state.as_slice(),
+            if mask != 0 {
+                expected_capsule.as_slice()
+            } else {
+                &[0.; 60]
+            },
+        ]) {
+            assert_eq!(result.to_vec_f32().len(), reference.len());
+            anyhow::ensure!(
+                result
+                    .to_vec_f32()
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| (a - b).abs() < 1e-5)
+            );
+        }
+    }
+    println!(
+        "PASS: strict GatedDeltaNet inverse-grouped heads, sigmoid, empty lane, V-major state and active capsule"
+    );
+    Ok(())
+}
+
 fn check_linear_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -14232,6 +14534,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_packed_ssm(build)?;
     check_linear_attention(build)?;
     check_causal_conv_with_state(build)?;
     check_gather_block_quantized(build)?;
