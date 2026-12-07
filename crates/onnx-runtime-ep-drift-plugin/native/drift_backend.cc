@@ -467,7 +467,7 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 }
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
-  kShiftedExpNonzero, kNormalizeNaNOnZero,
+  kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero,
   kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
 };
 
@@ -592,6 +592,9 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kShiftedExpNonzero) {
       op->code_ += "  " + result_lane + " = fabs(" + a + ") > 1.0e-7f ? exp(" + a +
                    " - " + b + ") : 0.0f;\n";
+    } else if (action == FloatBinaryAction::kNormalizeToZero) {
+      op->code_ += "  " + result_lane + " = " + magnitude(b) +
+                   " == 0u ? 0.0f : " + a + " / " + b + ";\n";
     } else if (action == FloatBinaryAction::kNormalizeNaNOnZero) {
       op->code_ += "  " + result_lane + " = " + b +
                    " == 0.0f ? ucl::Reinterpret<int, float>(args.quiet_nan) : " +
@@ -1539,7 +1542,7 @@ MAIN_FUNCTION($0) {
 
 static ml_drift::TensorHandle LpNormalization(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
-    const int32_t *parameters) {
+    const int32_t *parameters, FloatBinaryAction action = FloatBinaryAction::kNormalize) {
   using namespace ml_drift;
   if (!parameters || parameters[0] < 0 || parameters[0] >= 4 ||
       (parameters[1] != 1 && parameters[1] != 2)) {
@@ -1551,7 +1554,7 @@ static ml_drift::TensorHandle LpNormalization(
       source, square ? OperationType::kSquare : OperationType::kAbs);
   auto norm = builder.Reduce(magnitudes, Reduce::Type::kSum, {axes[parameters[0]]});
   if (square) norm = builder.Elementwise(norm, OperationType::kSqrt);
-  return FloatBinary(builder, source, norm, FloatBinaryAction::kNormalize);
+  return FloatBinary(builder, source, norm, action);
 }
 
 static ml_drift::TensorHandle MeanVarianceNormalization(
@@ -9158,6 +9161,48 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
 extern "C" NxrtDriftGraph *nxrt_drift_compile_group_normalization(
     const NxrtDriftNormalization *g, char *error, size_t error_size) {
   return CompileNormalization(g, NormalizationKind::Group, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
+    char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    const int64_t stride = int64_t(length) * inner;
+    if (count <= 0 || count > std::numeric_limits<int32_t>::max() - 3 ||
+        length <= 0 || inner <= 0 || stride > count || count % stride != 0 ||
+        (storage != 1 && storage != 2)) {
+      throw std::invalid_argument("ML Drift packed LpNormalization has invalid axis geometry or storage");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(), CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const BHWC packed_shape(1, 1, 1, (count + 1) / 2);
+    const bool bfloat = storage == 2;
+    const auto input = builder.AddTensor(packed_shape, DataType::kInt32);
+    const auto values = UnpackFloat16Words(builder, input, count, bfloat);
+    const BHWC axis_shape(1, static_cast<int>(count / stride), length, inner);
+    const auto shaped = builder.Reshape(values, axis_shape);
+    const int32_t parameters[] = {2, power};
+    const auto normalized = LpNormalization(builder, shaped, parameters,
+                                             FloatBinaryAction::kNormalizeToZero);
+    const auto output = PackFloat16Words(
+        builder, builder.Reshape(normalized, BHWC(1, 1, 1, count)), count, bfloat);
+    graph->inputs = {input.id};
+    graph->outputs = {output.id};
+    graph->input_ports = graph->output_ports = {{packed_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift packed LpNormalization",
+                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
 }
 
 extern "C" NxrtDriftGraph *

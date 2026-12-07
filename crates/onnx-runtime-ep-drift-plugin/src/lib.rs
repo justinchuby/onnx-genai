@@ -18,6 +18,7 @@ mod arg_reduce;
 mod array_feature_extractor;
 mod attention;
 mod attention_vjp;
+mod axis_math;
 mod bit_cast;
 mod bitwise;
 mod block_fp4_matmul;
@@ -43,7 +44,6 @@ mod image_decoder;
 mod label_encoder;
 mod layer_normalization;
 mod linear_attention;
-mod log_cum_sum_exp;
 mod loss;
 mod matmul_integer;
 mod matmul_nbits;
@@ -195,7 +195,8 @@ struct Backend {
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
-    compile_log_cum_sum_exp: log_cum_sum_exp::Compile,
+    compile_log_cum_sum_exp: axis_math::Compile,
+    compile_lp_normalization: axis_math::CompileLp,
     compile_layer_normalization: layer_normalization::Compile,
     compile_instance_normalization: layer_normalization::Compile,
     compile_group_normalization: layer_normalization::Compile,
@@ -376,6 +377,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layer_normalization: *library
                     .get(b"nxrt_drift_compile_layer_normalization")
+                    .map_err(symbol_error)?,
+                compile_lp_normalization: *library
+                    .get(b"nxrt_drift_compile_lp_normalization")
                     .map_err(symbol_error)?,
                 compile_log_cum_sum_exp: *library
                     .get(b"nxrt_drift_compile_log_cum_sum_exp")
@@ -1263,6 +1267,8 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     .is_some()
+                    || axis_math::packed_lp(node, graph, graph.effective_opset(node).unwrap_or(0))
+                        .is_some()
                     || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
                         .is_some()
             })
@@ -1304,6 +1310,9 @@ impl ExecutionProvider for DriftProvider {
             layer_normalization::Spec::claim_channel(request.node, request.graph, opset)
         {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(op) = axis_math::packed_lp(request.node, request.graph, opset) {
+            return Ok(op.prepare(Arc::clone(&self.backend)));
         }
         if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {
             return Ok(Box::new(format));
@@ -1576,9 +1585,9 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
-        if log_cum_sum_exp::matches(node) {
+        if axis_math::matches_scan(node) {
             if let Err(error) =
-                log_cum_sum_exp::validate(node, opset, shapes.first().map_or(0, Vec::len), dtypes)
+                axis_math::validate_scan(node, opset, shapes.first().map_or(0, Vec::len), dtypes)
             {
                 return KernelMatch::unsupported(error.to_string());
             }
@@ -2250,8 +2259,8 @@ impl ExecutionProvider for DriftProvider {
                 Arc::clone(&self.backend),
             );
         }
-        if log_cum_sum_exp::matches(node) {
-            return log_cum_sum_exp::prepare(
+        if axis_math::matches_scan(node) {
+            return axis_math::prepare_scan(
                 node,
                 opset,
                 shapes.first().map_or(0, Vec::len),

@@ -3142,6 +3142,93 @@ fn check_global_pooling(
     Ok(())
 }
 
+fn check_packed_lp_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    fn graph(
+        dtype: DataType,
+        opset: u64,
+        shape: &[usize],
+        axis: Option<i64>,
+        power: Option<i64>,
+    ) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "LpNormalization", vec![Some(x)], vec![y]);
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        if let Some(power) = power {
+            node.attributes.insert("p".into(), Attribute::Int(power));
+        }
+        graph.insert_node(node);
+        graph
+    }
+
+    for (dtype, opset) in [(DataType::Float16, 1), (DataType::BFloat16, 22)] {
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&value| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(value).to_bits()
+                    } else {
+                        half::bf16::from_f32(value).to_bits()
+                    }
+                    .to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (shape, axis, power, values, expected) in [
+            (
+                &[3, 3][..],
+                None,
+                None,
+                &[0., -300., 400., -0., 0., -0., 6., 0., -8.][..],
+                &[0., -0.6, 0.8, 0., 0., 0., 0.6, 0., -0.8][..],
+            ),
+            (
+                &[1, 1, 3, 3, 1],
+                Some(-3),
+                Some(1),
+                &[0., -3., 4., -0., 0., -4., 0., 6., 0.],
+                &[0., -1. / 3., 0.5, 0., 0., -0.5, 0., 2. / 3., 0.],
+            ),
+            (
+                &[3],
+                Some(0),
+                Some(1),
+                &[0., -3., 4.],
+                &[0., -3. / 7., 4. / 7.],
+            ),
+            (&[2, 0, 3], Some(1), Some(2), &[], &[]),
+        ] {
+            let mut session = build(graph(dtype, opset, shape, axis, power))?;
+            let input = Tensor::from_raw(dtype, shape.to_vec(), &encode(values))?;
+            let output = session.run(&[("x", &input)])?;
+            assert_eq!(output[0].dtype, dtype);
+            assert_eq!(output[0].shape, shape);
+            assert_eq!(
+                output[0].as_bytes(),
+                encode(expected),
+                "{dtype:?} shape {shape:?} axis {axis:?}"
+            );
+        }
+        assert!(build(graph(dtype, opset, &[2, 3], Some(2), None)).is_err());
+        assert!(build(graph(dtype, opset, &[2, 3], None, Some(3))).is_err());
+        assert!(build(graph(dtype, opset, &[], None, None)).is_err());
+    }
+    assert!(build(graph(DataType::BFloat16, 21, &[3], None, None)).is_err());
+    println!(
+        "PASS: FP16/BF16 LpNormalization widens L1/L2 arithmetic and emits positive zero for zero norms"
+    );
+    Ok(())
+}
+
 fn check_lp_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -17078,6 +17165,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_packed_group_normalization(build)?;
     check_skip_normalization(build)?;
     check_lp_normalization(build)?;
+    check_packed_lp_normalization(build)?;
     check_mean_variance_normalization(build)?;
     check_lrn(build)?;
     check_dequantize(build)?;

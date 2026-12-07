@@ -413,6 +413,10 @@ Opsets 18–20 use per-group scale and bias and normalize at the input precision
 From opset 21, scale and bias are per channel and the normalization stage
 uses FLOAT by default. Explicit FLOAT16 and BFLOAT16 stash types are also
 supported. The affine stage uses the input precision.
+Standard LpNormalization supports FLOAT16 from opset 1 and BFLOAT16 from
+opset 22 with either L1 or L2 normalization along any valid axis. It widens
+arithmetic to FP32, emits positive zero for zero norms and rounds the result
+once to the output dtype.
 
 Opset-29 LogCumSumExp runs inclusive GPU prefixes along any valid
 axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates

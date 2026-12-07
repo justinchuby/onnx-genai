@@ -516,6 +516,10 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_group_normalization(
     const NxrtDriftNormalization *geometry, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
+    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
+    char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
                                   int32_t storage, char *error, size_t error_size);
