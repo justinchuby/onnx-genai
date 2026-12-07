@@ -605,7 +605,11 @@ the three stages. A repeat on `d939700e8` with hardware WebGPU also
 matched all three expected tokens, returned 60 caches per stage, and kept
 the same submission and readback counts. A rebuild at `b78bcfa84` repeated
 the independent CPU comparison and reproduced all three maximum errors in
-the table on the hardware Metal adapter.
+the table on the hardware Metal adapter. With the cast and Pow fusions
+through `fc486ee83`, the same hardware fixture passed again with one Drift
+partition and 60 KV tensors per phase. It recorded 253 queue submissions
+and 189 asynchronous buffer maps. The three greedy tokens stayed the same
+and the maximum absolute logit error across phases fell within 0.000085.
 
 The embedded-weight protobuf failed while reading the original 514 MiB
 file into the Wasm heap. The verified browser host used external weights
