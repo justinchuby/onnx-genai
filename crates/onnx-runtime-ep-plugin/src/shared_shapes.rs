@@ -180,12 +180,11 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         {
             return Some(&[]);
         }
-        if opset >= 27 {
-            match op {
-                "CausalConvWithState" if opset <= 28 => return Some(&[]),
-                "LinearAttention" => return Some(&[]),
-                _ => {}
-            }
+        if matches!(
+            (op, opset),
+            ("CausalConvWithState", 27..=28) | ("LinearAttention", 27..=29)
+        ) {
+            return Some(&[]);
         }
         if onnx_runtime_ir::standard_math::OPS
             .iter()
