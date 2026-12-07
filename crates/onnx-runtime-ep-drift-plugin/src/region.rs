@@ -2083,9 +2083,28 @@ impl Kernel for PadKernel {
             // SAFETY: the validated scalar addresses one FP32 element.
             fill = unsafe { pointer.read() };
         }
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Pad requires one output".into(),
+            ));
+        };
+        self.run(data, output, pads.as_deref(), axes.as_deref(), fill)
+    }
+}
+
+impl PadKernel {
+    fn run(
+        &self,
+        data: &TensorView,
+        output: &mut TensorMut,
+        pads: Option<&[i64]>,
+        axes: Option<&[i64]>,
+        fill: f32,
+    ) -> Result<()> {
+        use onnx_runtime_ir::pad::Mode;
         let plan = self
             .spec
-            .plan(&self.input, pads.as_deref(), axes.as_deref())
+            .plan(&self.input, pads, axes)
             .map_err(EpError::KernelFailed)?;
         let expected: Vec<_> = plan.iter().map(|axis| axis.output).collect();
         let invalid_geometry = || {
@@ -2113,11 +2132,6 @@ impl Kernel for PadKernel {
             geometry.padding[axis + shift] = before;
             geometry.padding[axis + shift + 4] = after;
         }
-        let [output] = outputs else {
-            return Err(EpError::KernelFailed(
-                "ML Drift Pad requires one output".into(),
-            ));
-        };
         let source = data.data_ptr::<f32>();
         let destination = output.data_ptr_mut::<f32>();
         if output.dtype != DataType::Float32
@@ -2191,6 +2205,124 @@ impl Kernel for PadKernel {
             return Err(diagnostic("execute Pad", &error));
         }
         Ok(())
+    }
+}
+
+pub(super) struct CenterCropPad {
+    axes: Vec<usize>,
+    input: Vec<usize>,
+}
+
+impl CenterCropPad {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.op_type != "CenterCropPad"
+            || opset < 18
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || node.attributes.keys().any(|key| key != "axes")
+        {
+            return None;
+        }
+        let [input, target] = shapes else { return None };
+        bhwc(input)?;
+        let axes = match node.attr("axes") {
+            Some(axes) => {
+                onnx_runtime_ir::squeeze::normalize_axes(axes.as_ints()?, input.len()).ok()?
+            }
+            None => (0..input.len()).collect(),
+        };
+        if target.as_slice() != [axes.len()] {
+            return None;
+        }
+        Some(Self {
+            axes,
+            input: input.clone(),
+        })
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        Box::new(CenterCropPadKernel {
+            axes: self.axes,
+            pad: PadKernel {
+                backend,
+                input: self.input,
+                spec: onnx_runtime_ir::pad::Parameters {
+                    mode: onnx_runtime_ir::pad::Mode::Constant,
+                    pads: None,
+                    value: 0.0,
+                    value_input: false,
+                    axes_input: false,
+                },
+                graph: Mutex::new(None),
+            },
+        })
+    }
+}
+
+struct CenterCropPadKernel {
+    axes: Vec<usize>,
+    pad: PadKernel,
+}
+
+impl Kernel for CenterCropPadKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([data, shape], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift CenterCropPad requires data, a shape vector, and one output".into(),
+            ));
+        };
+        data.validate()?;
+        shape.validate()?;
+        output.validate()?;
+        if data.dtype != DataType::Float32
+            || data.shape != self.pad.input
+            || shape.dtype != DataType::Int64
+            || shape.shape != [self.axes.len()]
+            || [data, shape].iter().any(|input| {
+                !input.is_contiguous() || !input.device.device_type.is_host_accessible()
+            })
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift CenterCropPad needs dense host FP32 data and its INT64 shape vector"
+                    .into(),
+            ));
+        }
+        let target = if self.axes.is_empty() {
+            &[]
+        } else {
+            let pointer = shape.data_ptr::<i64>();
+            if !pointer.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift CenterCropPad shape vector is unaligned".into(),
+                ));
+            }
+            // SAFETY: shape is a validated contiguous INT64 vector.
+            unsafe { std::slice::from_raw_parts(pointer, self.axes.len()) }
+        };
+        let rank = self.pad.input.len();
+        let mut pads = vec![0; 2 * rank];
+        let mut expected = self.pad.input.clone();
+        for (&axis, &size) in self.axes.iter().zip(target) {
+            let size = i32::try_from(size).ok().filter(|&extent| extent >= 0).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift CenterCropPad shape extent {size} at axis {axis} must fit a nonnegative i32"))
+            })?;
+            let delta = i64::from(size) - self.pad.input[axis] as i64;
+            let before = delta / 2;
+            pads[axis] = before;
+            pads[rank + axis] = delta - before;
+            expected[axis] = size as usize;
+        }
+        if output.shape != expected || output.dtype != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift CenterCropPad expected FP32 output with shape {expected:?}, got {:?} {:?}",
+                output.dtype, output.shape
+            )));
+        }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        self.pad.run(data, output, Some(&pads), None, 0.0)
     }
 }
 

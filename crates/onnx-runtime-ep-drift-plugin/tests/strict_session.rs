@@ -151,6 +151,57 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_center_crop_pad(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let input = Tensor::from_f32(
+        &[3, 4],
+        &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+    )?;
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 4]));
+    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    let rows = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("rows"));
+    let cols = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("cols"));
+    let y = graph.create_named_value("y", DataType::Float32, vec![rows, cols]);
+    graph.add_input(x);
+    graph.add_input(shape);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "CenterCropPad",
+        vec![Some(x), Some(shape)],
+        vec![y],
+    );
+    node.attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1, 0]));
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    for (target, expected) in [
+        (
+            [3, 6],
+            vec![
+                0., 0., 0., 1., 2., 3., 5., 6., 7., 9., 10., 11., 0., 0., 0., 0., 0., 0.,
+            ],
+        ),
+        ([7, 1], vec![0., 5., 6., 7., 8., 0., 0.]),
+        ([0, 2], vec![]),
+    ] {
+        let shape = Tensor::from_i64(&[2], &target)?;
+        let result = session.run(&[("x", &input), ("shape", &shape)])?;
+        anyhow::ensure!(
+            result[0].shape == [target[1] as usize, target[0] as usize]
+                && result[0].to_vec_f32() == expected,
+            "strict CenterCropPad target {target:?} got {:?} {:?}",
+            result[0].shape,
+            result[0].to_vec_f32()
+        );
+    }
+    println!("PASS: strict FP32 CenterCropPad changes target geometry with ordered negative axes");
+    Ok(())
+}
+
 fn check_lp_pool(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let data = [
         -2_f32, 1., 0., 3., -4., 2., 1., -3., 2., 0., 4., -2., 5., 0., -1.,
@@ -3950,6 +4001,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_bit_cast(build)?;
     check_reverse_sequence(build)?;
     check_lp_pool(build)?;
+    check_center_crop_pad(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

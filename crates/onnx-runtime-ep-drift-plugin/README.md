@@ -40,6 +40,8 @@ BitCast-26 copies the storage of equal-width schema types on the GPU,
 including packed 2-bit and 4-bit tensors and partial final words.
 ReverseSequence reverses each runtime-length prefix in batch-first or
 time-first order and preserves the underlying tensor bytes.
+FP32 CenterCropPad supports static nonempty inputs through rank four, with
+runtime target sizes and optional ordered axes.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

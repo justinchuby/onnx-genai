@@ -1116,6 +1116,10 @@ impl ExecutionProvider for DriftProvider {
                     .ok()
                     .is_some_and(|spec| region::SplitKernel::admits(&spec, shapes, dtypes));
             }
+            if node.op_type == "CenterCropPad" {
+                return dtypes == [DataType::Float32, DataType::Int64]
+                    && region::CenterCropPad::parse(node, opset, shapes).is_some();
+            }
             if node.op_type == "Pad" {
                 return onnx_runtime_ir::pad::Parameters::parse(node, opset)
                     .ok()
@@ -1393,6 +1397,9 @@ impl ExecutionProvider for DriftProvider {
             let spec = onnx_runtime_ir::split::Split::parse(node, opset)
                 .map_err(|reason| EpError::KernelFailed(reason.into()))?;
             return region::SplitKernel::prepare(Arc::clone(&self.backend), spec, shapes);
+        }
+        if let Some(crop) = region::CenterCropPad::parse(node, opset, shapes) {
+            return Ok(crop.prepare(Arc::clone(&self.backend)));
         }
         if node.op_type == "Pad" {
             let spec = onnx_runtime_ir::pad::Parameters::parse(node, opset)
