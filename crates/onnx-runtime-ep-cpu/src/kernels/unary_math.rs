@@ -6,7 +6,10 @@
 //! while the dtype-coverage pass proceeds there in parallel.
 //!
 //! Every op widens `f16`/`bf16` to `f32`, computes using ONNX/NumPy numerics,
-//! and narrows back to the requested output float type:
+//! and narrows back to the requested output float type. Integer `Abs` retains
+//! the original signed/unsigned width without a floating-point round trip; the
+//! signed minimum wraps to itself, matching the ONNX NumPy reference evaluator.
+//! Floating-point operations include:
 //!
 //! * `Abs`, `Neg`, `Reciprocal` — trivial arithmetic.
 //! * `Exp`, `Log` — vectorised on AVX2+FMA (see [`simd_activations`]).
@@ -227,6 +230,34 @@ impl Kernel for UnaryMathKernel {
         {
             return Err(EpError::KernelFailed(reason));
         }
+        if self.op == MathOp::Abs {
+            macro_rules! signed_abs {
+                ($ty:ty) => {{
+                    let values = to_dense::<$ty>(&inputs[0])?
+                        .into_iter()
+                        .map(<$ty>::wrapping_abs)
+                        .collect::<Vec<_>>();
+                    write_dense::<$ty>(&mut outputs[0], &values)
+                }};
+            }
+            macro_rules! unsigned_abs {
+                ($ty:ty) => {{
+                    let values = to_dense::<$ty>(&inputs[0])?;
+                    write_dense::<$ty>(&mut outputs[0], &values)
+                }};
+            }
+            return match inputs[0].dtype {
+                DataType::Int8 => signed_abs!(i8),
+                DataType::Int16 => signed_abs!(i16),
+                DataType::Int32 => signed_abs!(i32),
+                DataType::Int64 => signed_abs!(i64),
+                DataType::Uint8 => unsigned_abs!(u8),
+                DataType::Uint16 => unsigned_abs!(u16),
+                DataType::Uint32 => unsigned_abs!(u32),
+                DataType::Uint64 => unsigned_abs!(u64),
+                _ => self.execute_f32(inputs, outputs),
+            };
+        }
         if self.op == MathOp::Neg {
             return match inputs[0].dtype {
                 DataType::Int32 => {
@@ -340,6 +371,88 @@ mod tests {
         let mut o3 = Owned::zeros_f32(&[3]);
         run(MathOp::Reciprocal, &x2, &mut o3);
         assert_eq!(o3.to_f32(), vec![0.5, 0.25, -2.0]);
+    }
+
+    #[test]
+    fn abs_integer_widths_preserve_exact_boundaries_without_float_roundtrip() {
+        macro_rules! signed_case {
+            ($ty:ty, $dtype:expr) => {{
+                let data: [$ty; 5] = [<$ty>::MIN, -7, 0, 3, <$ty>::MAX];
+                let expected: [$ty; 5] = [<$ty>::MIN, 7, 0, 3, <$ty>::MAX];
+                let input = Owned {
+                    bytes: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    shape: vec![5],
+                    strides: vec![1],
+                    dtype: $dtype,
+                };
+                let mut output = Owned::zeros($dtype, &[5]);
+                UnaryMathKernel {
+                    op: MathOp::Abs,
+                    opset: Some(13),
+                }
+                .execute(&[input.view()], &mut [output.view_mut()])
+                .unwrap();
+                assert_eq!(
+                    output.bytes,
+                    expected
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }};
+        }
+        macro_rules! unsigned_case {
+            ($ty:ty, $dtype:expr) => {{
+                let data: [$ty; 5] = [0, 1, 7, <$ty>::MAX - 1, <$ty>::MAX];
+                let input = Owned {
+                    bytes: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    shape: vec![5],
+                    strides: vec![1],
+                    dtype: $dtype,
+                };
+                let mut output = Owned::zeros($dtype, &[5]);
+                UnaryMathKernel {
+                    op: MathOp::Abs,
+                    opset: Some(13),
+                }
+                .execute(&[input.view()], &mut [output.view_mut()])
+                .unwrap();
+                assert_eq!(output.bytes, input.bytes);
+            }};
+        }
+        signed_case!(i8, DataType::Int8);
+        signed_case!(i16, DataType::Int16);
+        signed_case!(i32, DataType::Int32);
+        signed_case!(i64, DataType::Int64);
+        unsigned_case!(u8, DataType::Uint8);
+        unsigned_case!(u16, DataType::Uint16);
+        unsigned_case!(u32, DataType::Uint32);
+        unsigned_case!(u64, DataType::Uint64);
+    }
+
+    #[test]
+    fn abs_integer_strided_storage_and_empty_outputs_keep_exact_values() {
+        // Both views have a physical gap. Values exceed Float32's exact integer
+        // range, and the untouched destination slot must retain its sentinel.
+        let mut input = Owned::i64(&[3], &[-4_294_967_295, 123, -16_777_217]);
+        input.shape = vec![2];
+        input.strides = vec![2];
+        let mut output = Owned::i64(&[3], &[99, 99, 99]);
+        output.shape = vec![2];
+        output.strides = vec![2];
+        run(MathOp::Abs, &input, &mut output);
+        let actual: Vec<_> = output
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|v| i64::from_le_bytes(*v))
+            .collect();
+        assert_eq!(actual, [4_294_967_295, 99, 16_777_217]);
+        let input = Owned::zeros(DataType::Int64, &[0]);
+        let mut output = Owned::zeros(DataType::Int64, &[0]);
+        run(MathOp::Abs, &input, &mut output);
+        assert!(output.bytes.is_empty());
     }
 
     #[test]

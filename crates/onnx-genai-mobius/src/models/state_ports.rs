@@ -145,3 +145,57 @@ pub(crate) fn group(name: String, ports: Vec<DecoderStatePort>, append: bool) ->
         ports,
     }
 }
+
+/// One actual Int32 coordinate sequence, carried by replacement rather than KV
+/// append. Its empty initializer has no invented coordinate values.
+pub(crate) fn position_history(
+    graph: &mut GraphBuilder,
+    batch: onnx_runtime_ir::Dim,
+    past: onnx_runtime_ir::Dim,
+    max: usize,
+) -> Result<(Value, DecoderStateGroup)> {
+    if max == 0 || i64::try_from(max).is_err() {
+        return Err(invalid(format!(
+            "position history capacity {max} must be positive and fit int64"
+        )));
+    }
+    let input = "past_position_history";
+    let output = "present_position_history";
+    let value = graph.input(input, DataType::Int32, vec![batch, past])?;
+    let contract = TensorContract {
+        dtype: "int32".into(),
+        shape: vec![
+            TensorDimension::Symbol("batch".into()),
+            TensorDimension::Symbol("past_tokens".into()),
+        ],
+        optional: false,
+        batch_layout: BatchLayout::RequestAligned { axis: 0 },
+        padding: Vec::new(),
+    };
+    let initializer = DecoderStateInitializer {
+        origin: onnx_genai_metadata::DecoderStateInitializerOrigin::Literal,
+        contract: TensorContract {
+            shape: vec![
+                TensorDimension::Symbol("batch".into()),
+                TensorDimension::Fixed(0),
+            ],
+            ..contract.clone()
+        },
+        value: LiteralValue::Elements(Vec::new()),
+    };
+    let port = DecoderStatePort {
+        input: input.into(),
+        output: output.into(),
+        role: None,
+        layer: None,
+        batch_axis: Some(0),
+        contract,
+        initializer: Some(initializer),
+        recurrence: ShapeRecurrence::Bounded {
+            axis: 1,
+            max: String::new(),
+        },
+        maximum_extent: Some(max),
+    };
+    Ok((value, group("position_history".into(), vec![port], false)))
+}

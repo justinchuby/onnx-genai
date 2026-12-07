@@ -815,8 +815,10 @@ impl NativeDecodeSession {
                         .with_context(|| format!("construct native CPU attention-mask input '{}'", binding.name))?
                 }
                 NativeStepInputSource::PositionIds => {
-                    self.build_step_positions(past_len, total_len)
-                        .with_context(|| format!("construct native CPU position input '{}'", binding.name))?
+                    match supplied.remove(binding.name.as_str()) {
+                        Some(source) => self.build_routed_positions(source, total_len - past_len),
+                        None => self.build_step_positions(past_len, total_len),
+                    }.with_context(|| format!("construct native CPU position input '{}'", binding.name))?
                 }
                 NativeStepInputSource::InputsEmbeds => supplied
                     .remove(binding.name.as_str())

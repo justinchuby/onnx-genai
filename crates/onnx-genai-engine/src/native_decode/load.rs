@@ -867,6 +867,18 @@ impl NativeDecodeSession {
             "position_ids_input",
         )?;
         let position_rank = declared_position_rank(&role_inputs, position_ids.as_deref())?;
+        let position_dtype = position_ids.as_deref().map(|name| {
+            let info = role_inputs.iter().find(|info| info.name == name)
+                .with_context(|| format!("declared Native position input '{name}' is missing; correct the decoder ABI"))?;
+            anyhow::ensure!(matches!(info.dtype, DataType::Int32 | DataType::Int64),
+                "Native position input '{name}' has dtype {:?}; declare Int32 or Int64 coordinates", info.dtype);
+            Ok::<_, anyhow::Error>(info.dtype)
+        }).transpose()?.unwrap_or(DataType::Int64);
+        anyhow::ensure!(
+            session.device_id().device_type != DeviceType::Cuda
+                || position_dtype == DataType::Int64,
+            "Native CUDA position input {position_ids:?} declares {position_dtype:?}; persistent CUDA position writes currently require Int64; select Native CPU for Int32 coordinates"
+        );
         let logits = declared_or_detected_output(
             &role_outputs,
             io.and_then(|io| io.logits_output.as_deref()),
@@ -1308,6 +1320,7 @@ impl NativeDecodeSession {
             uses_decode_pool,
             has_plugin_fused,
             position_rank,
+            position_dtype,
             decode_inline: DecodeInlineState::Untried,
             prefill_chunk_size: None,
             prefill_query_padding: true,

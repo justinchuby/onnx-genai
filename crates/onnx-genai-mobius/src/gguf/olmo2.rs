@@ -177,7 +177,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                         key: format!("{stem}.attn_k_norm.weight"),
                         epsilon,
                     },
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: heads,
                     kv_heads: kh,
                     rotary_width: Some(rotary),

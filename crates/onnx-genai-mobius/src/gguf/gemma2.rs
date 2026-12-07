@@ -323,7 +323,9 @@ pub(super) fn resolve(
                     },
                     output: unbiased(&format!("{stem}.attn_output"))?,
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: local.then_some(window),
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder {
+                        window: local.then_some(window),
+                    },
                     query_heads: qh,
                     kv_heads: kh,
                     rotary_width: Some(rotary),

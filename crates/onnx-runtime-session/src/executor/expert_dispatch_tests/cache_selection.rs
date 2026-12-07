@@ -1,0 +1,643 @@
+//! Nonzero CPU-kernel-backed reference target for cache scheduling.
+//! The CPU reference adapter is test-only; GPU validation uses a real plugin.
+//! No GPU performance, residency or resource-accounting claim comes from CPU CI.
+use super::*;
+use onnx_runtime_ep_api::{ExpertCachePolicy, ExpertPlacementPolicy};
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct Observation {
+    compiles: AtomicUsize,
+    calls: AtomicUsize,
+    failures: AtomicBool,
+}
+struct Body {
+    inner: Box<dyn Kernel>,
+    observation: Arc<Observation>,
+}
+impl Kernel for Body {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        self.inner.workspace_requirement(inputs, outputs)
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        self.inner.workspace_requirement_for_execution(
+            inputs,
+            outputs,
+            metadata,
+            output_metadata,
+            cached,
+        )
+    }
+    fn workspace_requirement_for_bound_execution(
+        &self,
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceRequirement> {
+        self.inner
+            .workspace_requirement_for_bound_execution(workspace)
+    }
+    fn execute(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+    }
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.observation.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.execute_in_context(inputs, outputs, context)?;
+        if self.observation.failures.load(Ordering::Relaxed) {
+            return Err(EpError::KernelFailed(
+                "injected cached expert failure after actual computation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+// CPU CI uses the existing Native graph compiler as an independent nonzero
+// reference target. Only this test adapter copies its owned result into the
+// caller's output; production targets must support CallerProvided directly.
+struct ReferenceBody {
+    inner: Box<dyn Kernel>,
+}
+impl ReferenceBody {
+    fn compile(
+        mut request: TensorBodyRequest<'_>,
+        provider: Arc<dyn ExecutionProvider>,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        request.output_storage = onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned;
+        Ok(Self {
+            inner: provider.get_tensor_body_kernel(request)?,
+        })
+    }
+}
+impl Kernel for ReferenceBody {
+    fn workspace_requirement(
+        &self,
+        _: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+            onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+        ))
+    }
+    fn execute(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let results = self.inner.execute_kernel_sized(
+            inputs,
+            &vec![true; outputs.len()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )?;
+        for (result, output) in results.into_iter().zip(outputs) {
+            let result = result.expect("requested reference output");
+            assert_eq!(result.shape, output.shape);
+            assert_eq!(result.dtype, output.dtype);
+            assert_eq!(result.bytes.len(), output.byte_size());
+            // SAFETY: caller lends exclusive live Host output backing of this
+            // checked extent; the owned reference result is a distinct buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    result.bytes.as_ptr(),
+                    output.data_ptr_mut::<u8>(),
+                    result.bytes.len(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+struct Target {
+    reference: bool,
+    inner: Arc<dyn ExecutionProvider>,
+    observation: Arc<Observation>,
+}
+impl ExecutionProvider for Target {
+    fn name(&self) -> &str {
+        "observed native expert cache"
+    }
+    fn device_type(&self) -> onnx_runtime_ir::DeviceType {
+        self.inner.device_type()
+    }
+    fn device_id(&self) -> onnx_runtime_ir::DeviceId {
+        self.inner.device_id()
+    }
+    fn initialize(&mut self, _: &EpConfig) -> onnx_runtime_ep_api::Result<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
+        Ok(())
+    }
+    fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
+        self.inner.workspace_preparation_context()
+    }
+    fn supports_op(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[onnx_runtime_ir::Shape],
+        dtypes: &[DataType],
+        layouts: &[onnx_runtime_ir::TensorLayout],
+    ) -> onnx_runtime_ep_api::KernelMatch {
+        self.inner.supports_op(node, opset, shapes, dtypes, layouts)
+    }
+    fn get_kernel(
+        &self,
+        node: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        self.inner.get_kernel(node, shapes, opset)
+    }
+    fn get_tensor_body_kernel(
+        &self,
+        request: TensorBodyRequest<'_>,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        self.observation.compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Body {
+            inner: if self.reference {
+                Box::new(ReferenceBody::compile(request, self.inner.clone())?)
+            } else {
+                self.inner.get_tensor_body_kernel(request)?
+            },
+            observation: self.observation.clone(),
+        }))
+    }
+    fn allocate(
+        &self,
+        size: usize,
+        alignment: usize,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::DeviceBuffer> {
+        self.inner.allocate(size, alignment)
+    }
+    fn deallocate(
+        &self,
+        buffer: onnx_runtime_ep_api::DeviceBuffer,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.inner.deallocate(buffer)
+    }
+    fn copy(
+        &self,
+        src: &onnx_runtime_ep_api::DeviceBuffer,
+        dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.inner.copy(src, dst, size)
+    }
+    fn copy_async(
+        &self,
+        src: &onnx_runtime_ep_api::DeviceBuffer,
+        dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::Fence> {
+        self.inner.copy_async(src, dst, size)
+    }
+    fn sync(&self) -> onnx_runtime_ep_api::Result<()> {
+        self.inner.sync()
+    }
+}
+fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
+    use onnx_runtime_ir::routed_moe::expert_body::SelectedExpertBody;
+    use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
+    let fixture = fixture_banks(rows, 48, 48, [None, None]);
+    let mut graph = fixture.graph;
+    let original_inputs = graph.inputs.clone();
+    graph.set_inputs(
+        original_inputs
+            .iter()
+            .copied()
+            .filter(|&v| matches!(graph.value(v).name.as_deref(), Some("x" | "router")))
+            .collect(),
+    );
+    for id in original_inputs {
+        if graph.inputs.contains(&id) {
+            continue;
+        }
+        let v = graph.value(id);
+        let name = v.name.as_deref().unwrap();
+        let shape = onnx_runtime_ir::as_static_shape(&v.shape).unwrap();
+        let count = shape.iter().product::<usize>();
+        let bytes = if v.dtype == DataType::Float32 {
+            (0..count)
+                .flat_map(|i| (0.01f32 * (1 + i % 5) as f32).to_le_bytes())
+                .collect()
+        } else {
+            (0..count)
+                .map(|i| {
+                    if name.starts_with('z') {
+                        0x77
+                    } else {
+                        (((i * 7 + 3) % 16) << 4 | ((i * 3 + 1) % 16)) as u8
+                    }
+                })
+                .collect()
+        };
+        graph.set_initializer(
+            id,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+                v.dtype, shape, bytes,
+            ))),
+        );
+    }
+    let reference = unfused_reference(&graph, fixture.banks);
+    onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion
+        .run(&mut graph, &PassContext::new())
+        .unwrap();
+    onnx_runtime_optimizer::routed_moe::RoutedMoeFusion
+        .run(&mut graph, &PassContext::new())
+        .unwrap();
+    let node = graph
+        .nodes
+        .values()
+        .find(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
+        .unwrap();
+    let id = node.id;
+    let bytes = SelectedExpertBody::from_source(&graph, node)
+        .unwrap()
+        .operands()
+        .iter()
+        .map(|o| o.expert_bytes() as u64)
+        .sum();
+    (graph, reference, id, bytes)
+}
+fn configured_impl(
+    graph: Graph,
+    bytes: u64,
+    share: f64,
+    max_rows: usize,
+    hardware: bool,
+) -> (crate::InferenceSession, Arc<Observation>) {
+    if hardware {
+        return hardware_session(graph, bytes, share, max_rows);
+    }
+    let host = provider(Arc::new(WeightStore::new()));
+    let observation = Arc::new(Observation::default());
+    let target = Arc::new(Target {
+        reference: true,
+        inner: host.clone(),
+        observation: observation.clone(),
+    });
+    let cpu = host
+        .fork_with_expert_body_provider(
+            target,
+            vec![0, 1, 2],
+            ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(bytes, share, max_rows).unwrap()),
+        )
+        .unwrap();
+    let session = crate::InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(cpu)
+        .build()
+        .unwrap();
+    (session, observation)
+}
+fn configured(
+    graph: Graph,
+    bytes: u64,
+    share: f64,
+    max_rows: usize,
+) -> (crate::InferenceSession, Arc<Observation>) {
+    configured_impl(graph, bytes, share, max_rows, false)
+}
+fn inputs(rows: usize, router: [f32; 3]) -> (Tensor, Tensor) {
+    (
+        Tensor::from_f32(
+            &[1, rows, 48],
+            &(0..rows * 48)
+                .map(|i| (i as i32 % 17 - 8) as f32 * 0.03125)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        Tensor::from_f32(
+            &[rows, 3],
+            &(0..rows).flat_map(|_| router).collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    )
+}
+fn compare(
+    session: &mut crate::InferenceSession,
+    reference: &mut crate::InferenceSession,
+    rows: usize,
+    router: [f32; 3],
+) {
+    let (x, r) = inputs(rows, router);
+    let args = [("x", &x), ("router", &r)];
+    let expected = reference.run(&args).unwrap()[0].to_vec_f32();
+    let actual = session.run(&args).unwrap()[0].to_vec_f32();
+    assert!(
+        expected.iter().any(|v| v.abs() > 1e-5),
+        "real nonzero expert arithmetic"
+    );
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        assert!(
+            a.is_finite() && (*a - b).abs() <= 0.00015 * (1. + b.abs()),
+            "actual={a},reference={b}"
+        );
+    }
+}
+#[test]
+fn hybrid_cache_warms_keeps_hits_on_target_and_computes_misses_on_cpu() {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, o) = configured(graph, bytes * 2, 1., 1);
+    assert_eq!(o.compiles.load(Ordering::Relaxed), 1);
+    for (router, calls) in [
+        ([4., 3., -2.], 2),
+        ([-2., 4., 3.], 1),
+        ([4., -2., 3.], 1),
+        ([4., 3., -2.], 2),
+    ] {
+        let before = o.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, 1, router);
+        assert_eq!(
+            o.calls.load(Ordering::Relaxed) - before,
+            calls,
+            "router={router:?}; compiles={}",
+            o.compiles.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            o.compiles.load(Ordering::Relaxed),
+            3,
+            "hot expert bodies must not be recompiled/uploaded"
+        );
+    }
+}
+#[test]
+fn hybrid_cache_evicts_only_unselected_experts_and_recovers_after_target_failure() {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, o) = configured(graph, bytes * 2, 0., 1);
+    for (router, compiles) in [([4., 3., -2.], 3), ([-2., 4., 3.], 4), ([4., 3., -2.], 5)] {
+        compare(&mut session, &mut reference, 1, router);
+        assert_eq!(o.compiles.load(Ordering::Relaxed), compiles);
+    }
+    o.failures.store(true, Ordering::Relaxed);
+    let (x, r) = inputs(1, [4., 3., -2.]);
+    let error = session
+        .run(&[("x", &x), ("router", &r)])
+        .expect_err("actual completed target failure");
+    assert!(error.to_string().contains("injected cached expert failure"));
+    o.failures.store(false, Ordering::Relaxed);
+    compare(&mut session, &mut reference, 1, [4., 3., -2.]);
+}
+#[test]
+fn hybrid_cache_bypasses_large_batches_and_uses_cpu_when_one_expert_cannot_fit() {
+    for (rows, budget, max_rows, calls) in [(3, 2u64, 1, 3usize), (1, 0, 1, 0)] {
+        let (graph, original, _, bytes) = fixture(rows);
+        let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+        let (mut session, o) = configured(
+            graph,
+            if budget == 0 {
+                bytes - 1
+            } else {
+                bytes * budget
+            },
+            1.,
+            max_rows,
+        );
+        compare(&mut session, &mut reference, rows, [4., 3., -2.]);
+        assert_eq!(o.compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            o.calls.load(Ordering::Relaxed),
+            if rows == 3 { 2 } else { calls }
+        );
+    }
+}
+#[test]
+fn hybrid_cache_fractional_miss_share_carries_between_requests() {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, o) = configured(graph, bytes * 2, 0.5, 1);
+    for (router, compiles, calls) in [
+        ([4., 3., -2.], 3, 2),
+        ([-2., 4., 3.], 4, 2),
+        ([4., 3., -2.], 4, 1),
+        ([4., 3., -2.], 5, 2),
+        ([-2., 4., 3.], 5, 1),
+    ] {
+        let before = o.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, 1, router);
+        assert_eq!(o.compiles.load(Ordering::Relaxed), compiles);
+        assert_eq!(
+            o.calls.load(Ordering::Relaxed) - before,
+            calls,
+            "router={router:?}; compiles={}",
+            o.compiles.load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an actual compatible Metal/other GPU tensor-body plugin"]
+fn hybrid_cache_gpu_retains_nonzero_experts_and_splits_cpu_misses() {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, o) = configured_impl(graph, bytes * 2, 1., 1, true);
+    for (router, calls) in [
+        ([4., 3., -2.], 2),
+        ([-2., 4., 3.], 1),
+        ([4., -2., 3.], 1),
+        ([4., 3., -2.], 2),
+    ] {
+        let before = o.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, 1, router);
+        assert_eq!(
+            o.calls.load(Ordering::Relaxed) - before,
+            calls,
+            "router={router:?}; compiles={}",
+            o.compiles.load(Ordering::Relaxed)
+        );
+        assert_eq!(o.compiles.load(Ordering::Relaxed), 3);
+    }
+}
+
+#[test]
+fn hybrid_cache_uses_current_mutable_operands_without_retaining_programs() {
+    let (mut graph, mut original, _, bytes) = fixture(1);
+    let scale = graph
+        .values
+        .iter()
+        .find(|(_, v)| v.name.as_deref() == Some("s1"))
+        .map(|(id, _)| id)
+        .unwrap();
+    let shape = onnx_runtime_ir::as_static_shape(&graph.value(scale).shape).unwrap();
+    let mut graph_inputs = graph.inputs.clone();
+    graph_inputs.push(scale);
+    graph.set_inputs(graph_inputs);
+    graph.initializers.remove(&scale);
+    let reference_scale = original
+        .values
+        .iter()
+        .find(|(_, v)| v.name.as_deref() == Some("s1"))
+        .map(|(id, _)| id)
+        .unwrap();
+    let mut reference_inputs = original.inputs.clone();
+    reference_inputs.push(reference_scale);
+    original.set_inputs(reference_inputs);
+    original.initializers.remove(&reference_scale);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, observation) = configured(graph, bytes * 2, 0., 1);
+    let mut previous = None;
+    for factor in [0.01, 0.04, 0.01] {
+        let scales = Tensor::from_f32(&shape, &vec![factor; shape.iter().product()]).unwrap();
+        let (x, router) = inputs(1, [4., 3., -2.]);
+        let args = [("x", &x), ("router", &router), ("s1", &scales)];
+        let expected = reference.run(&args).unwrap()[0].to_vec_f32();
+        let actual = session.run(&args).unwrap()[0].to_vec_f32();
+        assert!(expected.iter().any(|v| v.abs() > 1e-5));
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!(a.is_finite() && (*a - b).abs() <= 0.00015 * (1. + b.abs()));
+        }
+        if let Some(previous) = previous {
+            assert_ne!(actual, previous);
+        }
+        previous = Some(actual);
+    }
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(observation.calls.load(Ordering::Relaxed), 0);
+}
+
+// Exercise the real loader/catalog path: allocator copies of inline tensors
+// deliberately cannot certify the identity of their original immutable owner.
+fn hardware_session(
+    graph: Graph,
+    bytes: u64,
+    share: f64,
+    max_rows: usize,
+) -> (crate::InferenceSession, Arc<Observation>) {
+    use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
+    use onnx_runtime_ep_api::sources::ResourceMappingAdmission;
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use prost::Message;
+    let files = CacheModelFiles(std::env::temp_dir().join(format!(
+        "nxrt-hybrid-experts-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+    std::fs::create_dir(&files.0).unwrap();
+    let mut model =
+        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph)).unwrap();
+    let mut encoded = Vec::new();
+    for tensor in &mut model.graph.as_mut().unwrap().initializer {
+        if tensor.raw_data.is_empty() {
+            continue;
+        }
+        let offset = encoded.len().div_ceil(65536) * 65536;
+        encoded.resize(offset, 0);
+        let len = tensor.raw_data.len();
+        encoded.extend_from_slice(&tensor.raw_data);
+        tensor.raw_data.clear();
+        tensor.data_location = 1;
+        tensor.external_data = [
+            ("location", "banks.bin".to_string()),
+            ("offset", offset.to_string()),
+            ("length", len.to_string()),
+        ]
+        .into_iter()
+        .map(
+            |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+                key: key.into(),
+                value,
+            },
+        )
+        .collect();
+    }
+    std::fs::write(files.0.join("banks.bin"), encoded).unwrap();
+    let model_path = files.0.join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        256 << 20,
+        0,
+    )));
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(
+                    onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let domain = host.resource_domain().unwrap().clone();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let path = std::path::PathBuf::from(
+        std::env::var_os("NXRT_HYBRID_MOE_TEST_PLUGIN").expect("set a real plugin image"),
+    );
+    let factory = onnx_runtime_ep_api::abi::native_arena::NativeArenaFactory::load(&path).unwrap();
+    let scopes = [
+        ResourceClass::Weights,
+        ResourceClass::SessionWorkspace,
+        ResourceClass::StepWorkspace,
+    ]
+    .into_iter()
+    .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+    .collect();
+    let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
+    let device = std::env::var("NXRT_HYBRID_MOE_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let name = std::env::var("NXRT_HYBRID_MOE_TEST_PROVIDER").unwrap_or_else(|_| "ml_drift".into());
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(path, None, &name, &device, host.clone())
+            .unwrap()
+            .without_cpu_fallback(),
+    );
+    let observation = Arc::new(Observation::default());
+    let target = Arc::new(Target {
+        reference: false,
+        inner: plugin,
+        observation: observation.clone(),
+    });
+    let cpu = host
+        .fork_with_expert_body_provider(
+            target,
+            vec![0, 1, 2],
+            ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(bytes, share, max_rows).unwrap()),
+        )
+        .unwrap();
+    let session = crate::InferenceSession::builder()
+        .model(&model_path)
+        .execution_provider(cpu)
+        .execution_resources(resources)
+        .external_weight_mapping_admission(Arc::new(
+            ResourceMappingAdmission::new(funding).unwrap(),
+        ))
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    // The mapped store/catalog retain the source after the loader's files close.
+    drop(files);
+    (session, observation)
+}
+
+struct CacheModelFiles(std::path::PathBuf);
+impl Drop for CacheModelFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

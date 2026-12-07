@@ -179,7 +179,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     qkv: super::projection::qkv(&tensors, &stem, [hidden, kh * d, kh * d])?,
                     output: projection(&tensors, &format!("{stem}.attn_output")),
                     query_key_norm,
-                    attention_window: None,
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder { window: None },
                     query_heads: heads,
                     kv_heads: kh,
                     rotary_width: Some(rotary),

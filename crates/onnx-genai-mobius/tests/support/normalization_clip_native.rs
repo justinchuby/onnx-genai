@@ -143,7 +143,9 @@ fn config(
                     } else {
                         QueryKeyNorm::None
                     },
-                    attention_window: None,
+                    mask: onnx_genai_mobius::models::dense::CausalMaskPolicy::AppendOrder {
+                        window: None,
+                    },
                     query_heads: 2,
                     kv_heads: 1,
                     rotary_width: Some(2),

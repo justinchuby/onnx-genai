@@ -161,7 +161,9 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     },
                     output: projection(&tensors, &format!("{stem}.attn_output")),
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: (window != 0).then_some(window),
+                    mask: crate::models::dense::CausalMaskPolicy::AppendOrder {
+                        window: (window != 0).then_some(window),
+                    },
                     query_heads: qh,
                     kv_heads: kh,
                     rotary_width,

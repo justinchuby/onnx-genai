@@ -2,7 +2,6 @@
 //!
 //! Pure code motion from `decode.rs`: I/O resolution for the decode step.
 
-use super::values::ensure_i64;
 use super::*;
 use onnx_genai_model_io::io_roles::{
     is_rank_one_or_two_sequence, is_rank_one_to_three_output, is_rank_three_sequence, resolve_port,
@@ -153,13 +152,13 @@ fn resolve_position_program(
         return Ok(io.position_ids_input.clone());
     };
     if program.rank == 0 {
-        anyhow::bail!("pipeline.positions.rank must be at least 1");
+        anyhow::bail!("internal position program coordinate rank must be at least 1");
     }
     if let Some(io_input) = io.position_ids_input.as_deref()
         && io_input != program.input
     {
         anyhow::bail!(
-            "pipeline.positions.input '{}' does not match decoder io.position_ids_input '{}'; declare the same graph port in both metadata sections",
+            "internal position program input '{}' does not match decoder io.position_ids_input '{}'; bind the same actual graph port in the position program and decoder IO contract",
             program.input,
             io_input
         );
@@ -168,7 +167,7 @@ fn resolve_position_program(
         && axes.len() != program.rank
     {
         anyhow::bail!(
-            "pipeline.positions declares rank {} but {} axis labels {:?}; provide exactly one label per position axis",
+            "internal position program declares rank {} but {} axis labels {:?}; provide exactly one label per coordinate axis",
             program.rank,
             axes.len(),
             axes
@@ -179,12 +178,14 @@ fn resolve_position_program(
         .as_ref()
         .is_some_and(|sections| sections.contains(&0))
     {
-        anyhow::bail!("pipeline.positions.sections must contain only positive section sizes");
+        anyhow::bail!(
+            "internal position program sections must contain only positive section sizes"
+        );
     }
     let dtype = program.dtype.as_deref().unwrap_or("int64");
-    if dtype != "int64" {
+    if !matches!(dtype, "int64" | "int32") {
         anyhow::bail!(
-            "pipeline.positions declares dtype '{dtype}', but the engine currently supports generated position tensors only as int64"
+            "internal position program declares dtype '{dtype}'; generated positions require int64 or int32 matching the actual graph input"
         );
     }
     let continuation = program
@@ -193,7 +194,7 @@ fn resolve_position_program(
         .unwrap_or("linear_increment");
     if !matches!(continuation, "linear_increment" | "carry_max" | "from_grid") {
         anyhow::bail!(
-            "pipeline.positions declares unsupported continuation '{continuation}'; supported continuations: linear_increment, carry_max, from_grid"
+            "internal position program declares unsupported continuation '{continuation}'; use linear_increment, carry_max or from_grid"
         );
     }
     let input = session
@@ -202,12 +203,23 @@ fn resolve_position_program(
         .find(|info| info.name == program.input)
         .with_context(|| {
             format!(
-                "pipeline.positions declares input '{}' but the decoder graph does not expose it; graph inputs: {:?}",
+                "internal position program declares input '{}' but the decoder graph does not expose it; bind an actual graph input from {:?}",
                 program.input,
                 session.input_names()
             )
         })?;
-    ensure_i64(input)?;
+    let declared_dtype = if dtype == "int32" {
+        DataType::Int32
+    } else {
+        DataType::Int64
+    };
+    anyhow::ensure!(
+        input.dtype == declared_dtype,
+        "position input '{}' graph dtype {:?} disagrees with position program dtype '{}'; declare the actual graph dtype in the position program",
+        input.name,
+        input.dtype,
+        dtype
+    );
     validate_position_shape(input, program.rank)?;
     Ok(Some(program.input.clone()))
 }
@@ -224,7 +236,7 @@ pub(super) fn validate_position_shape(info: &TensorInfo, rank: usize) -> anyhow:
     let expected_tensor_rank = if rank == 1 { 2 } else { 3 };
     if info.shape.len() != expected_tensor_rank {
         anyhow::bail!(
-            "position input '{}' has shape {:?}, but metadata rank {} requires tensor shape {}",
+            "position input '{}' has shape {:?}, but resolved coordinate rank {} requires tensor shape {}",
             info.name,
             info.shape,
             rank,
@@ -237,7 +249,7 @@ pub(super) fn validate_position_shape(info: &TensorInfo, rank: usize) -> anyhow:
     }
     if rank > 1 && info.shape[0] > 0 && info.shape[0] != rank as i64 {
         anyhow::bail!(
-            "position input '{}' has leading axis dimension {}, but pipeline.positions.rank is {}",
+            "position input '{}' has leading axis dimension {}, but internal position program coordinate rank is {}",
             info.name,
             info.shape[0],
             rank
@@ -266,7 +278,7 @@ impl ResolvedIo {
             None => {
                 if positions.is_some() {
                     anyhow::bail!(
-                        "pipeline.positions requires an explicit decoder io block so its position input can be validated"
+                        "an internal position program requires an explicit decoder IO contract so its actual position input can be validated"
                     );
                 }
                 Self::from_structure(session)
@@ -771,5 +783,52 @@ mod reference_typed_state_admission_tests {
             admit(&graph, &io).is_ok(),
             "legacy directly-declared fixed pairs retain their zero default"
         );
+    }
+}
+
+#[cfg(test)]
+mod position_dtype_tests {
+    use super::*;
+    #[test]
+    fn position_program_dtype_must_agree_with_graph_port() {
+        let graph = onnx_genai_model_io::GraphIoMetadata::new(
+            vec![TensorInfo {
+                name: "coordinates".into(),
+                dtype: DataType::Int32,
+                shape: vec![1, -1],
+            }],
+            vec![],
+        );
+        let io = onnx_genai_metadata::DecoderAbi {
+            position_ids_input: Some("coordinates".into()),
+            ..Default::default()
+        };
+        let mut program = PositionProgram {
+            input: "coordinates".into(),
+            rank: 1,
+            tensor_rank: None,
+            generation: None,
+            axes: None,
+            sections: None,
+            dtype: Some("int32".into()),
+            continuation: None,
+            processor_summaries: None,
+        };
+        assert_eq!(
+            resolve_position_program(&graph, &io, Some(&program))
+                .unwrap()
+                .as_deref(),
+            Some("coordinates")
+        );
+        program.dtype = Some("int64".into());
+        let error = resolve_position_program(&graph, &io, Some(&program))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("coordinates") && error.contains("Int32") && error.contains("int64"),
+            "{error}"
+        );
+        program.dtype = Some("float32".into());
+        assert!(resolve_position_program(&graph, &io, Some(&program)).is_err());
     }
 }
