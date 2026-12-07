@@ -2902,6 +2902,151 @@ fn check_quantized_conv(
     Ok(())
 }
 
+fn check_gather_block_quantized(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (bits, dims, explicit_zero) in [
+        (2, vec![3, 2], true),
+        (4, vec![3], true),
+        (4, vec![3], false),
+        (8, vec![3], true),
+    ] {
+        let width = 36usize;
+        let components = 8 / bits;
+        let block = 16;
+        let groups = width.div_ceil(block);
+        let rows = dims.iter().product::<usize>();
+        let inner = rows / dims[0];
+        let mask = (1 << bits) - 1;
+        let codes = (0..rows)
+            .flat_map(|row| (0..width).map(move |col| ((col * 3 + row * 5) & mask) as u8))
+            .collect::<Vec<_>>();
+        let zeros = (0..rows)
+            .flat_map(|row| (0..groups).map(move |group| ((group * 7 + row * 3) & mask) as u8))
+            .collect::<Vec<_>>();
+        let scales = (0..rows)
+            .flat_map(|row| (0..groups).map(move |group| (row + group + 1) as f32 * 0.25))
+            .collect::<Vec<_>>();
+        let pack = |values: &[u8], stride| {
+            values
+                .chunks_exact(stride)
+                .flat_map(|row| {
+                    row.chunks(components).map(move |codes| {
+                        codes
+                            .iter()
+                            .enumerate()
+                            .fold(0, |byte, (i, code)| byte | (code << (i * bits)))
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut data_shape = dims.clone();
+        data_shape.push(width / components);
+        let data = Tensor::from_raw(DataType::Uint8, data_shape, &pack(&codes, width))?;
+        let indices_shape = if explicit_zero { vec![2, 2] } else { vec![] };
+        let (index_type, index_bytes) = if explicit_zero {
+            (
+                DataType::Int64,
+                [2i64, -3, -1, 1]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (DataType::Int32, 1i32.to_le_bytes().to_vec())
+        };
+        let indices = Tensor::from_raw(index_type, indices_shape.clone(), &index_bytes)?;
+        let mut scale_shape = dims.clone();
+        scale_shape.push(groups);
+        let scales_tensor = Tensor::from_f32(&scale_shape, &scales)?;
+        let mut zero_shape = dims.clone();
+        zero_shape.push(groups.div_ceil(components));
+        let zeros_tensor = Tensor::from_raw(DataType::Uint8, zero_shape, &pack(&zeros, groups))?;
+        let mut feeds = vec![
+            ("data", &data),
+            ("indices", &indices),
+            ("scale", &scales_tensor),
+        ];
+        if explicit_zero {
+            feeds.push(("zero_points", &zeros_tensor));
+        }
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let slots = feeds
+            .iter()
+            .map(|(name, tensor)| {
+                let id = graph.create_named_value(
+                    *name,
+                    tensor.dtype,
+                    static_shape(tensor.shape.clone()),
+                );
+                graph.add_input(id);
+                Some(id)
+            })
+            .collect();
+        let mut output_shape = indices_shape;
+        output_shape.extend_from_slice(&dims[1..]);
+        output_shape.push(width);
+        let output =
+            graph.create_named_value("y", DataType::Float32, static_shape(output_shape.clone()));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "GatherBlockQuantized", slots, vec![output]);
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("bits".into(), Attribute::Int(bits as i64));
+        node.attributes
+            .insert("block_size".into(), Attribute::Int(block as i64));
+        node.attributes.insert(
+            "gather_axis".into(),
+            Attribute::Int(-(data.shape.len() as i64)),
+        );
+        node.attributes
+            .insert("quantize_axis".into(), Attribute::Int(-1));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let result = session.run(&feeds)?;
+        let selected: &[usize] = if explicit_zero { &[2, 0, 2, 1] } else { &[1] };
+        let mut expected = Vec::new();
+        for &outer in selected {
+            for row in outer * inner..(outer + 1) * inner {
+                for col in 0..width {
+                    let scale_index = row * groups + col / block;
+                    let zero = if explicit_zero {
+                        i32::from(zeros[scale_index])
+                    } else {
+                        1 << (bits - 1)
+                    };
+                    let code = i32::from(codes[row * width + col]);
+                    expected.extend(((code - zero) as f32 * scales[scale_index]).to_le_bytes());
+                }
+            }
+        }
+        anyhow::ensure!(
+            result[0].shape == output_shape && result[0].as_bytes() == expected,
+            "strict GatherBlockQuantized bits={bits} explicit_zero={explicit_zero} shape {:?}: got {:?}, expected {expected:?}",
+            result[0].shape,
+            result[0].as_bytes(),
+        );
+        if !explicit_zero {
+            let bad = Tensor::from_raw(index_type, vec![], &(-4i32).to_le_bytes())?;
+            feeds[1].1 = &bad;
+            let error = session
+                .run(&feeds)
+                .err()
+                .context("accepted an out-of-range quantized embedding index")?;
+            anyhow::ensure!(
+                format!("{error:#}").contains("index -4 is outside [-3, 3)"),
+                "{error:#}"
+            );
+        }
+        println!(
+            "PASS: strict GatherBlockQuantized {bits}-bit, explicit zeros {explicit_zero}, packed row tails, signed IDs and FP32 bytes"
+        );
+    }
+    Ok(())
+}
+
 fn check_matmul_nbits(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -10162,6 +10307,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_gather_block_quantized(build)?;
     check_quantized_conv(build)?;
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;

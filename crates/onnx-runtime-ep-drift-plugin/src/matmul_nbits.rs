@@ -154,7 +154,7 @@ struct NBitsKernel {
     zero_bytes: usize,
 }
 
-fn packed_words(bytes: &[u8]) -> impl Iterator<Item = i32> + '_ {
+pub(super) fn packed_words(bytes: &[u8]) -> impl Iterator<Item = i32> + '_ {
     bytes.chunks(4).map(|chunk| {
         let mut word = [0; 4];
         word[..chunk.len()].copy_from_slice(chunk);

@@ -29,6 +29,7 @@ mod einsum;
 mod eye_like;
 mod feature_vectorizer;
 mod fourier;
+mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
 mod loss;
@@ -131,6 +132,7 @@ struct Backend {
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
+    compile_gather_block_quantized: gather_block_quantized::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
     compile_attention: attention::Compile,
@@ -229,6 +231,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_matmul_nbits: *library
                     .get(b"nxrt_drift_compile_matmul_nbits")
+                    .map_err(symbol_error)?,
+                compile_gather_block_quantized: *library
+                    .get(b"nxrt_drift_compile_gather_block_quantized")
                     .map_err(symbol_error)?,
                 compile_matmul_integer: *library
                     .get(b"nxrt_drift_compile_matmul_integer")
@@ -1626,6 +1631,10 @@ impl ExecutionProvider for DriftProvider {
                 return rotary::Rotary::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
+            if node.op_type == "GatherBlockQuantized" {
+                return gather_block_quantized::Gather::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "MatMulNBits" {
                 return matmul_nbits::MatMulNBits::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -2070,6 +2079,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(spec) = rotary::Rotary::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
+        }
+        if let Some(spec) = gather_block_quantized::Gather::parse(node, opset, shapes) {
+            return spec.compile(&self.backend);
         }
         if let Some(spec) = matmul_nbits::MatMulNBits::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

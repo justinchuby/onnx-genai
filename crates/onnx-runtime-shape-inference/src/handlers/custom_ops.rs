@@ -778,7 +778,12 @@ pub fn rotary_embedding(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
 pub fn gather_block_quantized(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let gather_axis = int_attr(ctx, "gather_axis", 0)?;
     let bits = int_attr(ctx, "bits", 4)?;
-    if gather_axis != 0 || bits <= 0 {
+    if (gather_axis != 0
+        && ctx
+            .input_shape(0)
+            .is_none_or(|shape| gather_axis != -(shape.len() as i64)))
+        || bits <= 0
+    {
         return Ok(());
     }
     // Only uint8-packed data stores several sub-byte elements per byte and needs

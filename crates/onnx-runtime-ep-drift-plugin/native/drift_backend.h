@@ -238,6 +238,12 @@ nxrt_drift_compile_quantized_conv(const int32_t dimensions[9], const int32_t *ax
                                  size_t bias, int32_t lower, int32_t upper,
                                  char *error, size_t error_size);
 
+// Geometry is table rows, subrows per index, index count, logical width,
+// scale groups, block size, bit width, words per row, and optional zero words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_gather_block_quantized(const int32_t geometry[9], char *error,
+                                        size_t error_size);
+
 // MatMulNBits consumes packed little-endian words, FP32 scales, and optional
 // packed zero points, INT32 group indices and FP32 bias in that order.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
