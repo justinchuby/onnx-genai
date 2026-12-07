@@ -4,7 +4,17 @@ on:
   pull_request:
     paths:
       - ".github/workflows/drift-ep.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/onnx-genai-engine/**"
+      - "crates/onnx-runtime-ep-api/**"
+      - "crates/onnx-runtime-ep-cpu/**"
       - "crates/onnx-runtime-ep-drift-plugin/**"
+      - "crates/onnx-runtime-ep-plugin/**"
+      - "crates/onnx-runtime-ir/**"
+      - "crates/onnx-runtime-loader/**"
+      - "crates/onnx-runtime-session/**"
+      - "crates/onnx-runtime-shape-inference/**"
   workflow_dispatch:
 
 permissions:
