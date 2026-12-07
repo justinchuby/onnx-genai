@@ -80,7 +80,8 @@ impl TopK {
         let Some((&data, trailing)) = dtypes.split_first() else {
             return false;
         };
-        Self::storage(data).is_some_and(|storage| storage < 3 || opset >= 11)
+        Self::storage(data).is_some()
+            && (!data.is_int() || opset >= 11)
             && self
                 .elements
                 .checked_mul(data.byte_size())
@@ -105,6 +106,7 @@ impl TopK {
             DataType::Uint16 => 8,
             DataType::Int8 => 9,
             DataType::Uint8 => 10,
+            DataType::Float64 => 11,
             _ => return None,
         })
     }

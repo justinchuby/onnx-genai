@@ -1183,6 +1183,7 @@ static TopKStorage ParseTopKStorage(int mode) {
     case 8: return {2, 0, false, false};
     case 9: return {1, 0, true, false};
     case 10: return {1, 0, false, false};
+    case 11: return {8, 0x7ff00000, false, false};
     default: throw std::invalid_argument("ML Drift TopK has an unsupported storage mode");
   }
 }
@@ -1198,6 +1199,7 @@ static TopKSelection SelectTopK(
     const std::optional<ml_drift::TensorHandle> &input_upper,
     int axis, int k, bool largest, TopKStorage storage) {
   using namespace ml_drift;
+  const bool fp64 = storage.bytes == 8 && storage.infinity_payload != 0;
   int perm[] = {0, 1, 2, 3};
   std::swap(perm[axis], perm[3]);
   const BHWC permutation(perm[0], perm[1], perm[2], perm[3]);
@@ -1279,12 +1281,23 @@ MAIN_FUNCTION($0) {
               uint upper_payload = ucl::Reinterpret<int, uint>(source_upper[in_lane]);
               uint key = upper_payload;
               uint low = payload;
-              if (args.largest == 0) low = ~low;
 )";
   } else {
     op->code_ += "              uint key = payload;\n              uint low = 0u;\n";
   }
-  if (storage.infinity_payload) {
+  if (fp64) {
+    // Use only integer words, including the sign, exponent, and fraction
+    // tests. Preserve the original pair when recording the winning value.
+    op->code_ += R"(
+              uint magnitude = upper_payload & 0x7fffffffu;
+              uint infinity = ucl::Convert<uint>(args.infinity_payload);
+              bool nan = magnitude > infinity || (magnitude == infinity && payload != 0u);
+              bool zero = magnitude == 0u && payload == 0u;
+              bool negative = !zero && (upper_payload & 0x80000000u) != 0u;
+              key = negative ? ~upper_payload : magnitude ^ 0x80000000u;
+              if (negative) low = ~low;
+)";
+  } else if (storage.infinity_payload) {
     op->code_ += R"(
               uint magnitude = payload & 32767u;
               uint order_bits = magnitude == 0u ? 0u : payload << 16u;
@@ -1292,7 +1305,7 @@ MAIN_FUNCTION($0) {
   } else if (storage.fp32) {
     op->code_ += "              uint order_bits = payload;\n";
   }
-  if (storage.infinity_payload || storage.fp32) {
+  if (!fp64 && (storage.infinity_payload || storage.fp32)) {
     op->code_ += R"(
               key = order_bits ^ 0x80000000u;
               if ((order_bits & 0x80000000u) != 0u) key = ~order_bits;
@@ -1301,7 +1314,10 @@ MAIN_FUNCTION($0) {
     op->code_ += "              key ^= ucl::Reinterpret<int, uint>(args.sign_mask);\n";
   }
   op->code_ += "              if (args.largest == 0) key = ~key;\n";
-  if (storage.infinity_payload) {
+  if (upper) op->code_ += "              if (args.largest == 0) low = ~low;\n";
+  if (fp64) {
+    op->code_ += "              if (nan) { key = 0u; low = 0u; }\n";
+  } else if (storage.infinity_payload) {
     // NaNs come after ordered values in both selection directions.
     op->code_ += "              if (magnitude > ucl::Convert<uint>(args.infinity_payload)) key = 0u;\n";
   }

@@ -180,7 +180,7 @@ enum NxrtDriftLayoutOp {
 
 // TopK parameters are axis, K, largest and storage:
 // 0 = FP32, 1 = FP16, 2 = BF16, 3 = INT32, 4 = UINT32, 5 = INT64,
-// 6 = UINT64, 7 = INT16, 8 = UINT16, 9 = INT8, 10 = UINT8.
+// 6 = UINT64, 7 = INT16, 8 = UINT16, 9 = INT8, 10 = UINT8, 11 = FP64.
 // Narrow values pack into INT32 ports; 64-bit values use low/high words.
 // Indices on the wire are INT32 and widen to INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

@@ -9431,6 +9431,94 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
         "PASS: serialized integer TopK compares exact signed and unsigned payloads through INT64/UINT64"
     );
 
+    let double_bits = [
+        0x7ff0_0000_0000_0001_u64,
+        0x8000_0000_0000_0000,
+        0,
+        1,
+        0x8000_0000_0000_0001,
+        0x3ff0_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x7ff0_0000_0000_0000,
+        0xfff8_0000_0000_0001,
+        0x7ff8_0000_0000_0000,
+        0x8010_0000_0000_0000,
+        0x4340_0000_0000_0000,
+        0x4340_0000_0000_0001,
+        0xc340_0000_0000_0000,
+        0xc340_0000_0000_0001,
+        0xffef_ffff_ffff_ffff,
+        0x7fef_ffff_ffff_ffff,
+        0xfff0_0000_0000_0002,
+    ];
+    let raw: Vec<_> = double_bits
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let data = Tensor::from_raw(DataType::Float64, vec![3, 7], &raw)?;
+    for (opset, axis, largest) in [
+        (1, -1, true),
+        (10, 0, true),
+        (11, 0, false),
+        (24, -1, false),
+    ] {
+        let mut session = build(DataType::Float64, opset, axis, largest, false)
+            .with_context(|| format!("strict FP64 TopK opset {opset}, axis {axis}"))?;
+        let (outer, extent, inner) = if axis < 0 { (3, 7, 1) } else { (1, 3, 7) };
+        let counts = if opset < 10 {
+            vec![3]
+        } else {
+            vec![1, extent, 2]
+        };
+        for count in counts {
+            let k = Tensor::from_raw(DataType::Int64, vec![1], &(count as i64).to_le_bytes())?;
+            let results = if opset < 10 {
+                session.run(&[("x", &data)])?
+            } else {
+                session.run(&[("x", &data), ("k", &k)])?
+            };
+            let mut expected_indices = vec![0; outer * count * inner];
+            let mut expected_bytes = vec![0; expected_indices.len() * 8];
+            for out in 0..outer {
+                for stride in 0..inner {
+                    let source = |index| double_bits[(out * extent + index) * inner + stride];
+                    let mut order = (0..extent).collect::<Vec<_>>();
+                    order.sort_by(|&i, &j| {
+                        let (left, right) = (f64::from_bits(source(i)), f64::from_bits(source(j)));
+                        let numeric = match (left.is_nan(), right.is_nan()) {
+                            (true, true) => std::cmp::Ordering::Equal,
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (false, true) => std::cmp::Ordering::Less,
+                            (false, false) if largest => right.partial_cmp(&left).unwrap(),
+                            (false, false) => left.partial_cmp(&right).unwrap(),
+                        };
+                        numeric.then(i.cmp(&j))
+                    });
+                    for (position, &index) in order[..count].iter().enumerate() {
+                        let dst = (out * count + position) * inner + stride;
+                        expected_indices[dst] = index as i64;
+                        expected_bytes[dst * 8..(dst + 1) * 8]
+                            .copy_from_slice(&source(index).to_le_bytes());
+                    }
+                }
+            }
+            let shape = if axis < 0 { [3, count] } else { [count, 7] };
+            assert_eq!(results[0].dtype, DataType::Float64);
+            assert_eq!(results[0].shape, shape);
+            assert_eq!(
+                results[0].as_bytes(),
+                expected_bytes,
+                "FP64 TopK opset {opset}, axis {axis}"
+            );
+            assert_eq!(results[1].shape, shape);
+            assert_eq!(results[1].to_vec_i64(), expected_indices);
+        }
+    }
+    println!("PASS: serialized FP64 TopK preserves both raw words for subnormals, NaNs and ties");
+
     let bf16_boundary = build(DataType::BFloat16, 23, -1, true, false)
         .err()
         .expect("serialized BF16 TopK must reject opset 23");
