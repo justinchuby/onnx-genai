@@ -69,3 +69,7 @@ harness = false
 name = "expert_cost_calibration"
 harness = false
 required-features = ["expert-cost-calibration"]
+
+[[bench]]
+name = "ml_drift_decoder"
+harness = false

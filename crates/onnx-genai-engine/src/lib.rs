@@ -160,9 +160,10 @@ pub use native_decode::{
     CompressedRecordStateInfo, CompressedStateLoadRefusal, CompressedStatePathStats,
     CompressedStateTensorPhase, CompressedStateTransitionRefusal, CudaGraphDebugStats,
     CudaKvDebugStats, NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES,
-    NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeCudaOptions,
-    NativeDecodeMetadataRefusal, NativeDecodeSession, NativeRecurrentSnapshot,
-    NativeStateOperation, NativeStateOperationRefusal, compressed_state_map_lookups,
+    NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeCudaOptions, NativeDecodeExtent,
+    NativeDecodeMetadataRefusal, NativeDecodeSession, NativeExternalKvBuffer,
+    NativeExternalKvDecoder, NativeRecurrentSnapshot, NativeStateOperation,
+    NativeStateOperationRefusal, compressed_state_map_lookups,
     native_cuda_provider_construction_attempts,
 };
 pub use native_decode_device::{NativeDecodeDevice, NativePluginHostArenaCapacities};

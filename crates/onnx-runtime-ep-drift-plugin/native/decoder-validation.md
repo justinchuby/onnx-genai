@@ -5,9 +5,9 @@ the model's batch, query and cache dimensions before provider compilation.
 Each binding names a model port and axis. The Session applies the supplied
 extent throughout the graph wherever that ONNX dimension symbol occurs.
 
-The Session example compares standalone CPU with the ML Drift plugin on one
+The Session benchmark compares standalone CPU with the ML Drift plugin on one
 multi-token prefill and one cached, single-token decode. Each Session receives
-its own prefill-produced key/value tensors. The example compares all logits
+its own prefill-produced key/value tensors. The benchmark compares all logits
 and caches, checks greedy token agreement, and requires a trace event for each
 compiled Drift partition. Remaining nodes run on the native CPU provider and
 are reported separately. Use the strict Session integration test to verify
@@ -29,13 +29,13 @@ printf '%s  %s\n' \
 python crates/onnx-runtime-ep-drift-plugin/native/decoder_prepare.py "$model_dir/model.onnx" "$model_dir/model-inferred.onnx"
 cargo build -p onnx-runtime-ep-drift-plugin
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  cargo run -p onnx-runtime-session --example ml_drift_decoder -- \
+  cargo bench -p onnx-runtime-session --bench ml_drift_decoder -- \
   "$model_dir/model-inferred.onnx" \
   target/debug/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 8
 ```
 
 Preparation uses the Python ONNX package. It adds type and shape annotations
-because the original export omits intermediate value information. The example
+because the original export omits intermediate value information. The benchmark
 specializes input/output sequence and cache extents independently for prefill
 and decode to exercise the plugin's current static shape support. The command
 takes explicit token IDs so it does not require a tokenizer or text sampling.
@@ -47,7 +47,7 @@ compiled Metal partitions, with 572 host nodes remaining in each plan. The maxim
 difference across logits and caches was approximately 0.000005 for prefill
 and 0.000003 for decode. CPU and the mixed path selected token IDs 38513 and
 3419 for the two respective phases. These are parity and placement results
-for this shape and host-staged implementation. The example reports Session
+for this shape and host-staged implementation. The benchmark reports Session
 construction time and median execution separately for each device and
 phase.
 
@@ -156,14 +156,13 @@ and 0.046339 for nxrt CPU. These prompts did not pass the parity gate
 and are excluded from the timing table.
 
 ```sh
-cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib \
-  -p onnx-runtime-session --example ml_drift_decoder
+cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib
 NXRT_DECODER_REQUIRE_FULL_EP=1 \
   NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
 NXRT_DECODER_REQUIRE_FULL_EP=1 \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   /absolute/path/libonnxruntime_mlx_ep.dylib 1,42,314 5 mlx
 ```
 
@@ -222,7 +221,7 @@ currently a capability of the Metal backend.
 NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_SHARED_KV=1 \
   NXRT_DRIFT_DECODE_STEPS=2 \
   NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
 ```
 

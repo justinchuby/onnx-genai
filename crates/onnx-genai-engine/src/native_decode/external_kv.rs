@@ -167,7 +167,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .checked_add(query)
             .context("external KV prefix length overflows")?;
         let profile = (query, past);
-        if self
+        let mut pending = if self
             .executor
             .as_ref()
             .is_none_or(|(active, _)| *active != profile)
@@ -201,11 +201,13 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
                 format!("compile external KV decoder for query {query} and past {past}")
             })?;
             let decoder = NativeDecodeSession::from_session_with_io(session, &self.abi)?;
-            self.executor = Some((profile, decoder));
-        }
-        let (_, decoder) = self
-            .executor
+            Some((profile, decoder))
+        } else {
+            None
+        };
+        let (_, decoder) = pending
             .as_mut()
+            .or(self.executor.as_mut())
             .context("external KV executor was not prepared")?;
         let mut next = BTreeMap::new();
         let mut bindings = Vec::with_capacity(decoder.present_to_past.len() + self.past.len());
@@ -267,6 +269,9 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .map(|binding| binding.transfer_stats())
             .collect();
         drop(bindings);
+        if let Some(executor) = pending {
+            self.executor = Some(executor);
+        }
         self.past = next;
         self.prefix_len = total;
         Ok(result)

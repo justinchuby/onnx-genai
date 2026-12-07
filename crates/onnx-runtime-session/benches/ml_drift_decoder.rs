@@ -16,7 +16,7 @@ use onnx_runtime_loader::{OnnxLoadLimits, WeightStore, load_model_with_weights};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use onnx_runtime_tracer::TraceContext;
 
-#[path = "support/drift_shared_cache.rs"]
+#[path = "drift_decoder/shared_cache.rs"]
 mod drift_shared_cache;
 use drift_shared_cache::{Cache, SharedBackend, SharedStep};
 
@@ -410,7 +410,15 @@ fn report(phase: &str, reference: &Run, actual: &Run) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // Cargo passes --bench to custom benchmark harnesses.
+    let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.last().is_some_and(|arg| arg == "--bench") {
+        args.pop();
+    }
+    // Practically, cargo test --all-targets has no model or plugin arguments.
+    if args.is_empty() {
+        return Ok(());
+    }
     let [model, plugin, tokens, repeats, device @ ..] = args.as_slice() else {
         return Err(invalid(
             "usage: ml_drift_decoder MODEL.onnx EP_LIBRARY TOKEN,TOKEN,... REPEATS [DEVICE_LABEL]",

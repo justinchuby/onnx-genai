@@ -52,7 +52,13 @@ disabled. The [decoder validation](decoder-validation.md) compares ONNX
 prefill and cached decode logits and KV outputs against nxrt CPU, with
 an option to require every runtime node to execute through the EP.
 
-The native GenAI decoder also has an opt-in SmolLM2 hardware test. Run it
+For Metal shared KV, construct `onnx_genai_engine::NativeExternalKvDecoder`
+with the strict plugin device, the model's decoder ABI and its varying port
+axes. Call `forward` with a device allocator for each prompt or token batch.
+For other backends, use `NativeDecodeSession` with the selected plugin and
+explicit shape overrides.
+
+The native GenAI decoder has an opt-in SmolLM2 hardware test. Run it
 with an ONNX export and the matching plugin and backend libraries:
 
 ```sh
@@ -71,9 +77,9 @@ and both cached decode steps against the native CPU decoder. Set
 that vary with query and prefix length, and a shared allocator. The cursor
 binds each present output to a fresh shared allocation and passes it to
 the next executor as the corresponding past input. A failed forward
-keeps the last committed prefix. Changing shapes recompiles the executor
-from the same admitted model and original weight store. Report profile
-compilation separately from GPU execution timing.
+keeps the last committed prefix and its compiled shape profile. Changing
+shapes recompiles the executor from the same admitted model and original
+weight store. Report profile compilation separately from GPU execution timing.
 
 ## Platform evidence
 

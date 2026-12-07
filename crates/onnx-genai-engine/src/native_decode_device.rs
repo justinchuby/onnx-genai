@@ -325,6 +325,11 @@ mod tests {
                 external.as_mut().zip(shared_backend.as_ref())
             {
                 if stage == "decode 1" {
+                    let previous_graph = std::ptr::from_ref(
+                        cursor
+                            .compiled_graph()
+                            .expect("prefill has a committed profile"),
+                    );
                     let error = cursor
                         .forward(&query, |_, _| {
                             anyhow::bail!("injected shared KV allocation failure")
@@ -337,6 +342,10 @@ mod tests {
                         })?;
                     assert!(format!("{error:#}").contains("injected shared KV allocation failure"));
                     assert_eq!(cursor.prefix_len(), past);
+                    assert_eq!(
+                        cursor.compiled_graph().map(std::ptr::from_ref),
+                        Some(previous_graph)
+                    );
                     assert_eq!(
                         cursor.cached_buffers().count(),
                         abi.kv_inputs.as_ref().unwrap().len()
