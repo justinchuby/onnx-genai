@@ -120,7 +120,8 @@ bool IsUnary(uint32_t op) {
   return (op >= NXRT_DRIFT_COS && op <= NXRT_DRIFT_SQRT) ||
          (op >= NXRT_DRIFT_ABS && op <= NXRT_DRIFT_SIGN) ||
          (op >= NXRT_DRIFT_MISH && op <= NXRT_DRIFT_GELU_TANH) ||
-         op == NXRT_DRIFT_ROUND_EVEN || op == NXRT_DRIFT_SOFTPLUS;
+         op == NXRT_DRIFT_ROUND_EVEN || op == NXRT_DRIFT_SOFTPLUS ||
+         (op >= NXRT_DRIFT_ASIN && op <= NXRT_DRIFT_ATANH);
 }
 
 bool IsBinary(uint32_t op) {
@@ -184,6 +185,71 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
     descriptor.code =
         std::string("out_value = ") + expressions[opcode - NXRT_DRIFT_RECIPROCAL] + ";";
     return builder.Elementwise(source, std::move(descriptor), "onnx_unary");
+  }
+  if (opcode >= NXRT_DRIFT_ASIN && opcode <= NXRT_DRIFT_ATANH) {
+    // GLSL leaves out-of-domain inputs undefined. Classify before invoking
+    // intrinsics so all backends return the same NaN and infinity values.
+    const char *expressions[] = {
+        R"(if (magnitude > 0x3f800000u) {
+  value = nan_value;
+} else if (magnitude != 0u) {
+  value = asin(value);
+})",
+        R"(if (magnitude > 0x3f800000u) {
+  value = nan_value;
+} else {
+  // Range reduction keeps the arcsine series argument at or below 0.5.
+  // Some GLES drivers ship a lower-accuracy acos intrinsic.
+  float absolute = fabs(value);
+  float x = absolute;
+  if (absolute > 0.5f) {
+    x = sqrt(0.5f * (1.0f - absolute));
+  }
+  float t = x * x;
+  float p = 231.0f / 13312.0f;
+  p = 63.0f / 2816.0f + t * p;
+  p = 35.0f / 1152.0f + t * p;
+  p = 5.0f / 112.0f + t * p;
+  p = 3.0f / 40.0f + t * p;
+  p = 1.0f / 6.0f + t * p;
+  float angle = x + x * t * p;
+  if (absolute <= 0.5f) {
+    if (value < 0.0f) {
+      angle = -angle;
+    }
+    value = 1.57079632679f - angle;
+  } else if (value < 0.0f) {
+    value = 3.14159265359f - 2.0f * angle;
+  } else {
+    value = 2.0f * angle;
+  }
+})",
+        R"(if ((bits & 0x80000000u) != 0u || magnitude < 0x3f800000u ||
+    magnitude > 0x7f800000u) {
+  value = nan_value;
+} else if (magnitude < 0x7f800000u) {
+  value = value > 1.0e19f ? log(value) + 0.69314718056f : acosh(value);
+})",
+        R"(if (magnitude > 0x3f800000u) {
+  value = nan_value;
+} else if (magnitude == 0x3f800000u) {
+  value = ucl::Reinterpret<uint, float>((bits & 0x80000000u) | 0x7f800000u);
+} else if (fabs(value) > 0.0001f) {
+  value = atanh(value);
+})",
+    };
+    ElementwiseDescriptor descriptor;
+    for (const char lane : {'x', 'y', 'z', 'w'}) {
+      descriptor.code += std::string("{ float value = in_value.") + lane + ";\n";
+      descriptor.code += R"(
+  uint bits = ucl::Reinterpret<float, uint>(value);
+  uint magnitude = bits & 0x7fffffffu;
+  float nan_value = ucl::Reinterpret<uint, float>((bits & 0x80000000u) | 0x7fc00000u);
+)";
+      descriptor.code += expressions[opcode - NXRT_DRIFT_ASIN];
+      descriptor.code += std::string("\n  out_value.") + lane + " = value; }\n";
+    }
+    return builder.Elementwise(source, std::move(descriptor), "onnx_inverse_trig");
   }
   if (opcode != NXRT_DRIFT_LOG || !gpu.IsApiOpenGl()) {
     return builder.Elementwise(source, UnaryOperation(opcode));

@@ -371,6 +371,34 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             9,
         ),
+        "Asin" => (
+            Lowering::Elementwise {
+                code: 64,
+                inputs: 1,
+            },
+            7,
+        ),
+        "Acos" => (
+            Lowering::Elementwise {
+                code: 65,
+                inputs: 1,
+            },
+            7,
+        ),
+        "Acosh" => (
+            Lowering::Elementwise {
+                code: 66,
+                inputs: 1,
+            },
+            9,
+        ),
+        "Atanh" => (
+            Lowering::Elementwise {
+                code: 67,
+                inputs: 1,
+            },
+            9,
+        ),
         "Round" => (
             Lowering::Elementwise {
                 code: 50,

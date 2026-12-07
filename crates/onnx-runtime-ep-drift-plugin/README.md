@@ -27,11 +27,11 @@ The integration test also checks that multiple operations compile together,
 that a region can expose both an intermediate and its final result, and
 that a compiled region reuses an immutable matrix across runs.
 
-The FP32 unary kernels include Abs, Asinh, Atan, Ceil, Cosh, Exp, Floor,
-Gelu (including its tanh approximation), HardSwish, Log, Mish, Reciprocal,
-Relu, Sign, Sinh, Softsign, Tan and Tanh. Each can run as a standalone
-Drift kernel or inside a compiled region. The layout kernels cover Flatten,
-Identity, and Squeeze, including Squeeze with omitted axes or an explicit
+The FP32 unary kernels include Abs, Acos, Acosh, Asin, Asinh, Atan, Atanh,
+Ceil, Cosh, Exp, Floor, Gelu (including its tanh approximation), HardSwish,
+Log, Mish, Reciprocal, Relu, Sign, Sinh, Softsign, Tan and Tanh. Each can run as a
+standalone Drift kernel or inside a compiled region. The layout kernels cover
+Flatten, Identity, and Squeeze, including Squeeze with omitted axes or an explicit
 runtime INT64 axes input from opset 13.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast

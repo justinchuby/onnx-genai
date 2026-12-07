@@ -50,6 +50,10 @@ fn check_unary_math(
         ("Cosh", f32::cosh),
         ("Atan", f32::atan),
         ("Asinh", f32::asinh),
+        ("Asin", f32::asin),
+        ("Acos", f32::acos),
+        ("Acosh", f32::acosh),
+        ("Atanh", f32::atanh),
         ("Round", f32::round_ties_even),
         ("Softplus", |x| x.max(0.0) + (-x.abs()).exp().ln_1p()),
         ("Gelu", |x| {
@@ -67,6 +71,12 @@ fn check_unary_math(
     for (op, reference) in ops {
         let values = if op == "Log" {
             [0.0, -0.0, -1.0, 0.125, f32::INFINITY]
+        } else if matches!(op, "Asin" | "Acos") {
+            [-1., -0.5, -0., 1., 1.5]
+        } else if op == "Acosh" {
+            [0.5, 1., 2., f32::MAX, f32::INFINITY]
+        } else if op == "Atanh" {
+            [-1., -0.25, -0., 1., 1.1]
         } else if op == "Round" {
             [-3.5, -0.5, 0.5, 1.5, 2.5]
         } else if op == "Softplus" {
