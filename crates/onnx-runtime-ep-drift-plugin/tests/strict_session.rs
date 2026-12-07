@@ -151,6 +151,48 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_shape_metadata(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 23);
+    let batch = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("batch"));
+    let length = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("length"));
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        vec![batch, length, onnx_runtime_ir::Dim::Static(3)],
+    );
+    let dims = graph.create_named_value("dims", DataType::Int64, static_shape([2]));
+    let size = graph.create_named_value("size", DataType::Int64, vec![]);
+    graph.add_input(x);
+    graph.add_output(dims);
+    graph.add_output(size);
+    let mut shape = Node::new(NodeId(0), "Shape", vec![Some(x)], vec![dims]);
+    shape.attributes.insert("start".into(), Attribute::Int(-3));
+    shape.attributes.insert("end".into(), Attribute::Int(-1));
+    graph.insert_node(shape);
+    graph.insert_node(Node::new(NodeId(1), "Size", vec![Some(x)], vec![size]));
+    let mut session = build(graph)?;
+    for (batch, length) in [(2, 4), (1, 7), (0, 5)] {
+        let count = batch * length * 3;
+        let x = Tensor::from_f32(&[batch, length, 3], &vec![f32::NAN; count])?;
+        let result = session.run(&[("x", &x)])?;
+        anyhow::ensure!(
+            result[0].shape == [2]
+                && result[0].as_bytes()
+                    == [batch as i64, length as i64].map(i64::to_le_bytes).concat(),
+            "strict Shape returned incorrect dimension metadata for [{batch}, {length}, 3]"
+        );
+        anyhow::ensure!(
+            result[1].shape.is_empty() && result[1].as_bytes() == (count as i64).to_le_bytes(),
+            "strict Size returned incorrect element count for [{batch}, {length}, 3]"
+        );
+    }
+    println!("PASS: strict Shape and Size use runtime tensor metadata including an empty input");
+    Ok(())
+}
+
 fn check_eye_like(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let shape = [3, 5];
     let matrix = Tensor::from_f32(&shape, &[f32::NAN; 15])?;
@@ -4351,6 +4393,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_group_normalization(build)?;
     check_high_rank_transpose(build)?;
     check_eye_like(build)?;
+    check_shape_metadata(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

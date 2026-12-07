@@ -46,6 +46,8 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
+Shape and Size use the Session host metadata path for runtime dimensions
+and element counts, without reading or uploading tensor contents.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

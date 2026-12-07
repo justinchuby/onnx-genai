@@ -107,6 +107,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             | ("ReverseSequence", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
             ("CenterCropPad", 18..) => return Some(&[1]),
+            ("Size", 1..) => return Some(&[]),
             _ => {}
         }
         if (op == "DeformConv" && opset >= 19)

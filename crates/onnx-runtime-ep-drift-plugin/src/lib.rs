@@ -965,8 +965,13 @@ impl ExecutionProvider for DriftProvider {
         opset: u64,
         shapes: &[Shape],
         dtypes: &[DataType],
-        _: &[TensorLayout],
+        layouts: &[TensorLayout],
     ) -> KernelMatch {
+        // These operators only inspect tensor descriptors. Keep their work
+        // in the Session's host metadata path without moving activation data.
+        if metadata_op(node, opset) {
+            return self.host.supports_op(node, opset, shapes, dtypes, layouts);
+        }
         let shapes = shapes
             .iter()
             .map(|shape| as_static_shape(shape))
@@ -1188,6 +1193,9 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if metadata_op(node, opset) {
+            return self.host.get_kernel(node, shapes, opset);
+        }
         if let Some(value) = constant_fill(node, opset) {
             let rank = fill_rank(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!("ML Drift cannot fill a constant for {shapes:?}"))
@@ -1609,6 +1617,20 @@ impl ExecutionProvider for DriftProvider {
     fn sync(&self) -> Result<()> {
         Ok(())
     }
+}
+
+fn metadata_op(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && opset >= 1
+        && matches!(node.inputs.as_slice(), [Some(_)])
+        && matches!(node.outputs.as_slice(), [Some(_)])
+        && match node.op_type.as_str() {
+            "Shape" => node.attributes.iter().all(|(name, value)| {
+                opset >= 15 && matches!(name.as_str(), "start" | "end") && value.as_int().is_some()
+            }),
+            "Size" => node.attributes.is_empty(),
+            _ => false,
+        }
 }
 
 fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
