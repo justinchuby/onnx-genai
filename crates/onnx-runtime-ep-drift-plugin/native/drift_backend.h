@@ -361,6 +361,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
                               char *error, size_t error_size);
 
+// Input: four INT32 words containing low/high halves of key and counter.
+// Mode 0 writes uniform samples; mode 1 writes normal samples.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
+                         float endpoint, char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size);

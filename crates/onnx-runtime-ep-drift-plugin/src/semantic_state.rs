@@ -2,10 +2,13 @@
 
 use std::{ffi::c_char, ptr};
 
-use onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtNodeComputeInfo;
+use onnx_runtime_ep_plugin::{
+    compute::ExportedComputeInfo, onnx_genai_ort_sys::OrtNodeComputeInfo,
+};
 
 // ABI defined by onnx-runtime-ep-api/include/nxrt_semantic_state.h.
 const VERSION: u32 = 1;
+const UNKNOWN: u32 = 0;
 const STATELESS: u32 = 1;
 
 #[repr(C)]
@@ -49,11 +52,24 @@ unsafe extern "C" fn query(
             )
         };
     }
-    // The host passes this image's live Compile result. Drift plans retain
-    // compiled graphs and immutable weights. KV state is carried by model
-    // tensors, and Dropout admits only deterministic execution modes.
+    // SAFETY: this image's Compile returns ExportedComputeInfo through its
+    // first field. The ABI supplies that same live record on the cold path.
+    let info = unsafe { &*info.cast::<ExportedComputeInfo>() };
+    let has_random_generator = info.entries.iter().any(|entry| {
+        entry
+            .kernel
+            .as_ref()
+            .as_any()
+            .is::<super::random::RandomKernel>()
+    });
     // SAFETY: the caller provides a writable kind slot.
-    unsafe { kind.write(STATELESS) };
+    unsafe {
+        kind.write(if has_random_generator {
+            UNKNOWN
+        } else {
+            STATELESS
+        })
+    };
     0
 }
 

@@ -36,6 +36,7 @@ mod mel_weight_matrix;
 mod non_max_suppression;
 mod nonzero;
 mod one_hot;
+mod random;
 mod range;
 mod recurrent;
 mod reduction;
@@ -140,6 +141,7 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_det: det::Compile,
+    compile_random: random::Compile,
     compile_einsum: einsum::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
@@ -233,6 +235,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_recurrent: *library
                     .get(b"nxrt_drift_compile_recurrent")
+                    .map_err(symbol_error)?,
+                compile_random: *library
+                    .get(b"nxrt_drift_compile_random")
                     .map_err(symbol_error)?,
                 compile_einsum: *library
                     .get(b"nxrt_drift_compile_einsum")
@@ -1126,6 +1131,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if random::matches(node) {
+            if let Err(error) = random::validate(node, opset, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "STFT" {
             if !stft::supports(node, dtypes)
                 || stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).is_none()
@@ -1563,6 +1579,9 @@ impl ExecutionProvider for DriftProvider {
     ) -> Result<Box<dyn Kernel>> {
         if metadata_op(node, opset) {
             return self.host.get_kernel(node, shapes, opset);
+        }
+        if random::matches(node) {
+            return random::prepare(node, opset, Arc::clone(&self.backend));
         }
         if let Some(value) = constant_fill(node, opset) {
             let rank = fill_rank(shapes).ok_or_else(|| {

@@ -4298,6 +4298,125 @@ fn check_gated_recurrence(
     Ok(())
 }
 
+fn check_random_generation(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let make_graph = |op: &str, seed: f32, invalid: bool| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let shape = if op.ends_with("Like") {
+            vec![Dim::Symbolic(graph.intern_symbol("rows")), Dim::Static(3)]
+        } else {
+            static_shape([5, 3])
+        };
+        let input = if op.ends_with("Like") {
+            let value = graph.create_named_value("template", DataType::Float32, shape.clone());
+            graph.add_input(value);
+            Some(value)
+        } else {
+            None
+        };
+        // Two equally seeded nodes must each begin at the start of their own
+        // stream, while a fresh Session must reproducibly do the same.
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            let output = graph.create_named_value(name, DataType::Float32, shape.clone());
+            let mut node = Node::new(
+                NodeId(index as u32),
+                op,
+                input.map(Some).into_iter().collect(),
+                vec![output],
+            );
+            node.attributes
+                .insert("seed".into(), Attribute::Float(seed));
+            if input.is_none() {
+                node.attributes
+                    .insert("shape".into(), Attribute::Ints(vec![5, 3]));
+            }
+            if op.starts_with("RandomNormal") {
+                node.attributes
+                    .insert("mean".into(), Attribute::Float(-1.25));
+                node.attributes.insert(
+                    "scale".into(),
+                    Attribute::Float(if invalid { -2.5 } else { 2.5 }),
+                );
+            } else {
+                node.attributes
+                    .insert("low".into(), Attribute::Float(-1.25));
+                node.attributes.insert(
+                    "high".into(),
+                    Attribute::Float(if invalid { -2.5 } else { 2.5 }),
+                );
+            }
+            graph.insert_node(node);
+            graph.add_output(output);
+        }
+        graph
+    };
+
+    for op in [
+        "RandomUniform",
+        "RandomUniformLike",
+        "RandomNormal",
+        "RandomNormalLike",
+    ] {
+        let graph = make_graph(op, -0.375, false);
+        let mut drift = build(graph.clone())?;
+        let mut fresh = build(graph.clone())?;
+        let mut reference = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let mut first_samples = Vec::new();
+        for (step, rows) in [5, 0, 7, 5].into_iter().enumerate() {
+            let template = Tensor::from_f32(&[rows, 3], &vec![f32::NAN; rows * 3])?;
+            let feeds = op.ends_with("Like").then_some(("template", &template));
+            let actual = drift.run(feeds.as_slice())?;
+            let expected = reference.run(feeds.as_slice())?;
+            let out_shape = [if feeds.is_some() { rows } else { 5 }, 3];
+            assert_eq!(actual[0].shape, out_shape, "{op} changed output shape");
+            let samples = actual[0].to_vec_f32();
+            assert_eq!(
+                samples,
+                actual[1].to_vec_f32(),
+                "{op} node streams interfered"
+            );
+            assert!(
+                samples
+                    .iter()
+                    .zip(expected[0].to_vec_f32())
+                    .all(|(gpu, cpu)| {
+                        gpu.is_finite()
+                            && (gpu - cpu).abs() < 0.0002
+                            && (op.starts_with("RandomNormal") || (-1.25..2.5).contains(gpu))
+                    }),
+                "{op} produced unexpected samples at step {step}: {samples:?}"
+            );
+            if step == 0 {
+                assert_eq!(
+                    samples,
+                    fresh.run(feeds.as_slice())?[0].to_vec_f32(),
+                    "{op} seed"
+                );
+                first_samples = samples;
+            } else {
+                assert_ne!(samples, first_samples, "{op} reset its stream between runs");
+            }
+        }
+        assert!(
+            drift
+                .visit_initial_node_execution_states(|_, _| Ok(()))
+                .is_err(),
+            "{op} must not advertise portable statelessness for its hidden stream"
+        );
+        assert!(
+            build(make_graph(op, -0.375, true)).is_err(),
+            "{op} admitted invalid attributes"
+        );
+        println!("PASS: strict FP32 {op} seeded GPU stream, shape changes and validation");
+    }
+    Ok(())
+}
+
 fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (equation, input_shapes, output_shape) in [
         ("ik,kj->ji", vec![vec![3, 5], vec![5, 7]], vec![7, 3]),
@@ -7793,6 +7912,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_einsum(build)?;
     check_gated_recurrence(build)?;
     check_rnn(build)?;
+    check_random_generation(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;

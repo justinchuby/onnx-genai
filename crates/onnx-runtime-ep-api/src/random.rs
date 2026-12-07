@@ -268,7 +268,8 @@ impl Generator {
         Ok(generator)
     }
 
-    fn resolve_dtype(&self, input: Option<DataType>) -> Result<Option<DataType>> {
+    /// Resolve the output type from the operator attribute and Like input metadata.
+    pub fn resolve_dtype(&self, input: Option<DataType>) -> Result<Option<DataType>> {
         if self.shape.is_none()
             && let Some(input) = input
             && !matches!(

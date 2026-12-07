@@ -18,8 +18,8 @@ For a fixed workload, native decoder callers can supply
 `dimension_overrides` as model port, axis and extent triples. Use
 `NativeDecodeSession::load_with_io` to pass explicit decoder port roles
 for an export whose ports cannot be distinguished by shape alone. Drift
-declares its compiled plans stateless through the nxrt semantic-state ABI.
-Portable GenAI snapshots retain KV explicitly through model tensors.
+declares plans with no hidden state stateless through the nxrt semantic-state
+ABI. Portable GenAI snapshots retain KV explicitly through model tensors.
 
 On macOS, build the native Metal backend from the pinned ML Drift checkout
 and the nxrt Session plugin from this repository. Deploy the two libraries
@@ -101,6 +101,11 @@ FP32 RNN, GRU and LSTM compile the sequence into one GPU graph per shape.
 The graph supports reverse and bidirectional recurrence, runtime sequence
 lengths, optional initial state and bias, and both layouts from opset 14.
 GRU supports both reset modes. LSTM supports peepholes and coupled gates.
+FP32 RandomUniform, RandomNormal and their Like variants generate samples on
+the GPU. Each node retains its own counter across invocations and changes to
+the Like input shape. An explicit seed reproduces the stream in a fresh Session.
+Plans with random operators require a portable stream-state ABI before snapshot
+and restore can include them.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects
