@@ -1,0 +1,1603 @@
+{
+  "status": "verified actual original Command-R evidence; publisher executed no runtime",
+  "actual_receipt_sha256": "6fc62073b80d1334a55d7c15acfce05868b48dbb9ef83eb8e66e51024927d964",
+  "actual_outer_guard": {
+    "path": "/private/tmp/nxrt-command-r-native-r169-watchdog/receipt.json",
+    "sha256": "612f9c47a2785a0a9d9ff86a2eb05cb5d7ead2696c4202d9605cbd5790c36efa",
+    "status": "process exited zero; main receipt required for smoke acceptance",
+    "exit": 0,
+    "watchdog_reason": null,
+    "deadline_seconds": 7200,
+    "command": [
+      "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+      "/private/tmp/nxrt-command-r-targeted-gate-source-r2/gate.py",
+      "--execute",
+      "--out",
+      "/private/tmp/nxrt-command-r-native-r169"
+    ],
+    "scope": "coarse owned group RSS/pressure observations, mapped RSS is observational, not a private-memory cap"
+  },
+  "accepted_base": {
+    "head": "330b22567373a327a916797c3c6dd9e3dcf86fde",
+    "tree": "ac16f013193465e1c262314c8451c9888e43514c"
+  },
+  "package_manifest_pins": {
+    "/private/tmp/nxrt-command-r-targeted-gate-source-r2": "e9bb574037f11b2e6a1519b25644f0c0ae4bd188ec9eff2d6168223d14da41b8",
+    "/private/tmp/nxrt-command-r-scalar-source-r1": "ebcd45d4fc7051373dcaa94e6e9b4df6ed106c7247038b796b8764b07e21ed15",
+    "/private/tmp/nxrt-command-r-source-r2": "15a14c1afd996b815caf209d3dcd23342cce5b67deb40beab25622ab2e9d91e9",
+    "/private/tmp/nxrt-command-r-reference-source-r2": "e5d7a84bbe14861d0cdd4c9c9aefbca8b421e84f8f96e2d90c5090329e1bffd9",
+    "/private/tmp/nxrt-command-r-source-proof-gate-source-r1": "63d07a7ff29667f46fd112cad9476b06e2a25345b42f0eff13106ce96b42b890",
+    "/private/tmp/nxrt-command-r-source-selfcheck-source-r1": "c88b958067176337b59f215f0188d8c58d4437fe05a5d369965535bde6364c85",
+    "/private/tmp/nxrt-command-r-payload-certificate-source-r1": "daa1602a966a7ed9c1f7d9b8a55d0d63f477a44b55f4dfa54a649496f762744c",
+    "/private/tmp/nxrt-command-r-reference-source-r1": "b380f82e1215edfdec1def6c8504b0899f3a5678ec2bfb1e37f6c3c89f37319d"
+  },
+  "source_fence": {
+    "count": 9871,
+    "canonical_sha256": "579bdc5340879e3f3850e271d5f4543a3b16f0be1653a3c3c5bd876df6b1225a"
+  },
+  "compiled_source_join": {
+    "count": 13,
+    "canonical_sha256": "46ec61da259e833e382ebb137070c84d5450041ff8b4c819ef46da26005df98b"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/metadata.log",
+      "sha256": "750fc80908a10f3b165b52f7c6e5ac5deffb5ab9a9aa3228fcc783f48898e9ff"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-mobius-engine-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/strict-mobius-engine-all-targets.log",
+      "sha256": "12f13189534c87e0e5d5321bdcf80d3db7f4e304cbd19eb26fc5a3bd82aff5e8"
+    },
+    {
+      "name": "command-r-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--no-fail-fast",
+        "--test",
+        "command_r_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/command-r-native-discover.log",
+      "sha256": "b574453c417f09a2ef07bfaa4851b3f3cffa8ac11d5dbd32ba6170a319a5014a"
+    },
+    {
+      "name": "command-r-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--no-fail-fast",
+        "--test",
+        "command_r_native",
+        "--test",
+        "phi2_native",
+        "--test",
+        "gptneox_native",
+        "--test",
+        "stablelm_native",
+        "--test",
+        "shared_dense_safetensors_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/command-r-native-execute.log",
+      "sha256": "7b1e7865424aee056cd2d06f904042b9db07dc4447c661db19f5b96ebaba3b20"
+    },
+    {
+      "name": "reference-command-r-mha-shared-zero-scale",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-command-r-reference-source-r2/command_r_reference.py",
+        "/private/tmp/nxrt-command-r-native-r169/reference-command-r-mha-shared-zero-scale",
+        "--gguf",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-mha-shared-zero-scale.gguf",
+        "--native",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-mha-shared-zero-scale-native.json",
+        "--cohort",
+        "command-r-mha-shared-zero-scale"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/reference-command-r-mha-shared-zero-scale.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-command-r-gqa-fused-biased-signed-scale",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-command-r-reference-source-r2/command_r_reference.py",
+        "/private/tmp/nxrt-command-r-native-r169/reference-command-r-gqa-fused-biased-signed-scale",
+        "--gguf",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-gqa-fused-biased-signed-scale.gguf",
+        "--native",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-gqa-fused-biased-signed-scale-native.json",
+        "--cohort",
+        "command-r-gqa-fused-biased-signed-scale"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/reference-command-r-gqa-fused-biased-signed-scale.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-command-r-qknorm64-conditioned-tied-positive-scale",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-command-r-reference-source-r2/command_r_reference.py",
+        "/private/tmp/nxrt-command-r-native-r169/reference-command-r-qknorm64-conditioned-tied-positive-scale",
+        "--gguf",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-qknorm64-conditioned-tied-positive-scale.gguf",
+        "--native",
+        "/private/tmp/nxrt-command-r-native-r169/original-gguf/command-r-qknorm64-conditioned-tied-positive-scale-native.json",
+        "--cohort",
+        "command-r-qknorm64-conditioned-tied-positive-scale"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/reference-command-r-qknorm64-conditioned-tied-positive-scale.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "command-r-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::command_r_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/command-r-engine-discover.log",
+      "sha256": "45e40ffead29d6c345c5840d23ac9f87ca89b8b0d45a3972320b220c160276ee"
+    },
+    {
+      "name": "command-r-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "--",
+        "engine::prepared_import::tests::command_r_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-command-r-native-r169/command-r-engine-execute.log",
+      "sha256": "1de8e89eb86d650d2b4d066f20184f679c32f12770f9eed624c7b71059920abd"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-command-r-native-r169/metadata.log": "750fc80908a10f3b165b52f7c6e5ac5deffb5ab9a9aa3228fcc783f48898e9ff",
+    "/private/tmp/nxrt-command-r-native-r169/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-command-r-native-r169/strict-mobius-engine-all-targets.log": "12f13189534c87e0e5d5321bdcf80d3db7f4e304cbd19eb26fc5a3bd82aff5e8",
+    "/private/tmp/nxrt-command-r-native-r169/command-r-native-discover.log": "b574453c417f09a2ef07bfaa4851b3f3cffa8ac11d5dbd32ba6170a319a5014a",
+    "/private/tmp/nxrt-command-r-native-r169/command-r-native-execute.log": "7b1e7865424aee056cd2d06f904042b9db07dc4447c661db19f5b96ebaba3b20",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-mha-shared-zero-scale.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-gqa-fused-biased-signed-scale.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-qknorm64-conditioned-tied-positive-scale.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-command-r-native-r169/command-r-engine-discover.log": "45e40ffead29d6c345c5840d23ac9f87ca89b8b0d45a3972320b220c160276ee",
+    "/private/tmp/nxrt-command-r-native-r169/command-r-engine-execute.log": "1de8e89eb86d650d2b4d066f20184f679c32f12770f9eed624c7b71059920abd",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-mha-shared-zero-scale/receipt.json": "6dbca24e45f03da1b193784b1bc5d1ba1cb5fa687306d879f4a381255e48afcc",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-gqa-fused-biased-signed-scale/receipt.json": "969340150798857d26999c1f1839c595a2c0104e135997bfd8dc303b70bd8d75",
+    "/private/tmp/nxrt-command-r-native-r169/reference-command-r-qknorm64-conditioned-tied-positive-scale/receipt.json": "bf92b3b1c68b4cdd74d59def4e4bcf6b417106e69789ed3e572eb01f2a1ba46a",
+    "/private/tmp/nxrt-command-r-native-r169/engine-command-r-three/receipt.json": "4793ef49fc3f7f77517e4ed067a7ab8a86c8b80881f83d6b23c89b699f0c08b4",
+    "/private/tmp/nxrt-command-r-native-r169/engine-dense-eight/receipt.json": "d69ca0083ee217391295bddd1ca6856f3ad9424f3b83dbc5add79389ca023225"
+  },
+  "actual_Native_targets": [
+    {
+      "target": "Running tests/command_r_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/command_r_native-1e1737fd0ba2ff30)",
+      "names": [
+        "command_r_original_shared_layernorm_logit_gain_qknorm64_full_arrays_cache_embeddings_and_owners",
+        "command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refuse_then_mapped_retry",
+        "command_r_original_sources_roundtrip_and_qk_conditioning_proof"
+      ],
+      "count": 3
+    },
+    {
+      "target": "Running tests/gptneox_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/gptneox_native-46a0c6c3f92f3525)",
+      "names": [
+        "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+        "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+        "gptneox_original_parallel_and_sequential_full_native_arrays",
+        "gptneox_source_default_full_rope_and_explicit_grouped_heads"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/phi2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/phi2_native-10bd153687ab9192)",
+      "names": [
+        "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+        "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+        "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+        "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/shared_dense_safetensors_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/shared_dense_safetensors_native-bf54c6c39a1db0d9)",
+      "names": [
+        "normalization_clip::non_affine_dense_qkv_clip_matches_original_full_arrays_and_cold_guards",
+        "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+        "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+        "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays"
+      ],
+      "count": 4
+    },
+    {
+      "target": "Running tests/stablelm_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/stablelm_native-b0454debe513b19f)",
+      "names": [
+        "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+        "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+      ],
+      "count": 2
+    }
+  ],
+  "actual_Native_count": 17,
+  "required_new_names": [
+    "command_r_original_shared_layernorm_logit_gain_qknorm64_full_arrays_cache_embeddings_and_owners",
+    "command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refuse_then_mapped_retry",
+    "command_r_original_sources_roundtrip_and_qk_conditioning_proof"
+  ],
+  "actual_Native_names": [
+    "command_r_original_shared_layernorm_logit_gain_qknorm64_full_arrays_cache_embeddings_and_owners",
+    "command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refuse_then_mapped_retry",
+    "command_r_original_sources_roundtrip_and_qk_conditioning_proof",
+    "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+    "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+    "gptneox_original_parallel_and_sequential_full_native_arrays",
+    "gptneox_source_default_full_rope_and_explicit_grouped_heads",
+    "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+    "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+    "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+    "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+    "normalization_clip::non_affine_dense_qkv_clip_matches_original_full_arrays_and_cold_guards",
+    "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+    "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+    "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays",
+    "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+    "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+  ],
+  "actual_Native_extras": [
+    "gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls",
+    "gptneox_half_kv_is_explicit_and_matches_independent_rounded_scalar",
+    "gptneox_original_parallel_and_sequential_full_native_arrays",
+    "gptneox_source_default_full_rope_and_explicit_grouped_heads",
+    "phi2_declared_nonfourfold_ffn_executes_original_geometry",
+    "phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry",
+    "phi2_native_partial_rope_parallel_mha_preserve_half_kv_roundtrip",
+    "phi2_native_separate_fused_and_fused_separate_bias_preserve_all_scalar_outputs",
+    "normalization_clip::non_affine_dense_qkv_clip_matches_original_full_arrays_and_cold_guards",
+    "raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head",
+    "shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv",
+    "typed_optional_stages::optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_arrays",
+    "stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry",
+    "stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources"
+  ],
+  "native_numpy_arrays": 2414,
+  "actual_HF_arrays": 0,
+  "HF_scope": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "fixed_native_numpy_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "max_abs": {
+    "native_numpy": 1.3113021850585938e-05
+  },
+  "cohorts": {
+    "command-r-mha-shared-zero-scale": {
+      "source_sha256": "cacee223c9321162ffc6554b276b5596fadd2394bcca0e65cc410217942ef47a",
+      "source_bytes": 42208,
+      "native_sha256": "93af38c59a2f4f031a2ab81a2f4869793037cb1aa7704cf875244d622c42bc06",
+      "reference_sha256": "6dbca24e45f03da1b193784b1bc5d1ba1cb5fa687306d879f4a381255e48afcc",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 8.344650268554688e-07,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "sequential_ffn_input": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.1005135327577591,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.14442825317382812,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "drop_hidden_gamma": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.2767221927642822,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "wrong_split_half": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.2294078767299652,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "zero_scale_not_identity": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 2.324127674102783,
+          "compared_outputs": [
+            "logits"
+          ]
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "query_heads": 4,
+        "kv_heads": 4,
+        "head_width": 6,
+        "intermediate": 37,
+        "layers": 2,
+        "vocab": 7,
+        "source_context": 19,
+        "frequency_scale": 1.0,
+        "rotary_width": 6,
+        "qk_norm_pair": false,
+        "source_logit_scale": 0.0,
+        "effective_logits_gain": 1.0,
+        "canonical_fused_qkv": false,
+        "qkv_bias": false,
+        "tied_output": true,
+        "cache_source_ordinals": [
+          0,
+          1
+        ]
+      }
+    },
+    "command-r-gqa-fused-biased-signed-scale": {
+      "source_sha256": "307e9959004442de1164df3c0ef3ca42546b3e7df6ba2a03ecf883bdf751ecc3",
+      "source_bytes": 61088,
+      "native_sha256": "86da64418ad91ba2ad15705e7a50f0fb12c4f9555ae13ac99244ee45a2419b68",
+      "reference_sha256": "969340150798857d26999c1f1839c595a2c0104e135997bfd8dc303b70bd8d75",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 2.384185791015625e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "sequential_ffn_input": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.4307725429534912,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.1502918004989624,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "drop_hidden_gamma": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.5680201053619385,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "wrong_split_half": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 2.123399257659912,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "full_rotary": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.22457551956176758,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "ignore_frequency": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.4735841751098633,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "dropped_qkv_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.9282096028327942,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "ignore_logit_scale": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 6.4148783683776855,
+          "compared_outputs": [
+            "logits"
+          ]
+        }
+      },
+      "geometry": {
+        "hidden": 32,
+        "query_heads": 4,
+        "kv_heads": 2,
+        "head_width": 8,
+        "intermediate": 43,
+        "layers": 2,
+        "vocab": 7,
+        "source_context": 19,
+        "frequency_scale": 2.0,
+        "rotary_width": 4,
+        "qk_norm_pair": false,
+        "source_logit_scale": -0.625,
+        "effective_logits_gain": -0.625,
+        "canonical_fused_qkv": true,
+        "qkv_bias": true,
+        "tied_output": true,
+        "cache_source_ordinals": [
+          0,
+          1
+        ]
+      }
+    },
+    "command-r-qknorm64-conditioned-tied-positive-scale": {
+      "source_sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+      "source_bytes": 215712,
+      "native_sha256": "c9508d6c57d08391828c029d1e4930463b2121636b6e5ee700406b0eb1f613bc",
+      "reference_sha256": "bf92b3b1c68b4cdd74d59def4e4bcf6b417106e69789ed3e572eb01f2a1ba46a",
+      "native_numpy_arrays": 2210,
+      "native_numpy_max_abs": 1.3113021850585938e-05,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+      "wrong_controls": {
+        "sequential_ffn_input": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.011404156684875488,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.2575448751449585,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "drop_hidden_gamma": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.24018359184265137,
+          "compared_outputs": [
+            "logits"
+          ]
+        },
+        "flattened_qk_norm": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.7912790775299072,
+          "compared_outputs": [
+            "present.0.key",
+            "present.1.key",
+            "present.2.key",
+            "present.3.key",
+            "present.4.key",
+            "present.5.key",
+            "present.6.key",
+            "present.7.key",
+            "present.8.key",
+            "present.9.key",
+            "present.10.key",
+            "present.11.key",
+            "present.12.key",
+            "present.13.key",
+            "present.14.key",
+            "present.15.key",
+            "present.16.key",
+            "present.17.key",
+            "present.18.key",
+            "present.19.key",
+            "present.20.key",
+            "present.21.key",
+            "present.22.key",
+            "present.23.key",
+            "present.24.key",
+            "present.25.key",
+            "present.26.key",
+            "present.27.key",
+            "present.28.key",
+            "present.29.key",
+            "present.30.key",
+            "present.31.key",
+            "present.32.key",
+            "present.33.key",
+            "present.34.key",
+            "present.35.key",
+            "present.36.key",
+            "present.37.key",
+            "present.38.key",
+            "present.39.key",
+            "present.40.key",
+            "present.41.key",
+            "present.42.key",
+            "present.43.key",
+            "present.44.key",
+            "present.45.key",
+            "present.46.key",
+            "present.47.key",
+            "present.48.key",
+            "present.49.key",
+            "present.50.key",
+            "present.51.key",
+            "present.52.key",
+            "present.53.key",
+            "present.54.key",
+            "present.55.key",
+            "present.56.key",
+            "present.57.key",
+            "present.58.key",
+            "present.59.key",
+            "present.60.key",
+            "present.61.key",
+            "present.62.key",
+            "present.63.key"
+          ]
+        },
+        "shared_head_gamma": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.084743857383728,
+          "compared_outputs": [
+            "present.0.key",
+            "present.1.key",
+            "present.2.key",
+            "present.3.key",
+            "present.4.key",
+            "present.5.key",
+            "present.6.key",
+            "present.7.key",
+            "present.8.key",
+            "present.9.key",
+            "present.10.key",
+            "present.11.key",
+            "present.12.key",
+            "present.13.key",
+            "present.14.key",
+            "present.15.key",
+            "present.16.key",
+            "present.17.key",
+            "present.18.key",
+            "present.19.key",
+            "present.20.key",
+            "present.21.key",
+            "present.22.key",
+            "present.23.key",
+            "present.24.key",
+            "present.25.key",
+            "present.26.key",
+            "present.27.key",
+            "present.28.key",
+            "present.29.key",
+            "present.30.key",
+            "present.31.key",
+            "present.32.key",
+            "present.33.key",
+            "present.34.key",
+            "present.35.key",
+            "present.36.key",
+            "present.37.key",
+            "present.38.key",
+            "present.39.key",
+            "present.40.key",
+            "present.41.key",
+            "present.42.key",
+            "present.43.key",
+            "present.44.key",
+            "present.45.key",
+            "present.46.key",
+            "present.47.key",
+            "present.48.key",
+            "present.49.key",
+            "present.50.key",
+            "present.51.key",
+            "present.52.key",
+            "present.53.key",
+            "present.54.key",
+            "present.55.key",
+            "present.56.key",
+            "present.57.key",
+            "present.58.key",
+            "present.59.key",
+            "present.60.key",
+            "present.61.key",
+            "present.62.key",
+            "present.63.key"
+          ]
+        },
+        "drop_qk_gamma": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.8050647974014282,
+          "compared_outputs": [
+            "present.0.key",
+            "present.1.key",
+            "present.2.key",
+            "present.3.key",
+            "present.4.key",
+            "present.5.key",
+            "present.6.key",
+            "present.7.key",
+            "present.8.key",
+            "present.9.key",
+            "present.10.key",
+            "present.11.key",
+            "present.12.key",
+            "present.13.key",
+            "present.14.key",
+            "present.15.key",
+            "present.16.key",
+            "present.17.key",
+            "present.18.key",
+            "present.19.key",
+            "present.20.key",
+            "present.21.key",
+            "present.22.key",
+            "present.23.key",
+            "present.24.key",
+            "present.25.key",
+            "present.26.key",
+            "present.27.key",
+            "present.28.key",
+            "present.29.key",
+            "present.30.key",
+            "present.31.key",
+            "present.32.key",
+            "present.33.key",
+            "present.34.key",
+            "present.35.key",
+            "present.36.key",
+            "present.37.key",
+            "present.38.key",
+            "present.39.key",
+            "present.40.key",
+            "present.41.key",
+            "present.42.key",
+            "present.43.key",
+            "present.44.key",
+            "present.45.key",
+            "present.46.key",
+            "present.47.key",
+            "present.48.key",
+            "present.49.key",
+            "present.50.key",
+            "present.51.key",
+            "present.52.key",
+            "present.53.key",
+            "present.54.key",
+            "present.55.key",
+            "present.56.key",
+            "present.57.key",
+            "present.58.key",
+            "present.59.key",
+            "present.60.key",
+            "present.61.key",
+            "present.62.key",
+            "present.63.key"
+          ]
+        },
+        "ignore_logit_scale": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.3864893913269043,
+          "compared_outputs": [
+            "logits"
+          ]
+        }
+      },
+      "geometry": {
+        "hidden": 8,
+        "query_heads": 4,
+        "kv_heads": 2,
+        "head_width": 2,
+        "intermediate": 17,
+        "layers": 64,
+        "vocab": 7,
+        "source_context": 19,
+        "frequency_scale": 1.0,
+        "rotary_width": 2,
+        "qk_norm_pair": true,
+        "source_logit_scale": 1.5,
+        "effective_logits_gain": 1.5,
+        "canonical_fused_qkv": false,
+        "qkv_bias": true,
+        "tied_output": true,
+        "cache_source_ordinals": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63
+        ]
+      }
+    }
+  },
+  "actual_Engine_names": [
+    "engine::prepared_import::tests::command_r_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+    "engine::prepared_import::tests::original_dense_frontends_prepared_native_engine_eight_sources_whole_cache_reset_cap_retry"
+  ],
+  "actual_Engine_cases": {
+    "command-r-three": [
+      {
+        "label": "command-r-mha-shared-zero-scale",
+        "prepared_identity": "a4bb32ff867b29ed860ad7e27d15055fb8653499aa7b913b87098b66d6397663",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "cacee223c9321162ffc6554b276b5596fadd2394bcca0e65cc410217942ef47a",
+        "wrapped_sha256": "c75be3fd207ffc1a0cb5cb7494443f805667de339a670246e8d23535c299230a",
+        "original_bytes": 42208,
+        "wrapped_bytes": 42880,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "command-r-gqa-fused-biased-signed-scale",
+        "prepared_identity": "1e261da09a6f15248be7514180c47cbba08bc8f4da52dbe516d5242a8f5d1142",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "307e9959004442de1164df3c0ef3ca42546b3e7df6ba2a03ecf883bdf751ecc3",
+        "wrapped_sha256": "7de1da70813e0579962a31b291e35d50062a85df2214fbf81ba370406f5555f5",
+        "original_bytes": 61088,
+        "wrapped_bytes": 61728,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "command-r-qknorm64-conditioned-tied-positive-scale",
+        "prepared_identity": "149940363929aafb55d14cceb611702d6b73922be222aae6166ae602786d3ca9",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63
+        ],
+        "original_sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+        "wrapped_sha256": "07a2077e97bd9df33b2297a9aab26a12407426bd6cc99fa2abdf1616630ea0cf",
+        "original_bytes": 215712,
+        "wrapped_bytes": 216384,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ],
+    "dense-eight": [
+      {
+        "label": "neox-sequential",
+        "prepared_identity": "6fe0d7ea31736bf5e66da966afea1df7019416364eeae8a87677089701484a42",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "b08b2d6f6432e3ae6b10ac2aae359256fc87c48667b3a100347426c49cdaf128",
+        "wrapped_sha256": "045d7ee1ff57644961e81a7f836b8e9c6f117ca7445deaf98407ba7e89603b23",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "neox-dual-parallel",
+        "prepared_identity": "915935cf93df50af5cba545853a8adba6d8cd40f9bcc14f5c0cb11b187841d9f",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "291a7cd69cb52e55988aa8649111058bf641c815fa201472abb4a97e4dfddc94",
+        "wrapped_sha256": "abe3cd01773097345135c1fc15bec4d1ac8eabc9944ef18455b3e13f86b31b76",
+        "original_bytes": 18560,
+        "wrapped_bytes": 19232,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-sequential-plain",
+        "prepared_identity": "c207c7b78ea421706bcbd9b7852a1136d2fb62d0ea3847db879c58f4d46ad8d2",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "59051e0cd2e9ac1c33ac0cb7eddd94334c0c2ed8378d509574ed2a77cf30e137",
+        "wrapped_sha256": "dc6925e043ed4aa987eff659ecc643a4f776e2149164da46986bd4c6bae05586",
+        "original_bytes": 22560,
+        "wrapped_bytes": 23200,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "stablelm-parallel-head-layernorm-fused",
+        "prepared_identity": "7c26f94d1e1235d02be565a1ba2f09bd25bd1c118879a8f21d87f733f289bd1c",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "c843b381fe24635cb5733f8b6085a40125c8eafc6b186ffb6abad40aaa69fed1",
+        "wrapped_sha256": "47fa0629fb8079bfff1f29bf78387400a7eb63d577535968eeae2c951281412e",
+        "original_bytes": 22112,
+        "wrapped_bytes": 22784,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-separate-qkv-experts",
+        "prepared_identity": "6fb9d2f153c0d2edd4be8a79110126f950bab4f670489be3d2c75db83a3e2c10",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "2912d98ff42cf6866ccd1da07d90a5a14d456cc41f238e42aa17e3bfa8db237c",
+        "wrapped_sha256": "c852802d5f946d5f7be009667bc4419ccbbb044f758254461423b3cbe1804e5f",
+        "original_bytes": 31936,
+        "wrapped_bytes": 32576,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "qwen2moe-fused-qkv-experts",
+        "prepared_identity": "e18c11e9b3fa385d60b63c5d0fe631e6027140e6d516c09b4c3e4704adf5401d",
+        "cache_source_ordinals": [
+          0,
+          1,
+          2
+        ],
+        "original_sha256": "53ef82197497cc008d4771d2230a731295820cff1a4ab98616d5373a106ce235",
+        "wrapped_sha256": "06d807105b73e558e626cd5885848c9c92b6982f15e6fbd9f931c5b0b0bdda20",
+        "original_bytes": 31072,
+        "wrapped_bytes": 31744,
+        "source_context": 19,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-separate",
+        "prepared_identity": "3e132ced58e52293f9fb5e55d1375881c1f17263c9b909a85e1859cb40068b7b",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "2421e35e95f84b276dc46574503102a3f781da2c9f13794e0e175c1287295f8d",
+        "wrapped_sha256": "b465c6645ebfe1ca85e5ee4933bf2927cb1c33c3a373e3a24ec5ea68b891a958",
+        "original_bytes": 40928,
+        "wrapped_bytes": 41600,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      },
+      {
+        "label": "olmo2-post-only-full-qk-fused",
+        "prepared_identity": "2a0985145ad919aab58499efb4275de528507072558b63bc4b1a2c6620e6c556",
+        "cache_source_ordinals": [
+          0,
+          1
+        ],
+        "original_sha256": "33e337a15ba53b12afcc4de8ef4d0e586ba74bdc611f560f879a308605008670",
+        "wrapped_sha256": "7567f168e2b684c560e573e3d03f766324e3079bf206664594759922084310b5",
+        "original_bytes": 40704,
+        "wrapped_bytes": 41344,
+        "source_context": 64,
+        "effective_context": 6,
+        "vocab": 7,
+        "whole_cached_reset_logits_compared": 168,
+        "fixed_tolerance": 0.0001500000071246177,
+        "request_refusal_before_forward": true,
+        "healthy_retry_forwards": 1,
+        "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+      }
+    ]
+  },
+  "actual_fresh_Engine_case_count": 11,
+  "pre_native_validation": {
+    "summary_path": "/private/tmp/nxrt-command-r-pre-native-validation-r1.json",
+    "summary_sha256": "3964e8fffbd95e5233666211ba275a5d2a7e36e480237639beb0f0500d077498",
+    "source_proof": {
+      "receipt": {
+        "path": "/private/tmp/nxrt-command-r-source-proof-r168/receipt.json",
+        "sha256": "123ca7ac313a8c34363aa3595da080c8792f0278916d98159884bef4ac2d47f2"
+      },
+      "guard": {
+        "path": "/private/tmp/nxrt-command-r-source-proof-r168-watchdog/receipt.json",
+        "sha256": "308a0ada354dc4b8b7a85f23f00392668723700c9082cb5b6cc617bbdf002902"
+      }
+    },
+    "payload_certificate": {
+      "receipt": {
+        "path": "/private/tmp/nxrt-command-r-payload-certificate-actual-r1/receipt.json",
+        "sha256": "8614dac1211109cba5e463b88c1a9eab795e37fa159022f79cb1b7121478e27c"
+      },
+      "old_source_sha256": "38766eabd201591baafa8485906483e3fa8f371e028fd8506189d0bd3603e635",
+      "new_source_sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+      "changed_role_count": 128,
+      "certified_pairs": 384,
+      "minimum_independent_variance_floor": 119.34363766557446
+    },
+    "selfchecks": {
+      "command-r-mha-shared-zero-scale": {
+        "receipt_sha256": "4a379704725b428323b99e6ca0ea3819f358aab3e801fdae190cb489a15af8d4",
+        "profile_label": "command-r-mha-shared-zero-scale",
+        "source_sha256": "cacee223c9321162ffc6554b276b5596fadd2394bcca0e65cc410217942ef47a",
+        "self_array_count": 102,
+        "reference_comparison_count": 204,
+        "self_failing_values": 0,
+        "self_max_abs": 5.364418029785156e-07,
+        "wrong_controls": {
+          "sequential_ffn_input": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.1005135327577591,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "rms_not_layer": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.14442825317382812,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "drop_hidden_gamma": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.2767221927642822,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "wrong_split_half": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.2294078767299652,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "zero_scale_not_identity": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 2.324127674102783,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": true
+          }
+        }
+      },
+      "command-r-gqa-fused-biased-signed-scale": {
+        "receipt_sha256": "4616fbed0c87542f7869cf6c7e89648cb6d5c3a52808f62c21436541f3e37b8e",
+        "profile_label": "command-r-gqa-fused-biased-signed-scale",
+        "source_sha256": "307e9959004442de1164df3c0ef3ca42546b3e7df6ba2a03ecf883bdf751ecc3",
+        "self_array_count": 102,
+        "reference_comparison_count": 204,
+        "self_failing_values": 0,
+        "self_max_abs": 8.940696716308594e-07,
+        "wrong_controls": {
+          "sequential_ffn_input": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 1.4307725429534912,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "rms_not_layer": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.1502918004989624,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "drop_hidden_gamma": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.5680201053619385,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "wrong_split_half": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 2.123399257659912,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "full_rotary": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.22457551956176758,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "ignore_frequency": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 1.4735841751098633,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "dropped_qkv_bias": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.9282096028327942,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "ignore_logit_scale": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 6.4148783683776855,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": true
+          }
+        }
+      },
+      "command-r-qknorm64-conditioned-tied-positive-scale": {
+        "receipt_sha256": "2736c79aa66b98f1e7e409e28de91f1c7be9840886c64d86d517af097cc85b12",
+        "profile_label": "command-r-qknorm64-tied-positive-scale",
+        "source_sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+        "self_array_count": 2210,
+        "reference_comparison_count": 4420,
+        "self_failing_values": 0,
+        "self_max_abs": 3.0994415283203125e-06,
+        "wrong_controls": {
+          "sequential_ffn_input": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.011404156684875488,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "rms_not_layer": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.2575448751449585,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "drop_hidden_gamma": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.24018359184265137,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "flattened_qk_norm": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.7912790775299072,
+            "compared_outputs": [
+              "present.0.key",
+              "present.1.key",
+              "present.2.key",
+              "present.3.key",
+              "present.4.key",
+              "present.5.key",
+              "present.6.key",
+              "present.7.key",
+              "present.8.key",
+              "present.9.key",
+              "present.10.key",
+              "present.11.key",
+              "present.12.key",
+              "present.13.key",
+              "present.14.key",
+              "present.15.key",
+              "present.16.key",
+              "present.17.key",
+              "present.18.key",
+              "present.19.key",
+              "present.20.key",
+              "present.21.key",
+              "present.22.key",
+              "present.23.key",
+              "present.24.key",
+              "present.25.key",
+              "present.26.key",
+              "present.27.key",
+              "present.28.key",
+              "present.29.key",
+              "present.30.key",
+              "present.31.key",
+              "present.32.key",
+              "present.33.key",
+              "present.34.key",
+              "present.35.key",
+              "present.36.key",
+              "present.37.key",
+              "present.38.key",
+              "present.39.key",
+              "present.40.key",
+              "present.41.key",
+              "present.42.key",
+              "present.43.key",
+              "present.44.key",
+              "present.45.key",
+              "present.46.key",
+              "present.47.key",
+              "present.48.key",
+              "present.49.key",
+              "present.50.key",
+              "present.51.key",
+              "present.52.key",
+              "present.53.key",
+              "present.54.key",
+              "present.55.key",
+              "present.56.key",
+              "present.57.key",
+              "present.58.key",
+              "present.59.key",
+              "present.60.key",
+              "present.61.key",
+              "present.62.key",
+              "present.63.key"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "shared_head_gamma": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 1.084743857383728,
+            "compared_outputs": [
+              "present.0.key",
+              "present.1.key",
+              "present.2.key",
+              "present.3.key",
+              "present.4.key",
+              "present.5.key",
+              "present.6.key",
+              "present.7.key",
+              "present.8.key",
+              "present.9.key",
+              "present.10.key",
+              "present.11.key",
+              "present.12.key",
+              "present.13.key",
+              "present.14.key",
+              "present.15.key",
+              "present.16.key",
+              "present.17.key",
+              "present.18.key",
+              "present.19.key",
+              "present.20.key",
+              "present.21.key",
+              "present.22.key",
+              "present.23.key",
+              "present.24.key",
+              "present.25.key",
+              "present.26.key",
+              "present.27.key",
+              "present.28.key",
+              "present.29.key",
+              "present.30.key",
+              "present.31.key",
+              "present.32.key",
+              "present.33.key",
+              "present.34.key",
+              "present.35.key",
+              "present.36.key",
+              "present.37.key",
+              "present.38.key",
+              "present.39.key",
+              "present.40.key",
+              "present.41.key",
+              "present.42.key",
+              "present.43.key",
+              "present.44.key",
+              "present.45.key",
+              "present.46.key",
+              "present.47.key",
+              "present.48.key",
+              "present.49.key",
+              "present.50.key",
+              "present.51.key",
+              "present.52.key",
+              "present.53.key",
+              "present.54.key",
+              "present.55.key",
+              "present.56.key",
+              "present.57.key",
+              "present.58.key",
+              "present.59.key",
+              "present.60.key",
+              "present.61.key",
+              "present.62.key",
+              "present.63.key"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "drop_qk_gamma": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.8050647974014282,
+            "compared_outputs": [
+              "present.0.key",
+              "present.1.key",
+              "present.2.key",
+              "present.3.key",
+              "present.4.key",
+              "present.5.key",
+              "present.6.key",
+              "present.7.key",
+              "present.8.key",
+              "present.9.key",
+              "present.10.key",
+              "present.11.key",
+              "present.12.key",
+              "present.13.key",
+              "present.14.key",
+              "present.15.key",
+              "present.16.key",
+              "present.17.key",
+              "present.18.key",
+              "present.19.key",
+              "present.20.key",
+              "present.21.key",
+              "present.22.key",
+              "present.23.key",
+              "present.24.key",
+              "present.25.key",
+              "present.26.key",
+              "present.27.key",
+              "present.28.key",
+              "present.29.key",
+              "present.30.key",
+              "present.31.key",
+              "present.32.key",
+              "present.33.key",
+              "present.34.key",
+              "present.35.key",
+              "present.36.key",
+              "present.37.key",
+              "present.38.key",
+              "present.39.key",
+              "present.40.key",
+              "present.41.key",
+              "present.42.key",
+              "present.43.key",
+              "present.44.key",
+              "present.45.key",
+              "present.46.key",
+              "present.47.key",
+              "present.48.key",
+              "present.49.key",
+              "present.50.key",
+              "present.51.key",
+              "present.52.key",
+              "present.53.key",
+              "present.54.key",
+              "present.55.key",
+              "present.56.key",
+              "present.57.key",
+              "present.58.key",
+              "present.59.key",
+              "present.60.key",
+              "present.61.key",
+              "present.62.key",
+              "present.63.key"
+            ],
+            "gain_hidden_KV_unchanged": null
+          },
+          "ignore_logit_scale": {
+            "status": "finite-distinguished-at-fixed-Native-tolerance",
+            "max_abs": 0.3864893913269043,
+            "compared_outputs": [
+              "logits"
+            ],
+            "gain_hidden_KV_unchanged": true
+          }
+        }
+      }
+    },
+    "candidate_sources": {
+      "command-r-mha-shared-zero-scale": {
+        "path": "/private/tmp/nxrt-command-r-source-proof-r168-exports/candidate/command-r-mha-shared-zero-scale.gguf",
+        "sha256": "cacee223c9321162ffc6554b276b5596fadd2394bcca0e65cc410217942ef47a",
+        "bytes": 42208
+      },
+      "command-r-gqa-fused-biased-signed-scale": {
+        "path": "/private/tmp/nxrt-command-r-source-proof-r168-exports/candidate/command-r-gqa-fused-biased-signed-scale.gguf",
+        "sha256": "307e9959004442de1164df3c0ef3ca42546b3e7df6ba2a03ecf883bdf751ecc3",
+        "bytes": 61088
+      },
+      "command-r-qknorm64-conditioned-tied-positive-scale": {
+        "path": "/private/tmp/nxrt-command-r-source-proof-r168-exports/candidate/command-r-qknorm64-conditioned-tied-positive-scale.gguf",
+        "sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+        "bytes": 215712
+      }
+    },
+    "scope": "Source-only export, independent decoded-payload certificate and all-suite fixed-tolerance NumPy selfchecks completed before any new Native observations. C1 profile label on the new source is a mathematical profile, not an old C pass; core/driver bytes remain identical."
+  },
+  "accepted_parent_source": {
+    "head": "330b22567373a327a916797c3c6dd9e3dcf86fde",
+    "tree": "ac16f013193465e1c262314c8451c9888e43514c",
+    "merge_proof_sha256": "31ee2ac90a7c72051d9e7a52ae41fae439c34557d102426807f9a1edd8bc3182",
+    "runtime_snapshot_sha256": "35d60cf07dd0e0319d657f53cee0758990f9a8e5f8baae41d8ad78cbaa92c0e6",
+    "runtime_files": 2934,
+    "scope": "Accepted merged OLMo1 source baseline only; historical execution results are not fresh Command-R acceptance."
+  },
+  "scope": "Cold original command-r only; existing shared Dense/NN/runtime production math unchanged. Test-only scalar typed residual/QKnorm controls migrated preserving old math/wire. Conditioned authored C is a new source identity with Q/K-bias-only analytic separation; old C/R166/R167 remain failed/diagnostic. Actual independent rawpayload and ALL5 NumPy selfchecks are hard-pinned prerequisites before this fresh Native execution; Native-exported sources must byte-match prevalidated candidates. Sourcepair presence drives QKnorm without production layer-count heuristic; 64actual tiny layers only third fixture. PartialR4D8 linear2, scale-only centeredLN/sharedparallel/tiedhead/sourceF32zeroidentity/signedgain. Fixed0.00015*(1+abs(reference)); fullhidden/logits/all2/2/64layersKV, authoredF32 only/HFNA0; no historical numerical inheritance/pretrained/tokenizer/quantized/GPU/performance claim."
+}

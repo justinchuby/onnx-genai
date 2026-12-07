@@ -15,7 +15,7 @@ fn source(fused: bool, qknorm: bool) -> oracle::Fixture {
     let mut f = oracle::Fixture::new(4, vec![2]);
     f.layer_norm = true;
     f.non_affine_norm = true;
-    f.per_head_qk_layer_norm = qknorm;
+    f.qk_layer_norm = qknorm.then_some(oracle::QkLayerNorm::PerHead);
     for name in [
         "output_norm.weight",
         "blk.0.attn_norm.weight",
@@ -134,7 +134,7 @@ fn config(
                     post_norm: None,
                     qkv,
                     output: projection(roles, "blk.0.attn_output.weight"),
-                    query_key_norm: if f.per_head_qk_layer_norm {
+                    query_key_norm: if f.qk_layer_norm.is_some() {
                         QueryKeyNorm::PerHeadLayer {
                             query: roles["blk.0.attn_q_norm.weight"].clone(),
                             key: roles["blk.0.attn_k_norm.weight"].clone(),

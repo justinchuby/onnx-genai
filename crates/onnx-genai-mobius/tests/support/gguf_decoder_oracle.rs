@@ -13,6 +13,29 @@ pub enum PlainActivation {
     Relu,
     Silu,
 }
+/// Explicit scalar residual topology; counterfactuals select another complete topology.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "Shared scalar topologies are selected by individual integration fixtures."
+)]
+pub enum ResidualLayout {
+    Sequential,
+    ParallelDualNorm,
+    ParallelSharedNorm,
+    SequentialSharedNorm,
+}
+/// Centered Q/K normalization and its source-sensitive counterfactuals.
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Shared scalar Q/K controls are selected by individual integration fixtures."
+)]
+pub enum QkLayerNorm {
+    PerHead,
+    Flattened,
+    SharedHeadScale,
+}
 #[derive(Clone)]
 pub struct Fixture {
     pub query_heads: Option<usize>,
@@ -25,9 +48,7 @@ pub struct Fixture {
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
     pub feed_forward_width: Option<usize>,
-    pub parallel_shared_norm: bool,
-    pub parallel_dual_norm: bool,
-    pub shared_norm_sequential_control: bool,
+    pub residual_layout: ResidualLayout,
     pub layer_norm: bool,
     /// Actual normalization without original affine source roles.
     pub non_affine_norm: bool,
@@ -55,7 +76,7 @@ pub struct Fixture {
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
-    pub per_head_qk_layer_norm: bool,
+    pub qk_layer_norm: Option<QkLayerNorm>,
     pub identity_pre_norm: bool,
     pub full_qk_norm: bool,
     pub full_qk_per_head_control: bool,
@@ -80,9 +101,7 @@ impl Fixture {
             kv_heads: 1,
             rotary_width: None,
             feed_forward_width: None,
-            parallel_shared_norm: false,
-            parallel_dual_norm: false,
-            shared_norm_sequential_control: false,
+            residual_layout: ResidualLayout::Sequential,
             layer_norm: false,
             non_affine_norm: false,
             qkv_clip: None,
@@ -103,7 +122,7 @@ impl Fixture {
             logits_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
-            per_head_qk_layer_norm: false,
+            qk_layer_norm: None,
             identity_pre_norm: false,
             full_qk_norm: false,
             full_qk_per_head_control: false,
@@ -339,16 +358,29 @@ impl Fixture {
                         }
                     }
                 }
-                if self.per_head_qk_layer_norm && !self.skip_normalization_control {
+                if let Some(layout) = self
+                    .qk_layer_norm
+                    .filter(|_| !self.skip_normalization_control)
+                {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
-                        for (head, scale) in values.chunks_exact_mut(d).zip(scales.chunks_exact(d))
+                        let width = match layout {
+                            QkLayerNorm::Flattened => values.len(),
+                            _ => d,
+                        };
+                        for (head, scale) in values
+                            .chunks_exact_mut(width)
+                            .zip(scales.chunks_exact(width))
                         {
-                            let mean = head.iter().sum::<f32>() / d as f32;
+                            let scale = match layout {
+                                QkLayerNorm::SharedHeadScale => &scales[..d],
+                                _ => scale,
+                            };
+                            let mean = head.iter().sum::<f32>() / width as f32;
                             let variance =
                                 head.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>()
-                                    / d as f32;
+                                    / width as f32;
                             for (x, scale) in head.iter_mut().zip(scale) {
                                 *x = (*x - mean) / (variance + 0.00001).sqrt() * scale;
                             }
@@ -459,22 +491,21 @@ impl Fixture {
                     .zip(&attn)
                     .map(|(&a, &b)| a + b * self.residual_gain)
                     .collect::<Vec<_>>();
-                assert!(
-                    !(self.parallel_shared_norm && self.parallel_dual_norm),
-                    "scalar residual fixture must choose one explicit parallel normalization contract"
-                );
                 let n = if self.identity_pre_norm {
                     residual.clone()
-                } else if self.parallel_dual_norm {
-                    self.weighted_norm(&xs[t], &format!("{stem}.ffn_norm.weight"))
-                } else if self.parallel_shared_norm {
-                    if self.shared_norm_sequential_control {
-                        self.weighted_norm(&residual, &format!("{stem}.attn_norm.weight"))
-                    } else {
-                        normalized_inputs[t].clone()
-                    }
                 } else {
-                    self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"))
+                    match self.residual_layout {
+                        ResidualLayout::ParallelDualNorm => {
+                            self.weighted_norm(&xs[t], &format!("{stem}.ffn_norm.weight"))
+                        }
+                        ResidualLayout::ParallelSharedNorm => normalized_inputs[t].clone(),
+                        ResidualLayout::SequentialSharedNorm => {
+                            self.weighted_norm(&residual, &format!("{stem}.attn_norm.weight"))
+                        }
+                        ResidualLayout::Sequential => {
+                            self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"))
+                        }
+                    }
                 };
                 let down = if let Some((experts, selected)) = self.routed_experts {
                     self.routed_ffn(&n, &stem, experts, selected)
@@ -538,9 +569,10 @@ impl Fixture {
                 };
                 xs[t] = if self.missing_ffn_residual_control {
                     down.iter().map(|v| v * self.residual_gain).collect()
-                } else if self.parallel_dual_norm
-                    || (self.parallel_shared_norm && !self.shared_norm_sequential_control)
-                {
+                } else if matches!(
+                    self.residual_layout,
+                    ResidualLayout::ParallelDualNorm | ResidualLayout::ParallelSharedNorm
+                ) {
                     xs[t]
                         .iter()
                         .zip(attn)

@@ -1,0 +1,268 @@
+{
+  "status": "frozen unexecuted independent reference; active C is new analytically conditioned authored source, original C retained separately",
+  "producer_contract_sha256": "ac79c4cbf6d5585d33f0f7d26a0a32a28329d5de28b2303bd0b93886d0686103",
+  "cohorts": {
+    "command-r-mha-shared-zero-scale": {
+      "label": "command-r-mha-shared-zero-scale",
+      "layers": 2,
+      "hidden": 24,
+      "query_heads": 4,
+      "kv_heads": 4,
+      "head_width": 6,
+      "ffn_width": 37,
+      "rotary_width": 6,
+      "qkv": "separate",
+      "qkv_bias": false,
+      "qk_norm_pair": false,
+      "source_logit_scale": 0.0,
+      "effective_logits_gain": 1.0,
+      "arrays_per_step": 6,
+      "planned_arrays": 102,
+      "wrong_rotary_pairing_control": {
+        "status": "required_finite_sensitivity_pending_actual_execution"
+      },
+      "rope_scaling_type": "none",
+      "rope_scaling_factor": 1,
+      "ignored_frequency_scaling_control": {
+        "status": "not_applicable",
+        "reason": "unit source frequency scale; ignoring it changes no mathematics"
+      },
+      "fused_qkv": false,
+      "factor": 1,
+      "metadata_suffixes": [
+        "attention.head_count",
+        "attention.layer_norm_epsilon",
+        "block_count",
+        "context_length",
+        "embedding_length",
+        "feed_forward_length",
+        "logit_scale",
+        "rope.scaling.type"
+      ],
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "vocab": 7
+    },
+    "command-r-gqa-fused-biased-signed-scale": {
+      "label": "command-r-gqa-fused-biased-signed-scale",
+      "layers": 2,
+      "hidden": 32,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 8,
+      "ffn_width": 43,
+      "rotary_width": 4,
+      "qkv": "fused",
+      "qkv_bias": true,
+      "qk_norm_pair": false,
+      "source_logit_scale": -0.625,
+      "effective_logits_gain": -0.625,
+      "arrays_per_step": 6,
+      "planned_arrays": 102,
+      "wrong_rotary_pairing_control": {
+        "status": "required_finite_sensitivity_pending_actual_execution"
+      },
+      "rope_scaling_type": "linear",
+      "rope_scaling_factor": 2,
+      "ignored_frequency_scaling_control": {
+        "status": "required_finite_sensitivity_pending_actual_execution"
+      },
+      "fused_qkv": true,
+      "factor": 2,
+      "metadata_suffixes": [
+        "attention.head_count",
+        "attention.head_count_kv",
+        "attention.key_length",
+        "attention.layer_norm_epsilon",
+        "attention.value_length",
+        "block_count",
+        "context_length",
+        "embedding_length",
+        "feed_forward_length",
+        "logit_scale",
+        "rope.dimension_count",
+        "rope.freq_base",
+        "rope.scaling.factor",
+        "rope.scaling.type",
+        "vocab_size"
+      ],
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "vocab": 7
+    },
+    "command-r-qknorm64-conditioned-tied-positive-scale": {
+      "label": "command-r-qknorm64-conditioned-tied-positive-scale",
+      "layers": 64,
+      "hidden": 8,
+      "query_heads": 4,
+      "kv_heads": 2,
+      "head_width": 2,
+      "ffn_width": 17,
+      "rotary_width": 2,
+      "qkv": "separate",
+      "qkv_bias": true,
+      "qk_norm_pair": true,
+      "source_logit_scale": 1.5,
+      "effective_logits_gain": 1.5,
+      "arrays_per_step": 130,
+      "planned_arrays": 2210,
+      "wrong_rotary_pairing_control": {
+        "status": "not_applicable",
+        "reason": "D=R=2 makes adjacent pairs and split halves mathematically identical; no claimed numerical sensitivity"
+      },
+      "rope_scaling_type": "none",
+      "rope_scaling_factor": 1,
+      "ignored_frequency_scaling_control": {
+        "status": "not_applicable",
+        "reason": "unit source frequency scale; ignoring it changes no mathematics"
+      },
+      "fused_qkv": false,
+      "factor": 1,
+      "metadata_suffixes": [
+        "attention.head_count",
+        "attention.head_count_kv",
+        "attention.key_length",
+        "attention.layer_norm_epsilon",
+        "attention.value_length",
+        "block_count",
+        "context_length",
+        "embedding_length",
+        "feed_forward_length",
+        "logit_scale",
+        "rope.dimension_count",
+        "rope.freq_base",
+        "rope.scaling.type",
+        "vocab_size"
+      ],
+      "cache_source_ordinals": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+      ],
+      "vocab": 7
+    }
+  },
+  "required_controls": {
+    "command-r-mha-shared-zero-scale": [
+      "sequential_ffn_input",
+      "rms_not_layer",
+      "drop_hidden_gamma",
+      "wrong_split_half",
+      "zero_scale_not_identity"
+    ],
+    "command-r-gqa-fused-biased-signed-scale": [
+      "sequential_ffn_input",
+      "rms_not_layer",
+      "drop_hidden_gamma",
+      "wrong_split_half",
+      "full_rotary",
+      "ignore_frequency",
+      "dropped_qkv_bias",
+      "ignore_logit_scale"
+    ],
+    "command-r-qknorm64-conditioned-tied-positive-scale": [
+      "sequential_ffn_input",
+      "rms_not_layer",
+      "drop_hidden_gamma",
+      "flattened_qk_norm",
+      "shared_head_gamma",
+      "drop_qk_gamma",
+      "ignore_logit_scale"
+    ]
+  },
+  "key_cache_controls": [
+    "flattened_qk_norm",
+    "shared_head_gamma",
+    "drop_qk_gamma"
+  ],
+  "native_HF_scope": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "HF_scope": "N/A: actual command-r HF/custom compatibility is unverified; original canonical GGUF mathematics only",
+  "planned_arrays": 2414,
+  "control_count_per_cohort": {
+    "command-r-mha-shared-zero-scale": 5,
+    "command-r-gqa-fused-biased-signed-scale": 8,
+    "command-r-qknorm64-conditioned-tied-positive-scale": 7
+  },
+  "control_observations": {
+    "flattened_qk_norm": "union of all actual present.<source ordinal>.key arrays",
+    "shared_head_gamma": "union of all actual present.<source ordinal>.key arrays",
+    "drop_qk_gamma": "union of all actual present.<source ordinal>.key arrays",
+    "others": "full logits",
+    "source_logit_gain_controls": "all hidden/KV must be unchanged exactly; logits finite-distinguished at same tolerance",
+    "rms_not_layer": "hidden/final norm only; Q/K head normalization remains centered LayerNorm"
+  },
+  "control_not_applicable": {
+    "command-r-mha-shared-zero-scale": [
+      "ignore_frequency: unit source factor"
+    ],
+    "command-r-qknorm64-conditioned-tied-positive-scale": [
+      "wrong_split_half: D=R=2 bases identical",
+      "ignore_frequency: unit source factor"
+    ]
+  }
+}

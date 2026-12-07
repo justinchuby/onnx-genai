@@ -3,6 +3,14 @@
 mod dense_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/command_r_conditioning.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/command_r_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/olmo1_source.rs"
     ));
     include!(concat!(
@@ -1172,6 +1180,54 @@ fn olmo1_original_prepared_native_engine_three_sources_whole_cache_reset_cap_ret
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"three authored original OLMo GGUF sources with explicit test tokenizer; actual Native boundary only, no pretrained/HF claim","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn command_r_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for (source, fused, factor, label) in dense_frontend_engine_source::CommandRSource::cohorts() {
+        let original = source.bytes(fused, factor);
+        let wrapped = source.bytes_with_tokenizer(fused, factor);
+        let fixture = source.canonical;
+        let layers = fixture.head_dims.len();
+        let record = check_prepared_native_frontend_source(DenseFrontendEngineCase {
+            label,
+            original,
+            wrapped,
+            source_context: 19,
+            effective_context: 6,
+            inactive_sources: Vec::new(),
+            vocab: fixture.vocab,
+            destructive_recurrent: false,
+            tolerance: 0.00015,
+            expected_logits: move |ids: &[u32]| {
+                fixture.reference(
+                    &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                    factor,
+                    1,
+                )["logits"]
+                    .clone()
+            },
+        })?;
+        assert_eq!(
+            record["cache_source_ordinals"],
+            serde_json::json!((0..layers).collect::<Vec<_>>())
+        );
+        records.push(record);
+    }
+    assert_eq!(records.len(), 3);
+    if let Some(path) = std::env::var_os("NXRT_COMMAND_R_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"three authored original command-r GGUF sources including real64layerQK-norm branch; explicit test tokenizer and actual Native boundary only, no pretrained/HF claim","cases":records}),
             )?,
         )?;
     }

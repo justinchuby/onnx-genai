@@ -322,7 +322,7 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
     );
     if qk {
         let mut no_norm = Fixture::stablelm(parallel, qk);
-        no_norm.per_head_qk_layer_norm = false;
+        no_norm.qk_layer_norm = None;
         let wrong = no_norm.reference(&ids.map(|v| v as usize), 1., 1);
         assert!(
             values(&output["logits"])
