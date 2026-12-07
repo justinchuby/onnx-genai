@@ -56,3 +56,56 @@ failed attempts, with no partial-pass inheritance. Existing DECI validation
 above is historical evidence for its recorded revision. Tiny authored-source
 checks do not establish a pretrained checkpoint/tokenizer, arbitrary scaling or
 quantization extension, GPU, or performance claim.
+
+## Original Command-R shared normalization and head scales
+
+Command-R maps its original attention pre-norm to affine centered LayerNorm with
+the original gamma and no beta. The same normalized incoming hidden feeds both
+causal attention and the SiLU gated FFN under `ParallelSharedNorm`; there is no
+separate FFN norm. The final hidden norm also consumes its original scale. The
+original token table is always the tied full-vocabulary output head and remains
+active when requests supply InputsEmbeds. No original normalization parameter
+is fabricated, and complete original QKV affines, including optional bias, stay
+mapped without a second row permutation.
+
+Optional Q/K centered head normalization is a structural source contract: every
+layer supplies both original scale matrices with logical axes `[Q,D]` and
+`[KV,D]`, or every layer omits both. Incomplete, mixed or wrongly shaped pairs
+are rejected. Each head uses its own centered statistics and scale before
+canonical adjacent-pair rotary; a valid explicit even rotary prefix may be
+smaller than the head width. This frontend does not infer head normalization
+from model depth. Ordinary none/linear rotary is supported; unsupported scaling
+or topology facts are refused with source context.
+
+`command-r.logit_scale` is parsed as numeric metadata and converted to finite
+F32 before applying the source sentinel. Converted zero, including negative
+zero and finite underflow to zero, selects identity. Other finite signed values
+multiply only the tied-head logits, leaving hidden states and K/V unchanged.
+This differs from the generic Dense API, where an explicit zero logits gain is
+an actual zero multiplier.
+
+The authored paired-head fixture has 64 real tiny blocks, matching the upstream
+positive paired loading branch; malformed-file admission equivalence is not
+claimed. It has a separate source-derived Q/K bias conditioning certificate. It retains the same original
+matrices, per-head scales, geometry and fixed comparison interval; this is
+candidate-data conditioning, not a runtime normalization change or pretrained
+checkpoint evidence. Actual HF/custom compatibility remains unverified. Initial
+validation is limited to authored original F32 sources and does not establish
+pretrained tokenizer/checkpoint quality, arbitrary Cohere extensions,
+quantized-family, GPU or performance coverage.
+
+[Actual Command-R validation](../validation/2026-12-07-command-r/) records 17
+selected definitions across five Native binaries, including one source-only
+roundtrip/proof test, 2414 complete Native/independent original-GGUF NumPy
+comparisons (maximum absolute difference `1.3113021850585938e-5`), and two exact
+prepared Native Engine wrappers covering three Command-R and eight retained
+dense cases. The source arrays split as 102, 102 and 2210; the 64-layer case
+checks hidden/logits plus all 128 real K/V outputs at each of 17 steps. Five,
+eight and seven applicable finite controls use the unchanged per-value interval
+`0.00015*(1+abs(reference))`. Three head-normalization controls compare the union
+of all 64 real key caches; other controls compare logits, and gain controls
+require hidden/K/V to remain exactly unchanged. Source generation, independent
+raw-payload certification and all-suite NumPy selfchecks were completed before
+new Native observations. Tiny authored F32 evidence does not establish arbitrary
+coefficient conditioning, bitwise expression identity or actual HF/custom
+compatibility; HF comparison count is zero.

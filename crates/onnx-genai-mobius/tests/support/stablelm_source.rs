@@ -5,8 +5,12 @@ impl Fixture {
         f.layer_norm = true;
         f.rotary_split_half = true;
         f.rotary_width = Some(4);
-        f.parallel_shared_norm = parallel;
-        f.per_head_qk_layer_norm = qk_norm;
+        f.residual_layout = if parallel {
+            ResidualLayout::ParallelSharedNorm
+        } else {
+            ResidualLayout::Sequential
+        };
+        f.qk_layer_norm = qk_norm.then_some(QkLayerNorm::PerHead);
         for l in 0..f.head_dims.len() {
             f.add(format!("blk.{l}.attn_norm.bias"), &[f.hidden], false);
             if parallel {
@@ -109,7 +113,10 @@ impl Fixture {
         facts.push((
             "stablelm.use_parallel_residual".into(),
             7,
-            vec![u8::from(self.parallel_shared_norm)],
+            vec![u8::from(matches!(
+                self.residual_layout,
+                ResidualLayout::ParallelSharedNorm | ResidualLayout::SequentialSharedNorm
+            ))],
         ));
         facts.push((
             "stablelm.attention.layer_norm_epsilon".into(),

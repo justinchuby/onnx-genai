@@ -1,0 +1,107 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/command-r-mha-shared-zero-scale.gguf",
+      "bytes": 42208,
+      "sha256": "cacee223c9321162ffc6554b276b5596fadd2394bcca0e65cc410217942ef47a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/command-r-mha-shared-zero-scale-native.json",
+      "bytes": 290542,
+      "sha256": "93af38c59a2f4f031a2ab81a2f4869793037cb1aa7704cf875244d622c42bc06",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/command-r-mha-shared-zero-scale.json",
+      "bytes": 26000,
+      "sha256": "6dbca24e45f03da1b193784b1bc5d1ba1cb5fa687306d879f4a381255e48afcc",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/command-r-gqa-fused-biased-signed-scale.gguf",
+      "bytes": 61088,
+      "sha256": "307e9959004442de1164df3c0ef3ca42546b3e7df6ba2a03ecf883bdf751ecc3",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/command-r-gqa-fused-biased-signed-scale-native.json",
+      "bytes": 219036,
+      "sha256": "86da64418ad91ba2ad15705e7a50f0fb12c4f9555ae13ac99244ee45a2419b68",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/command-r-gqa-fused-biased-signed-scale.json",
+      "bytes": 26554,
+      "sha256": "969340150798857d26999c1f1839c595a2c0104e135997bfd8dc303b70bd8d75",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/command-r-qknorm64-conditioned-tied-positive-scale.gguf",
+      "bytes": 215712,
+      "sha256": "ec4e44aa42f65e0a35c4e40f3f64304b1e347673f8473e4a682c9fc73c38b8d5",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/command-r-qknorm64-conditioned-tied-positive-scale-native.json",
+      "bytes": 1725196,
+      "sha256": "c9508d6c57d08391828c029d1e4930463b2121636b6e5ee700406b0eb1f613bc",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/command-r-qknorm64-conditioned-tied-positive-scale.json",
+      "bytes": 503781,
+      "sha256": "bf92b3b1c68b4cdd74d59def4e4bcf6b417106e69789ed3e572eb01f2a1ba46a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/command-r-three.json",
+      "bytes": 3641,
+      "sha256": "4793ef49fc3f7f77517e4ed067a7ab8a86c8b80881f83d6b23c89b699f0c08b4",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/dense-eight.json",
+      "bytes": 7212,
+      "sha256": "d69ca0083ee217391295bddd1ca6856f3ad9424f3b83dbc5add79389ca023225",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/command_r_reference.py",
+      "bytes": 11537,
+      "sha256": "6e1fef986c60e8830b5aa0f3a3b899d90962feab44c3d11e6f0328b0f6fbb2ff",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/command_r_reference_core.py",
+      "bytes": 11210,
+      "sha256": "7d929beffe37d29733019a5eeae2d9b4f022e55d770cfab8f08479e896a099a0",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 4782,
+      "sha256": "6e210910ed89cfe23052c59db40e67e782ccb638b6d7f35529c6a219f652b433",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 7244,
+      "sha256": "f5e1070d8d03a1da7949f7f0d6a10d7a62fefd550430cf4e8ce8b2122ffa8eb1",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 60791,
+      "sha256": "5b08c40c3d57129d0b2fa77078779c84c984e01705d85928f05813ada2e6c191",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 5195,
+      "sha256": "d541afa7e59e6f14d916359aab58dfc65bfd125238d501d56f11f39fbd55cbc1",
+      "kind": "derived scope description"
+    }
+  ]
+}

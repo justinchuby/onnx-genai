@@ -1,6 +1,7 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
 mod arcee;
+mod command_r;
 mod companion;
 mod deci;
 mod granite;
@@ -321,6 +322,9 @@ fn resolve_dense(
         Some(GgufMetadataValue::String("qwen")) => model::DenseDecoder::new(qwen::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("orion")) => model::DenseDecoder::new(orion::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("internlm2")) => model::DenseDecoder::new(internlm2::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("command-r")) => {
+            model::DenseDecoder::new(command_r::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("olmo")) => {
             model::DenseDecoder::new(olmo::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -404,6 +408,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/learned_position.rs"),
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
+        ("gguf/command_r.rs", include_bytes!("command_r.rs")),
         ("gguf/arcee.rs", include_bytes!("arcee.rs")),
         ("gguf/deci.rs", include_bytes!("deci.rs")),
         ("gguf/jais2.rs", include_bytes!("jais2.rs")),

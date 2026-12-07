@@ -57,7 +57,7 @@ mod oracle {
             fixture.rotary_width = Some(4);
             fixture.kv_heads = 2;
             fixture.feed_forward_width = Some(feed_forward);
-            fixture.parallel_shared_norm = true;
+            fixture.residual_layout = ResidualLayout::ParallelSharedNorm;
             for layer in 0..2 {
                 for name in [
                     format!("blk.{layer}.ffn_gate.weight"),
@@ -441,7 +441,7 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         );
     }
     let mut sequential = Fixture::phi2_with_ffn(feed_forward);
-    sequential.shared_norm_sequential_control = true;
+    sequential.residual_layout = oracle::ResidualLayout::SequentialSharedNorm;
     let sequential = sequential.reference(&ids.map(|x| x as usize), 1., dtype.to_onnx());
     assert!(
         values(&outputs["logits"])

@@ -336,10 +336,9 @@ fn gptneox_dual_norm_and_original_qkv_layout_have_strong_wrong_controls() {
         let mut wrong = oracle::Fixture::gptneox(true, 2, Some(4), 23);
         match control {
             "shared" => {
-                wrong.parallel_dual_norm = false;
-                wrong.parallel_shared_norm = true;
+                wrong.residual_layout = oracle::ResidualLayout::ParallelSharedNorm;
             }
-            "sequential" => wrong.parallel_dual_norm = false,
+            "sequential" => wrong.residual_layout = oracle::ResidualLayout::Sequential,
             "interleaved" => wrong.neox_wrong_interleaved_rows(),
             "full_rope" => wrong.rotary_width = None,
             _ => {}
