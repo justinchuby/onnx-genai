@@ -3901,13 +3901,22 @@ MAIN_FUNCTION($0) {
   }
 }
 
-static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal,
+namespace {
+ml_drift::TensorHandle UnpackFloat16Words(ml_drift::GpuModelBuilder &builder,
+    const ml_drift::TensorHandle &source, int elements, bool bfloat);
+ml_drift::TensorHandle PackFloat16Words(ml_drift::GpuModelBuilder &builder,
+    const ml_drift::TensorHandle &source, int elements, bool bfloat,
+    const ml_drift::TensorHandle *unrotated = nullptr, int head_width = 0, int rotary = 0);
+} // namespace
+
+static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal, int32_t storage,
                                     char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!geometry) {
-      throw std::invalid_argument("ML Drift RotaryEmbedding requires a geometry descriptor");
+    if (!geometry || storage < 0 || storage > 2) {
+      throw std::invalid_argument("ML Drift RotaryEmbedding requires valid geometry and storage");
     }
+    const bool packed = storage != 0, bfloat = storage == 2;
     const int32_t batch = geometry[0], sequence = geometry[1], heads = geometry[2];
     const int32_t width = geometry[3], rotary = geometry[4], cache_rows = geometry[5];
     const int32_t flags = geometry[6];
@@ -3929,9 +3938,9 @@ static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal,
       throw std::invalid_argument("ML Drift MRotaryEmbedding requires indexed caches, a valid layout, three sections summing to half the rotary dimension, and finite scale");
     }
     const int32_t dims[] = {batch, sequence, heads, width};
-    Channels(dims, 4);
+    const int32_t activation_elements = Channels(dims, 4);
     const int32_t cache_dims[] = {1, 1, cache_rows, rotary / 2};
-    Channels(cache_dims, 4);
+    const int32_t cache_elements = Channels(cache_dims, 4);
     const int32_t tokens = batch * sequence;
     const int32_t position_dims[] = {multimodal ? 3 : 1, tokens};
     const int32_t position_count = Channels(position_dims, 2);
@@ -3945,20 +3954,32 @@ static NxrtDriftGraph *CompileRotary(const int32_t *geometry, bool multimodal,
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     auto op = std::make_unique<GPUOperation>();
     std::vector<TensorHandle> inputs;
-    const auto bind = [&](const char *name, BHWC shape, DataType dtype) {
-      const auto tensor = builder.AddTensor(shape, dtype);
-      op->AddSrcTensor(name, tensor.tensor_desc);
-      inputs.push_back(tensor);
+    const auto bind = [&](const char *name, BHWC shape, DataType dtype, int elements = 0) {
+      const BHWC port_shape = packed && elements > 0 ? BHWC(1, 1, 1, (elements + 1) / 2) : shape;
+      const auto port_dtype = packed && elements > 0 ? DataType::kInt32 : dtype;
+      const auto tensor = builder.AddTensor(port_shape, port_dtype);
+      const auto value = packed && elements > 0 ?
+          builder.Reshape(UnpackFloat16Words(builder, tensor, elements, bfloat), shape) : tensor;
+      op->AddSrcTensor(name, value.tensor_desc);
+      inputs.push_back(value);
       graph->inputs.push_back(tensor.id);
-      graph->input_ports.push_back({shape, dtype});
+      graph->input_ports.push_back({port_shape, port_dtype});
+      return tensor;
     };
-    bind("src", input_shape, DataType::kFloat32);
-    bind("cosine", cache_shape, DataType::kFloat32);
-    bind("sine", cache_shape, DataType::kFloat32);
+    const auto activation = bind("src", input_shape, DataType::kFloat32, activation_elements);
+    bind("cosine", cache_shape, DataType::kFloat32, cache_elements);
+    bind("sine", cache_shape, DataType::kFloat32, cache_elements);
     if (indexed) bind("position", BHWC(1, 1, 1, position_count), DataType::kInt32);
     if (multimodal) {
       op->args_.AddInt("tokens", tokens);
-      op->args_.AddFloat("rope_scale", scale);
+      if (bfloat) {
+        int exponent = 0;
+        const float mantissa = std::frexp(scale, &exponent);
+        op->args_.AddFloat("scale_mantissa", mantissa);
+        op->args_.AddInt("scale_exponent", exponent);
+      } else if (scale != 1.0f) {
+        op->args_.AddFloat("rope_scale", scale);
+      }
       if (layout == 0) {
         op->args_.AddInt("section_t", geometry[8]);
         op->args_.AddInt("section_th", geometry[8] + geometry[9]);
@@ -4038,25 +4059,137 @@ MAIN_FUNCTION($0) {
       float4 partner = args.src.Read(row, 0, other / 4, 0);
       float4 cosine = args.cosine.Read(cache_row, 0, pair / 4, 0);
       float4 sine = args.sine.Read(cache_row, 0, pair / 4, 0);
-      float orthogonal = partner[other % 4];
-      if (!high) { orthogonal = -orthogonal; }
       float c = cosine[pair % 4];
       float s = sine[pair % 4];
 )";
-    if (multimodal && scale != 1.0f) op->code_ += R"(
+    if (bfloat) op->code_ += R"(
+      uint orthogonal_bits = ucl::Reinterpret<float, uint>(partner[other % 4]);
+      if (!high) { orthogonal_bits ^= 0x80000000u; }
+      float orthogonal = ucl::Reinterpret<uint, float>(orthogonal_bits);
+      // BF16 values can be FP32 subnormals. Split every nonzero finite
+      // operand into a normal mantissa and a separately tracked exponent.
+      // In particular, keep bitwise input reads away from FP32 arithmetic.
+      uint4 bits = ucl::Init<uint4>(0u);
+      bits.x = ucl::Reinterpret<float, uint>(current[lane]);
+      bits.y = ucl::Reinterpret<float, uint>(c);
+      bits.z = ucl::Reinterpret<float, uint>(orthogonal);
+      bits.w = ucl::Reinterpret<float, uint>(s);
+)";
+    if (bfloat && scale == 1.0f) op->code_ += R"(
+      // The default scale permits a fast path when products and any
+      // nonzero cancellation residual are normal FP32 values.
+      bool normal_products = true;
+      for (int component = 0; component < 4; ++component) {
+        uint raw = bits[component] & 0x7fffffffu;
+        uint exponent = (raw >> 23u) & 0xffu;
+        if (raw != 0u && (exponent < 80u || exponent > 175u)) {
+          normal_products = false;
+        }
+      }
+      if (normal_products) {
+        rotated[lane] = current[lane] * c + orthogonal * s;
+        continue;
+      }
+)";
+    if (bfloat) op->code_ += R"(
+      float4 mantissa = ucl::Init<float4>(0.0f);
+      int4 power = ucl::Init<int4>(0);
+      bool nonfinite = false;
+      for (int component = 0; component < 4; ++component) {
+        uint raw = bits[component];
+        uint sign = raw & 0x80000000u;
+        uint exponent = (raw >> 23u) & 0xffu;
+        uint fraction = raw & 0x007fffffu;
+        if (exponent == 255u) {
+          nonfinite = true;
+          mantissa[component] = ucl::Reinterpret<uint, float>(raw);
+        } else if (exponent == 0u && fraction == 0u) {
+          mantissa[component] = ucl::Reinterpret<uint, float>(sign);
+        } else {
+          int e = ucl::Convert<int>(max(exponent, 1u)) - 127;
+          if (exponent == 0u) {
+            while ((fraction & 0x00800000u) == 0u) {
+              fraction <<= 1u;
+              e -= 1;
+            }
+          }
+          mantissa[component] = ucl::Reinterpret<uint, float>(
+              sign | 0x3f800000u | (fraction & 0x007fffffu));
+          power[component] = e;
+        }
+      }
+      float a = mantissa.x * mantissa.y;
+      float b = mantissa.z * mantissa.w;
+      int pa = power.x + power.y;
+      int pb = power.z + power.w;
+      if (a == 0.0f) { pa = -512; }
+      if (b == 0.0f) { pb = -512; }
+      int peak = max(pa, pb);
+      int da = pa - peak;
+      int db = pb - peak;
+      float combined = (a * exp2(ucl::Convert<float>(max(da, -100))) +
+                        b * exp2(ucl::Convert<float>(max(db, -100)))) * args.scale_mantissa;
+      if (nonfinite) {
+        // With an infinity or NaN the finite product's magnitude is
+        // immaterial. Normal mantissas distinguish signed zero from tiny
+        // nonzero operands without relying on denormal arithmetic.
+        combined = (a + b) * args.scale_mantissa;
+      }
+      uint combined_bits = ucl::Reinterpret<float, uint>(combined);
+      uint sign = combined_bits & 0x80000000u;
+      uint exponent = (combined_bits >> 23u) & 0xffu;
+      uint fraction = combined_bits & 0x007fffffu;
+      uint output_bits = combined_bits;
+      if (!nonfinite && exponent != 0u && exponent != 255u) {
+        int e = ucl::Convert<int>(exponent) - 127 + peak + args.scale_exponent;
+        if (e > 127) {
+          output_bits = sign | 0x7f800000u;
+        } else if (e >= -126) {
+          output_bits = sign | (ucl::Convert<uint>(e + 127) << 23u) | fraction;
+        } else {
+          // Round into the BF16 subnormal range directly instead of
+          // producing a denormal through FP32 arithmetic.
+          output_bits = sign;
+          if (e >= -134) {
+            uint shift = ucl::Convert<uint>(16 - 126 - e);
+            uint significand = fraction | 0x00800000u;
+            uint midpoint = 1u << (shift - 1u);
+            uint truncated = significand >> shift;
+            uint remainder = significand & ((1u << shift) - 1u);
+            if (remainder > midpoint || (remainder == midpoint && (truncated & 1u) != 0u)) {
+              truncated += 1u;
+            }
+            output_bits |= truncated << 16u;
+          }
+        }
+      }
+      rotated[lane] = ucl::Reinterpret<uint, float>(output_bits);
+)";
+    if (!bfloat) {
+      op->code_ += R"(
+      float orthogonal = partner[other % 4];
+      if (!high) { orthogonal = -orthogonal; }
+)";
+      if (multimodal && scale != 1.0f) op->code_ += R"(
       c *= args.rope_scale;
       s *= args.rope_scale;
 )";
-    op->code_ += R"(
+      op->code_ += R"(
       rotated[lane] = current[lane] * c + orthogonal * s;
+)";
+    }
+    op->code_ += R"(
     }
   }
   args.dst.Write(rotated, row, 0, slice, 0);
 }
 )";
     builder.AddGpuOperation(inputs, result, std::move(op), op_name);
-    graph->outputs = {result.id};
-    graph->output_ports = {{input_shape}};
+    const auto output = packed ? PackFloat16Words(
+        builder, builder.Reshape(result, BHWC(1, 1, 1, activation_elements)),
+        activation_elements, bfloat, rotary < width ? &activation : nullptr, width, rotary) : result;
+    graph->outputs = {output.id};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
     GpuModel model;
     const auto action = std::string("Finalize ML Drift ") + op_name;
     nxrt_drift::Check(action.c_str(),
@@ -4074,12 +4207,17 @@ MAIN_FUNCTION($0) {
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_rotary(const int32_t geometry[8], char *error, size_t error_size) {
-  return CompileRotary(geometry, false, error, error_size);
+  return CompileRotary(geometry, false, 0, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_mrotary(const int32_t geometry[12], char *error, size_t error_size) {
-  return CompileRotary(geometry, true, error, error_size);
+  return CompileRotary(geometry, true, 0, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_mrotary_packed(const int32_t geometry[13], char *error, size_t error_size) {
+  return CompileRotary(geometry, true, geometry ? geometry[12] : 0, error, error_size);
 }
 
 static ml_drift::TensorHandle AppendRaggedAttentionCache(
@@ -5867,11 +6005,17 @@ TensorHandle UnpackFloat16Words(GpuModelBuilder &builder,
 
 TensorHandle PackFloat16Words(GpuModelBuilder &builder,
                               const TensorHandle &source, int elements,
-                              bool bfloat) {
+                              bool bfloat, const TensorHandle *unrotated,
+                              int head_width, int rotary) {
   const auto output = builder.AddTensor(BHWC(1, 1, 1, (elements + 1) / 2),
                                         DataType::kInt32);
   auto op = FlatOutputProgram(output);
   op->AddSrcTensor("src", source.tensor_desc);
+  if (unrotated) {
+    op->AddSrcTensor("unrotated", unrotated->tensor_desc);
+    op->args_.AddInt("head_width", head_width);
+    op->args_.AddInt("rotary", rotary);
+  }
   op->code_ += R"(
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {
@@ -5881,6 +6025,16 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
     for (int part = 0; part < 2; ++part) {
       int index = word * 2 + part;
       if (index >= args.src.Channels()) continue;
+)";
+  if (unrotated) op->code_ += R"(
+      if (index % args.head_width >= args.rotary) {
+        uint original = ucl::Reinterpret<int, uint>(args.unrotated.Read(0, 0, word / 4)[word % 4]);
+        uint shift = ucl::Convert<uint>(16 * part);
+        packed_bits |= original & (0xffffu << shift);
+        continue;
+      }
+)";
+  op->code_ += R"(
       uint bits = ucl::Reinterpret<float, uint>(args.src.Read(0, 0, index / 4)[index % 4]);
       uint exponent = (bits >> 23u) & 0xffu;
       uint fraction = bits & 0x007fffffu;
@@ -5923,7 +6077,9 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
   args.dst.Write(result, 0, 0, slice);
 }
 )";
-  builder.AddGpuOperation({source}, output, std::move(op), "onnx_pack_float16_words");
+  std::vector<TensorHandle> inputs{source};
+  if (unrotated) inputs.push_back(*unrotated);
+  builder.AddGpuOperation(inputs, output, std::move(op), "onnx_pack_float16_words");
   return output;
 }
 

@@ -287,9 +287,10 @@ accuracy levels use FP32 arithmetic.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
-FP32 `com.microsoft::MRotaryEmbedding` uses three position streams for
+`com.microsoft::MRotaryEmbedding` uses three position streams for
 regular batches, with contiguous or interleaved stream assignments,
-dynamic sequence length, and an unchanged tail for partial rotation.
+dynamic sequence length, and an unchanged tail for partial rotation in
+FP32, FP16 and BF16.
 Standard FP32 Attention supports rank-three and rank-four Q/K/V, grouped
 heads, causal and broadcast boolean/additive masks, a past K/V pair, and
 optional present K/V outputs. Short masks are padded with masked scores. Opset 24
@@ -302,6 +303,8 @@ outputs, projection and attention bias, and padding masks.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.
+FP32 `com.microsoft::LinearAttentionGate` computes scaled Softplus decay
+and an optional Sigmoid beta output.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

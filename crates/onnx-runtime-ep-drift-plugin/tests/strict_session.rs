@@ -3285,6 +3285,81 @@ fn check_mrotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
     Ok(())
 }
 
+fn check_mrotary_packed(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    if !cfg!(target_endian = "little") {
+        return Ok(());
+    }
+    for (dtype, one, half, tie, tail_nan) in [
+        (
+            DataType::Float16,
+            0x3c00u16,
+            0x3800u16,
+            0x1000u16,
+            0x7c01u16,
+        ),
+        (
+            DataType::BFloat16,
+            0x3f80u16,
+            0x3f00u16,
+            0x3b80u16,
+            0x7f81u16,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let x = graph.create_named_value("x", dtype, static_shape([1, 1, 3]));
+        let p = graph.create_named_value("p", DataType::Int64, static_shape([3, 1, 1]));
+        let c = graph.create_named_value("cos", dtype, static_shape([1, 1]));
+        let s = graph.create_named_value("sin", dtype, static_shape([1, 1]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 1, 3]));
+        for id in [x, p, c, s] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "MRotaryEmbedding",
+            vec![Some(x), Some(p), Some(c), Some(s)],
+            vec![y],
+        );
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(1));
+        node.attributes
+            .insert("rotary_embedding_dim".into(), Attribute::Int(2));
+        node.attributes
+            .insert("mrope_section".into(), Attribute::Ints(vec![1, 0, 0]));
+        graph.insert_node(node);
+
+        let mut session = build(graph)?;
+        let p = Tensor::from_i64(&[3, 1, 1], &[0, 0, 0])?;
+        let encode = |words: &[u16]| -> Vec<u8> {
+            words.iter().copied().flat_map(u16::to_le_bytes).collect()
+        };
+        for (activation, cache_cos, cache_sin, expected) in [
+            ([one, tie, tail_nan], one, one, [one - 1, one, tail_nan]),
+            ([1, 3, 0x8000], half, 0, [0, 2, 0x8000]),
+            ([one, 0, tail_nan], 1, 0, [1, 0, tail_nan]),
+        ] {
+            let x = Tensor::from_raw(dtype, vec![1, 1, 3], &encode(&activation))?;
+            let cos = Tensor::from_raw(dtype, vec![1, 1], &encode(&[cache_cos]))?;
+            let sin = Tensor::from_raw(dtype, vec![1, 1], &encode(&[cache_sin]))?;
+            let result = session.run(&[("x", &x), ("p", &p), ("cos", &cos), ("sin", &sin)])?;
+            anyhow::ensure!(
+                result[0].as_bytes() == encode(&expected),
+                "strict packed {dtype:?} MRotaryEmbedding: expected {expected:x?}, got {:x?}",
+                result[0].as_bytes()
+            );
+        }
+    }
+    println!(
+        "PASS: strict packed FP16/BF16 MRotaryEmbedding, ties-to-even rounding and exact unrotated tail bytes"
+    );
+    Ok(())
+}
+
 fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let (batch, sequence, heads, width, rotary) = (2, 3, 2, 7, 6);
     let positions = [4_i64, 0, 2, 3, 1, 4];
@@ -10393,6 +10468,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_matmul_nbits(build)?;
     check_rotary(build)?;
     check_mrotary(build)?;
+    check_mrotary_packed(build)?;
     check_attention(build)?;
     check_multi_head_attention(build)?;
     check_external_attention(build)?;

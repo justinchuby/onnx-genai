@@ -135,6 +135,7 @@ struct Backend {
     compile_gather_block_quantized: gather_block_quantized::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
+    compile_mrotary_packed: rotary::Compile,
     compile_attention: attention::Compile,
     compile_multi_head_attention: attention::Compile,
     compile_trilu: CompileTrilu,
@@ -225,6 +226,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_mrotary: *library
                     .get(b"nxrt_drift_compile_mrotary")
+                    .map_err(symbol_error)?,
+                compile_mrotary_packed: *library
+                    .get(b"nxrt_drift_compile_mrotary_packed")
                     .map_err(symbol_error)?,
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")

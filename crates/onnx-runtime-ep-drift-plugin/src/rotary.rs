@@ -7,7 +7,10 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, checked_dims, diagnostic};
+use super::{
+    Backend, DeviceGraph, checked_dims, diagnostic,
+    word_buffer::{WordInput, with_word_output},
+};
 
 pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
@@ -78,24 +81,29 @@ impl RotaryAttributes {
     }
 }
 
+fn multimodal_storage(dtype: DataType) -> Option<i32> {
+    match dtype {
+        DataType::Float32 => Some(0),
+        DataType::Float16 if cfg!(target_endian = "little") => Some(1),
+        DataType::BFloat16 if cfg!(target_endian = "little") => Some(2),
+        _ => None,
+    }
+}
+
 pub(super) fn admit_multimodal(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let failure = || {
         EpError::KernelFailed(
-        "ML Drift MRotaryEmbedding requires rank-3 or rank-4 FP32 activations, INT64 [3,B,S] positions, equal FP32 rank-2 caches, and three nonnegative sections covering an even rotary dimension".into(),
+        "ML Drift MRotaryEmbedding requires rank-3 or rank-4 FP32, FP16 or BF16 activations, INT64 [3,B,S] positions, matching rank-2 caches, and three nonnegative sections covering an even rotary dimension".into(),
     )
     };
-    let (
-        [activation, positions, cos, sin],
-        [
-            DataType::Float32,
-            DataType::Int64,
-            DataType::Float32,
-            DataType::Float32,
-        ],
-    ) = (shapes, dtypes)
+    let ([activation, positions, cos, sin], [dtype, DataType::Int64, cos_dtype, sin_dtype]) =
+        (shapes, dtypes)
     else {
         return Err(failure());
     };
+    if multimodal_storage(*dtype).is_none() || dtype != cos_dtype || dtype != sin_dtype {
+        return Err(failure());
+    }
     let attrs = RotaryAttributes::parse(node, true).ok_or_else(failure)?;
     if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_)])
         || !matches!(node.outputs.as_slice(), [Some(_)])
@@ -128,7 +136,7 @@ pub(super) fn prepare_multimodal(node: &Node, backend: Arc<Backend>) -> Box<dyn 
 struct MultimodalDispatch {
     node: Node,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<(Vec<Vec<usize>>, Box<dyn Kernel>)>>,
+    compiled: Mutex<Option<(Vec<Vec<usize>>, DataType, Box<dyn Kernel>)>>,
 }
 
 impl Kernel for MultimodalDispatch {
@@ -137,19 +145,36 @@ impl Kernel for MultimodalDispatch {
             .iter()
             .map(|view| view.shape.to_vec())
             .collect::<Vec<_>>();
+        let [activation, positions, cos, sin] = inputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift MRotaryEmbedding requires four inputs".into(),
+            ));
+        };
+        let dtype = activation.dtype;
+        if multimodal_storage(dtype).is_none()
+            || positions.dtype != DataType::Int64
+            || cos.dtype != dtype
+            || sin.dtype != dtype
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift MRotaryEmbedding requires matching FP32, FP16, or BF16 activation and caches with INT64 positions".into(),
+            ));
+        }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift MRotaryEmbedding graph cache lock was poisoned".into())
         })?;
         let kernel = match compiled.as_ref() {
-            Some((cached, kernel)) if cached == &shapes => kernel,
+            Some((cached, cached_dtype, kernel)) if cached == &shapes && *cached_dtype == dtype => {
+                kernel
+            }
             _ => {
                 let plan = Rotary::parse(&self.node, 1, &shapes).ok_or_else(|| {
                     EpError::KernelFailed(format!(
                         "ML Drift MRotaryEmbedding input and cache dimensions do not agree with the position streams and rotary sections: {shapes:?}"
                     ))
                 })?;
-                let kernel = plan.compile(Arc::clone(&self.backend))?;
-                &compiled.insert((shapes, kernel)).1
+                let kernel = plan.compile_dtype(Arc::clone(&self.backend), dtype)?;
+                &compiled.insert((shapes, dtype, kernel)).2
             }
         };
         kernel.execute(inputs, outputs)
@@ -158,7 +183,7 @@ impl Kernel for MultimodalDispatch {
 
 pub(super) struct Rotary<'a> {
     shapes: &'a [Vec<usize>],
-    geometry: [i32; 12],
+    geometry: [i32; 13],
     cos: usize,
     sin: usize,
     position: Option<usize>,
@@ -264,6 +289,7 @@ impl<'a> Rotary<'a> {
                 sections[1],
                 sections[2],
                 attrs.scale.to_bits() as i32,
+                0,
             ],
             cos,
             sin,
@@ -293,8 +319,20 @@ impl<'a> Rotary<'a> {
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        self.compile_dtype(backend, DataType::Float32)
+    }
+
+    fn compile_dtype(mut self, backend: Arc<Backend>, dtype: DataType) -> Result<Box<dyn Kernel>> {
+        self.geometry[12] = multimodal_storage(dtype).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift {} does not support {dtype:?} storage",
+                self.op_name
+            ))
+        })?;
         let mut error = [0; 1024];
-        let compile = if self.op_name == "MRotaryEmbedding" {
+        let compile = if self.geometry[12] != 0 {
+            backend.compile_mrotary_packed
+        } else if self.op_name == "MRotaryEmbedding" {
             backend.compile_mrotary
         } else {
             backend.compile_rotary
@@ -314,6 +352,7 @@ impl<'a> Rotary<'a> {
             int32_positions: self.int32_positions,
             op_name: self.op_name,
             cache_rows: self.geometry[5],
+            dtype,
         }))
     }
 }
@@ -327,14 +366,15 @@ struct RotaryKernel {
     int32_positions: bool,
     op_name: &'static str,
     cache_rows: i32,
+    dtype: DataType,
 }
 
 impl Kernel for RotaryKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let invalid = || {
             EpError::KernelFailed(format!(
-                "ML Drift {} requires dense host FP32 activation and caches with matching output and integer positions",
-                self.op_name
+                "ML Drift {} requires dense host {:?} activation and caches with matching output and integer positions",
+                self.op_name, self.dtype
             ))
         };
         let [output] = outputs else {
@@ -348,18 +388,21 @@ impl Kernel for RotaryKernel {
                 && !input.is_absent())
             .then_some(input)
         };
-        let mut sources = Vec::with_capacity(4);
+        let mut storage = Vec::with_capacity(3);
         for index in [0, self.cos, self.sin] {
             let input = checked(index)
-                .filter(|input| input.dtype == DataType::Float32)
+                .filter(|input| input.dtype == self.dtype)
                 .ok_or_else(invalid)?;
             input.validate()?;
-            let pointer = input.data_ptr::<f32>();
-            if pointer.is_null() || !pointer.is_aligned() {
-                return Err(invalid());
-            }
-            sources.push(pointer.cast());
+            // SAFETY: the core validated this nonempty, contiguous host tensor.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) };
+            storage.push(WordInput::new(bytes));
         }
+        let mut sources = storage
+            .iter()
+            .map(|buffer| buffer.as_ptr().cast())
+            .collect::<Vec<_>>();
         let positions;
         if let Some(index) = self.position {
             let input = checked(index).ok_or_else(invalid)?;
@@ -402,32 +445,34 @@ impl Kernel for RotaryKernel {
             };
             sources.push(positions.as_ptr().cast());
         }
-        let destination = output.data_ptr_mut::<f32>();
-        if output.dtype != DataType::Float32
+        if output.dtype != self.dtype
             || output.shape != self.shapes[0]
             || !output.device.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
-            || destination.is_null()
-            || !destination.is_aligned()
         {
             return Err(invalid());
         }
         output.validate()?;
         let mut error = [0; 1024];
-        // SAFETY: all live source and destination buffers match their compiled shapes and dtypes.
-        let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let run = |destination: *mut u32| {
+            // SAFETY: the buffers match the native ports and stay live through dispatch.
+            let status = unsafe {
+                (self.graph.backend.run)(
+                    self.graph.handle.as_ptr(),
+                    sources.as_ptr(),
+                    [destination.cast()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(diagnostic(&format!("execute {}", self.op_name), &error))
+            }
         };
-        if status != 0 {
-            return Err(diagnostic(&format!("execute {}", self.op_name), &error));
-        }
-        Ok(())
+        // SAFETY: the output is validated, writable and disjoint from the input buffers.
+        unsafe { with_word_output(output.data_ptr_mut::<u8>(), output.byte_size(), run) }
     }
 }
