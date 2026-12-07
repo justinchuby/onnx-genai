@@ -511,6 +511,18 @@ from prefill and both cached decode stages. The same three greedy tokens
 and logit errors were reproduced. The instrumented timing describes the
 Drift command-buffer breakdown separately from the cross-EP latency above.
 
+### Metal command-buffer count after cast fusion
+
+On `eeb4060d7`, a private INT64-to-FP32 view feeding a MatMul is
+compiled into the consuming GPU region. The same 128-token prompt and
+Metal instrumentation recorded five to four command-buffer submissions
+per invocation in prefill and both cached decode stages, or 60 to 48
+across 12 invocations. All three stages still used one nxrt GPU partition
+with zero host nodes and matched the CPU greedy tokens `1, 42, 314`.
+The maximum absolute logit errors were 0.000122, 0.000071 and 0.000055.
+The instrumented replay establishes the submission count. The cross-EP
+latencies above are from the earlier revision.
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
