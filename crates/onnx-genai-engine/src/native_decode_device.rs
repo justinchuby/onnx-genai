@@ -35,6 +35,8 @@ pub enum NativeDecodeDevice {
         library: std::path::PathBuf,
         registration_name: Option<String>,
         provider_name: String,
+        /// Require every executable node to be admitted by the selected plugin.
+        require_full_graph: bool,
         /// None preserves the plugin's existing unscoped execution path.
         /// Some requires actual governed Host resources and all three arenas.
         host_arenas: Option<NativePluginHostArenaCapacities>,
@@ -56,6 +58,30 @@ impl NativeDecodeDevice {
             NativeDecodeDevice::Cpu | NativeDecodeDevice::Plugin { .. } => None,
         }
     }
+}
+
+/// Construct the Session bridge with the same placement policy for decoder
+/// and workflow components.
+#[cfg(feature = "native-backend")]
+pub(crate) fn plugin_execution_provider(
+    library: std::path::PathBuf,
+    registration_name: Option<String>,
+    provider_name: String,
+    require_full_graph: bool,
+    cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
+    let provider = onnx_runtime_session::PluginExecutionProvider::new(
+        library,
+        registration_name,
+        provider_name.clone(),
+        provider_name,
+        cpu,
+    )?;
+    Ok(if require_full_graph {
+        provider.without_cpu_fallback()
+    } else {
+        provider
+    })
 }
 
 /// Prepare a plugin's explicit retained capacity before model compilation.
@@ -103,6 +129,28 @@ pub(crate) fn prepare_plugin_host_arenas(
 mod tests {
     use super::*;
     use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
+
+    #[test]
+    fn native_plugin_requires_exclusive_claim_only_in_strict_mode() {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        use std::sync::Arc;
+
+        let cpu: Arc<dyn ExecutionProvider> = Arc::new(CpuExecutionProvider::new().unwrap());
+        for require_full_graph in [false, true] {
+            let provider = plugin_execution_provider(
+                "unused-plugin-library".into(),
+                Some("ml_drift:metal".into()),
+                "metal".into(),
+                require_full_graph,
+                Arc::clone(&cpu),
+            )
+            .unwrap();
+            assert_eq!(
+                provider.requires_exclusive_graph_claim(),
+                require_full_graph
+            );
+        }
+    }
 
     #[test]
     fn unscoped_plugin_never_requires_funding_or_loads_a_factory() {

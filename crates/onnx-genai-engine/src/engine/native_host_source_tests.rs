@@ -315,6 +315,7 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
                     library: library.clone(),
                     registration_name: None,
                     provider_name: "cold-source-admission-test".into(),
+                    require_full_graph: false,
                     host_arenas: scoped.then_some(NativePluginHostArenaCapacities {
                         weights: 64 << 10,
                         session_workspace: 64 << 10,

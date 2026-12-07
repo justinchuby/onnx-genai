@@ -63,6 +63,11 @@ pub(crate) fn resolve_native_decode_device(
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
                 provider_name: bridge.provider_name,
+                require_full_graph: session_options.session_config_entries.iter().any(
+                    |(key, value)| {
+                        key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback") && value == "1"
+                    },
+                ),
                 host_arenas: None,
             })?;
             log_resolved_native_decode_device(

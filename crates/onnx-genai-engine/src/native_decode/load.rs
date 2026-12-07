@@ -324,6 +324,7 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            require_full_graph,
             host_arenas,
         } = device
         {
@@ -334,11 +335,11 @@ impl NativeDecodeSession {
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            let ep = onnx_runtime_session::PluginExecutionProvider::new(
+            let ep = crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,
-                provider_name.clone(),
                 provider_name,
+                require_full_graph,
                 Arc::clone(&cpu),
             )
             .context("initialize native plugin execution provider")?;
@@ -643,6 +644,7 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            require_full_graph,
             host_arenas,
         } = device
         {
@@ -653,11 +655,11 @@ impl NativeDecodeSession {
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            let ep = onnx_runtime_session::PluginExecutionProvider::new(
+            let ep = crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,
-                provider_name.clone(),
                 provider_name,
+                require_full_graph,
                 Arc::clone(&cpu),
             )
             .context("initialize native plugin execution provider")?;

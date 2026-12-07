@@ -8,6 +8,13 @@ and completion. Current operator coverage includes static FP32 elementwise opera
 and Gather of 32-, 64-, and 128-bit elements along any axis with INT32 or INT64 indices.
 FP32 row-wise embedding lookups retain their specialized lowering.
 
+Native GenAI callers can set `require_full_graph: true` on
+`NativeDecodeDevice::Plugin` and use the
+registration name `ml_drift:<backend>`. The Session then rejects a graph
+containing executable nodes the plugin cannot claim. For a plugin resolved
+from model configuration, `session.disable_cpu_ep_fallback=1` selects the
+same placement policy. Drift still requires concrete shapes for its GPU kernels.
+
 To exercise the physical GPU through the Session on macOS, first build the
 Metal backend using the pinned ML Drift checkout, then build the nxrt plugin
 and run the hardware integration test.
