@@ -5,6 +5,13 @@ exceptions = select({
     "//conditions:default": ["-fexceptions"],
 })
 
+# An ELF backend must be self-contained apart from its declared libraries.
+require_defined_symbols = select({
+    "@platforms//os:android": ["-Wl,-z,defs"],
+    "@platforms//os:linux": ["-Wl,-z,defs"],
+    "//conditions:default": [],
+})
+
 cc_library(
     name = "drift_backend",
     srcs = ["drift_backend.cc"],
@@ -43,6 +50,9 @@ cc_library(
     srcs = ["opencl_backend.cc"],
     copts = exceptions,
     local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
+    # The bridge calls this archive's backend factory after loading the .so.
+    # Retain the factory and the backend identity regardless of library order.
+    alwayslink = True,
     deps = [
         ":drift_backend",
         "//ml_drift/cl:environment",
@@ -56,6 +66,7 @@ cc_library(
     srcs = ["gl_backend.cc"],
     local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     copts = exceptions,
+    alwayslink = True,
     deps = [
         ":drift_backend",
         "//ml_drift/gl:egl_environment",
@@ -75,6 +86,7 @@ cc_library(
     srcs = ["webgpu_backend.cc"],
     local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     copts = exceptions,
+    alwayslink = True,
     deps = [
         ":drift_backend",
         "//ml_drift/webgpu:environment",
@@ -90,18 +102,21 @@ cc_binary(
 
 cc_binary(
     name = "nxrt_drift_opencl_backend",
+    linkopts = require_defined_symbols,
     linkshared = True,
     deps = [":drift_backend", ":opencl_backend"],
 )
 
 cc_binary(
     name = "nxrt_drift_webgpu_backend",
+    linkopts = require_defined_symbols,
     linkshared = True,
     deps = [":drift_backend", ":webgpu_backend"],
 )
 
 cc_binary(
     name = "nxrt_drift_opengl_es_backend",
+    linkopts = require_defined_symbols,
     linkshared = True,
     deps = [":drift_backend", ":opengl_es_backend"],
 )
