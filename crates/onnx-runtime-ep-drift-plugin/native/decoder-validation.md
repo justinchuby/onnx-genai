@@ -277,3 +277,30 @@ and 1.63e-4 at 32-token prefill. Cached decode errors were at most
 5.1e-5. Session construction across the measured stages took
 411–540 ms for Drift and
 463–561 ms for MLX.
+
+### Eight-token package workload
+
+On Apple M1 Max, both EPs ran one partition per stage with CPU fallback
+disabled. The prompt was `1,42,314,209,15,7,91,12`, and both matched the CPU
+tokens `4093,198,1780`. The fixed-shape Release medians use nine runs after
+warmup, exclude Session creation, and use shared KV for Drift and ordinary
+cache bindings for MLX.
+
+| Stage | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 10.627 ms | 16.473 ms |
+| Cached decode 1 | 9.481 ms | 10.625 ms |
+| Cached decode 2 | 9.361 ms | 9.586 ms |
+
+Session creation took 467–634 ms per Drift shape and 479–517 ms per MLX
+shape. The MLX plugin SHA-256 was
+`dcf63a0d57db9e9bdd5af3106f9bb3205459634928d4c74fc5b3de4b12a8564f`.
+
+Set `NXRT_ML_DRIFT_TEST_MLX_PLUGIN` alongside the SmolLM2 Engine test
+environment in the [native README](README.md) to check the same package's
+ordinary dynamic-shape Engine route with strict MLX placement. The tested
+MLX plugin declined the dynamic `/model/Trilu` node at load. An earlier
+installed MLX image declined `/model/Range_1`. Drift generated the expected
+tokens using its shared KV shape profiles. The fixed-shape table measures
+the execution of admitted profiles. A standard Engine request also pays
+for creating its exact profiles and compiling their native graphs.

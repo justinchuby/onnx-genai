@@ -415,31 +415,67 @@ mod tests {
         }))?;
         std::fs::write(package.path().join("inference_metadata.yaml"), metadata)?;
 
-        let mut engine = crate::Engine::from_dir(
-            package.path(),
-            crate::EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Native,
-                native_device: Some(device),
-                native_shared_kv_axes: Some(axes),
-                ..Default::default()
-            },
-        )
-        .context("load the SmolLM2 package with strict Drift shared KV")?;
-        assert!(engine.external_kv_request.is_some());
-        let mut request =
-            crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(prompt.to_vec()));
-        request.options.greedy = true;
-        request.options.stop_on_eos = false;
-        request.options.max_new_tokens = expected.len();
-        let output = engine
-            .generate(request)
-            .context("generate SmolLM2 through the standard Engine")?;
-        assert_eq!(output.token_ids, expected);
-        assert_eq!(engine.scheduler.running_count(), 0);
-        println!(
-            "Drift Metal Engine SmolLM2 matched CPU tokens {:?}",
-            output.token_ids
-        );
+        let mut cases = vec![("Drift Metal", device, Some(axes))];
+        if let Some(mlx) = std::env::var_os("NXRT_ML_DRIFT_TEST_MLX_PLUGIN") {
+            cases.push((
+                "MLX",
+                NativeDecodeDevice::Plugin {
+                    library: mlx.into(),
+                    registration_name: None,
+                    provider_name: "mlx".into(),
+                    require_full_graph: true,
+                    dimension_overrides: Vec::new(),
+                    host_arenas: None,
+                },
+                None,
+            ));
+        }
+
+        for (name, device, axes) in cases {
+            let mut engine = crate::Engine::from_dir(
+                package.path(),
+                crate::EngineConfig {
+                    decode_backend: crate::EngineDecodeBackend::Native,
+                    native_device: Some(device),
+                    native_shared_kv_axes: axes,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("load the SmolLM2 package through strict {name}"))?;
+            let graph = engine
+                .native_session
+                .as_ref()
+                .context("Engine must hold its native decoder")?
+                .compiled_graph();
+            assert_eq!(
+                graph.nodes.len(),
+                1,
+                "{name} must claim the decoder in full"
+            );
+            assert_eq!(
+                graph.nodes.values().next().unwrap().op_type,
+                "NativePluginFused"
+            );
+            let mut request =
+                crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(prompt.to_vec()));
+            request.options.greedy = true;
+            request.options.stop_on_eos = false;
+            request.options.cold_start = true;
+            request.options.max_new_tokens = expected.len();
+            let start = std::time::Instant::now();
+            let output = engine.generate(request).with_context(|| {
+                format!("generate SmolLM2 through standard Engine and strict {name}")
+            })?;
+            let elapsed = start.elapsed();
+            assert_eq!(output.token_ids, expected, "{name} greedy parity");
+            assert_eq!(engine.scheduler.running_count(), 0);
+            println!(
+                "{name} Engine SmolLM2 tokens {:?}; request {:.3} ms; timings {:?}",
+                output.token_ids,
+                elapsed.as_secs_f64() * 1000.0,
+                output.timings,
+            );
+        }
         Ok(())
     }
 
