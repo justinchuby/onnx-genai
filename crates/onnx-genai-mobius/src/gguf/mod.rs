@@ -3,6 +3,7 @@
 mod arcee;
 mod companion;
 mod granite;
+mod jais2;
 mod minicpm;
 mod scaled_dense;
 mod source_values;
@@ -309,6 +310,7 @@ fn resolve_dense(
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
         Some(GgufMetadataValue::String("arcee")) => model::DenseDecoder::new(arcee::resolve(index, options)?, options.max_inline_bytes),
+        Some(GgufMetadataValue::String("jais2")) => model::DenseDecoder::new(jais2::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("granite")) => model::DenseDecoder::new(granite::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("minicpm")) => model::DenseDecoder::new(minicpm::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("exaone")) => model::DenseDecoder::new(exaone::resolve(index, options)?, options.max_inline_bytes),
@@ -393,6 +395,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
         ("gguf/arcee.rs", include_bytes!("arcee.rs")),
+        ("gguf/jais2.rs", include_bytes!("jais2.rs")),
         ("gguf/granite.rs", include_bytes!("granite.rs")),
         ("gguf/minicpm.rs", include_bytes!("minicpm.rs")),
         ("gguf/scaled_dense.rs", include_bytes!("scaled_dense.rs")),

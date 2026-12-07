@@ -1,0 +1,95 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/jais2-mha-separate-affine-defaults.gguf",
+      "bytes": 40128,
+      "sha256": "9db7801b7cb3b05be8a6c8f6bcb3671bde0d513402ee106a7065aa787162233a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/jais2-mha-separate-affine-defaults-native.json",
+      "bytes": 288473,
+      "sha256": "ec55b5ab3005b0829535aaa79c05b9d52e82f08d07338354f046533943b2379c",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/jais2-mha-separate-affine-defaults.json",
+      "bytes": 25303,
+      "sha256": "b20e6ae9c532015e4845c8400cc0e70f00e9f8502199d5f86d48933f16ebad16",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/jais2-gqa-fused-affine-linear2.gguf",
+      "bytes": 53248,
+      "sha256": "3e5a6b09de6ca29d9178945601204c39030f3f34ea7011ec01e6d0d15a2fd13a",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/jais2-gqa-fused-affine-linear2-native.json",
+      "bytes": 218418,
+      "sha256": "fff7a7fe2db6a4d27c46321bc20194d71cd40efbc32d73606060b0a862bcfacf",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/jais2-gqa-fused-affine-linear2.json",
+      "bytes": 25322,
+      "sha256": "0bebeb04be03e4f00f16a1d17760ce5bf86ee2915225adba155fc2e1fd4f1e5e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/jais2-gqa-separate-tied-no-qkv-bias.gguf",
+      "bytes": 32544,
+      "sha256": "8d3d106d87efac1dfa8b860ec3d5db060296345169e207dd52b55c40b36238c1",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/jais2-gqa-separate-tied-no-qkv-bias-native.json",
+      "bytes": 171583,
+      "sha256": "6a137292fe0552613520f3ef9f5fdd7984315dafe6fa2fac9ae2dacf4c0be5a0",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/jais2-gqa-separate-tied-no-qkv-bias.json",
+      "bytes": 25280,
+      "sha256": "d24f5a78ac19ef5b20fa50d0bd0800ee5cb7a5fb94c38a92c9b4efbc46f0a085",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine-jais2-three.json",
+      "bytes": 2677,
+      "sha256": "b32e41ab46b79b31490600581eb6bc8779f9ab740dce36e4a4d810d5b8240fb0",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/jais2_reference.py",
+      "bytes": 16976,
+      "sha256": "79cc4f46cc038cc4344a5c22f9b7bec36b08728414097712629721f8169b9ba5",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 1692,
+      "sha256": "133614448487c275f83e7c4d997c60b6aa84a102dd73b8ba5afda93a0426a785",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 3536,
+      "sha256": "0fc75efde901912bdaded5269399d0f96e39619d210fc896d95bb2eaa0bed887",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 22089,
+      "sha256": "90705e24de25b789e71968fc1e35687c055cab79f2296dfa567da58f4b68a51f",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 2895,
+      "sha256": "a51d72ad8e05a69a60ba29d0bee1da3de7e90e08fdf1b2087c18ea924b7d0d0d",
+      "kind": "derived scope description"
+    }
+  ]
+}
