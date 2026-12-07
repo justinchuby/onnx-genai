@@ -39,6 +39,9 @@ Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
 BitwiseAnd, BitwiseOr, BitwiseXor and BitwiseNot preserve signed and unsigned
 8-, 16-, 32- and 64-bit integer values. Binary forms support multidirectional
 broadcasting on static shapes up to rank four.
+BitShift uses the same integer path, with unsigned tensors from opset 11
+and signed tensors from opset 28. Left shifts discard overflow bits. Signed
+right shifts extend the sign bit, including for out-of-range counts.
 The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization

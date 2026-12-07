@@ -204,7 +204,9 @@ nxrt_drift_compile_gather_elements(int32_t axis, const int32_t *data,
 
 // Comparisons take two FP32 inputs. Logical operators take INT32 predicate
 // lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.
-// All shapes are positive BHWC.
+// Integer operations take and write raw INT32 words. Select bits 8 and 9
+// mark 64-bit pairs and signed shifts, and bits 10-11 encode log2(byte width)
+// for shifts. All shapes are positive BHWC in wire words.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);

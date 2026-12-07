@@ -224,6 +224,76 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
             );
         }
         println!("PASS: strict {dtype:?} bitwise And, Or, Xor and Not");
+        let bits = width * 8;
+        let signed = matches!(
+            dtype,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        );
+        let mut counts = vec![
+            0,
+            1,
+            (bits / 2) as u64,
+            (bits - 1) as u64,
+            bits as u64,
+            u64::MAX,
+        ];
+        if width == 8 {
+            counts.extend([31, 32, 33, (1_u64 << 32) + 1]);
+        }
+        let left = [1, u64::MAX - 7];
+        let left_tensor = Tensor::from_raw(dtype, vec![2, 1], &encode(&left))?;
+        let count_tensor = Tensor::from_raw(dtype, vec![1, counts.len()], &encode(&counts))?;
+        let width_mask = u64::MAX >> (64 - bits);
+        for direction in ["LEFT", "RIGHT"] {
+            let mut graph = Graph::new();
+            graph
+                .opset_imports
+                .insert(String::new(), if signed { 28 } else { 11 });
+            let x = graph.create_named_value("x", dtype, static_shape([2, 1]));
+            let n = graph.create_named_value("n", dtype, static_shape([1, counts.len()]));
+            let y = graph.create_named_value("y", dtype, static_shape([2, counts.len()]));
+            graph.add_input(x);
+            graph.add_input(n);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), "BitShift", vec![Some(x), Some(n)], vec![y]);
+            node.attributes
+                .insert("direction".into(), Attribute::String(direction.into()));
+            graph.insert_node(node);
+            let expected: Vec<_> = left
+                .iter()
+                .flat_map(|&value| {
+                    counts.iter().map(move |&amount| {
+                        if amount >= bits as u64 {
+                            if signed && direction == "RIGHT" && value != 1 {
+                                u64::MAX
+                            } else {
+                                0
+                            }
+                        } else if direction == "LEFT" {
+                            value << amount
+                        } else if signed {
+                            ((value as i64) >> amount) as u64
+                        } else {
+                            (value & width_mask) >> amount
+                        }
+                    })
+                })
+                .collect();
+            let output = build(graph)
+                .map_err(|error| {
+                    anyhow::anyhow!("strict {dtype:?} BitShift {direction}: {error:#}")
+                })?
+                .run(&[("x", &left_tensor), ("n", &count_tensor)])?;
+            anyhow::ensure!(
+                output[0].dtype == dtype
+                    && output[0].shape == [2, counts.len()]
+                    && output[0].as_bytes() == encode(&expected),
+                "strict {dtype:?} BitShift {direction} expected {:?}, got {:?}",
+                encode(&expected),
+                output[0].as_bytes()
+            );
+        }
+        println!("PASS: strict {dtype:?} BitShift left and right with broadcast counts");
     }
     Ok(())
 }

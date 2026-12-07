@@ -2580,15 +2580,100 @@ MAIN_FUNCTION($0) {
   }
 }
 
+static std::string BitShiftCode(bool right, int width, bool is_signed) {
+  std::string code;
+  if (width < 64) {
+    for (const char lane : {'x', 'y', 'z', 'w'}) {
+      code += std::string("  { uint value = ucl::Reinterpret<int, uint>(a.") + lane +
+          "); uint amount = ucl::Reinterpret<int, uint>(c." + lane + ");\n";
+      code += "    uint shifted = 0u;\n";
+      if (right && is_signed) {
+        code += R"(
+    uint fill = 0u;
+    if ((value & (1u << (args.bit_width - 1u))) != 0u) {
+      fill = 0xffffffffu;
+    }
+    shifted = fill;
+)";
+      }
+      code += "    if (amount < args.bit_width) {\n";
+      code += right ? "      shifted = value >> amount;\n"
+                    : "      shifted = value << amount;\n";
+      if (right && is_signed) {
+        code += R"(
+      if (amount != 0u) {
+        shifted |= fill << (args.bit_width - amount);
+      }
+)";
+      }
+      code += std::string("    }\n    result.") + lane +
+          " = ucl::Reinterpret<uint, int>(shifted); }\n";
+    }
+    return code;
+  }
+
+  // A vector of four words contains two adjacent low/high pairs.
+  for (const int lane : {0, 2}) {
+    const char lo = "xyzw"[lane];
+    const char hi = "xyzw"[lane + 1];
+    code += std::string("  { uint low = ucl::Reinterpret<int, uint>(a.") + lo +
+        "); uint high = ucl::Reinterpret<int, uint>(a." + hi +
+        "); uint amount = ucl::Reinterpret<int, uint>(c." + lo +
+        "); uint amount_hi = ucl::Reinterpret<int, uint>(c." + hi + ");\n";
+    code += "    uint fill = 0u;\n";
+    if (right && is_signed) {
+      code += R"(
+    if ((high & 0x80000000u) != 0u) {
+      fill = 0xffffffffu;
+    }
+)";
+    }
+    code += R"(
+    uint out_low = fill;
+    uint out_high = fill;
+    if (amount_hi == 0u && amount < 64u) {
+      if (amount == 0u) {
+        out_low = low;
+        out_high = high;
+      } else if (amount < 32u) {
+)";
+    code += right ? R"(
+        out_low = (low >> amount) | (high << (32u - amount));
+        out_high = (high >> amount) | (fill << (32u - amount));
+)" : R"(
+        out_low = low << amount;
+        out_high = (high << amount) | (low >> (32u - amount));
+)";
+    code += "      } else if (amount == 32u) {\n";
+    code += right ? "        out_low = high;\n" : "        out_high = low;\n";
+    code += "      } else {\n";
+    code += right ? R"(
+        out_low = (high >> (amount - 32u)) | (fill << (64u - amount));
+)" : R"(
+        out_high = low << (amount - 32u);
+)";
+    code += std::string("      }\n    }\n    result.") + lo +
+        " = ucl::Reinterpret<uint, int>(out_low);\n    result." + hi +
+        " = ucl::Reinterpret<uint, int>(out_high); }\n";
+  }
+  return code;
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     const bool paired = (select & 256u) != 0;
-    select &= ~256u;
+    const bool is_signed = (select & 512u) != 0;
+    const int shift_width = 8 << ((select >> 10u) & 3u);
+    const uint32_t metadata = select >> 8u;
+    select &= 255u;
     const bool bitwise = select >= 15;
-    if (select > 18 || (paired && !bitwise) || !shapes || !output) {
+    const bool shift = select >= 19;
+    if (select > 20 || metadata > 15 || (paired && !bitwise) ||
+        (!shift && (metadata & ~1u) != 0u) ||
+        (shift && paired != (shift_width == 64)) || !shapes || !output) {
       throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
     }
     const bool where = select == 1;
@@ -2654,6 +2739,9 @@ MAIN_FUNCTION($0) {
   result.z = a.z != 0 ? c.z : d.z;
   result.w = a.w != 0 ? c.w : d.w;
 )";
+    } else if (shift) {
+      if (!paired) op->args_.AddUint("bit_width", shift_width);
+      op->code_ += BitShiftCode(select == 20, shift_width, is_signed);
     } else if (bitwise) {
       const char *expressions[] = {"a & c", "a | c", "a ^ c", "~a"};
       op->code_ += std::string("  result = ") + expressions[select - 15] + ";\n";

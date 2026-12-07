@@ -11,6 +11,7 @@ use super::{Backend, DeviceGraph, diagnostic, select_shape};
 
 pub(super) struct Bitwise {
     code: u32,
+    opset: u64,
     input_shapes: Vec<Vec<usize>>,
     output_shape: Vec<usize>,
     inputs: Vec<[i32; 4]>,
@@ -27,26 +28,50 @@ fn byte_width(dtype: DataType) -> Option<usize> {
     }
 }
 
+fn is_signed(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+    )
+}
+
 impl Bitwise {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
-            || opset < 18
-            || !node.attributes.is_empty()
             || !matches!(node.outputs.as_slice(), [Some(_)])
             || node.inputs.len() != shapes.len()
         {
             return None;
         }
-        let code = match (node.op_type.as_str(), node.inputs.as_slice()) {
-            ("BitwiseAnd", [Some(_), Some(_)]) => 15,
-            ("BitwiseOr", [Some(_), Some(_)]) => 16,
-            ("BitwiseXor", [Some(_), Some(_)]) => 17,
-            ("BitwiseNot", [Some(_)]) => 18,
-            _ => return None,
+        let code = if node.op_type == "BitShift" {
+            use onnx_runtime_ep_api::bitshift::SINCE_VERSION;
+            if opset < SINCE_VERSION
+                || node.attributes.len() != 1
+                || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            {
+                return None;
+            }
+            match node.attr("direction")?.as_str()? {
+                "LEFT" => 19,
+                "RIGHT" => 20,
+                _ => return None,
+            }
+        } else {
+            if opset < 18 || !node.attributes.is_empty() {
+                return None;
+            }
+            match (node.op_type.as_str(), node.inputs.as_slice()) {
+                ("BitwiseAnd", [Some(_), Some(_)]) => 15,
+                ("BitwiseOr", [Some(_), Some(_)]) => 16,
+                ("BitwiseXor", [Some(_), Some(_)]) => 17,
+                ("BitwiseNot", [Some(_)]) => 18,
+                _ => return None,
+            }
         };
         let (output_shape, inputs, output) = select_shape(shapes)?;
         Some(Self {
             code,
+            opset,
             input_shapes: shapes.to_vec(),
             output_shape,
             inputs,
@@ -59,12 +84,17 @@ impl Bitwise {
             return false;
         };
         dtypes.len() == self.inputs.len()
+            && self.admits_version(first)
             && dtypes.iter().all(|&dtype| dtype == first)
             && match byte_width(first) {
                 Some(8) => self.words_fit(),
                 Some(_) => true,
                 None => false,
             }
+    }
+
+    fn admits_version(&self, dtype: DataType) -> bool {
+        self.code < 19 || self.opset >= 28 || !is_signed(dtype)
     }
 
     fn words_fit(&self) -> bool {
@@ -84,9 +114,10 @@ impl Bitwise {
         })
     }
 
-    fn compile(&self, backend: &Arc<Backend>, paired: bool) -> Result<DeviceGraph> {
+    fn compile(&self, backend: &Arc<Backend>, encoding: u32) -> Result<DeviceGraph> {
         // A 64-bit element occupies two adjacent integer channels. Both
         // words receive the same bitwise operation and broadcast together.
+        let paired = encoding & 256 != 0;
         let to_words = |mut shape: [i32; 4]| {
             shape[3] *= if paired { 2 } else { 1 };
             shape
@@ -102,7 +133,7 @@ impl Bitwise {
         // SAFETY: the descriptors represent validated, nonempty word shapes.
         let handle = unsafe {
             (backend.compile_select)(
-                self.code | (u32::from(paired) << 8),
+                self.code | encoding,
                 inputs.as_ptr().cast(),
                 output.as_ptr(),
                 error.as_mut_ptr(),
@@ -120,7 +151,7 @@ impl Bitwise {
 struct BitwiseKernel {
     spec: Bitwise,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<(bool, DeviceGraph)>>,
+    compiled: Mutex<Option<(u32, DeviceGraph)>>,
 }
 
 impl Kernel for BitwiseKernel {
@@ -134,7 +165,8 @@ impl Kernel for BitwiseKernel {
             return Err(invalid());
         };
         let width = byte_width(output.dtype).ok_or_else(invalid)?;
-        if inputs.len() != self.spec.inputs.len()
+        if !self.spec.admits_version(output.dtype)
+            || inputs.len() != self.spec.inputs.len()
             || inputs
                 .iter()
                 .zip(&self.spec.input_shapes)
@@ -156,14 +188,19 @@ impl Kernel for BitwiseKernel {
             return Err(invalid());
         }
         let paired = width == 8;
+        let mut encoding = u32::from(paired) << 8;
+        if self.spec.code >= 19 {
+            encoding |= u32::from(is_signed(output.dtype)) << 9;
+            encoding |= width.ilog2() << 10;
+        }
         let mut cached = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift bitwise graph cache lock is poisoned".into())
         })?;
         if cached
             .as_ref()
-            .is_none_or(|(current, _)| *current != paired)
+            .is_none_or(|(current, _)| *current != encoding)
         {
-            *cached = Some((paired, self.spec.compile(&self.backend, paired)?));
+            *cached = Some((encoding, self.spec.compile(&self.backend, encoding)?));
         }
         let (_, graph) = cached.as_ref().expect("bitwise graph was compiled above");
         let mut staged_inputs = Vec::new();
@@ -178,10 +215,11 @@ impl Kernel for BitwiseKernel {
                 let bytes = unsafe { std::slice::from_raw_parts(ptr, elements * width) };
                 let words: Vec<u32> = bytes
                     .chunks_exact(width.min(4))
-                    .map(|bytes| {
-                        let mut word = [0; 4];
-                        word[..bytes.len()].copy_from_slice(bytes);
-                        u32::from_ne_bytes(word)
+                    .map(|bytes| match bytes {
+                        [a] => u32::from(*a),
+                        [a, b] => u32::from(u16::from_ne_bytes([*a, *b])),
+                        [a, b, c, d] => u32::from_ne_bytes([*a, *b, *c, *d]),
+                        _ => unreachable!("validated integer word width"),
                     })
                     .collect();
                 source.push(words.as_ptr().cast::<c_void>());
@@ -215,7 +253,12 @@ impl Kernel for BitwiseKernel {
             // SAFETY: the validated dense output covers elements * width bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, elements * width) };
             for (bytes, word) in bytes.chunks_exact_mut(width.min(4)).zip(staged_output) {
-                bytes.copy_from_slice(&word.to_ne_bytes()[..bytes.len()]);
+                match bytes {
+                    [byte] => *byte = word as u8,
+                    [_, _] => bytes.copy_from_slice(&(word as u16).to_ne_bytes()),
+                    [_, _, _, _] => bytes.copy_from_slice(&word.to_ne_bytes()),
+                    _ => unreachable!("validated integer word width"),
+                }
             }
         }
         Ok(())
