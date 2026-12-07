@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(channels: usize, second_op: &str) -> Graph {
@@ -3868,6 +3868,124 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_affine_grid(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (rank, theta, cases) in [
+        (
+            2usize,
+            &[0., 2., 1., -1., 0., 3., 1., 0., 0., 0., 1., 0.][..],
+            &[
+                (
+                    &[2, 2][..],
+                    &[
+                        0., 3.5, 0., 2.5, 2., 3.5, 2., 2.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5,
+                        0.5,
+                    ][..],
+                ),
+                (&[1, 1][..], &[1., 3., 0., 0.][..]),
+                (&[0, 2][..], &[][..]),
+            ][..],
+        ),
+        (
+            3,
+            &[1., 0., 0., 1., 0., 1., 0., 2., 0., 0., 1., 3.][..],
+            &[
+                (
+                    &[2, 1, 2][..],
+                    &[0., 2., 2., 2., 2., 2., 0., 2., 4., 2., 2., 4.][..],
+                ),
+                (&[1, 1, 1][..], &[1., 2., 3.][..]),
+            ][..],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 20);
+        let batch = theta.len() / (rank * (rank + 1));
+        let theta_shape = vec![batch, rank, rank + 1];
+        let theta_port = graph.create_named_value(
+            "theta",
+            DataType::Float32,
+            theta_shape.iter().map(|&n| Dim::Static(n)).collect(),
+        );
+        let size_port =
+            graph.create_named_value("size", DataType::Int64, vec![Dim::Static(rank + 2)]);
+        graph.add_input(theta_port);
+        graph.add_input(size_port);
+        let mut shape = vec![Dim::Static(batch)];
+        shape.extend(
+            (0..rank).map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("spatial_{axis}")))),
+        );
+        shape.push(Dim::Static(rank));
+        let output = graph.create_named_value("grid", DataType::Float32, shape);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "AffineGrid",
+            vec![Some(theta_port), Some(size_port)],
+            vec![output],
+        );
+        if rank == 3 {
+            node.attributes
+                .insert("align_corners".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let theta = Tensor::from_f32(&theta_shape, theta)?;
+        for &(spatial, expected) in cases.iter().chain(cases[..1].iter()) {
+            let values = [&[batch as i64, 2][..], spatial].concat();
+            let bytes: Vec<_> = values.iter().flat_map(|n| n.to_le_bytes()).collect();
+            let size = Tensor::from_raw(DataType::Int64, vec![rank + 2], &bytes)?;
+            let actual = session.run(&[("theta", &theta), ("size", &size)])?;
+            let shape = [
+                vec![batch],
+                spatial.iter().map(|&n| n as usize).collect(),
+                vec![rank],
+            ]
+            .concat();
+            assert_eq!(actual[0].shape, shape);
+            assert_eq!(actual[0].to_vec_f32(), expected);
+        }
+        if rank == 2 {
+            // This spans multiple dispatch rows and reaches the second batch.
+            let size: Vec<_> = [batch as i64, 2, 513, 513]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect();
+            let size = Tensor::from_raw(DataType::Int64, vec![4], &size)?;
+            let actual = session.run(&[("theta", &theta), ("size", &size)])?;
+            assert_eq!(actual[0].shape, [batch, 513, 513, 2]);
+            let grid = actual[0].to_vec_f32();
+            let extent = 512.0 / 513.0;
+            for (actual, expected) in grid[..2].iter().chain(&grid[grid.len() - 2..]).zip([
+                1.0 - 2.0 * extent,
+                3.0 + extent,
+                extent,
+                extent,
+            ]) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+        }
+        let bad_size: Vec<_> = [batch as i64 + 1, 2]
+            .into_iter()
+            .chain(std::iter::repeat_n(1i64, rank))
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let size = Tensor::from_raw(DataType::Int64, vec![rank + 2], &bad_size)?;
+        let error = format!(
+            "{:#}",
+            session
+                .run(&[("theta", &theta), ("size", &size)])
+                .unwrap_err()
+        );
+        assert!(error.contains("does not match size batch"), "{error}");
+    }
+    println!(
+        "PASS: strict AffineGrid 2-D and 3-D geometry, both align modes, dynamic and empty grids, invalid batch"
+    );
+    Ok(())
+}
+
 fn check_mel_weight_matrix(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5627,6 +5745,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;

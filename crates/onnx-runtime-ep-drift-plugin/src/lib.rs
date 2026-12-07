@@ -12,6 +12,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
+mod affine_grid;
 mod affine_quantization;
 mod arg_reduce;
 mod attention;
@@ -112,6 +113,7 @@ struct Backend {
     compile_eye_like: eye_like::Compile,
     compile_one_hot: one_hot::Compile,
     compile_window: window::Compile,
+    compile_affine_grid: affine_grid::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -197,6 +199,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_affine_grid: *library
+                    .get(b"nxrt_drift_compile_affine_grid")
                     .map_err(symbol_error)?,
                 compile_mel_weight_matrix: *library
                     .get(b"nxrt_drift_compile_mel_weight_matrix")
@@ -1064,6 +1069,9 @@ impl ExecutionProvider for DriftProvider {
             if range::matches(node, opset, shapes) {
                 return range::supports(dtypes);
             }
+            if affine_grid::AffineGrid::parse(node, opset, shapes).is_some() {
+                return affine_grid::AffineGrid::supports(dtypes);
+            }
             if mel_weight_matrix::matches(node, opset, shapes) {
                 return mel_weight_matrix::supports(dtypes);
             }
@@ -1304,6 +1312,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(grid) = affine_grid::AffineGrid::parse(node, opset, shapes) {
+            return Ok(grid.prepare(Arc::clone(&self.backend)));
         }
         if mel_weight_matrix::matches(node, opset, shapes) {
             return Ok(mel_weight_matrix::prepare(Arc::clone(&self.backend)));

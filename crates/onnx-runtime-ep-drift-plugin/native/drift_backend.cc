@@ -4643,6 +4643,99 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
+                              int32_t height, int32_t width, int32_t align_corners,
+                              char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if ((rank != 2 && rank != 3) || (rank == 2 && depth != 1) ||
+        (align_corners != 0 && align_corners != 1)) {
+      throw std::invalid_argument("ML Drift AffineGrid requires rank 2 or 3 and align_corners 0 or 1");
+    }
+    const int32_t theta_factors[] = {batch, rank, rank + 1};
+    const int32_t grid_factors[] = {batch, depth, height, width, rank};
+    const BHWC theta_shape(1, 1, 1, Channels(theta_factors, 3));
+    const BHWC grid_shape(1, 1, 1, Channels(grid_factors, 5));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto theta = builder.AddTensor(theta_shape, DataType::kFloat32);
+    const auto output = builder.AddTensor(grid_shape, DataType::kFloat32);
+    // Keep each dispatch dimension bounded even for high-resolution volumes.
+    const int slices = (grid_shape.c + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("theta", theta.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("rank", rank);
+    op->args_.AddInt("width", width);
+    op->args_.AddInt("height", height);
+    op->args_.AddInt("depth", depth);
+    op->args_.AddInt("align_corners", align_corners);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int point = index / args.rank;
+    int row = index % args.rank;
+    int matrix_stride = args.rank * (args.rank + 1);
+    int volume = args.width * args.height * args.depth;
+    int batch = point / volume;
+    int coefficient = batch * matrix_stride + row * (args.rank + 1);
+    float value = 0.0f;
+    for (int axis = 0; axis < args.rank; ++axis) {
+      int extent = args.width;
+      if (axis == 1) extent = args.height;
+      if (axis == 2) extent = args.depth;
+      float position = ucl::Convert<float>(point % extent);
+      point /= extent;
+      float coordinate = 0.0f;
+      if (args.align_corners == 0) {
+        coordinate = (2.0f * position + 1.0f) / ucl::Convert<float>(extent) - 1.0f;
+      } else if (extent > 1) {
+        coordinate = 2.0f * position / ucl::Convert<float>(extent - 1) - 1.0f;
+      }
+      float weight = args.theta.Read(0, 0, coefficient / 4)[coefficient % 4];
+      value += weight * coordinate;
+      ++coefficient;
+    }
+    result[lane] = value + args.theta.Read(0, 0, coefficient / 4)[coefficient % 4];
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({theta}, output, std::move(op), "onnx_affine_grid");
+    graph->inputs = {theta.id};
+    graph->input_ports = {{theta_shape}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{grid_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift AffineGrid",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
                                      size_t error_size) {
   try {
