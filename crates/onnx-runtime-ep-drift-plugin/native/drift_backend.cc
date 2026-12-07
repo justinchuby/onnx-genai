@@ -274,43 +274,9 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
     return builder.Elementwise(source, std::move(descriptor), "onnx_unary");
   }
   if (opcode >= NXRT_DRIFT_ASIN && opcode <= NXRT_DRIFT_ATANH) {
-    // GLSL leaves out-of-domain inputs undefined. Classify before invoking
-    // intrinsics so all backends return the same NaN and infinity values.
-    const char *expressions[] = {
-        R"(if (magnitude > 0x3f800000u) {
-  value = nan_value;
-} else if (magnitude != 0u) {
-  value = asin(value);
-})",
-        R"(if (magnitude > 0x3f800000u) {
-  value = nan_value;
-} else {
-  // Range reduction keeps the arcsine series argument at or below 0.5.
-  // Some GLES drivers ship a lower-accuracy acos intrinsic.
-  float absolute = fabs(value);
-  float x = absolute;
-  if (absolute > 0.5f) {
-    x = sqrt(0.5f * (1.0f - absolute));
-  }
-  float t = x * x;
-  float p = 231.0f / 13312.0f;
-  p = 63.0f / 2816.0f + t * p;
-  p = 35.0f / 1152.0f + t * p;
-  p = 5.0f / 112.0f + t * p;
-  p = 3.0f / 40.0f + t * p;
-  p = 1.0f / 6.0f + t * p;
-  float angle = x + x * t * p;
-  if (absolute <= 0.5f) {
-    if (value < 0.0f) {
-      angle = -angle;
-    }
-    value = 1.57079632679f - angle;
-  } else if (value < 0.0f) {
-    value = 3.14159265359f - 2.0f * angle;
-  } else {
-    value = 2.0f * angle;
-  }
-})",
+    // GLSL leaves out-of-domain inputs undefined. Classify before evaluating
+    // inverse functions so the edge cases are independent of the driver.
+    const char *hyperbolic[] = {
         R"(if ((bits & 0x80000000u) != 0u || magnitude < 0x3f800000u ||
     magnitude > 0x7f800000u) {
   value = nan_value;
@@ -333,7 +299,55 @@ ml_drift::TensorHandle LowerUnary(ml_drift::GpuModelBuilder &builder,
   uint magnitude = bits & 0x7fffffffu;
   float nan_value = ucl::Reinterpret<uint, float>((bits & 0x80000000u) | 0x7fc00000u);
 )";
-      descriptor.code += expressions[opcode - NXRT_DRIFT_ASIN];
+      if (opcode <= NXRT_DRIFT_ACOS) {
+        descriptor.code += R"(
+  if (magnitude > 0x3f800000u) {
+    value = nan_value;
+  } else {
+    // Reduce the arcsine Taylor series to |x| <= 0.5. Driver inverse trig
+    // intrinsics can lose multiple decimal places even within this range.
+    float absolute = fabs(value);
+    float x = absolute;
+    if (absolute > 0.5f) {
+      x = sqrt(0.5f * (1.0f - absolute));
+    }
+    float t = x * x;
+    float p = 6435.0f / 557056.0f;
+    p = 143.0f / 10240.0f + t * p;
+    p = 231.0f / 13312.0f + t * p;
+    p = 63.0f / 2816.0f + t * p;
+    p = 35.0f / 1152.0f + t * p;
+    p = 5.0f / 112.0f + t * p;
+    p = 3.0f / 40.0f + t * p;
+    p = 1.0f / 6.0f + t * p;
+    float angle = x + x * t * p;
+)";
+        if (opcode == NXRT_DRIFT_ASIN) {
+          descriptor.code += R"(
+    if (absolute > 0.5f) {
+      angle = 1.57079632679f - 2.0f * angle;
+    }
+    value = ucl::Reinterpret<uint, float>(
+        ucl::Reinterpret<float, uint>(angle) | (bits & 0x80000000u));
+)";
+        } else {
+          descriptor.code += R"(
+    if (absolute <= 0.5f) {
+      if (value < 0.0f) {
+        angle = -angle;
+      }
+      value = 1.57079632679f - angle;
+    } else if (value < 0.0f) {
+      value = 3.14159265359f - 2.0f * angle;
+    } else {
+      value = 2.0f * angle;
+    }
+)";
+        }
+        descriptor.code += "  }";
+      } else {
+        descriptor.code += hyperbolic[opcode - NXRT_DRIFT_ACOSH];
+      }
       descriptor.code += std::string("\n  out_value.") + lane + " = value; }\n";
     }
     return builder.Elementwise(source, std::move(descriptor), "onnx_inverse_trig");
@@ -5643,14 +5657,21 @@ void RecurrentActivation(GPUOperation &op, const std::string &value,
                 " = -args.clip_limit; } else if (" + value +
                 " > args.clip_limit) { " + value + " = args.clip_limit; }\n";
   }
+  if (activation.kind >= 3 && activation.kind <= 8)
+    op.args_.AddFloat(alpha, activation.alpha);
+  if (activation.kind == 3 || activation.kind == 6 || activation.kind == 7)
+    op.args_.AddFloat(beta, activation.beta);
+
+  // Emit explicit branch blocks. ML Drift's WGSL converter cannot lower
+  // parenthesized or nested C-style conditional expressions reliably.
   std::string result;
   switch (activation.kind) {
   case 0:
     result = "tanh(" + value + ")";
     break;
   case 1:
-    result = "(" + value + " < 0.0f ? 0.0f : " + value + ")";
-    break;
+    op.code_ += "if (" + value + " < 0.0f) { " + value + " = 0.0f; }\n";
+    return;
   case 2:
     result = "1.0f / (1.0f + exp(-" + value + "))";
     break;
@@ -5658,12 +5679,13 @@ void RecurrentActivation(GPUOperation &op, const std::string &value,
     result = "args." + alpha + " * " + value + " + args." + beta;
     break;
   case 4:
-    result = "(" + value + " >= 0.0f ? " + value + " : args." + alpha + " * " +
-             value + ")";
-    break;
+    op.code_ += "if (!(" + value + " >= 0.0f)) { " + value + " *= args." +
+                alpha + "; }\n";
+    return;
   case 5:
-    result = "(" + value + " >= args." + alpha + " ? " + value + " : 0.0f)";
-    break;
+    op.code_ += "if (!(" + value + " >= args." + alpha + ")) { " + value +
+                " = 0.0f; }\n";
+    return;
   case 6:
     result = "args." + alpha + " * tanh(args." + beta + " * " + value + ")";
     break;
@@ -5672,31 +5694,28 @@ void RecurrentActivation(GPUOperation &op, const std::string &value,
              ", 0.0f, 1.0f)";
     break;
   case 8:
-    result = "(" + value + " >= 0.0f ? " + value + " : args." + alpha +
-             " * (exp(" + value + ") - 1.0f))";
-    break;
+    op.code_ += "if (!(" + value + " >= 0.0f)) { " + value + " = args." +
+                alpha + " * (exp(" + value + ") - 1.0f); }\n";
+    return;
   case 9:
     // Avoid inf/inf in the limiting case while preserving NaNs.
-    result = "(ucl::Reinterpret<float, uint>(fabs(" + value +
-             ")) == 0x7f800000u ? sign(" + value + ") : " + value +
-             " / (1.0f + fabs(" + value + ")))";
-    break;
+    op.code_ += "if (ucl::Reinterpret<float, uint>(fabs(" + value +
+                ")) == 0x7f800000u) { " + value + " = sign(" + value +
+                "); } else { " + value + " /= 1.0f + fabs(" + value + "); }\n";
+    return;
   case 10: {
     const auto exponential = "exp_" + value;
+    const auto correction = "correction_" + value;
     op.code_ += "float " + exponential + " = exp(-fabs(" + value + "));\n";
-    result = "max(" + value + ", 0.0f) + (" + exponential + " < 0.0001f ? " +
-             exponential + " * (1.0f - 0.5f * " + exponential +
-             ") : log(1.0f + " + exponential + "))";
+    op.code_ += "float " + correction + " = log(1.0f + " + exponential +
+                ");\nif (" + exponential + " < 0.0001f) { " + correction +
+                " = " + exponential + " * (1.0f - 0.5f * " + exponential + "); }\n";
+    result = "max(" + value + ", 0.0f) + " + correction;
     break;
   }
   default:
     throw std::invalid_argument(
         "ML Drift recurrent activation kind is invalid");
-  }
-  if (activation.kind >= 3 && activation.kind <= 8)
-    op.args_.AddFloat(alpha, activation.alpha);
-  if (activation.kind == 3 || activation.kind == 6 || activation.kind == 7) {
-    op.args_.AddFloat(beta, activation.beta);
   }
   op.code_ += value + " = " + result + ";\n";
 }
