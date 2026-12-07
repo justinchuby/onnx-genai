@@ -4688,6 +4688,79 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_range(int32_t count, int32_t width, char *error,
+                         size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if ((width != 1 && width != 2) || count <= 0 ||
+        count > (INT32_MAX - 3) / width) {
+      throw std::invalid_argument("ML Drift Range exceeds GPU word capacity");
+    }
+    const BHWC parameters(1, 1, 1, 4), shape(1, 1, 1, count * width);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(parameters, DataType::kInt32);
+    const auto output = builder.AddTensor(shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("params", input.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("words", width);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.dst.Slices()) return;
+  int4 parameters = args.params.Read(0, 0, 0);
+  uint start_low = ucl::Reinterpret<int, uint>(parameters.x);
+  uint start_high = ucl::Reinterpret<int, uint>(parameters.y);
+  uint step_low = ucl::Reinterpret<int, uint>(parameters.z);
+  uint step_high = ucl::Reinterpret<int, uint>(parameters.w);
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word < args.dst.Channels()) {
+      uint index = ucl::Convert<uint>(word / args.words);
+      uint low = start_low + index * step_low;
+      uint value = low;
+      if (args.words == 2 && (word & 1) != 0) {
+        // Upper half of a 32-by-32 product using 16-bit limbs.
+        uint index_low = index & 65535u;
+        uint index_high = index >> 16u;
+        uint delta_low = step_low & 65535u;
+        uint delta_high = step_low >> 16u;
+        uint middle = index_high * delta_low + ((index_low * delta_low) >> 16u);
+        uint cross = index_low * delta_high + (middle & 65535u);
+        uint high_product = index_high * delta_high + (middle >> 16u) + (cross >> 16u);
+        value = start_high + index * step_high + high_product;
+        if (low < start_low) value += 1u;
+      }
+      result[lane] = ucl::Reinterpret<uint, int>(value);
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({input}, output, std::move(op), "onnx_integer_range");
+    graph->inputs = {input.id};
+    graph->input_ports = {{parameters, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Range",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception& failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_indexed_copy(const int32_t geometry[4], char *error,
                            size_t error_size) {
   try {

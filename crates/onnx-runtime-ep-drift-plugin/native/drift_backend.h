@@ -297,6 +297,10 @@ nxrt_drift_compile_flat_transpose(const int32_t *extents, const int32_t *steps,
                                   size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_range(int32_t count, int32_t width, char *error,
+                         size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
                             uint32_t one_high, char *error, size_t error_size);
 

@@ -89,6 +89,7 @@ pub mod pooling;
 pub mod qlinear_matmul;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
+pub mod range;
 pub mod roi_align;
 pub mod routed_moe;
 pub mod scatter;

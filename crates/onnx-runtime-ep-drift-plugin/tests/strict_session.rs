@@ -3717,6 +3717,93 @@ fn check_space_depth(
     Ok(())
 }
 
+fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (dtype, opset, cases) in [
+        (
+            DataType::Int32,
+            11,
+            [
+                [-7, 12, 3],
+                [9, -21, -5],
+                [1, 1, 7],
+                [i32::MAX as i64, i32::MIN as i64, i32::MIN as i64],
+            ],
+        ),
+        (
+            DataType::Int64,
+            27,
+            [
+                [-4_294_967_298, 7_000_000_000, 4_294_967_295],
+                [i64::MAX, i64::MIN, i64::MIN],
+                [3, -9, 1],
+                [9_007_199_254_740_993, 9_007_199_254_741_019, 4],
+            ],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let start = graph.create_named_value("start", dtype, vec![]);
+        let limit = graph.create_named_value("limit", dtype, vec![]);
+        let delta = graph.create_named_value("delta", dtype, vec![]);
+        let count = graph.intern_symbol("count");
+        let output =
+            graph.create_named_value("output", dtype, vec![onnx_runtime_ir::Dim::Symbolic(count)]);
+        for id in [start, limit, delta] {
+            graph.add_input(id);
+        }
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Range",
+            vec![Some(start), Some(limit), Some(delta)],
+            vec![output],
+        ));
+
+        let mut session = build(graph)?;
+        let scalar = |value: i64| -> anyhow::Result<Tensor> {
+            Ok(Tensor::from_raw(
+                dtype,
+                vec![],
+                &value.to_le_bytes()[..dtype.byte_size()],
+            )?)
+        };
+        for [start, limit, delta] in cases {
+            let a = scalar(start)?;
+            let b = scalar(limit)?;
+            let c = scalar(delta)?;
+            let count = onnx_runtime_ir::range::integer_len(start, limit, delta)
+                .map_err(anyhow::Error::msg)?;
+            let expected: Vec<_> = (0..count)
+                .flat_map(|i| {
+                    ((start as i128 + i as i128 * delta as i128) as i64)
+                        .to_le_bytes()
+                        .into_iter()
+                        .take(dtype.byte_size())
+                })
+                .collect();
+            let actual = session.run(&[("start", &a), ("limit", &b), ("delta", &c)])?;
+            anyhow::ensure!(
+                actual[0].shape == [count] && actual[0].as_bytes() == expected,
+                "strict {dtype:?} Range {start}:{limit}:{delta} changed the shape or bits"
+            );
+        }
+        let start = scalar(0)?;
+        let limit = scalar(3)?;
+        let delta = scalar(0)?;
+        let error = session
+            .run(&[("start", &start), ("limit", &limit), ("delta", &delta)])
+            .unwrap_err();
+        anyhow::ensure!(
+            error.to_string().contains("delta must not be zero"),
+            "unexpected Range error: {error}"
+        );
+        println!(
+            "PASS: strict {dtype:?} Range-{opset} with changing lengths, empty and descending ranges"
+        );
+    }
+    Ok(())
+}
+
 fn check_trigonometry(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5181,6 +5268,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_conv2d(build)?;
     check_space_depth(build)?;
+    check_range(build)?;
     check_trigonometry(build)?;
     check_pow(build)?;
     check_gather(build)?;

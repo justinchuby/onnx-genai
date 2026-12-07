@@ -107,6 +107,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             | ("ReverseSequence", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
             ("CenterCropPad", 18..) => return Some(&[1]),
+            ("Range", 11..) => return Some(&[0, 1, 2]),
             ("Size", 1..) | ("Dropout", 13..) => return Some(&[]),
             _ => {}
         }
@@ -118,7 +119,6 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         if opset >= 27 {
             match op {
                 "CausalConvWithState" | "LinearAttention" if opset <= 28 => return Some(&[]),
-                "Range" => return Some(&[0, 1, 2]),
                 _ => {}
             }
         }

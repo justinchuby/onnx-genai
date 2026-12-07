@@ -23,6 +23,7 @@ mod eye_like;
 mod group_query_attention;
 mod matmul_integer;
 mod matmul_nbits;
+mod range;
 mod reduction;
 mod region;
 mod reverse_sequence;
@@ -106,6 +107,7 @@ struct Backend {
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
+    compile_range: range::Compile,
     compile_dropout: dropout::Compile,
     compile_indexed_copy: compress::Compile,
     compile_scatter_elements: scatter::Compile,
@@ -186,6 +188,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_dropout: *library
                     .get(b"nxrt_drift_compile_dropout")
+                    .map_err(symbol_error)?,
+                compile_range: *library
+                    .get(b"nxrt_drift_compile_range")
                     .map_err(symbol_error)?,
                 compile_eye_like: *library
                     .get(b"nxrt_drift_compile_eye_like")
@@ -1041,6 +1046,9 @@ impl ExecutionProvider for DriftProvider {
             if let Some(dropout) = dropout::Dropout::parse(node, opset, shapes) {
                 return dropout.supports(dtypes);
             }
+            if range::matches(node, opset, shapes) {
+                return range::supports(dtypes);
+            }
             if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
                 return eye.supports(dtypes);
             }
@@ -1269,6 +1277,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(dropout) = dropout::Dropout::parse(node, opset, shapes) {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));
+        }
+        if range::matches(node, opset, shapes) {
+            return Ok(range::prepare(Arc::clone(&self.backend)));
         }
         if let Some(eye) = eye_like::EyeLike::parse(node, opset, shapes) {
             return Ok(eye.prepare(Arc::clone(&self.backend)));

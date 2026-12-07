@@ -524,19 +524,8 @@ fn double_range_count(start: f64, limit: f64, delta: f64) -> Result<usize> {
     Ok(count.max(0.0) as usize)
 }
 fn int_range_count(start: i64, limit: i64, delta: i64) -> Result<usize> {
-    let count = if delta > 0 && start < limit {
-        let distance = limit as i128 - start as i128;
-        (distance + delta as i128 - 1) / delta as i128
-    } else if delta < 0 && start > limit {
-        let distance = start as i128 - limit as i128;
-        let step = -(delta as i128);
-        (distance + step - 1) / step
-    } else {
-        0
-    };
-    usize::try_from(count).map_err(|_| {
-        EpError::KernelFailed("Range: element count exceeds addressable memory".into())
-    })
+    onnx_runtime_ir::range::integer_len(start, limit, delta)
+        .map_err(|reason| EpError::KernelFailed(reason.into()))
 }
 
 /// Validate a Range output's element count against byte addressability and
