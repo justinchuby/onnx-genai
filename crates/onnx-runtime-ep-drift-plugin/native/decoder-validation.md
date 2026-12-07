@@ -429,6 +429,22 @@ MLX 0.32.4 wheel.
 | 32 | Cached decode 1 | 10.053 ms | 9.778 ms |
 | 32 | Cached decode 2 | 10.963 ms | 9.730 ms |
 
+### Batched Metal KV copies
+
+On M1 Max, two runs of each copy mode on the same Metal build used the
+32-token prompt above and one strict GPU partition per phase. Each result
+is the range of the two nine-run medians after warmup. The serial runs
+bracketed the batched runs. Both modes matched CPU tokens 44, 18 and 23.
+
+| Phase | Serial copy | Batched copy |
+| --- | ---: | ---: |
+| Prefill | 16.878–17.334 ms | 16.740–17.186 ms |
+| Cached decode 1 | 10.104–10.953 ms | 9.127–9.925 ms |
+| Cached decode 2 | 10.149–10.223 ms | 9.734–9.792 ms |
+
+Timing traces for the eight-token prompt showed that batching reduced
+shared-buffer copy dispatches in each cached step from 121 to 3.
+
 ### Browser WebGPU decoder
 
 Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with

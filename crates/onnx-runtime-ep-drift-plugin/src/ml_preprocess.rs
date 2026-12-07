@@ -9,13 +9,22 @@ use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, as_static_shape, diagnostic, word_buffer::with_word_buffers};
 
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const f32, *const f32, *mut c_char, usize) -> *mut c_void;
+pub(super) type Compile = unsafe extern "C" fn(
+    *const i32,
+    *const f32,
+    *const f32,
+    *const i32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "ai.onnx.ml"
         && opset >= 1
-        && matches!(node.op_type.as_str(), "Binarizer" | "Normalizer" | "Scaler")
+        && matches!(
+            node.op_type.as_str(),
+            "Binarizer" | "Normalizer" | "Scaler" | "Imputer"
+        )
 }
 
 #[repr(i32)]
@@ -30,6 +39,34 @@ enum Operation {
     Binarizer(f32),
     Normalizer(Norm),
     Scaler { offset: Vec<f32>, scale: Vec<f32> },
+    Imputer(Imputation),
+}
+
+enum Imputation {
+    Float { sentinel: f32, values: Vec<f32> },
+    Integer { sentinel: i64, values: Vec<i64> },
+}
+
+impl Imputation {
+    fn count(&self) -> usize {
+        match self {
+            Self::Float { values, .. } => values.len(),
+            Self::Integer { values, .. } => values.len(),
+        }
+    }
+
+    fn words(&self, storage: i32) -> Vec<i32> {
+        match self {
+            Self::Float { values, .. } => {
+                values.iter().map(|value| value.to_bits() as i32).collect()
+            }
+            Self::Integer { values, .. } if storage == 2 => values
+                .iter()
+                .flat_map(|&value| [value as i32, (value >> 32) as i32])
+                .collect(),
+            Self::Integer { values, .. } => values.iter().map(|&value| value as i32).collect(),
+        }
+    }
 }
 
 fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
@@ -48,6 +85,12 @@ impl Operation {
         let known = match op {
             "Binarizer" => &["threshold"][..],
             "Normalizer" => &["norm"][..],
+            "Imputer" => &[
+                "imputed_value_floats",
+                "imputed_value_int64s",
+                "replaced_value_float",
+                "replaced_value_int64",
+            ][..],
             _ => &["offset", "scale"][..],
         };
         if let Some(name) = node
@@ -80,6 +123,47 @@ impl Operation {
                         ));
                     }
                 }))
+            }
+            "Imputer" => {
+                let missing_float = node.attr("replaced_value_float");
+                let missing_int = node.attr("replaced_value_int64");
+                let imputation = match (
+                    node.attr("imputed_value_floats"),
+                    node.attr("imputed_value_int64s"),
+                ) {
+                    (Some(Attribute::Floats(values)), None)
+                        if !values.is_empty() && missing_int.is_none() =>
+                    {
+                        let sentinel = match missing_float {
+                            None => 0.0,
+                            Some(Attribute::Float(value)) => *value,
+                            _ => return Err(err("replaced_value_float must be a float")),
+                        };
+                        Imputation::Float {
+                            sentinel,
+                            values: values.clone(),
+                        }
+                    }
+                    (None, Some(Attribute::Ints(values)))
+                        if !values.is_empty() && missing_float.is_none() =>
+                    {
+                        let sentinel = match missing_int {
+                            None => 0,
+                            Some(Attribute::Int(value)) => *value,
+                            _ => return Err(err("replaced_value_int64 must be an integer")),
+                        };
+                        Imputation::Integer {
+                            sentinel,
+                            values: values.clone(),
+                        }
+                    }
+                    _ => {
+                        return Err(err(
+                            "specify one nonempty imputed value list and a matching optional replaced value",
+                        ));
+                    }
+                };
+                Ok(Self::Imputer(imputation))
             }
             _ => {
                 let list = |name, default| match node.attr(name) {
@@ -151,6 +235,46 @@ impl Operation {
                 }
                 *norm as i32
             }
+            Self::Imputer(imputation) => {
+                let features = match shape {
+                    [features] | [_, features] => *features,
+                    _ => return Err(failure(op, "requires a rank-1 or rank-2 input")),
+                };
+                let count = imputation.count();
+                if count != 1 && count != features {
+                    return Err(failure(
+                        op,
+                        format_args!("expected one or {features} imputed values, got {count}"),
+                    ));
+                }
+                match (imputation, dtype_code) {
+                    (Imputation::Float { sentinel, .. }, 0) => {
+                        descriptor[5] = sentinel.to_bits() as i32
+                    }
+                    (Imputation::Integer { sentinel, values }, 1 | 2) => {
+                        if dtype_code == 1
+                            && (i32::try_from(*sentinel).is_err()
+                                || values.iter().any(|&value| i32::try_from(value).is_err()))
+                        {
+                            return Err(failure(
+                                op,
+                                "imputed and replaced values must fit the INT32 input",
+                            ));
+                        }
+                        descriptor[5] = *sentinel as i32;
+                        descriptor[6] = (*sentinel >> 32) as i32;
+                    }
+                    _ => {
+                        return Err(failure(
+                            op,
+                            "impute attributes must match the input element type",
+                        ));
+                    }
+                }
+                descriptor[7] = i32::try_from(count)
+                    .map_err(|_| failure(op, "feature attribute is too large"))?;
+                5
+            }
             Self::Scaler { offset, scale } => {
                 let Some(&features) = shape.last() else {
                     return Err(failure(
@@ -214,18 +338,18 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
             .map(|dimension| dimension.as_static().unwrap_or(1))
             .collect::<Vec<_>>()
     };
-    if let (None, Operation::Scaler { offset, scale }) = (&dims, &operation)
-        && shape.last().is_some_and(|dim| dim.as_static().is_none())
-    {
-        let features = offset.len().max(scale.len());
-        let mut probe = rank_shape();
+    let mut probe = dims.unwrap_or_else(rank_shape);
+    if shape.last().is_some_and(|dim| dim.as_static().is_none()) {
+        let feature_count = match &operation {
+            Operation::Scaler { offset, scale } => offset.len().max(scale.len()),
+            Operation::Imputer(imputation) => imputation.count(),
+            _ => 1,
+        };
         if let Some(last) = probe.last_mut() {
-            *last = features;
+            *last = feature_count;
         }
-        operation.geometry(op, *dtype, &probe)?;
-    } else {
-        operation.geometry(op, *dtype, &dims.unwrap_or_else(rank_shape))?;
     }
+    operation.geometry(op, *dtype, &probe)?;
     Ok(())
 }
 
@@ -250,7 +374,10 @@ impl Kernel for PreprocessKernel {
         let ([input], [output]) = (inputs, outputs) else {
             return Err(failure(&self.op, "expected one input and one output"));
         };
-        let dtype = if matches!(&self.operation, Operation::Binarizer(_)) {
+        let dtype = if matches!(
+            &self.operation,
+            Operation::Binarizer(_) | Operation::Imputer(_)
+        ) {
             input.dtype
         } else {
             DataType::Float32
@@ -293,12 +420,17 @@ impl Kernel for PreprocessKernel {
                     Operation::Scaler { offset, scale } => (offset.as_ptr(), scale.as_ptr()),
                     _ => (std::ptr::null(), std::ptr::null()),
                 };
+                let imputation = match &self.operation {
+                    Operation::Imputer(imputation) => imputation.words(desc[1]),
+                    _ => Vec::new(),
+                };
                 // SAFETY: immutable model metadata and the diagnostic buffer stay live through compilation.
                 let handle = unsafe {
                     (self.backend.compile_ml_preprocess)(
                         desc.as_ptr(),
                         offset,
                         scale,
+                        imputation.as_ptr(),
                         error.as_mut_ptr(),
                         error.len(),
                     )

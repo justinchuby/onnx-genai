@@ -280,7 +280,13 @@ nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
 // FP32, INT32, or little-endian INT64; only Binarizer preserves integer output.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
-                               const float *scale, char *error, size_t error_size);
+                               const float *scale, const int32_t *imputation,
+                               char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
+                                     const int32_t *capacities, size_t count,
+                                     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,

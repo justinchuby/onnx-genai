@@ -4892,19 +4892,91 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
+ml_drift::TensorHandle Impute(ml_drift::GpuModelBuilder &builder,
+                            const ml_drift::TensorHandle &source, const int32_t *geometry,
+                            const int32_t *replacements) {
+  using namespace ml_drift;
+  const int storage = geometry[1], features = geometry[3], count = geometry[7];
+  const BHWC shape = source.tensor_desc.GetBHWCShape();
+  const BHWC replacement_shape(1, 1, storage == 2 ? count : 1, storage == 2 ? 2 : count);
+  TensorDescriptor replacement_descriptor(DataType::kInt32, TensorStorageType::kBuffer, Layout::kHWC);
+  replacement_descriptor.SetBHWCShape(replacement_shape);
+  replacement_descriptor.UploadData(replacements);
+  const auto values = builder.AddConstantTensor(std::move(replacement_descriptor));
+  const auto output = builder.AddTensor(shape, DataType::kInt32);
+  auto op = std::make_unique<GPUOperation>();
+  op->AddSrcTensor("source", source.tensor_desc);
+  op->AddSrcTensor("values", values.tensor_desc);
+  op->AddDstTensor("output", output.tensor_desc);
+  op->args_.AddInt("features", features);
+  op->args_.AddInt("scalar", count == 1);
+  op->args_.AddInt("sentinel_low", geometry[5]);
+  op->args_.AddInt("sentinel_high", geometry[6]);
+  op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 result = args.source.Read(x, 0, slice, 0);
+)";
+  if (storage == 2) {
+    op->code_ += R"(
+  if (result.x == args.sentinel_low && result.y == args.sentinel_high) {
+    int feature = args.scalar != 0 ? 0 : x % args.features;
+    result = args.values.Read(feature, 0, 0, 0);
+  }
+)";
+  } else {
+    op->code_ += R"(
+  int feature_slice = args.scalar != 0 ? 0 : slice;
+  int4 replacement = args.values.Read(0, 0, feature_slice, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    bool replace = result[lane] == args.sentinel_low;
+)";
+    if (storage == 0) {
+      // Compare zero signs as equal and match all NaN payloads only for a NaN sentinel.
+      op->code_ += R"(
+    uint bits = ucl::Reinterpret<int, uint>(result[lane]) & 0x7fffffffu;
+    uint sentinel = ucl::Reinterpret<int, uint>(args.sentinel_low) & 0x7fffffffu;
+    if (sentinel == 0u) {
+      replace = bits == 0u;
+    } else if (sentinel > 0x7f800000u) {
+      replace = bits > 0x7f800000u;
+    }
+)";
+    }
+    op->code_ += R"(
+    if (replace) {
+      int index = args.scalar != 0 ? 0 : lane;
+      result[lane] = replacement[index];
+    }
+  }
+)";
+  }
+  op->code_ += R"(
+  args.output.Write(result, x, 0, slice, 0);
+}
+)";
+  builder.AddGpuOperation({source, values}, output, std::move(op), "onnx_ml_imputer");
+  return output;
+}
+
 } // namespace
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
-                               const float *scale, char *error, size_t error_size) {
+                               const float *scale, const int32_t *imputation,
+                               char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (!geometry) throw std::invalid_argument("ML Drift preprocessing geometry is missing");
     const int op = geometry[0], storage = geometry[1], rows = geometry[2], features = geometry[3];
     const int count = Channels(geometry + 2, 2);
-    if (op < 0 || op > 4 || storage < 0 || storage > 2 ||
+    if (op < 0 || op > 5 || storage < 0 || storage > 2 ||
         (storage == 2 && count > (INT32_MAX - 3) / 4) ||
         (op == 0 && (geometry[4] < -1 || geometry[4] > 1)) ||
+        (op == 5 && (!imputation || (geometry[7] != 1 && geometry[7] != features))) ||
         (op == 4 && (!offset || !scale ||
                      (geometry[7] != 1 && geometry[7] != features) ||
                      (geometry[8] != 1 && geometry[8] != features)))) {
@@ -4916,11 +4988,13 @@ nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
                             TensorStorageType::kBuffer);
     const BHWC matrix(1, 1, rows, features);
     const BHWC shape = storage == 2 ? BHWC(1, 1, count, 2) : matrix;
-    const auto dtype = storage == 0 ? DataType::kFloat32 : DataType::kInt32;
+    const auto dtype = storage == 0 && op != 5 ? DataType::kFloat32 : DataType::kInt32;
     const auto input = builder.AddTensor(shape, dtype);
     TensorHandle output;
     if (op == 0) {
       output = Binarize(builder, input, storage, geometry[4], geometry[5], geometry[6]);
+    } else if (op == 5) {
+      output = Impute(builder, input, geometry, imputation);
     } else {
       auto values = input;
       if (storage == 2) values = builder.Reshape(LowerI64ToF32(builder, input), matrix);
@@ -4947,6 +5021,79 @@ nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
     graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift preprocessing",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
+                                    const int32_t *capacities, size_t count,
+                                    char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!widths || !capacities || count == 0 || rows <= 0 || storage < 0 || storage > 2) {
+      throw std::invalid_argument("ML Drift FeatureVectorizer requires nonempty feature matrices");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto dtype = storage == 0 ? DataType::kFloat32 : DataType::kInt32;
+    std::vector<TensorHandle> parts;
+    int32_t output_width = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const int32_t size = widths[i], capacity = capacities[i];
+      const int32_t dims[] = {rows, size};
+      const int32_t elements = Channels(dims, 2);
+      if (capacity <= 0 || capacity > INT32_MAX - output_width ||
+          (storage == 2 && elements > (INT32_MAX - 3) / 4)) {
+        throw std::invalid_argument("ML Drift FeatureVectorizer feature width exceeds GPU limits");
+      }
+      output_width += capacity;
+      const BHWC matrix(1, 1, rows, size);
+      const BHWC input_shape = storage == 2 ? BHWC(1, 1, elements, 2) : matrix;
+      const auto input = builder.AddTensor(input_shape, dtype);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({input_shape, dtype});
+
+      auto value = input;
+      if (storage == 2) value = builder.Reshape(LowerI64ToF32(builder, input), matrix);
+      if (storage == 1) value = builder.Cast(input, DataType::kFloat32);
+      if (size > capacity) {
+        const int32_t starts[4] = {};
+        const int32_t steps[] = {1, 1, 1, 1};
+        const int32_t lengths[] = {1, 1, rows, capacity};
+        value = LowerSlice(builder, value, starts, steps, lengths);
+      } else if (size < capacity) {
+        const int32_t padded_dims[] = {rows, capacity};
+        Channels(padded_dims, 2);
+        PadAttributes pad;
+        pad.prepended = BHWC(0, 0, 0, 0);
+        pad.appended = BHWC(0, 0, 0, capacity - size);
+        value = builder.Padding(value, pad);
+      }
+      parts.push_back(value);
+    }
+    const int32_t output_dims[] = {rows, output_width};
+    Channels(output_dims, 2);
+    auto output = parts.front();
+    if (parts.size() > 1) {
+      output = builder.Concat(parts, Axis::kChannels);
+    } else if (output.id == graph->inputs.front()) {
+      output = builder.AddTensor(parts.front().tensor_desc.GetBHWCShape(), DataType::kFloat32);
+      builder.Copy(parts.front(), output);
+    }
+    graph->outputs = {output.id};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape()}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift FeatureVectorizer",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

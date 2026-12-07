@@ -6094,6 +6094,129 @@ fn check_ml_preprocess(
     Ok(())
 }
 
+fn check_ml_features(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let session = |op: &str,
+                   inputs: &[(&str, &Tensor)],
+                   dtype,
+                   shape: &[usize],
+                   attributes: Vec<(&str, Attribute)>| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+        let inputs = inputs
+            .iter()
+            .map(|(name, tensor)| {
+                let id = graph.create_named_value(
+                    *name,
+                    tensor.dtype,
+                    static_shape(tensor.shape.iter().copied()),
+                );
+                graph.add_input(id);
+                Some(id)
+            })
+            .collect();
+        let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes.extend(
+            attributes
+                .into_iter()
+                .map(|(name, value)| (name.into(), value)),
+        );
+        graph.insert_node(node);
+        build(graph)
+    };
+    let dtype = DataType::Int64;
+    let data = Tensor::from_i64(&[4], &[i64::MIN, 10, i64::MAX, 20])?;
+    let indices = Tensor::from_i64(&[1, 3], &[2, 0, 2])?;
+    let inputs = [("x", &data), ("indices", &indices)];
+    let mut gather = session("ArrayFeatureExtractor", &inputs, dtype, &[1, 3], vec![])?;
+    let result = gather.run(&inputs)?;
+    anyhow::ensure!(
+        result[0].to_vec_i64() == [i64::MAX, i64::MIN, i64::MAX],
+        "ArrayFeatureExtractor must retain exact bits and repeated indices"
+    );
+    let invalid = Tensor::from_i64(&[1, 3], &[2, 0, -1])?;
+    let rejected = gather
+        .run(&[("x", &data), ("indices", &invalid)])
+        .unwrap_err()
+        .to_string();
+    anyhow::ensure!(
+        rejected.contains("indices[2]=-1"),
+        "ArrayFeatureExtractor rejection lost the invalid index: {rejected}"
+    );
+
+    let value = Tensor::from_i64(&[2, 2], &[i64::MIN, 1, 2, i64::MIN])?;
+    let inputs = [("x", &value)];
+    let result = session(
+        "Imputer",
+        &inputs,
+        dtype,
+        &[2, 2],
+        vec![
+            (
+                "imputed_value_int64s",
+                Attribute::Ints(vec![i64::MAX, -(1 << 42)]),
+            ),
+            ("replaced_value_int64", Attribute::Int(i64::MIN)),
+        ],
+    )?
+    .run(&inputs)?;
+    anyhow::ensure!(
+        result[0].to_vec_i64() == [i64::MAX, 1, 2, -(1 << 42)],
+        "Imputer must replace exact integer sentinels per feature"
+    );
+
+    let source = Tensor::from_f32(
+        &[2, 3],
+        &[f32::NAN, 1.0, -0.0, f32::NEG_INFINITY, f32::NAN, 4.0],
+    )?;
+    let inputs = [("x", &source)];
+    let result = session(
+        "Imputer",
+        &inputs,
+        DataType::Float32,
+        &[2, 3],
+        vec![
+            ("imputed_value_floats", Attribute::Floats(vec![7.0])),
+            (
+                "replaced_value_float",
+                Attribute::Float(f32::from_bits(0x7fc00012)),
+            ),
+        ],
+    )?
+    .run(&inputs)?;
+    let expected = [7.0f32, 1.0, -0.0, f32::NEG_INFINITY, 7.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        result[0].as_bytes() == expected,
+        "Imputer should replace NaNs while preserving signed zeros and infinities"
+    );
+
+    let a = Tensor::from_i64(&[2, 3], &[1, 2, 3, 4, 5, 6])?;
+    let b = Tensor::from_i64(&[2, 1], &[1i64 << 35, -20])?;
+    let inputs = [("a", &a), ("b", &b)];
+    let result = session(
+        "FeatureVectorizer",
+        &inputs,
+        DataType::Float32,
+        &[2, 5],
+        vec![("inputdimensions", Attribute::Ints(vec![2, 3]))],
+    )?
+    .run(&inputs)?;
+    anyhow::ensure!(
+        result[0].to_vec_f32() == [1., 2., (1i64 << 35) as f32, 0., 0., 4., 5., -20., 0., 0.],
+        "FeatureVectorizer must truncate and zero-pad each block: {:?}",
+        result[0].to_vec_f32()
+    );
+    println!("PASS: strict ArrayFeatureExtractor, Imputer, and FeatureVectorizer");
+    Ok(())
+}
+
 fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let wide = (1_i64 << 32) + 7;
     for (
@@ -9877,6 +10000,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_einsum(build)?;
     check_tfidf(build)?;
     check_ml_preprocess(build)?;
+    check_ml_features(build)?;
     check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;

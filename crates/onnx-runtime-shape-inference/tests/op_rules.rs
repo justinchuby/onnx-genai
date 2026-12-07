@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        251,
+        252,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        316,
+        317,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1101,6 +1101,19 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
         DataType::Int16
     );
 
+    let vectorizer = with_attr(
+        with_domain(node("FeatureVectorizer", 2, 1), "ai.onnx.ml"),
+        "inputdimensions",
+        Attribute::Ints(vec![3, 5]),
+    );
+    let output = run(
+        &vectorizer,
+        vec![f32in(vec![sym(77), c(8)]), f32in(vec![sym(77), c(2)])],
+        25,
+    );
+    assert_eq!(out_shape(&output), vec![sym(77), c(8)]);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+
     let extractor = with_domain(node("ArrayFeatureExtractor", 2, 1), "ai.onnx.ml");
     let output = run(
         &extractor,
@@ -1111,13 +1124,13 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
         25,
     );
     assert_eq!(out_shape(&output), vec![sym(77), sym(78)]);
-    assert!(
-        try_run(
+    assert_eq!(
+        out_shape(&run(
             &extractor,
-            vec![f32in(vec![c(2)]), tin(DataType::Int64, vec![c(1), c(1)])],
+            vec![f32in(vec![c(4)]), tin(DataType::Int64, vec![c(1), c(2)])],
             25,
-        )
-        .is_err()
+        )),
+        vec![c(1), c(2)]
     );
 }
 
@@ -8287,6 +8300,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "ArrayFeatureExtractor", 1),
     ("ai.onnx.ml", "Binarizer", 1),
     ("ai.onnx.ml", "CategoryMapper", 1),
+    ("ai.onnx.ml", "FeatureVectorizer", 1),
     ("ai.onnx.ml", "Imputer", 1),
     ("ai.onnx.ml", "LabelEncoder", 1),
     ("ai.onnx.ml", "LabelEncoder", 2),

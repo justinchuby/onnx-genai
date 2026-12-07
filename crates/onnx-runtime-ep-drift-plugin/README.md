@@ -156,6 +156,10 @@ ONNX ML Binarizer, Normalizer and Scaler support FP32, INT32 and INT64 inputs.
 Binarizer preserves the input type and compares integral thresholds exactly
 for integer data. Normalizer supports MAX, L1 and L2 row normalization, and
 Scaler applies scalar or per-feature offset and scale to produce FP32 output.
+ArrayFeatureExtractor preserves FP32, FP64, INT32 and INT64 element bits while
+gathering the final axis with INT64 indices. Imputer supports FP32, INT32 and
+INT64 values, and FeatureVectorizer assembles FP32 rows from FP32 or integer
+inputs with per-input width and zero padding.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.

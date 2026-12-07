@@ -15,6 +15,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout,
 mod affine_grid;
 mod affine_quantization;
 mod arg_reduce;
+mod array_feature_extractor;
 mod attention;
 mod bit_cast;
 mod bitwise;
@@ -22,6 +23,7 @@ mod col2im;
 mod compress;
 mod deform_conv;
 mod det;
+mod feature_vectorizer;
 mod dft;
 mod dropout;
 mod einsum;
@@ -150,6 +152,7 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
+    compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_det: det::Compile,
     compile_deform_conv: deform_conv::Compile,
@@ -255,6 +258,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_ml_preprocess: *library
                     .get(b"nxrt_drift_compile_ml_preprocess")
+                    .map_err(symbol_error)?,
+                compile_feature_vectorizer: *library
+                    .get(b"nxrt_drift_compile_feature_vectorizer")
                     .map_err(symbol_error)?,
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")
@@ -1287,6 +1293,28 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if feature_vectorizer::matches(node, opset) {
+            if let Err(error) = feature_vectorizer::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if array_feature_extractor::matches(node, opset) {
+            if let Err(error) = array_feature_extractor::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if ml_preprocess::matches(node, opset) {
             if let Err(error) = ml_preprocess::admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1775,6 +1803,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if feature_vectorizer::matches(node, opset) {
+            return feature_vectorizer::prepare(node, Arc::clone(&self.backend));
+        }
+        if array_feature_extractor::matches(node, opset) {
+            return Ok(array_feature_extractor::prepare(Arc::clone(&self.backend)));
         }
         if ml_preprocess::matches(node, opset) {
             return ml_preprocess::prepare(node, Arc::clone(&self.backend));

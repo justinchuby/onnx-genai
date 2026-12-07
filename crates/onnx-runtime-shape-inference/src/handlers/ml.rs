@@ -31,8 +31,8 @@ fn float_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// `ArrayFeatureExtractor` selects the trailing features named by its rank-1
-/// index tensor, replacing the final extent with the index count.
+/// `ArrayFeatureExtractor` replaces the trailing extent with the flattened
+/// index count and treats rank-one input as one row.
 fn array_feature_extractor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
@@ -48,18 +48,60 @@ fn array_feature_extractor(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
     let Some(indices) = ctx.input_shape(1) else {
         return Ok(());
     };
-    if indices.len() != 1 {
-        return Err(ShapeInferError::InvalidRank {
-            op: "ArrayFeatureExtractor".into(),
-            index: 1,
-            rank: indices.len(),
-            detail: "indices must be rank 1".into(),
-        });
-    }
+    let count = indices
+        .iter()
+        .fold(DimExpr::constant(1), |count, dim| count.mul(dim));
     let mut shape = input.shape;
     shape.pop();
-    shape.push(indices[0].clone());
+    if shape.is_empty() {
+        shape.push(DimExpr::constant(1));
+    }
+    shape.push(count);
     ctx.set_output(0, input.dtype, shape);
+    Ok(())
+}
+
+/// FeatureVectorizer concatenates feature blocks with declared widths.
+fn feature_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(dimensions) = ctx
+        .node
+        .attr("inputdimensions")
+        .and_then(Attribute::as_ints)
+    else {
+        return Err(ShapeInferError::Invalid {
+            op: "FeatureVectorizer".into(),
+            detail: "inputdimensions must be an integer array with one width per input".into(),
+        });
+    };
+    let width = (dimensions.len() == ctx.num_inputs() && !dimensions.is_empty())
+        .then(|| {
+            dimensions.iter().try_fold(0i64, |sum, &n| {
+                (n > 0).then(|| sum.checked_add(n)).flatten()
+            })
+        })
+        .flatten()
+        .ok_or_else(|| ShapeInferError::Invalid {
+            op: "FeatureVectorizer".into(),
+            detail:
+                "each input requires a positive width and total output width must be representable"
+                    .into(),
+        })?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let rows = match shape {
+        [_] => DimExpr::constant(1),
+        [rows, _] => rows.clone(),
+        _ => {
+            return Err(ShapeInferError::InvalidRank {
+                op: "FeatureVectorizer".into(),
+                index: 0,
+                rank: shape.len(),
+                detail: "input tensors must have rank 1 or 2".into(),
+            });
+        }
+    };
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(width)]);
     Ok(())
 }
 
@@ -203,6 +245,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "ArrayFeatureExtractor", 1, array_feature_extractor);
     reg.register(ML, "Binarizer", 1, same_type);
     reg.register(ML, "CategoryMapper", 1, category_mapper);
+    reg.register(ML, "FeatureVectorizer", 1, feature_vectorizer);
     reg.register(ML, "Imputer", 1, same_type);
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
     reg.register(ML, "LabelEncoder", 2, label_encoder);

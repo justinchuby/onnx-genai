@@ -99,7 +99,15 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     }
     if node.domain == "ai.onnx.ml"
         && opset >= 1
-        && matches!(op, "Binarizer" | "Normalizer" | "Scaler")
+        && matches!(
+            op,
+            "ArrayFeatureExtractor"
+                | "Binarizer"
+                | "FeatureVectorizer"
+                | "Imputer"
+                | "Normalizer"
+                | "Scaler"
+        )
     {
         return Some(&[]);
     }
