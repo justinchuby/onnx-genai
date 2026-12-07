@@ -213,6 +213,44 @@ pub fn packed_multi_head_attention(ctx: &mut InferenceContext) -> Result<(), Sha
     Ok(())
 }
 
+/// Paged attention returns token-major context and the physical cache tensors.
+pub fn paged_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(query) = rank_shape(ctx, 0, 2)? else {
+        return Ok(());
+    };
+    let Some(key_cache) = rank_shape(ctx, 3, 4)? else {
+        return Ok(());
+    };
+    let query_heads = positive_attr(ctx, "num_heads")?;
+    let configured_value_size = nonnegative_attr(ctx, "v_head_size", 0)?;
+    let value_depth = if configured_value_size == 0 {
+        key_cache[3].clone()
+    } else {
+        DimExpr::constant(configured_value_size)
+    };
+    let dtype = ctx.input_dtype(0).unwrap_or(DataType::Float16);
+    ctx.set_output(
+        0,
+        dtype,
+        vec![
+            query[0].clone(),
+            value_depth.mul(&DimExpr::constant(query_heads)),
+        ],
+    );
+    if ctx.num_outputs() >= 2
+        && let Some(dtype) = ctx.input_dtype(3)
+    {
+        ctx.set_output(1, dtype, key_cache);
+    }
+    if ctx.num_outputs() >= 3
+        && let Some(value_cache) = rank_shape(ctx, 4, 4)?
+        && let Some(dtype) = ctx.input_dtype(4)
+    {
+        ctx.set_output(2, dtype, value_cache);
+    }
+    Ok(())
+}
+
 /// `pkg.nxrt._private::VarlenAttention`: packed token-major attention. The output keeps
 /// query's total-token/head dimensions and uses value's head width.
 pub fn varlen_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -890,6 +928,7 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         packed_multi_head_attention,
     );
+    reg.register("com.microsoft", "PagedAttention", 1, paged_attention);
     reg.register("com.microsoft", "MRotaryEmbedding", 1, rotary_embedding);
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,

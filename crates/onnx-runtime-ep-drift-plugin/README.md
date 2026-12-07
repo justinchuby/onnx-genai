@@ -265,6 +265,9 @@ and INT32 codes. Packed codes are expanded to INT32 for backend transfer.
 QuantizeLinear supports FP32 inputs and scales with the same granularity,
 round-to-nearest-even, and saturating INT4, UINT4, INT8, UINT8, INT16 or
 UINT16 outputs. The host bridge packs the integer output lanes into ONNX storage.
+MatMulBlockQuantizedFp8Weight projects FP16 and BF16 activations against
+E4M3FN weights with FP32 block scales. The GPU handles weight dequantization,
+optional activation quantization with a scalar FP32 scale, and optional bias.
 DynamicQuantizeLinear derives the FP32 scale and UINT8 zero point on the GPU
 and uses both to produce UINT8 codes within the same backend graph.
 MatMulInteger accepts INT8 and UINT8 inputs, promotes vectors and broadcasts
@@ -299,6 +302,10 @@ returns the trailing history for use by the next chunk and copies packed
 opset 27/28 and supports explicit positive dilation from opset 29 when the
 graph has concrete output shapes. The com.microsoft form supports optional
 present state and unit dilation.
+ONNX-ML LinearRegressor evaluates rank-one or rank-two FP32, INT32, or INT64
+inputs with resident coefficients and optional intercepts. It produces FP32
+predictions and applies NONE, LOGISTIC, SOFTMAX, SOFTMAX_ZERO, or PROBIT on
+the GPU.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
@@ -318,6 +325,13 @@ outputs, projection and attention bias, and padding masks.
 `com.microsoft::PackedMultiHeadAttention` supports FP32, FP16, and BF16 inputs,
 separate or packed QKV, projection and attention biases, and ragged batch
 segments driven by cumulative sequence lengths.
+For `com.microsoft::PagedAttention` with FP16 or BF16 separate Q/K/V and
+unquantized separate caches, bind both cache input/output pairs with
+`Session::allocate_device_binding` and use `run_with_device_bindings`.
+Drift validates both writable aliases before running and commits the staged
+cache updates together after the device finishes. Optional slot mapping is
+supported. Cache quantization, fused rotary, and latent layouts are outside
+this kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.

@@ -701,11 +701,51 @@ fn packed_multi_head_attention_infers_both_token_major_outputs() {
 }
 
 #[test]
+fn block_fp8_matmul_replaces_the_activation_inner_dimension() {
+    let node = with_domain(node("MatMulBlockQuantizedFp8Weight", 3, 1), "com.microsoft");
+    let inputs = vec![
+        tin(DataType::BFloat16, vec![sym(93), c(5)]),
+        tin(DataType::Float8E4M3FN, vec![c(7), c(5)]),
+        f32in(vec![c(7), c(1)]),
+    ];
+    let output = run(&node, inputs, 1);
+    assert_eq!(out_shape(&output), vec![sym(93), c(7)]);
+    assert_eq!(out_dtype(&output), DataType::BFloat16);
+}
+
+#[test]
+fn paged_attention_resolves_context_and_physical_cache_shapes() {
+    let attention = with_attr(
+        with_domain(node("PagedAttention", 8, 3), "com.microsoft"),
+        "num_heads",
+        Attribute::Int(4),
+    );
+    let cache = vec![c(3), c(16), c(2), c(5)];
+    let output = run(
+        &attention,
+        vec![
+            tin(DataType::Float16, vec![sym(92), c(20)]),
+            tin(DataType::Float16, vec![sym(92), c(10)]),
+            tin(DataType::Float16, vec![sym(92), c(10)]),
+            tin(DataType::Float16, cache.clone()),
+            tin(DataType::Float16, cache.clone()),
+            tin(DataType::Int32, vec![c(3)]),
+            tin(DataType::Int32, vec![c(2)]),
+            tin(DataType::Int32, vec![c(2), c(3)]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&output), vec![sym(92), c(20)]);
+    assert_eq!(output[1].type_info.as_ref().unwrap().shape, cache);
+    assert_eq!(output[2].type_info.as_ref().unwrap().shape, cache);
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        258,
+        261,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -714,7 +754,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        323,
+        326,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1184,6 +1224,36 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
             25,
         )),
         vec![c(1), c(2)]
+    );
+}
+
+#[test]
+fn linear_regressor_infers_fp32_outputs_and_preserves_symbolic_batch() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("LinearRegressor", 1, 1), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0; 6]),
+        ),
+        "targets",
+        Attribute::Int(2),
+    );
+    let vector = run(&model, vec![tin(DataType::Int64, vec![c(3)])], 18);
+    assert_eq!(out_shape(&vector), vec![c(1), c(2)]);
+    assert_eq!(out_dtype(&vector), DataType::Float32);
+    let matrix = run(&model, vec![tin(DataType::Int32, vec![sym(77), c(3)])], 18);
+    assert_eq!(out_shape(&matrix), vec![sym(77), c(2)]);
+    assert_eq!(out_dtype(&matrix), DataType::Float32);
+    assert_invalid(
+        try_run(&model, vec![f32in(vec![c(4)])], 18).unwrap_err(),
+        "LinearRegressor",
+        "require 3 features",
+    );
+    let bad_bias = with_attr(model, "intercepts", Attribute::Floats(vec![0.0]));
+    assert_invalid(
+        try_run(&bad_bias, vec![f32in(vec![c(3)])], 18).unwrap_err(),
+        "LinearRegressor",
+        "exactly 2 values",
     );
 }
 
@@ -8358,6 +8428,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "LabelEncoder", 1),
     ("ai.onnx.ml", "LabelEncoder", 2),
     ("ai.onnx.ml", "LabelEncoder", 4),
+    ("ai.onnx.ml", "LinearRegressor", 1),
     ("ai.onnx.ml", "Normalizer", 1),
     ("ai.onnx.ml", "OneHotEncoder", 1),
     ("ai.onnx.ml", "Scaler", 1),
@@ -8379,10 +8450,12 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "LinearAttention", 1),
     ("com.microsoft", "LinearAttentionGate", 1),
     ("com.microsoft", "MRotaryEmbedding", 1),
+    ("com.microsoft", "MatMulBlockQuantizedFp8Weight", 1),
     ("com.microsoft", "MatMulNBits", 1),
     ("com.microsoft", "MoE", 1),
     ("com.microsoft", "MultiHeadAttention", 1),
     ("com.microsoft", "PackedMultiHeadAttention", 1),
+    ("com.microsoft", "PagedAttention", 1),
     ("com.microsoft", "QMoE", 1),
     ("com.microsoft", "QuickGelu", 1),
     ("com.microsoft", "RotaryEmbedding", 1),

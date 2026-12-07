@@ -19,6 +19,7 @@ mod array_feature_extractor;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod block_fp_matmul;
 mod causal_conv;
 mod col2im;
 mod compress;
@@ -34,6 +35,7 @@ mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
 mod label_encoder;
+mod linear_regressor;
 mod loss;
 mod matmul_integer;
 mod matmul_nbits;
@@ -47,6 +49,7 @@ mod nonzero;
 mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
+mod paged_attention;
 mod quantized_conv;
 mod random;
 mod range;
@@ -135,6 +138,7 @@ struct Backend {
     compile_matmul: CompileMatMul,
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
+    compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
     compile_resident_gather_block_quantized: gather_block_quantized::Compile,
     compile_rotary: rotary::Compile,
@@ -143,6 +147,7 @@ struct Backend {
     compile_attention: attention::Compile,
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
+    compile_paged_attention: paged_attention::Compile,
     compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
@@ -162,6 +167,7 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
+    compile_linear_regressor: linear_regressor::Compile,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
@@ -229,6 +235,9 @@ impl Backend {
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
                     .map_err(symbol_error)?,
+                compile_paged_attention: *library
+                    .get(b"nxrt_drift_compile_paged_attention_stage")
+                    .map_err(symbol_error)?,
                 compile_packed_attention: *library
                     .get(b"nxrt_drift_compile_packed_attention")
                     .map_err(symbol_error)?,
@@ -243,6 +252,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
+                    .map_err(symbol_error)?,
+                compile_block_fp8_matmul: *library
+                    .get(b"nxrt_drift_compile_block_fp8_matmul")
                     .map_err(symbol_error)?,
                 compile_matmul_nbits: *library
                     .get(b"nxrt_drift_compile_matmul_nbits")
@@ -285,6 +297,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_label_encoder: *library
                     .get(b"nxrt_drift_compile_label_encoder")
+                    .map_err(symbol_error)?,
+                compile_linear_regressor: *library
+                    .get(b"nxrt_drift_compile_linear_regressor")
                     .map_err(symbol_error)?,
                 compile_feature_vectorizer: *library
                     .get(b"nxrt_drift_compile_feature_vectorizer")
@@ -1245,6 +1260,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
+        if paged_attention::matches(node, opset) {
+            if let Err(error) = paged_attention::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); 3],
+            };
+        }
         if packed_attention::matches(node, opset) {
             if let Err(error) = packed_attention::admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -1365,6 +1391,17 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if linear_regressor::matches(node, opset) {
+            if let Err(error) = linear_regressor::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
             };
         }
         if feature_vectorizer::matches(node, opset) {
@@ -1718,6 +1755,10 @@ impl ExecutionProvider for DriftProvider {
                 return gather_block_quantized::Gather::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
+            if node.op_type == block_fp_matmul::OP {
+                return block_fp_matmul::Spec::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "MatMulNBits" {
                 return matmul_nbits::MatMulNBits::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -1916,6 +1957,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if linear_regressor::matches(node, opset) {
+            return linear_regressor::prepare(node, Arc::clone(&self.backend));
         }
         if feature_vectorizer::matches(node, opset) {
             return feature_vectorizer::prepare(node, Arc::clone(&self.backend));
@@ -2169,6 +2213,9 @@ impl ExecutionProvider for DriftProvider {
         if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
         }
+        if paged_attention::matches(node, opset) {
+            return paged_attention::prepare(node, Arc::clone(&self.backend));
+        }
         if packed_attention::matches(node, opset) {
             return packed_attention::prepare(node, Arc::clone(&self.backend));
         }
@@ -2180,6 +2227,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(spec) = gather_block_quantized::Gather::parse(node, opset, shapes) {
             return spec.compile(&self.backend);
+        }
+        if let Some(spec) = block_fp_matmul::Spec::parse(node, opset, shapes) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(spec) = matmul_nbits::MatMulNBits::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

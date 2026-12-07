@@ -70,6 +70,7 @@ mod graph_view;
 pub mod int16_quantization;
 mod layout;
 pub mod linear_attention;
+pub mod linear_regressor;
 pub mod lp_pool;
 pub mod matmul;
 pub mod max_roi_pool;

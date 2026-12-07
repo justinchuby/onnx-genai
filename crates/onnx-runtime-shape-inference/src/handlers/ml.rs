@@ -126,6 +126,36 @@ fn one_hot_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// Numeric regression swaps the feature axis for a fixed target count.
+fn linear_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "LinearRegressor".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::linear_regressor::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if features
+        .as_const()
+        .is_some_and(|n| usize::try_from(n).ok() != Some(attrs.features))
+    {
+        return Err(invalid(format!(
+            "model coefficients require {} features, got {features:?}",
+            attrs.features
+        )));
+    }
+    let targets =
+        i64::try_from(attrs.targets).map_err(|_| invalid("targets exceed i64 range".into()))?;
+    ctx.set_output(0, DataType::Float32, vec![rows, DimExpr::constant(targets)]);
+    Ok(())
+}
+
 /// Infer a `LabelEncoder` (v2+) output dtype from its value/default
 /// attributes. The v2/v4 schemas use `values_*` (or tensors at v4).
 fn label_dtype(ctx: &InferenceContext) -> Option<DataType> {
@@ -271,6 +301,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
     reg.register(ML, "LabelEncoder", 2, label_encoder);
     reg.register(ML, "LabelEncoder", 4, label_encoder);
+    reg.register(ML, "LinearRegressor", 1, linear_regressor);
     reg.register(ML, "Normalizer", 1, float_output);
     reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
     reg.register(ML, "Scaler", 1, float_output);

@@ -3332,6 +3332,120 @@ fn check_causal_conv_with_state(
     Ok(())
 }
 
+fn check_block_fp8_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        for activation_qdq in [false, true] {
+            let encode = |half: &[u16], bfloat: &[u16]| {
+                let words = if dtype == DataType::Float16 {
+                    half
+                } else {
+                    bfloat
+                };
+                words
+                    .iter()
+                    .copied()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let mut graph = Graph::new();
+            graph.opset_imports.insert("com.microsoft".into(), 1);
+            let input = graph.create_named_value("x", dtype, static_shape([1, 2, 3]));
+            graph.add_input(input);
+            let weight =
+                graph.create_named_value("weight", DataType::Float8E4M3FN, static_shape([2, 3]));
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float8E4M3FN,
+                    vec![2, 3],
+                    vec![0x38, 0x40, 0xb8, 0x30, 0xb8, 0x01],
+                ))),
+            );
+            let scales =
+                graph.create_named_value("scales", DataType::Float32, static_shape([2, 2]));
+            graph.add_input(scales);
+            let mut slots = vec![Some(input), Some(weight), Some(scales)];
+            let mut values = vec![
+                (
+                    "x",
+                    Tensor::from_raw(
+                        dtype,
+                        vec![1, 2, 3],
+                        &if activation_qdq {
+                            encode(
+                                &[0x3c40, 0x4000, 0x4200, 0x4000, 0xbc00, 0x3800],
+                                &[0x3f88, 0x4000, 0x4040, 0x4000, 0xbf80, 0x3f00],
+                            )
+                        } else {
+                            encode(
+                                &[0x3c00, 0x4000, 0x4200, 0x4000, 0xbc00, 0x3800],
+                                &[0x3f80, 0x4000, 0x4040, 0x4000, 0xbf80, 0x3f00],
+                            )
+                        },
+                    )?,
+                ),
+                (
+                    "scales",
+                    Tensor::from_f32(&[2, 2], &[0.5, 2.0, 2.0, 512.0])?,
+                ),
+            ];
+            if activation_qdq {
+                let scale = graph.create_named_value(
+                    "activation_scale",
+                    DataType::Float32,
+                    static_shape([]),
+                );
+                graph.add_input(scale);
+                slots.push(Some(scale));
+                values.push(("activation_scale", Tensor::from_f32(&[], &[1.0])?));
+                let bias = graph.create_named_value("bias", dtype, static_shape([2]));
+                graph.add_input(bias);
+                slots.push(Some(bias));
+                values.push((
+                    "bias",
+                    Tensor::from_raw(
+                        dtype,
+                        vec![2],
+                        &encode(&[0x3800, 0xbc00], &[0x3f00, 0xbf80]),
+                    )?,
+                ));
+            }
+            let output = graph.create_named_value("y", dtype, static_shape([1, 2, 2]));
+            graph.add_output(output);
+            let mut node = Node::new(
+                NodeId(0),
+                "MatMulBlockQuantizedFp8Weight",
+                slots,
+                vec![output],
+            );
+            node.domain = "com.microsoft".into();
+            node.attributes
+                .insert("block_size".into(), Attribute::Int(2));
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            let feeds: Vec<_> = values.iter().map(|(name, value)| (*name, value)).collect();
+            let outputs = session.run(&feeds)?;
+            let expected = if activation_qdq {
+                encode(
+                    &[0xc200, 0xbc00, 0xb800, 0x4300],
+                    &[0xc040, 0xbf80, 0xbf00, 0x4060],
+                )
+            } else {
+                encode(&[0xc300, 0, 0xbc00, 0x4480], &[0xc060, 0, 0xbf80, 0x4090])
+            };
+            anyhow::ensure!(
+                outputs[0].as_bytes() == expected,
+                "block FP8 MatMul {dtype:?}, activation_qdq={activation_qdq}: got {:?}, expected {expected:?}",
+                outputs[0].as_bytes()
+            );
+        }
+    }
+    println!("PASS: strict block FP8 MatMul with FP16/BF16, partial blocks, scale and bias");
+    Ok(())
+}
+
 fn check_matmul_nbits(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3886,6 +4000,188 @@ fn check_attention(
         actual[2].to_vec_f32()
     );
     println!("PASS: strict causal Attention with cached decode and present key/value outputs");
+    Ok(())
+}
+
+fn check_paged_attention_binding(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    if !cfg!(target_endian = "little") {
+        return Ok(());
+    }
+    let cache_shape = vec![3, 16, 1, 1];
+    let int = DataType::Int32;
+    let i32_tensor = |dims: Vec<usize>, values: &[i32]| {
+        Tensor::from_raw(
+            int,
+            dims,
+            &values
+                .iter()
+                .copied()
+                .flat_map(i32::to_ne_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for (dtype, four, six, eight, twelve, two, noise) in [
+        (
+            DataType::Float16,
+            0x4400u16,
+            0x4600u16,
+            0x4800u16,
+            0x4a00u16,
+            0x4000u16,
+            0x7c01u16,
+        ),
+        (
+            DataType::BFloat16,
+            0x4080u16,
+            0x40c0u16,
+            0x4100u16,
+            0x4140u16,
+            0x4000u16,
+            0x7f81u16,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let token = Dim::Symbolic(graph.intern_symbol("tokens"));
+        let mut input = |name, dtype, shape| {
+            let id = graph.create_named_value(name, dtype, shape);
+            graph.add_input(id);
+            Some(id)
+        };
+        let q = input("q", dtype, vec![token, Dim::Static(2)]);
+        let k = input("k", dtype, vec![token, Dim::Static(1)]);
+        let v = input("v", dtype, vec![token, Dim::Static(1)]);
+        let k_cache = input("k_cache", dtype, static_shape(cache_shape.iter().copied()));
+        let v_cache = input("v_cache", dtype, static_shape(cache_shape.iter().copied()));
+        let cumulative = input("cumulative", int, static_shape([3]));
+        let past = input("past", int, static_shape([2]));
+        let blocks = input("blocks", int, static_shape([2, 2]));
+        let slots = input("slots", int, vec![token]);
+        let y = graph.create_named_value("y", dtype, vec![token, Dim::Static(2)]);
+        let next_k =
+            graph.create_named_value("next_k", dtype, static_shape(cache_shape.iter().copied()));
+        let next_v =
+            graph.create_named_value("next_v", dtype, static_shape(cache_shape.iter().copied()));
+        for output in [y, next_k, next_v] {
+            graph.add_output(output);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            "PagedAttention",
+            vec![
+                q, k, v, k_cache, v_cache, cumulative, past, blocks, None, None, slots,
+            ],
+            vec![y, next_k, next_v],
+        );
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(2));
+        node.attributes
+            .insert("kv_num_heads".into(), Attribute::Int(1));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let mut bindings = [
+            session.allocate_device_binding(
+                "k_cache",
+                Some("next_k"),
+                dtype,
+                cache_shape.clone(),
+                cache_shape.clone(),
+            )?,
+            session.allocate_device_binding(
+                "v_cache",
+                Some("next_v"),
+                dtype,
+                cache_shape.clone(),
+                cache_shape.clone(),
+            )?,
+        ];
+        let encode = |words: &[u16]| {
+            words
+                .iter()
+                .copied()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut expected_keys = [0u16; 48];
+        expected_keys[0] = noise;
+        expected_keys[1] = 0x8000;
+        let mut expected_values = expected_keys;
+        expected_values[32] = four;
+        expected_values[35] = eight;
+        bindings[0].write_bytes(0, &encode(&expected_keys))?;
+        bindings[1].write_bytes(0, &encode(&expected_values))?;
+        let blocks = i32_tensor(vec![2, 2], &[2, 0, 1, 0])?;
+        for (step, queries, histories, new_values, physical_slots, expected_context) in [
+            (
+                0,
+                [0, 2, 3],
+                [1, 0],
+                vec![eight, twelve, two],
+                vec![33, 34, 16],
+                vec![six, six, eight, eight, two, two],
+            ),
+            (
+                1,
+                [0, 1, 2],
+                [3, 1],
+                vec![eight, six],
+                vec![-1, 17],
+                vec![eight, eight, four, four],
+            ),
+        ] {
+            let n = new_values.len();
+            let q = Tensor::from_raw(dtype, vec![n, 2], &vec![0; n * 4])?;
+            let k = Tensor::from_raw(dtype, vec![n, 1], &vec![0; n * 2])?;
+            let v = Tensor::from_raw(dtype, vec![n, 1], &encode(&new_values))?;
+            let cumulative = i32_tensor(vec![3], &queries)?;
+            let past = i32_tensor(vec![2], &histories)?;
+            let slots = i32_tensor(vec![n], &physical_slots)?;
+            let feeds = [
+                ("q", &q),
+                ("k", &k),
+                ("v", &v),
+                ("cumulative", &cumulative),
+                ("past", &past),
+                ("blocks", &blocks),
+                ("slots", &slots),
+            ];
+            let outputs = session.run_with_device_bindings(&feeds, &mut bindings)?;
+            let context = outputs[0]
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing PagedAttention context"))?;
+            anyhow::ensure!(
+                context.as_bytes() == encode(&expected_context),
+                "strict {dtype:?} PagedAttention step {step}: expected {expected_context:x?}, got {:x?}",
+                context.as_bytes()
+            );
+            for (&slot, &value) in physical_slots.iter().zip(&new_values) {
+                if slot >= 0 {
+                    expected_values[slot as usize] = value;
+                }
+            }
+            anyhow::ensure!(bindings[0].read_bytes()? == encode(&expected_keys));
+            anyhow::ensure!(bindings[1].read_bytes()? == encode(&expected_values));
+            if step == 1 {
+                let invalid_slots = i32_tensor(vec![n], &[35, 99])?;
+                let mut invalid = feeds;
+                invalid[6].1 = &invalid_slots;
+                let result = session.run_with_device_bindings(&invalid, &mut bindings);
+                let message = result.unwrap_err().to_string();
+                anyhow::ensure!(
+                    message.contains("slot_mapping[1]"),
+                    "invalid slot context vanished: {message}"
+                );
+                anyhow::ensure!(bindings[0].read_bytes()? == encode(&expected_keys));
+                anyhow::ensure!(bindings[1].read_bytes()? == encode(&expected_values));
+            }
+        }
+    }
+    println!(
+        "PASS: strict PagedAttention uses explicit paired cache bindings, grouped prefill and decode, and leaves both caches intact on invalid updates"
+    );
     Ok(())
 }
 
@@ -7212,6 +7508,150 @@ fn check_one_hot_encoder(
     println!(
         "PASS: strict numeric OneHotEncoder maps truncated FP32 and exact INT32/INT64 categories"
     );
+    Ok(())
+}
+
+fn check_linear_regressor(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let floats = |shape: &[usize], values: &[f32]| Tensor::from_f32(shape, values);
+    let cases = [
+        (
+            floats(&[2, 2], &[1.0, 2.0, -1.0, 3.0])?,
+            2,
+            vec![1.0, 2.0, -1.0, 1.0],
+            Some(vec![0.5, -0.5]),
+            "NONE",
+            vec![5.5, 0.5, 5.5, 3.5],
+        ),
+        (
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![2],
+                &[3i32.to_le_bytes(), (-2i32).to_le_bytes()].concat(),
+            )?,
+            2,
+            vec![0.5, 0.25, -0.5, -0.25],
+            None,
+            "LOGISTIC",
+            vec![1.0 / (1.0 + (-1.0f32).exp()), 1.0 / (1.0 + 1.0f32.exp())],
+        ),
+        (
+            Tensor::from_raw(
+                DataType::Int64,
+                vec![1, 2],
+                &[(1i64 << 40).to_le_bytes(), (-(1i64 << 40)).to_le_bytes()].concat(),
+            )?,
+            2,
+            vec![2.0f32.powi(-40), 0.0, 0.0, 2.0f32.powi(-40)],
+            None,
+            "NONE",
+            vec![1.0, -1.0],
+        ),
+        (
+            floats(&[1], &[1.0])?,
+            3,
+            vec![0.0, 1.0, 2.0],
+            None,
+            "SOFTMAX",
+            {
+                let den = 1.0 + 1.0f32.exp() + 2.0f32.exp();
+                vec![1.0 / den, 1.0f32.exp() / den, 2.0f32.exp() / den]
+            },
+        ),
+        (
+            floats(&[2, 1], &[1.0, 0.0])?,
+            3,
+            vec![0.0, -1.0, 1.0],
+            None,
+            "SOFTMAX_ZERO",
+            vec![
+                0.0,
+                1.0 / (1.0 + 2.0f32.exp()),
+                1.0 / (1.0 + (-2.0f32).exp()),
+                f32::NAN,
+                f32::NAN,
+                f32::NAN,
+            ],
+        ),
+        (
+            floats(&[1], &[1.0])?,
+            7,
+            vec![0.0, 0.25, 0.5, 0.75, 1.0, -1.0, 2.0],
+            None,
+            "PROBIT",
+            vec![
+                f32::NEG_INFINITY,
+                -0.674_574_2,
+                0.0,
+                0.674_574_2,
+                f32::INFINITY,
+                f32::NAN,
+                f32::NAN,
+            ],
+        ),
+        (
+            floats(&[2, 0], &[])?,
+            2,
+            vec![],
+            Some(vec![3.0, -1.0]),
+            "NONE",
+            vec![3.0, -1.0, 3.0, -1.0],
+        ),
+        (floats(&[0, 1], &[])?, 1, vec![1.0], None, "NONE", vec![]),
+    ];
+    for (x, targets, coefficients, intercepts, transform, expected) in cases {
+        let rows = if x.shape.len() == 1 { 1 } else { x.shape[0] };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        let input = graph.create_named_value("x", x.dtype, static_shape(x.shape.clone()));
+        let y_shape = vec![rows, targets];
+        let output =
+            graph.create_named_value("y", DataType::Float32, static_shape(y_shape.clone()));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "LinearRegressor",
+            vec![Some(input)],
+            vec![output],
+        );
+        node.domain = "ai.onnx.ml".into();
+        node.attributes
+            .insert("targets".into(), Attribute::Int(targets as i64));
+        node.attributes
+            .insert("coefficients".into(), Attribute::Floats(coefficients));
+        if let Some(intercepts) = intercepts {
+            node.attributes
+                .insert("intercepts".into(), Attribute::Floats(intercepts));
+        }
+        node.attributes
+            .insert("post_transform".into(), Attribute::String(transform.into()));
+        graph.insert_node(node);
+        let out = build(graph)?.run(&[("x", &x)])?;
+        let actual = out[0].to_vec_f32();
+        anyhow::ensure!(
+            out[0].shape == y_shape
+                && actual.len() == expected.len()
+                && actual.iter().zip(&expected).all(|(&a, &b)| {
+                    if b.is_nan() {
+                        a.is_nan()
+                    } else if b.is_infinite() {
+                        a == b
+                    } else {
+                        (a - b).abs() < 2e-5
+                    }
+                }),
+            "LinearRegressor {transform} {:?} shape {:?}: {actual:?}, expected {expected:?}",
+            x.dtype,
+            out[0].shape,
+        );
+        println!(
+            "PASS: strict LinearRegressor {transform} {:?} input {:?}",
+            x.dtype, x.shape
+        );
+    }
     Ok(())
 }
 
@@ -11149,12 +11589,14 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantized_conv(build)?;
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
+    check_block_fp8_matmul(build)?;
     check_rotary(build)?;
     check_mrotary(build)?;
     check_mrotary_packed(build)?;
     check_attention(build)?;
     check_multi_head_attention(build)?;
     check_packed_attention(build)?;
+    check_paged_attention_binding(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
     check_gated_operations(build)?;
@@ -11206,6 +11648,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_ml_features(build)?;
     check_label_encoder(build)?;
     check_one_hot_encoder(build)?;
+    check_linear_regressor(build)?;
     check_control_flow(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;

@@ -72,6 +72,43 @@ pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     Ok(())
 }
 
+/// Block FP8 weights store output channels on axis zero and K on axis one.
+fn block_fp8_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let (Some(activation), Some(weight), Some(dtype)) =
+        (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
+    else {
+        return Ok(());
+    };
+    let [prefix @ .., k] = activation else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: 0,
+            detail: "activation must have a final K dimension".into(),
+        });
+    };
+    let [n, weight_k] = weight else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 1,
+            rank: weight.len(),
+            detail: "FP8 weight must have shape [N, K]".into(),
+        });
+    };
+    if let (Some(k), Some(weight_k)) = (k.as_const(), weight_k.as_const())
+        && k != weight_k
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K {k} must equal weight K {weight_k}"),
+        });
+    }
+    let mut output = prefix.to_vec();
+    output.push(n.clone());
+    ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
 /// Native packed arithmetic is validated independently of output shape.
 fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(ctx.node).map_err(
@@ -772,6 +809,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMatMul",
         1,
         packed_quantized_matmul,
+    );
+    reg.register(
+        "com.microsoft",
+        "MatMulBlockQuantizedFp8Weight",
+        1,
+        block_fp8_matmul,
     );
     reg.register("com.microsoft", "MatMulNBits", 1, quantized_matmul);
     // com.microsoft fused matmul honors transA/transB/transBatch attributes.

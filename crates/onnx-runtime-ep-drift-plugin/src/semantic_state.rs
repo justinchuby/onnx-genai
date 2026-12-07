@@ -55,13 +55,15 @@ unsafe extern "C" fn query(
     // SAFETY: this image's Compile returns ExportedComputeInfo through its
     // first field. The ABI supplies that same live record on the cold path.
     let info = unsafe { &*info.cast::<ExportedComputeInfo>() };
-    let has_random_generator = info.entries.iter().any(|entry| {
+    let has_untracked_state = info.entries.iter().any(|entry| {
         let kernel = entry.kernel.as_ref().as_any();
-        kernel.is::<super::random::RandomKernel>() || kernel.is::<super::sampler::SamplingKernel>()
+        kernel.is::<super::random::RandomKernel>()
+            || kernel.is::<super::sampler::SamplingKernel>()
+            || kernel.is::<super::paged_attention::PagedAttention>()
     });
     // SAFETY: the caller provides a writable kind slot.
     unsafe {
-        kind.write(if has_random_generator {
+        kind.write(if has_untracked_state {
             UNKNOWN
         } else {
             STATELESS

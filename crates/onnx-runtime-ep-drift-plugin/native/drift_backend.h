@@ -246,6 +246,12 @@ nxrt_drift_compile_resident_gather_block_quantized(
     const float *immutable_scales, const int32_t *immutable_zeros,
     char *error, size_t error_size);
 
+// Block FP8 MatMul accepts packed 16-bit activations, raw E4M3FN weight words,
+// FP32 block scales, optional FP32 activation scale and optional packed bias.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_block_fp8_matmul(const int32_t geometry[5], char *error,
+                                   size_t error_size);
+
 // MatMulNBits consumes packed little-endian words, FP32 scales, and optional
 // packed zero points, INT32 group indices and FP32 bias in that order.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -284,6 +290,14 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_packed_attention(const int32_t geometry[9], const int32_t *segments,
                                    const int32_t mask_shape[4], char *error, size_t error_size);
 
+// Computes context and complete replacement cache images in private storage.
+// The caller publishes the cache images only after successful GPU completion.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_paged_attention_stage(const int32_t geometry[10],
+                                        const int32_t *sequence_lengths,
+                                        const int32_t *prior_lengths,
+                                        char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size);
@@ -321,6 +335,12 @@ nxrt_drift_compile_one_hot_encoder(int32_t elements, int32_t storage,
                                   int32_t categories, int32_t table_rows,
                                   const int32_t *table, char *error,
                                   size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_regressor(int32_t rows, int32_t features, int32_t targets,
+                                    int32_t storage, int32_t transform,
+                                    const float *coefficients, const float *intercepts,
+                                    char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
