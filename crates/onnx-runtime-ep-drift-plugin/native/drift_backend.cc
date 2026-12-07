@@ -2585,12 +2585,15 @@ nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (select > 14 || !shapes || !output) {
+    const bool paired = (select & 256u) != 0;
+    select &= ~256u;
+    const bool bitwise = select >= 15;
+    if (select > 18 || (paired && !bitwise) || !shapes || !output) {
       throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
     }
     const bool where = select == 1;
-    const bool logical = select >= 6 && select <= 9;
-    const size_t count = where ? 3 : (select >= 9 ? 1 : 2);
+    const bool logical = (select >= 6 && select <= 9) || bitwise;
+    const size_t count = where ? 3 : ((select >= 9 && select <= 14) || select == 18 ? 1 : 2);
     Channels(output, 4);
     const BHWC output_shape(output[0], output[1], output[2], output[3]);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
@@ -2601,7 +2604,9 @@ nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
       const auto *dims = shapes + 4 * index;
       Channels(dims, 4);
       for (int axis = 0; axis < 4; ++axis) {
-        if (dims[axis] != 1 && dims[axis] != output[axis]) {
+        const int unit = paired && axis == 3 ? 2 : 1;
+        if (dims[axis] % unit != 0 || output[axis] % unit != 0 ||
+            (dims[axis] != unit && dims[axis] != output[axis])) {
           throw std::invalid_argument("ML Drift comparison or selection cannot broadcast an input");
         }
       }
@@ -2649,6 +2654,9 @@ MAIN_FUNCTION($0) {
   result.z = a.z != 0 ? c.z : d.z;
   result.w = a.w != 0 ? c.w : d.w;
 )";
+    } else if (bitwise) {
+      const char *expressions[] = {"a & c", "a | c", "a ^ c", "~a"};
+      op->code_ += std::string("  result = ") + expressions[select - 15] + ";\n";
     } else {
       const char *tests[] = {"a.$ == c.$", "", "a.$ < c.$", "a.$ <= c.$",
                              "a.$ > c.$", "a.$ >= c.$", "(a.$ & c.$) != 0",

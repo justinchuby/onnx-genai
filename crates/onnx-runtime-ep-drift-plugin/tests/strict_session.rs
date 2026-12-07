@@ -151,6 +151,83 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let patterns = [
+        0x1234_abcd_fedc_9876,
+        0x8000_0000_0000_0001,
+        0,
+        u64::MAX,
+        0x5555_aaaa_5555_aaaa,
+        0xaaaa_5555_aaaa_5555,
+        0x0102_0304_0506_0708,
+        0xdead_beef_f00d_cafe,
+        1,
+        u64::MAX - 1,
+    ];
+    let masks = [0x00ff_00ff_ff00_ff00, 0xff00_ff00_00ff_00ff];
+    for (dtype, width) in [
+        (DataType::Int8, 1),
+        (DataType::Uint8, 1),
+        (DataType::Int16, 2),
+        (DataType::Uint16, 2),
+        (DataType::Int32, 4),
+        (DataType::Uint32, 4),
+        (DataType::Int64, 8),
+        (DataType::Uint64, 8),
+    ] {
+        let encode = |values: &[u64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes()[..width].to_vec())
+                .collect()
+        };
+        let data = Tensor::from_raw(dtype, vec![2, 5], &encode(&patterns))?;
+        let mask = Tensor::from_raw(dtype, vec![2, 1], &encode(&masks))?;
+        for op in ["BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot"] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 18);
+            let x = graph.create_named_value("x", dtype, static_shape([2, 5]));
+            let y = graph.create_named_value("y", dtype, static_shape([2, 5]));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut inputs = vec![Some(x)];
+            let mut feeds = vec![("x", &data)];
+            if op != "BitwiseNot" {
+                let b = graph.create_named_value("mask", dtype, static_shape([2, 1]));
+                graph.add_input(b);
+                inputs.push(Some(b));
+                feeds.push(("mask", &mask));
+            }
+            graph.insert_node(Node::new(NodeId(0), op, inputs, vec![y]));
+            let output = build(graph)
+                .map_err(|error| anyhow::anyhow!("strict {op} with {dtype:?}: {error:#}"))?
+                .run(&feeds)?;
+            let expected: Vec<u64> = patterns
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| {
+                    let mask = masks[index / 5];
+                    match op {
+                        "BitwiseAnd" => value & mask,
+                        "BitwiseOr" => value | mask,
+                        "BitwiseXor" => value ^ mask,
+                        _ => !value,
+                    }
+                })
+                .collect();
+            anyhow::ensure!(
+                output[0].dtype == dtype
+                    && output[0].shape == [2, 5]
+                    && output[0].as_bytes() == encode(&expected),
+                "strict {op} with {dtype:?} returned incorrect bytes: {:?}",
+                output[0].as_bytes()
+            );
+        }
+        println!("PASS: strict {dtype:?} bitwise And, Or, Xor and Not");
+    }
+    Ok(())
+}
+
 fn check_predicates(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3429,6 +3506,7 @@ fn strict_session() -> anyhow::Result<()> {
     }
 
     check_predicates(build)?;
+    check_bitwise(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

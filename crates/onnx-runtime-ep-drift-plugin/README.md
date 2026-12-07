@@ -36,6 +36,9 @@ axes or an explicit runtime INT64 axes input from opset 13.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
+BitwiseAnd, BitwiseOr, BitwiseXor and BitwiseNot preserve signed and unsigned
+8-, 16-, 32- and 64-bit integer values. Binary forms support multidirectional
+broadcasting on static shapes up to rank four.
 The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization
