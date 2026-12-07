@@ -129,7 +129,11 @@ weight store. Report profile compilation separately from GPU execution timing.
 The shared libraries used below were built with `build-backend.sh`. The
 Session checks disable CPU fallback. The SmolLM2 test requires one Drift
 partition in each phase and compares greedy tokens and logits against the
-native CPU reference for prefill and two cached decode steps.
+native CPU reference for prefill and two cached decode steps. The
+[`ec530cd7f` CI run](https://github.com/justinchuby/onnx-genai/actions/runs/47807113849)
+published deployment artifacts for all six platform jobs. The downloaded
+iOS artifact targets iOS 17 on arm64, Android targets AArch64, and Windows
+and Linux target x86-64.
 
 | Execution configuration | Evidence |
 | --- | --- |
@@ -137,7 +141,7 @@ native CPU reference for prefill and two cached decode steps.
 | macOS arm64, OpenCL | Physical M1 Max passed 389 strict Session checks and the SmolLM2 fixed-shape decoder test. |
 | macOS arm64, OpenGL ES | ANGLE SwiftShader passed 389 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
 | macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 389 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| iOS 17 target, arm64 | The iPhone 17 simulator passed 387 strict Session checks, including routed GroupedMatMul, variable-length causal convolution and the wide GatedDeltaNet prefill fixture. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 391 strict Session checks, including genuine exported attention value gradients, routed GroupedMatMul and JPEG 2000 color profiles. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
 | Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 384 strict Session checks on Mesa software OpenGL ES, including PagedAttention, FusedMatMul, GatedDeltaNet and GroupedMatMul. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |

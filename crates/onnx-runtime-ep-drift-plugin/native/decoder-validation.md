@@ -506,7 +506,9 @@ All errors were below the native decoder regression's unchanged 0.005
 limit. Each stage returned 60 KV tensors through ordinary Session host
 bindings, and the next decoder stage reused those tensors. Chrome
 recorded 271 GPU queue submissions and 198 asynchronous buffer maps across
-the three stages.
+the three stages. A repeat on `d939700e8` with hardware WebGPU also
+matched all three expected tokens, returned 60 caches per stage, and kept
+the same submission and readback counts.
 
 The embedded-weight protobuf failed while reading the original 514 MiB
 file into the Wasm heap. The verified browser host used external weights
