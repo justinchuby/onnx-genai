@@ -628,6 +628,13 @@ fn causal_conv_with_state_standard(ctx: &mut InferenceContext) -> Result<(), Sha
 pub fn linear_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let q_num_heads = int_attr(ctx, "q_num_heads", 0)?;
     let kv_num_heads = int_attr(ctx, "kv_num_heads", 0)?;
+    let window = int_attr(ctx, "state_window", 0)?;
+    if window < 0 {
+        return Err(ShapeInferError::Invalid {
+            op: "LinearAttention".into(),
+            detail: "state_window must be nonnegative".into(),
+        });
+    }
     if let (Some(query), Some(query_shape), Some(value_shape)) = (
         ctx.input_type(0).map(|t| t.dtype),
         ctx.input_shape(0).map(<[_]>::to_vec),
@@ -642,6 +649,16 @@ pub fn linear_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
             .checked_div(&c(kv_num_heads))
             .unwrap_or_else(DimExpr::overflow);
         let out_hidden = d_v.mul(&c(out_heads));
+        if ctx.num_outputs() >= 2 && !ctx.has_input(3) {
+            let d_k = query_shape[2]
+                .checked_div(&c(q_num_heads))
+                .unwrap_or_else(DimExpr::overflow);
+            let mut state = vec![query_shape[0].clone(), c(kv_num_heads), d_k, d_v];
+            if window != 0 {
+                state.insert(0, c(window));
+            }
+            ctx.set_output(1, query, state);
+        }
         ctx.set_output(
             0,
             query,

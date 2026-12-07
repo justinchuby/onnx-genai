@@ -3129,6 +3129,287 @@ fn check_resident_gather_block_quantized(
     Ok(())
 }
 
+fn check_linear_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use onnx_runtime_session::DevicePreference;
+
+    struct Case {
+        domain: &'static str,
+        opset: u64,
+        q_heads: usize,
+        k_heads: usize,
+        state_heads: usize,
+        rule: &'static str,
+        decay: usize,
+        beta: usize,
+        trajectory: bool,
+        dtype: DataType,
+        state_type: DataType,
+    }
+    let cases = [
+        Case {
+            domain: "com.microsoft",
+            opset: 1,
+            q_heads: 4,
+            k_heads: 1,
+            state_heads: 2,
+            rule: "linear",
+            decay: 0,
+            beta: 0,
+            trajectory: false,
+            dtype: DataType::Float32,
+            state_type: DataType::Float32,
+        },
+        Case {
+            domain: "com.microsoft",
+            opset: 1,
+            q_heads: 1,
+            k_heads: 1,
+            state_heads: 3,
+            rule: "gated",
+            decay: 1,
+            beta: 0,
+            trajectory: false,
+            dtype: DataType::Float32,
+            state_type: DataType::Float32,
+        },
+        Case {
+            domain: "com.microsoft",
+            opset: 1,
+            q_heads: 4,
+            k_heads: 1,
+            state_heads: 2,
+            rule: "delta",
+            decay: 0,
+            beta: 2,
+            trajectory: false,
+            dtype: DataType::Float32,
+            state_type: DataType::Float32,
+        },
+        Case {
+            domain: "com.microsoft",
+            opset: 1,
+            q_heads: 1,
+            k_heads: 1,
+            state_heads: 2,
+            rule: "gated_delta",
+            decay: 2,
+            beta: 1,
+            trajectory: false,
+            dtype: DataType::Float32,
+            state_type: DataType::Float32,
+        },
+        Case {
+            domain: "",
+            opset: 27,
+            q_heads: 4,
+            k_heads: 2,
+            state_heads: 2,
+            rule: "gated_delta",
+            decay: 2,
+            beta: 1,
+            trajectory: false,
+            dtype: DataType::Float16,
+            state_type: DataType::BFloat16,
+        },
+        Case {
+            domain: "",
+            opset: 29,
+            q_heads: 2,
+            k_heads: 2,
+            state_heads: 4,
+            rule: "gated_delta",
+            decay: 2,
+            beta: 2,
+            trajectory: true,
+            dtype: DataType::Float32,
+            state_type: DataType::Float32,
+        },
+    ];
+    let tensor = |dtype, shape: &[usize], seed: usize| -> anyhow::Result<Tensor> {
+        let values = (0..shape.iter().product())
+            .map(|i: usize| ((i * 17 + seed * 7) % 37) as f32 / 64.0 - 0.25);
+        Ok(match dtype {
+            DataType::Float32 => Tensor::from_f32(shape, &values.collect::<Vec<_>>())?,
+            DataType::Float16 => Tensor::from_raw(
+                dtype,
+                shape.to_vec(),
+                &values
+                    .flat_map(|x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?,
+            DataType::BFloat16 => Tensor::from_raw(
+                dtype,
+                shape.to_vec(),
+                &values
+                    .flat_map(|x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?,
+            _ => anyhow::bail!("unexpected test dtype"),
+        })
+    };
+    const B: usize = 2;
+    const DK: usize = 3;
+    const DV: usize = 5;
+    for case in cases {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(case.domain.into(), case.opset);
+        let time = Dim::Symbolic(graph.intern_symbol("time"));
+        let shape = |hidden: usize| vec![B.into(), time, hidden.into()];
+        let state_shape = [B, case.state_heads, DK, DV];
+        let q = graph.create_named_value("q", case.dtype, shape(case.q_heads * DK));
+        let k = graph.create_named_value("k", case.dtype, shape(case.k_heads * DK));
+        let v = graph.create_named_value("v", case.dtype, shape(case.state_heads * DV));
+        let p = graph.create_named_value("past", case.state_type, static_shape(state_shape));
+        for input in [q, k, v, p] {
+            graph.add_input(input);
+        }
+        let decay_width = if case.decay == 2 {
+            case.state_heads * DK
+        } else {
+            case.state_heads
+        };
+        let beta_width = if case.beta == 2 { case.state_heads } else { 1 };
+        let decay = (case.decay != 0).then(|| {
+            let d = graph.create_named_value("decay", case.dtype, shape(decay_width));
+            graph.add_input(d);
+            d
+        });
+        let beta = (case.beta != 0).then(|| {
+            let d = graph.create_named_value("beta", case.dtype, shape(beta_width));
+            graph.add_input(d);
+            d
+        });
+        let y = graph.create_named_value(
+            "y",
+            case.dtype,
+            shape(case.q_heads.max(case.state_heads) * DV),
+        );
+        let state = graph.create_named_value("present", case.state_type, static_shape(state_shape));
+        graph.add_output(y);
+        graph.add_output(state);
+        let mut outputs = vec![y, state];
+        if case.trajectory {
+            let trajectory = graph.create_named_value(
+                "states",
+                case.state_type,
+                vec![
+                    B.into(),
+                    time,
+                    case.state_heads.into(),
+                    DK.into(),
+                    DV.into(),
+                ],
+            );
+            graph.add_output(trajectory);
+            outputs.push(trajectory);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v), Some(p), decay, beta],
+            outputs,
+        );
+        node.domain = case.domain.into();
+        node.attributes
+            .insert("q_num_heads".into(), Attribute::Int(case.q_heads as i64));
+        node.attributes.insert(
+            "kv_num_heads".into(),
+            Attribute::Int(if case.domain.is_empty() {
+                case.k_heads
+            } else {
+                case.state_heads
+            } as i64),
+        );
+        if case.trajectory {
+            node.attributes.insert(
+                "v_num_heads".into(),
+                Attribute::Int(case.state_heads as i64),
+            );
+        }
+        node.attributes.insert(
+            "update_rule".into(),
+            Attribute::String(case.rule.as_bytes().to_vec()),
+        );
+        if case.rule == "linear" {
+            node.attributes
+                .insert("scale".into(), Attribute::Float(0.375));
+        }
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::builder()
+            .device(DevicePreference::Cpu)
+            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .build()?;
+        let mut gpu = build(graph)?;
+        let mut past = tensor(case.state_type, &state_shape, 4)?;
+        let mut cpu_past = past.clone();
+        for (step, seq) in [3, 1, 0].into_iter().enumerate() {
+            let q = tensor(case.dtype, &[B, seq, case.q_heads * DK], 10 + step)?;
+            let k = tensor(case.dtype, &[B, seq, case.k_heads * DK], 20 + step)?;
+            let v = tensor(case.dtype, &[B, seq, case.state_heads * DV], 30 + step)?;
+            let decay = (case.decay != 0)
+                .then(|| tensor(case.dtype, &[B, seq, decay_width], 40 + step))
+                .transpose()?;
+            let beta = (case.beta != 0)
+                .then(|| tensor(case.dtype, &[B, seq, beta_width], 50 + step))
+                .transpose()?;
+            let mut data = vec![("q", &q), ("k", &k), ("v", &v), ("past", &past)];
+            data.extend(decay.as_ref().map(|t| ("decay", t)));
+            data.extend(beta.as_ref().map(|t| ("beta", t)));
+            let result = gpu.run(&data)?;
+            data[3].1 = &cpu_past;
+            let expected = cpu.run(&data)?;
+            anyhow::ensure!(
+                result.len() == expected.len(),
+                "LinearAttention output count"
+            );
+            let unpack = |t: &Tensor| -> anyhow::Result<Vec<f32>> {
+                Ok(match t.dtype {
+                    DataType::Float32 => t.to_vec_f32(),
+                    DataType::Float16 => t
+                        .as_bytes()
+                        .chunks_exact(2)
+                        .map(|bytes| {
+                            half::f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
+                        })
+                        .collect(),
+                    DataType::BFloat16 => t
+                        .as_bytes()
+                        .chunks_exact(2)
+                        .map(|bytes| {
+                            half::bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
+                        })
+                        .collect(),
+                    _ => anyhow::bail!("unexpected LinearAttention output dtype"),
+                })
+            };
+            for (index, (actual, reference)) in result.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(actual.shape == reference.shape);
+                let a = unpack(actual)?;
+                let r = unpack(reference)?;
+                let tolerance = if actual.dtype == DataType::Float32 {
+                    2e-6
+                } else {
+                    0.001
+                };
+                anyhow::ensure!(
+                    a.len() == r.len() && a.iter().zip(&r).all(|(a, r)| (a - r).abs() <= tolerance),
+                    "LinearAttention {} opset {} sequence {seq} output {index}: GPU {a:?}, CPU {r:?}",
+                    case.rule,
+                    case.opset
+                );
+            }
+            past = result[1].clone();
+            cpu_past = expected[1].clone();
+        }
+    }
+    println!(
+        "PASS: strict LinearAttention four update rules, GQA/inverse GQA, state replay, mixed state dtype, and opset 29 trajectory"
+    );
+    Ok(())
+}
+
 fn check_causal_conv_with_state(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -7655,6 +7936,102 @@ fn check_linear_regressor(
     Ok(())
 }
 
+fn check_linear_classifier(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let label0 = i64::MIN + 123;
+    let label1 = (1i64 << 40) + 9;
+    let label2 = -71i64;
+    for (x, coefficients, intercepts, classes, transform, expected_y, expected_z) in [
+        (
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![3, 1],
+                &[-2i32, 0, 2]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?,
+            vec![1.0],
+            vec![0.0],
+            vec![label0, label1],
+            "NONE",
+            vec![label0, label0, label1],
+            vec![3.0, -2.0, 1.0, 0.0, -1.0, 2.0],
+        ),
+        (
+            Tensor::from_raw(DataType::Int64, vec![1], &(1i64 << 40).to_le_bytes())?,
+            vec![2.0f32.powi(-40)],
+            vec![0.0],
+            vec![label0, label1],
+            "LOGISTIC",
+            vec![label1],
+            vec![1.0 / (1.0 + 1.0f32.exp()), 1.0 / (1.0 + (-1.0f32).exp())],
+        ),
+        (
+            Tensor::from_f32(&[2, 1], &[1.0, -1.0])?,
+            vec![1.0, 1.0, -2.0],
+            vec![0.0, 0.0, 0.0],
+            vec![label0, label1, label2],
+            "SOFTMAX",
+            vec![label0, label2],
+            {
+                let e3 = 3.0f32.exp();
+                vec![
+                    1.0 / (2.0 + 1.0 / e3),
+                    1.0 / (2.0 + 1.0 / e3),
+                    1.0 / (1.0 + 2.0 * e3),
+                    1.0 / (2.0 + e3),
+                    1.0 / (2.0 + e3),
+                    e3 / (2.0 + e3),
+                ]
+            },
+        ),
+    ] {
+        let rows = if x.shape.len() == 1 { 1 } else { x.shape[0] };
+        let labels_shape = vec![rows];
+        let scores_shape = vec![rows, classes.len()];
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        let input = graph.create_named_value("x", x.dtype, static_shape(x.shape.clone()));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape(labels_shape.clone()));
+        let z =
+            graph.create_named_value("z", DataType::Float32, static_shape(scores_shape.clone()));
+        graph.add_input(input);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(input)], vec![y, z]);
+        node.domain = "ai.onnx.ml".into();
+        node.attributes
+            .insert("coefficients".into(), Attribute::Floats(coefficients));
+        node.attributes
+            .insert("intercepts".into(), Attribute::Floats(intercepts));
+        node.attributes
+            .insert("classlabels_ints".into(), Attribute::Ints(classes));
+        node.attributes
+            .insert("post_transform".into(), Attribute::String(transform.into()));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(actual[0].shape, labels_shape);
+        assert_eq!(actual[0].to_vec_i64(), expected_y);
+        assert_eq!(actual[1].shape, scores_shape);
+        let scores = actual[1].to_vec_f32();
+        anyhow::ensure!(
+            scores
+                .iter()
+                .zip(&expected_z)
+                .all(|(&a, &b)| (a - b).abs() < 2e-5),
+            "LinearClassifier {transform} scores {scores:?} expected {expected_z:?}"
+        );
+        println!(
+            "PASS: strict LinearClassifier {transform} {:?} input, exact INT64 labels and FP32 scores",
+            x.dtype
+        );
+    }
+    Ok(())
+}
+
 fn check_label_encoder(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8045,6 +8422,57 @@ fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     println!(
         "PASS: strict TfIdfVectorizer sparse numeric tokens, three weighting modes, skip distances and changing row lengths"
     );
+    Ok(())
+}
+
+fn check_structural_values(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 28);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(x);
+    let first = graph.create_named_value("first", DataType::Float32, static_shape([2, 2]));
+    let wrapped = graph.create_named_value("wrapped", DataType::Undefined, static_shape([]));
+    let has = graph.create_named_value("has", DataType::Bool, static_shape([]));
+    let got = graph.create_named_value("got", DataType::Float32, static_shape([2, 2]));
+    let sequence = graph.create_named_value("sequence", DataType::Float32, static_shape([]));
+    let concatenated =
+        graph.create_named_value("concatenated", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    for (op, input, output) in [
+        ("Neg", x, first),
+        ("Optional", first, wrapped),
+        ("OptionalHasElement", wrapped, has),
+        ("OptionalGetElement", wrapped, got),
+        ("SplitToSequence", got, sequence),
+        ("ConcatFromSequence", sequence, concatenated),
+        ("Neg", concatenated, y),
+    ] {
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        if op == "ConcatFromSequence" {
+            node.attributes.insert("axis".into(), Attribute::Int(0));
+        }
+        graph.insert_node(node);
+    }
+    graph.add_output(has);
+    graph.add_output(y);
+    let mut session = build(graph)?;
+    let partitions = session
+        .graph()
+        .nodes
+        .values()
+        .filter(|node| node.op_type == "NativePluginFused")
+        .count();
+    anyhow::ensure!(
+        partitions == 2,
+        "expected GPU partitions on both sides of native containers, got {partitions}"
+    );
+    let input = Tensor::from_f32(&[2, 2], &[-5.0, 3.0, 1.5, -2.0])?;
+    let output = session.run(&[("x", &input)])?;
+    anyhow::ensure!(output[0].as_bytes() == &[1]);
+    anyhow::ensure!(output[1].as_bytes() == input.as_bytes());
+    println!("PASS: strict GPU tensor operations across native optional and sequence values");
     Ok(())
 }
 
@@ -11583,6 +12011,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_linear_attention(build)?;
     check_causal_conv_with_state(build)?;
     check_gather_block_quantized(build)?;
     check_resident_gather_block_quantized(build, || unsafe { weights() })?;
@@ -11649,7 +12078,9 @@ fn strict_session() -> anyhow::Result<()> {
     check_label_encoder(build)?;
     check_one_hot_encoder(build)?;
     check_linear_regressor(build)?;
+    check_linear_classifier(build)?;
     check_control_flow(build)?;
+    check_structural_values(build)?;
     check_classification_losses(build)?;
     check_gated_recurrence(build)?;
     check_rnn(build)?;

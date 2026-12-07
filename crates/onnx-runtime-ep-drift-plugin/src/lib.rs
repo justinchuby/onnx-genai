@@ -35,13 +35,14 @@ mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
 mod label_encoder;
-mod linear_regressor;
+mod linear_attention;
 mod loss;
 mod matmul_integer;
 mod matmul_nbits;
 mod max_roi_pool;
 mod max_unpool;
 mod mel_weight_matrix;
+mod ml_linear;
 mod ml_preprocess;
 mod multi_head_attention;
 mod non_max_suppression;
@@ -167,12 +168,14 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
-    compile_linear_regressor: linear_regressor::Compile,
+    compile_linear_regressor: ml_linear::Compile,
+    compile_linear_classifier: ml_linear::CompileClassifier,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
     compile_det: det::Compile,
     compile_causal_conv: causal_conv::Compile,
+    compile_linear_attention: linear_attention::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
@@ -298,6 +301,9 @@ impl Backend {
                 compile_label_encoder: *library
                     .get(b"nxrt_drift_compile_label_encoder")
                     .map_err(symbol_error)?,
+                compile_linear_classifier: *library
+                    .get(b"nxrt_drift_compile_linear_classifier")
+                    .map_err(symbol_error)?,
                 compile_linear_regressor: *library
                     .get(b"nxrt_drift_compile_linear_regressor")
                     .map_err(symbol_error)?,
@@ -309,6 +315,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_linear_attention: *library
+                    .get(b"nxrt_drift_compile_linear_attention")
                     .map_err(symbol_error)?,
                 compile_causal_conv: *library
                     .get(b"nxrt_drift_compile_causal_conv")
@@ -1293,6 +1302,19 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if linear_attention::matches(node, opset) {
+            if let Err(error) = linear_attention::Spec::parse(node, opset)
+                .and_then(|spec| spec.validate(shapes, dtypes))
+            {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
         if causal_conv::matches(node, opset) {
             if let Err(error) =
                 causal_conv::Spec::parse(node, opset).and_then(|spec| spec.validate(shapes, dtypes))
@@ -1393,8 +1415,8 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
             };
         }
-        if linear_regressor::matches(node, opset) {
-            if let Err(error) = linear_regressor::admit(node, shapes, dtypes) {
+        if ml_linear::matches(node, opset) {
+            if let Err(error) = ml_linear::admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {
@@ -1904,6 +1926,11 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.get_kernel(node, shapes, opset);
         }
+        if linear_attention::matches(node, opset) {
+            return Ok(
+                linear_attention::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend))
+            );
+        }
         if causal_conv::matches(node, opset) {
             return Ok(causal_conv::Spec::parse(node, opset)?.prepare(Arc::clone(&self.backend)));
         }
@@ -1958,8 +1985,8 @@ impl ExecutionProvider for DriftProvider {
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
         }
-        if linear_regressor::matches(node, opset) {
-            return linear_regressor::prepare(node, Arc::clone(&self.backend));
+        if ml_linear::matches(node, opset) {
+            return ml_linear::prepare(node, Arc::clone(&self.backend));
         }
         if feature_vectorizer::matches(node, opset) {
             return feature_vectorizer::prepare(node, Arc::clone(&self.backend));

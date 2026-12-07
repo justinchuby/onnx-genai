@@ -343,6 +343,12 @@ nxrt_drift_compile_linear_regressor(int32_t rows, int32_t features, int32_t targ
                                     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_classifier(int32_t rows, int32_t features, int32_t targets,
+                                     int32_t storage, int32_t transform,
+                                     const float *coefficients, const float *intercepts,
+                                     const int64_t *labels, char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
                                      const int32_t *capacities, size_t count,
                                      char *error, size_t error_size);
@@ -477,6 +483,12 @@ typedef struct NxrtDriftDeformConv {
 // words. Empty inputs bind a single dummy word in place of their data.
 // B, C, L, kernel width, history, dilation, bias/past/present flags,
 // storage (F32/F16/BF16), and activation (none/fused/round-before-SiLU).
+// Geometry: B, T, query/key/state heads, key/value dimensions, decay and
+// beta layout, past/present/trajectory flags, state window, activation/state storage.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_linear_attention(const int32_t geometry[15], float scale,
+                                    char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
                               size_t error_size);

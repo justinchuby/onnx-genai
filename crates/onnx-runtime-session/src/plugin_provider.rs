@@ -756,11 +756,13 @@ impl OptimizationPass for PluginFusionPass {
                 .iter()
                 .flat_map(|(ids, _)| ids.iter().copied())
                 .collect();
-            if let Some((id, node)) = graph
-                .nodes
-                .iter()
-                .find(|(id, node)| !is_plugin_fused(node) && !covered.contains(id))
-            {
+            // Optional and sequence values are owned by the native executor.
+            // Their structural operators are never CPU EP fallback.
+            if let Some((id, node)) = graph.nodes.iter().find(|(id, node)| {
+                !is_plugin_fused(node)
+                    && !crate::executor::is_container_op(&node.op_type, &node.domain)
+                    && !covered.contains(id)
+            }) {
                 return Err(OptimizerError::Fusion(format!(
                     "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
                     self.library.display(),

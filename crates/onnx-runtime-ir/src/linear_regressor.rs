@@ -47,14 +47,7 @@ impl<'a> Attributes<'a> {
                         .map_err(|_| format!("targets={count} exceeds host index capacity"))?;
                 }
                 ("post_transform", Attribute::String(_)) => {
-                    transform = match value.as_str() {
-                        Some("NONE") => Transform::None,
-                        Some("LOGISTIC") => Transform::Logistic,
-                        Some("SOFTMAX") => Transform::Softmax,
-                        Some("SOFTMAX_ZERO") => Transform::SoftmaxZero,
-                        Some("PROBIT") => Transform::Probit,
-                        _ => return Err(format!("invalid post_transform {value:?}")),
-                    };
+                    transform = parse_transform(value)?;
                 }
                 _ => return Err(format!("invalid attribute {name}={value:?}")),
             }
@@ -78,5 +71,16 @@ impl<'a> Attributes<'a> {
             features: coefficients.len() / targets,
             transform,
         })
+    }
+}
+
+pub(crate) fn parse_transform(value: &Attribute) -> Result<Transform, String> {
+    match value.as_str() {
+        Some("NONE") => Ok(Transform::None),
+        Some("LOGISTIC") => Ok(Transform::Logistic),
+        Some("SOFTMAX") => Ok(Transform::Softmax),
+        Some("SOFTMAX_ZERO") => Ok(Transform::SoftmaxZero),
+        Some("PROBIT") => Ok(Transform::Probit),
+        _ => Err(format!("invalid post_transform {value:?}")),
     }
 }

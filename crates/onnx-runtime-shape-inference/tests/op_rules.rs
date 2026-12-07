@@ -745,7 +745,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        261,
+        262,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -754,7 +754,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        326,
+        327,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1225,6 +1225,24 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
         )),
         vec![c(1), c(2)]
     );
+}
+
+#[test]
+fn linear_classifier_infers_exact_label_type_and_class_count() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("LinearClassifier", 1, 2), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0; 6]),
+        ),
+        "classlabels_ints",
+        Attribute::Ints(vec![-41, 0, 99]),
+    );
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(76), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Int64);
+    assert_eq!(out_dtype(&output[1..]), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(76)]);
+    assert_eq!(out_shape(&output[1..]), vec![sym(76), c(3)]);
 }
 
 #[test]
@@ -2813,6 +2831,34 @@ fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn contrib_linear_attention_infers_state_window_without_past() {
+    let node = with_domain(node("LinearAttention", 3, 2), "com.microsoft");
+    let node = with_attr(node, "q_num_heads", Attribute::Int(2));
+    let node = with_attr(node, "kv_num_heads", Attribute::Int(4));
+    let node = with_attr(node, "state_window", Attribute::Int(3));
+    let inputs = || {
+        vec![
+            tin(DataType::Float32, vec![sym(71), sym(72), c(6)]),
+            tin(DataType::Float32, vec![sym(71), sym(72), c(3)]),
+            tin(DataType::Float32, vec![sym(71), sym(72), c(20)]),
+        ]
+    };
+    let result = run(&node, inputs(), 1);
+    assert_eq!(out_shape(&result), vec![sym(71), sym(72), c(20)]);
+    let state = result[1].type_info.as_ref().unwrap();
+    assert_eq!(state.dtype, DataType::Float32);
+    assert_eq!(state.shape, vec![c(3), sym(71), c(4), c(3), c(5)]);
+    assert!(
+        try_run(
+            &with_attr(node, "state_window", Attribute::Int(-1)),
+            inputs(),
+            1
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -8428,6 +8474,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "LabelEncoder", 1),
     ("ai.onnx.ml", "LabelEncoder", 2),
     ("ai.onnx.ml", "LabelEncoder", 4),
+    ("ai.onnx.ml", "LinearClassifier", 1),
     ("ai.onnx.ml", "LinearRegressor", 1),
     ("ai.onnx.ml", "Normalizer", 1),
     ("ai.onnx.ml", "OneHotEncoder", 1),

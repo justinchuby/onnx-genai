@@ -152,6 +152,8 @@ If, Loop and Scan use the native Session graph compiler for control decisions.
 With fallback disabled, their subgraphs use Drift for admitted tensor
 kernels. Values crossing the graph-kernel ABI boundary must be fixed-width
 tensors. Scan-8 and unbound external initializers are outside that ABI path.
+Optional and Sequence operators use native Session container handling, while
+adjacent tensor arithmetic uses the same strict Drift placement policy.
 ONNX ML Binarizer, Normalizer and Scaler support FP32, INT32 and INT64 inputs.
 Binarizer preserves the input type and compares integral thresholds exactly
 for integer data. Normalizer supports MAX, L1 and L2 row normalization, and
@@ -306,6 +308,10 @@ ONNX-ML LinearRegressor evaluates rank-one or rank-two FP32, INT32, or INT64
 inputs with resident coefficients and optional intercepts. It produces FP32
 predictions and applies NONE, LOGISTIC, SOFTMAX, SOFTMAX_ZERO, or PROBIT on
 the GPU.
+Numeric ONNX-ML LinearClassifier shares that projection. The GPU emits
+exact INT64 labels from raw-score decisions and FP32 scores using the MLX
+binary and multiclass conventions. Drift requires numeric labels and one
+intercept per computed score.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
@@ -335,6 +341,17 @@ this kernel's admission.
 FP32 `com.microsoft::GatedAdd` supports a singleton gate on the last axis.
 FP32 `com.microsoft::GatedRMSNorm` supports RMS groups within the last axis
 and SiLU, Swish, and Sigmoid gating.
+LinearAttention supports the `linear`, `gated`, `delta`, and `gated_delta`
+updates for FP32, FP16, and BF16 inputs. The GPU accumulates in FP32 and accepts
+dense packed Q/K/V with runtime batch and sequence lengths. Contrib inputs can
+use inverse GQA and distinct packed key and recurrent state head counts. An
+optional `state_window` retains the most recent recurrent states and consumes
+the last slot when resuming. Standard ONNX opsets 27 and later require
+`present_state`, accept a different float dtype for the recurrent state, and
+add independent value heads and optional state trajectories at opset 29.
+State and activations use the dense Session ABI. The native recurrence keeps
+one complete key-depth column per GPU lane vector and requires all packed
+tensor extents to fit the backend's signed indexing range.
 FP32 `com.microsoft::LinearAttentionGate` computes scaled Softplus decay
 and an optional Sigmoid beta output.
 

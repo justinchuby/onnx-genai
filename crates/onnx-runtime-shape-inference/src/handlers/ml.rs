@@ -126,6 +126,35 @@ fn one_hot_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// LinearClassifier emits one label and a score vector per example.
+fn linear_classifier(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "LinearClassifier".into(),
+        detail,
+    };
+    let attrs = onnx_runtime_ir::linear_classifier::Attributes::parse(ctx.node).map_err(invalid)?;
+    let Some(shape) = ctx.input_shape(0) else {
+        return Ok(());
+    };
+    let (rows, features) = match shape {
+        [features] => (DimExpr::constant(1), features),
+        [rows, features] => (rows.clone(), features),
+        _ => return Err(invalid("input must have rank one or two".into())),
+    };
+    if let (Some(features), Some(expected)) = (features.as_const(), attrs.features)
+        && usize::try_from(features).ok() != Some(expected)
+    {
+        return Err(invalid(format!(
+            "model coefficients require {expected} features"
+        )));
+    }
+    let classes =
+        i64::try_from(attrs.classes()).map_err(|_| invalid("class count exceeds i64".into()))?;
+    ctx.set_output(0, attrs.labels.dtype(), vec![rows.clone()]);
+    ctx.set_output(1, DataType::Float32, vec![rows, DimExpr::constant(classes)]);
+    Ok(())
+}
+
 /// Numeric regression swaps the feature axis for a fixed target count.
 fn linear_regressor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail| ShapeInferError::Invalid {
@@ -301,6 +330,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
     reg.register(ML, "LabelEncoder", 2, label_encoder);
     reg.register(ML, "LabelEncoder", 4, label_encoder);
+    reg.register(ML, "LinearClassifier", 1, linear_classifier);
     reg.register(ML, "LinearRegressor", 1, linear_regressor);
     reg.register(ML, "Normalizer", 1, float_output);
     reg.register(ML, "OneHotEncoder", 1, one_hot_encoder);
