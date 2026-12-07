@@ -2576,6 +2576,125 @@ nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t sca
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
+                                 const int32_t *batch_map,
+                                 char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!dimensions || !batch_map) {
+      throw std::invalid_argument("ML Drift MatMulInteger requires geometry and batch indices");
+    }
+    const int32_t left_batch = dimensions[0], right_batch = dimensions[1];
+    const int32_t output_batch = dimensions[2], rows = dimensions[3];
+    const int32_t inner = dimensions[4], columns = dimensions[5];
+    // Zero-point descriptors encode scalar (0), a shared row or column vector
+    // (1), or a distinct vector for each batch (2).
+    const int32_t az_mode = dimensions[6], bz_mode = dimensions[7];
+    const int32_t a[] = {1, left_batch, rows, inner};
+    const int32_t b[] = {1, right_batch, inner, columns};
+    const int32_t y[] = {1, output_batch, rows, columns};
+    const int32_t map_dims[] = {1, 1, output_batch, 2};
+    Channels(a, 4);
+    Channels(b, 4);
+    Channels(y, 4);
+    Channels(map_dims, 4);
+    if (az_mode < 0 || az_mode > 2 || bz_mode < 0 || bz_mode > 2) {
+      throw std::invalid_argument("ML Drift MatMulInteger has invalid zero point geometry");
+    }
+    for (int batch = 0; batch < output_batch; ++batch) {
+      if (batch_map[2 * batch] < 0 || batch_map[2 * batch] >= left_batch ||
+          batch_map[2 * batch + 1] < 0 || batch_map[2 * batch + 1] >= right_batch) {
+        throw std::invalid_argument("ML Drift MatMulInteger batch map exceeds its operand");
+      }
+    }
+
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const BHWC left_shape(1, left_batch, rows, inner);
+    const BHWC right_shape(1, right_batch, inner, columns);
+    const BHWC az_shape(1, az_mode == 2 ? left_batch : 1, 1, az_mode == 0 ? 1 : rows);
+    const BHWC bz_shape(1, bz_mode == 2 ? right_batch : 1, 1, bz_mode == 0 ? 1 : columns);
+    const BHWC output_shape(1, output_batch, rows, columns);
+    const auto left = builder.AddTensor(left_shape, DataType::kInt32);
+    const auto right = builder.AddTensor(right_shape, DataType::kInt32);
+    const auto az = builder.AddTensor(az_shape, DataType::kInt32);
+    const auto bz = builder.AddTensor(bz_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    const BHWC map_shape(1, 1, output_batch, 2);
+    const auto map = builder.AddTensor(map_shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("left", left.tensor_desc);
+    op->AddSrcTensor("right", right.tensor_desc);
+    op->AddSrcTensor("az", az.tensor_desc);
+    op->AddSrcTensor("bz", bz.tensor_desc);
+    op->AddSrcTensor("map", map.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (row >= args.dst.Width() || batch >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  args.map::type ids = args.map.Read(batch, 0, 0, 0);
+  int az_row = row;
+  int az_batch = ids.x;
+  int bz_batch = ids.y;
+  if (args.az.Channels() == 1) { az_row = 0; }
+  if (args.az.Height() == 1) { az_batch = 0; }
+  if (args.bz.Height() == 1) { bz_batch = 0; }
+  args.az::type az = args.az.Read(0, az_batch, az_row / 4, 0);
+  int a_zero = az[az_row % 4];
+  int bz_slice = s;
+  if (args.bz.Channels() == 1) { bz_slice = 0; }
+  args.bz::type bz = args.bz.Read(0, bz_batch, bz_slice, 0);
+  if (args.bz.Channels() == 1) {
+    bz.y = bz.x;
+    bz.z = bz.x;
+    bz.w = bz.x;
+  }
+  uint4 acc = ucl::Init<uint4>(0u);
+  for (int k = 0; k < args.left.Channels(); ++k) {
+    args.left::type a = args.left.Read(row, ids.x, k / 4, 0);
+    args.right::type b = args.right.Read(k, ids.y, s, 0);
+    int lhs = a[k % 4] - a_zero;
+    for (int lane = 0; lane < 4; ++lane) {
+      int product = lhs * (b[lane] - bz[lane]);
+      acc[lane] += ucl::Reinterpret<int, uint>(product);
+    }
+  }
+  args.dst::type result;
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = ucl::Reinterpret<uint, int>(acc[lane]);
+  }
+  args.dst.Write(result, row, batch, s, 0);
+}
+)";
+    builder.AddGpuOperation({left, right, az, bz, map}, output, std::move(op),
+                            "onnx_matmul_integer");
+    graph->inputs = {left.id, right.id, az.id, bz.id, map.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{left_shape, DataType::kInt32}, {right_shape, DataType::kInt32},
+                          {az_shape, DataType::kInt32}, {bz_shape, DataType::kInt32},
+                          {map_shape, DataType::kInt32}};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift MatMulInteger",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size) {
   try {

@@ -210,7 +210,7 @@ fn quantized_bounds(dtype: DataType) -> Option<(i32, i32)> {
     }
 }
 
-fn code_lanes(view: &TensorView, count: usize) -> Option<Vec<i32>> {
+pub(super) fn code_lanes(view: &TensorView, count: usize) -> Option<Vec<i32>> {
     let source = view.data_ptr::<u8>();
     if source.is_null() {
         return None;

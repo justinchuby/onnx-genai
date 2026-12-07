@@ -19,6 +19,17 @@ pub fn matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// MatMulInteger has MatMul's shape and an INT32 output.
+fn matmul_integer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let a = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
+    let b = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
+    if let (Some(a), Some(b)) = (a, b) {
+        let shape = matmul_shape(ctx, &a, &b, "MatMulInteger")?;
+        ctx.set_output(0, DataType::Int32, shape);
+    }
+    Ok(())
+}
+
 /// `QLinearMatMul` has MatMul's NumPy shape semantics; its output type is the
 /// type of `y_zero_point` (input 7).
 pub fn qlinear_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -752,6 +763,7 @@ pub fn det(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// Register the linear-algebra family.
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "MatMul", 1, matmul);
+    reg.register("", "MatMulInteger", 10, matmul_integer);
     reg.register("", "QLinearMatMul", 10, qlinear_matmul);
     reg.register("", "Gemm", 1, gemm);
     reg.register("", "Det", 11, det);

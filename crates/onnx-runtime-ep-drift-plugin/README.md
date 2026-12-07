@@ -74,6 +74,9 @@ round-to-nearest-even, and saturating INT4, UINT4, INT8, UINT8, INT16 or
 UINT16 outputs. The host bridge packs the integer output lanes into ONNX storage.
 DynamicQuantizeLinear derives the FP32 scale and UINT8 zero point on the GPU
 and uses both to produce UINT8 codes within the same backend graph.
+MatMulInteger accepts INT8 and UINT8 inputs, promotes vectors and broadcasts
+batch dimensions. Its GPU accumulation wraps at 32 bits. Zero points may be
+scalar, shared row or column vectors, or one such vector per operand batch.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

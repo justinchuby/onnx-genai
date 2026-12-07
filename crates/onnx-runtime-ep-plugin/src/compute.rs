@@ -84,6 +84,8 @@ pub enum ShapeInference {
     SameAsInputMultiOutput { idx: usize, count: usize },
     /// MatMul / MatMulNBits semantics (handles 1-D, 2-D, batched-ND).
     MatMul,
+    /// MatMulInteger uses concrete vector promotion and broadcast batch dimensions.
+    MatMulInteger,
     /// `com.microsoft::MatMulNBits`: `A[.., K] x dequant(B)[K, N]`.
     ///
     /// Not [`Self::MatMul`]. `B` is the *packed* quantized weight, shaped
@@ -639,6 +641,7 @@ impl ShapeInference {
 
             // ── MatMul ────────────────────────────────────────────────────
             "MatMul" => Self::MatMul,
+            "MatMulInteger" => Self::MatMulInteger,
             "QLinearMatMul" => Self::QLinearMatMul,
             "MatMulNBits" => match int_attr("N").and_then(|n| usize::try_from(n).ok()) {
                 Some(n) if n > 0 => Self::MatMulNBits { n },
@@ -5691,6 +5694,14 @@ fn infer_shapes(
                 }
             }
             Ok(out)
+        }
+
+        ShapeInference::MatMulInteger => {
+            let [left, right, ..] = inputs else {
+                return Err("MatMulInteger: requires two matrix operands".into());
+            };
+            let geometry = onnx_runtime_ir::matmul::Geometry::new(left.shape, right.shape)?;
+            Ok(vec![geometry.output_shape()])
         }
 
         ShapeInference::MatMul => {

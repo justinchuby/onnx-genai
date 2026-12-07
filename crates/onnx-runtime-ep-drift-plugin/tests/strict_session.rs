@@ -825,6 +825,92 @@ fn check_dynamic_quantize(
     Ok(())
 }
 
+fn check_matmul_integer(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (a_shape, a, b_shape, b, az, bz, output_shape, expected) in [
+        (
+            vec![2],
+            vec![2, 3],
+            vec![2],
+            vec![255, 4],
+            None,
+            None,
+            vec![],
+            vec![10_i32],
+        ),
+        (
+            vec![2, 3],
+            vec![11, 7, 3, 10, 6, 2],
+            vec![3, 2],
+            vec![1, 4, 2, 5, 3, 6],
+            Some((vec![2], vec![12, 10])),
+            Some((vec![2], vec![0, 1])),
+            vec![2, 2],
+            vec![-38, -68, -32, -56],
+        ),
+        (
+            vec![2, 1, 1, 2],
+            vec![1, 2, 3, 4],
+            vec![1, 3, 2, 2],
+            vec![1, 2, 3, 4, 2, 0, 0, 2, 0, 3, 4, 0],
+            None,
+            Some((vec![2], vec![1, 0])),
+            vec![2, 3, 1, 2],
+            vec![4, 10, -1, 4, 5, 3, 8, 22, -1, 8, 9, 9],
+        ),
+        (
+            vec![1, 40_000],
+            vec![255; 40_000],
+            vec![40_000, 1],
+            vec![127; 40_000],
+            None,
+            Some((vec![], vec![128])),
+            vec![1, 1],
+            vec![255_i32.wrapping_mul(255).wrapping_mul(40_000)],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let left = graph.create_named_value("a", DataType::Uint8, static_shape(a_shape.clone()));
+        let right = graph.create_named_value("b", DataType::Int8, static_shape(b_shape.clone()));
+        let output =
+            graph.create_named_value("y", DataType::Int32, static_shape(output_shape.clone()));
+        graph.add_input(left);
+        graph.add_input(right);
+        graph.add_output(output);
+        let mut slots = vec![Some(left), Some(right)];
+        let a = Tensor::from_raw(DataType::Uint8, a_shape, &a)?;
+        let b = Tensor::from_raw(DataType::Int8, b_shape, &b)?;
+        let mut feeds = vec![("a", &a), ("b", &b)];
+        let mut zero_values = Vec::new();
+        for (name, dtype, zero) in [("az", DataType::Uint8, az), ("bz", DataType::Int8, bz)] {
+            if let Some((shape, values)) = zero {
+                let id = graph.create_named_value(name, dtype, static_shape(shape.clone()));
+                graph.add_input(id);
+                slots.push(Some(id));
+                zero_values.push((name, Tensor::from_raw(dtype, shape, &values)?));
+            } else {
+                slots.push(None);
+            }
+        }
+        feeds.extend(zero_values.iter().map(|(name, tensor)| (*name, tensor)));
+        graph.insert_node(Node::new(NodeId(0), "MatMulInteger", slots, vec![output]));
+        let actual = build(graph)?.run(&feeds)?;
+        let bytes = expected
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            actual[0].shape == output_shape && actual[0].as_bytes() == bytes,
+            "strict MatMulInteger shape {output_shape:?}: got {:?}, expected {bytes:?}",
+            actual[0].as_bytes()
+        );
+        println!("PASS: strict MatMulInteger shape {output_shape:?}");
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2469,6 +2555,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dequantize(build)?;
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
+    check_matmul_integer(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

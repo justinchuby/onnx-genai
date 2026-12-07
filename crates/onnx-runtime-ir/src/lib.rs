@@ -71,6 +71,7 @@ pub mod int16_quantization;
 mod layout;
 pub mod linear_attention;
 pub mod lp_pool;
+pub mod matmul;
 pub mod max_roi_pool;
 pub mod max_unpool;
 pub mod modulo;

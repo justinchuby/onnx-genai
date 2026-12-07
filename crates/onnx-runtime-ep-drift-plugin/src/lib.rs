@@ -14,6 +14,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout,
 
 mod affine_quantization;
 mod arg_reduce;
+mod matmul_integer;
 mod reduction;
 mod region;
 mod slice;
@@ -80,6 +81,7 @@ struct Backend {
     compile: Compile,
     compile_region: CompileRegion,
     compile_matmul: CompileMatMul,
+    compile_matmul_integer: matmul_integer::Compile,
     compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
@@ -131,6 +133,9 @@ impl Backend {
                     .get(b"nxrt_drift_compile_region")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
+                compile_matmul_integer: *library
+                    .get(b"nxrt_drift_compile_matmul_integer")
+                    .map_err(symbol_error)?,
                 compile_matmul: *library
                     .get(b"nxrt_drift_compile_matmul")
                     .map_err(symbol_error)?,
@@ -897,6 +902,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if node.op_type == "MatMulInteger" {
+                return matmul_integer::MatMulInteger::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "DynamicQuantizeLinear" {
                 return dtypes == [DataType::Float32]
                     && affine_quantization::DynamicQuantize::parse(node, opset, shapes).is_some();
@@ -1131,6 +1140,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(spec) = matmul_integer::MatMulInteger::parse(node, opset, shapes) {
+            return spec.compile(Arc::clone(&self.backend));
         }
         if let Some(spec) = affine_quantization::DynamicQuantize::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));

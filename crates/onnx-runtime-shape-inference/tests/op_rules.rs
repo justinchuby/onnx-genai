@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        247,
+        248,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        310,
+        311,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1358,6 +1358,21 @@ fn matmul_contraction_mismatch_errors() {
         &mut interner,
     );
     assert!(res.is_err());
+}
+
+#[test]
+fn matmul_integer_promotes_vector_and_outputs_int32() {
+    let n = node("MatMulInteger", 2, 1);
+    let outs = run(
+        &n,
+        vec![
+            tin(DataType::Uint8, vec![c(3)]),
+            tin(DataType::Int8, vec![c(2), c(3), c(4)]),
+        ],
+        10,
+    );
+    assert_eq!(out_shape(&outs), vec![c(2), c(4)]);
+    assert_eq!(out_dtype(&outs), DataType::Int32);
 }
 
 #[test]
@@ -8088,6 +8103,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "LpNormalization", 1),
     ("", "LpPool", 1),
     ("", "MatMul", 1),
+    ("", "MatMulInteger", 10),
     ("", "Max", 1),
     ("", "MaxPool", 1),
     ("", "MaxPool", 22),
