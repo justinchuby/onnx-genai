@@ -6154,46 +6154,25 @@ nxrt_drift_compile_recurrent(const NxrtDriftRecurrent *plan, char *error,
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
-                         float endpoint, char *error, size_t error_size) {
-  using namespace ml_drift;
-  try {
-    if (count < 1 || count > INT32_MAX - 3 || (mode != 0 && mode != 1) ||
-        !std::isfinite(offset) || !std::isfinite(endpoint) ||
-        (mode == 0 ? endpoint < offset : endpoint < 0.0f)) {
-      throw std::invalid_argument("ML Drift random generator needs a nonempty FP32 output and valid finite distribution parameters");
-    }
-    const bool normal = mode == 1;
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32,
-                            TensorStorageType::kBuffer);
-    const BHWC state_shape(1, 1, 1, 4);
-    const BHWC result_shape(1, 1, 1, count);
-    const auto state = builder.AddTensor(state_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
-    auto op = FlatOutputProgram(output);
-    op->AddSrcTensor("seed_words", state.tensor_desc);
-    op->args_.AddInt("words_per_sample", normal ? 2 : 1);
-    op->args_.AddFloat("offset", offset);
-    op->args_.AddFloat("endpoint", endpoint);
-    if (!normal) {
-      op->args_.AddFloat("highest_value", std::nextafter(endpoint, offset));
-    }
-    // SplitMix64 has the same key/counter permutation as the native RNG.
-    // Work on two u32 halves so GLES, WebGPU, OpenCL and Metal all use one
-    // shader, including on devices without native 64-bit integer arithmetic.
-    op->code_ += R"(
+namespace {
+
+void AddRandomState(FixedGridOperation &op, const ml_drift::TensorHandle &state,
+                    int words_per_sample) {
+  op.AddSrcTensor("seed_words", state.tensor_desc);
+  op.args_.AddInt("words_per_sample", words_per_sample);
+  op.code_ += R"(
   int4 state_bits = args.seed_words.Read(0, 0, 0);
   uint key_lo = ucl::Reinterpret<int, uint>(state_bits.x);
   uint key_hi = ucl::Reinterpret<int, uint>(state_bits.y);
   uint start_lo = ucl::Reinterpret<int, uint>(state_bits.z);
   uint start_hi = ucl::Reinterpret<int, uint>(state_bits.w);
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {
-    int element = 4 * slice + lane;
-    if (element >= args.dst.Channels()) continue;
+)";
+}
+
+void AppendRandomWords(std::string &code) {
+  // SplitMix64 has the same key/counter permutation as the native RNG.
+  // Two u32 halves keep the shader portable to devices without u64.
+  code += R"(
     uint2 random_bits = ucl::Init<uint2>(0u);
     for (int word_index = 0; word_index < args.words_per_sample; ++word_index) {
       uint advance = ucl::Convert<uint>(element) * ucl::Convert<uint>(args.words_per_sample) +
@@ -6235,6 +6214,43 @@ nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
       random_bits[word_index] = hi ^ (hi >> 31u);
     }
 )";
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
+                         float endpoint, char *error, size_t error_size) {
+  using namespace ml_drift;
+  try {
+    if (count < 1 || count > INT32_MAX - 3 || (mode != 0 && mode != 1) ||
+        !std::isfinite(offset) || !std::isfinite(endpoint) ||
+        (mode == 0 ? endpoint < offset : endpoint < 0.0f)) {
+      throw std::invalid_argument("ML Drift random generator needs a nonempty FP32 output and valid finite distribution parameters");
+    }
+    const bool normal = mode == 1;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const BHWC state_shape(1, 1, 1, 4);
+    const BHWC result_shape(1, 1, 1, count);
+    const auto state = builder.AddTensor(state_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
+    auto op = FlatOutputProgram(output);
+    AddRandomState(*op, state, normal ? 2 : 1);
+    op->args_.AddFloat("offset", offset);
+    op->args_.AddFloat("endpoint", endpoint);
+    if (!normal) {
+      op->args_.AddFloat("highest_value", std::nextafter(endpoint, offset));
+    }
+    op->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int element = 4 * slice + lane;
+    if (element >= args.dst.Channels()) continue;
+)";
+    AppendRandomWords(op->code_);
     if (normal) {
       op->code_ += R"(
     // Half-bin offsets keep the Box-Muller transform away from log(0).
@@ -6277,6 +6293,157 @@ nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
     graph->output_ports = {{result_shape, DataType::kFloat32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift random generator",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+namespace {
+
+ml_drift::TensorHandle MultinomialCdf(ml_drift::GpuModelBuilder &builder,
+                                    const ml_drift::TensorHandle &logits,
+                                    const ml_drift::BHWC &shape) {
+  using namespace ml_drift;
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
+  const int grid_x = std::min(shape.w, 1024);
+  const int grid_rows = (shape.w + grid_x - 1) / grid_x;
+  const int grid_y = std::min(grid_rows, 1024);
+  auto op = std::make_unique<FixedGridOperation>(
+      int3(grid_x, grid_y, (grid_rows + grid_y - 1) / grid_y));
+  op->AddSrcTensor("logits", logits.tensor_desc);
+  op->AddDstTensor("cdf", output.tensor_desc);
+  op->args_.AddInt("grid_x", grid_x);
+  op->args_.AddInt("grid_y", grid_y);
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  uint row_id = (ucl::Convert<uint>(ucl::GetGlobalId<2>()) *
+                 ucl::Convert<uint>(args.grid_y) + ucl::Convert<uint>(y)) *
+                ucl::Convert<uint>(args.grid_x) + ucl::Convert<uint>(x);
+  if (row_id >= ucl::Convert<uint>(args.cdf.Width())) return;
+  int row = ucl::Convert<int>(row_id);
+  int classes = args.cdf.Channels();
+  float best = -3.4028234663852886e38f;
+  for (int s = 0; s < args.logits.Slices(); ++s) {
+    float4 values = args.logits.Read(row, 0, s);
+    for (int lane = 0; lane < 4; ++lane) {
+      if (4 * s + lane < classes) { best = max(best, values[lane]); }
+    }
+  }
+  float total = 0.0f;
+  for (int s = 0; s < args.logits.Slices(); ++s) {
+    float4 values = args.logits.Read(row, 0, s);
+    float4 cumulative = ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {
+      if (4 * s + lane < classes) {
+        total += exp(values[lane] - best);
+        cumulative[lane] = total;
+      }
+    }
+    args.cdf.Write(cumulative, row, 0, s);
+  }
+}
+)";
+  builder.AddGpuOperation({logits}, output, std::move(op), "onnx_multinomial_cdf");
+  return output;
+}
+
+} // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_sampler(int32_t mode, int32_t rows, int32_t classes,
+                          int32_t samples, int32_t result_words,
+                          char *error, size_t error_size) {
+  using namespace ml_drift;
+  try {
+    const bool multinomial = mode == 1;
+    if ((mode != 0 && !multinomial) ||
+        (result_words != 1 && (!multinomial || result_words != 2)) ||
+        (!multinomial && (classes != 1 || samples != 1))) {
+      throw std::invalid_argument("ML Drift sampler has an unsupported mode or output type");
+    }
+    const int32_t result_factors[] = {rows, samples, result_words};
+    const int32_t input_factors[] = {rows, classes};
+    const BHWC state_shape(1, 1, 1, 4);
+    const BHWC source_shape = multinomial
+        ? BHWC(1, 1, rows, classes)
+        : BHWC(1, 1, 1, Channels(input_factors, 2));
+    const BHWC result_shape(1, 1, 1, Channels(result_factors, 3));
+    if (multinomial) {
+      Channels(input_factors, 2);
+      const int32_t padded_factors[] = {rows, ((classes + 3) / 4) * 4};
+      Channels(padded_factors, 2);
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32,
+                            TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(source_shape, DataType::kFloat32);
+    const auto state = builder.AddTensor(state_shape, DataType::kInt32);
+    const auto data = multinomial ? MultinomialCdf(builder, input, source_shape) : input;
+    const auto result_type = multinomial ? DataType::kInt32 : DataType::kFloat32;
+    const auto output = builder.AddTensor(result_shape, result_type);
+    auto op = FlatOutputProgram(output);
+    AddRandomState(*op, state, 1);
+    op->AddSrcTensor("data", data.tensor_desc);
+    op->code_ += multinomial ? "  int4 result = ucl::Init<int4>(0);\n"
+                             : "  float4 result = ucl::Init<float4>(0.0f);\n";
+    op->code_ += R"(
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = 4 * slice + lane;
+    if (index >= args.dst.Channels()) continue;
+)";
+    if (result_words == 2) {
+      // Class IDs fit in the low u32 of each little-endian INT64 result.
+      op->code_ += "    if (index % 2 != 0) continue;\n    int element = index / 2;\n";
+    } else {
+      op->code_ += "    int element = index;\n";
+    }
+    AppendRandomWords(op->code_);
+    if (multinomial) {
+      op->args_.AddInt("samples", samples);
+      op->args_.AddInt("last_class", classes - 1);
+      op->code_ += R"(
+    float unit = ucl::Convert<float>(random_bits.x >> 8u) * 0.000000059604644775390625f;
+    int row = element / args.samples;
+    float total = args.data.Read(row, 0, args.last_class / 4)[args.last_class % 4];
+    float below_total = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(total) - 1u);
+    float target = min(total * unit, below_total);
+    int lo = 0;
+    int hi = args.last_class;
+    while (lo < hi) {
+      int middle = lo + (hi - lo) / 2;
+      float bound = args.data.Read(row, 0, middle / 4)[middle % 4];
+      if (target < bound) { hi = middle; } else { lo = middle + 1; }
+    }
+    result[lane] = lo;
+)";
+    } else {
+      op->code_ += R"(
+    float unit = (ucl::Convert<float>(random_bits.x >> 9u) + 0.5f) * 0.00000011920928955078125f;
+    float probability = args.data.Read(0, 0, slice)[lane];
+    result[lane] = unit < probability ? 1.0f : 0.0f;
+)";
+    }
+    op->code_ += "  }\n  args.dst.Write(result, 0, 0, slice);\n}\n";
+    builder.AddGpuOperation({state, data}, output, std::move(op),
+                            multinomial ? "onnx_multinomial" : "onnx_bernoulli");
+    graph->inputs = {state.id, input.id};
+    graph->input_ports = {{state_shape, DataType::kInt32},
+                          {source_shape, DataType::kFloat32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{result_shape, result_type}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift sampler",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

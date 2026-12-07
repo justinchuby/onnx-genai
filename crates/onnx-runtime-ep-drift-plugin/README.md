@@ -106,6 +106,11 @@ the GPU. Each node retains its own counter across invocations and changes to
 the Like input shape. An explicit seed reproduces the stream in a fresh Session.
 Plans with random operators require a portable stream-state ABI before snapshot
 and restore can include them.
+FP32 Bernoulli samples the input probabilities on the GPU. Multinomial uses
+FP32 logits and returns INT32 or INT64 class indices. It shifts each row by
+its maximum before building the cumulative distribution and samples it with
+the same node-local counter stream. Finite logits and negative infinity are
+accepted where at least one class per row has a finite score.
 FP32 NegativeLogLikelihoodLoss and SoftmaxCrossEntropyLoss compute per-label
 losses and reductions on the GPU. They support class weights and ignored
 labels. SoftmaxCrossEntropyLoss also supports the optional log-probability

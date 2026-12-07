@@ -56,11 +56,8 @@ unsafe extern "C" fn query(
     // first field. The ABI supplies that same live record on the cold path.
     let info = unsafe { &*info.cast::<ExportedComputeInfo>() };
     let has_random_generator = info.entries.iter().any(|entry| {
-        entry
-            .kernel
-            .as_ref()
-            .as_any()
-            .is::<super::random::RandomKernel>()
+        let kernel = entry.kernel.as_ref().as_any();
+        kernel.is::<super::random::RandomKernel>() || kernel.is::<super::sampler::SamplingKernel>()
     });
     // SAFETY: the caller provides a writable kind slot.
     unsafe {

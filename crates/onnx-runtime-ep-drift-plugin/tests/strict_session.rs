@@ -4298,6 +4298,133 @@ fn check_gated_recurrence(
     Ok(())
 }
 
+fn check_gpu_sampling(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let graph_for = |op: &str, dtype: DataType, samples: Option<i64>| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let output_shape = [rows, Dim::Static(samples.unwrap_or(4).max(0) as usize)];
+        let input =
+            graph.create_named_value("distribution", DataType::Float32, vec![rows, 4.into()]);
+        let output = graph.create_named_value("draws", dtype, output_shape.into());
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("seed".into(), Attribute::Float(-0.375));
+        node.attributes
+            .insert("dtype".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        if let Some(samples) = samples {
+            node.attributes
+                .insert("sample_size".into(), Attribute::Int(samples));
+        }
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(node);
+        graph
+    };
+
+    let graph = graph_for("Bernoulli", DataType::Float32, None);
+    let mut session = build(graph.clone())?;
+    let mut fresh = build(graph)?;
+    let probabilities = [0., 0.25, 0.75, 1.]
+        .into_iter()
+        .cycle()
+        .take(256)
+        .collect::<Vec<_>>();
+    let tensor = Tensor::from_f32(&[64, 4], &probabilities)?;
+    let draws = session.run(&[("distribution", &tensor)])?[0].to_vec_f32();
+    assert_eq!(
+        draws,
+        fresh.run(&[("distribution", &tensor)])?[0].to_vec_f32()
+    );
+    for row in draws.chunks_exact(4) {
+        assert_eq!((row[0], row[3]), (0., 1.));
+        assert!(row[1..3].iter().all(|&value| value == 0. || value == 1.));
+    }
+    let invalid = Tensor::from_f32(&[1, 4], &[0., 0.5, f32::NAN, 1.])?;
+    let error = build(graph_for("Bernoulli", DataType::Float32, None))?
+        .run(&[("distribution", &invalid)])
+        .err()
+        .expect("NaN probability");
+    assert!(
+        error.to_string().contains("probability at flat index 2"),
+        "{error}"
+    );
+    let next_shape = Tensor::from_f32(&[63, 4], &probabilities[..252])?;
+    let next = session.run(&[("distribution", &next_shape)])?;
+    assert_eq!(next[0].shape, [63, 4]);
+    assert_ne!(draws[..252], next[0].to_vec_f32());
+    assert_eq!(
+        next[0].to_vec_f32(),
+        fresh.run(&[("distribution", &next_shape)])?[0].to_vec_f32()
+    );
+    assert!(
+        session
+            .visit_initial_node_execution_states(|_, _| Ok(()))
+            .is_err()
+    );
+    println!("PASS: strict FP32 Bernoulli seed, stream, dynamic shapes, and probability limits");
+
+    let scores = Tensor::from_f32(
+        &[3, 4],
+        &[
+            10000.,
+            f32::NEG_INFINITY,
+            -10000.,
+            -10000.,
+            f32::NEG_INFINITY,
+            10000.,
+            10000.125,
+            f32::NEG_INFINITY,
+            -10000.,
+            -10000.,
+            -10000.,
+            -10000.,
+        ],
+    )?;
+    let mut first_dtype = Vec::new();
+    for dtype in [DataType::Int32, DataType::Int64] {
+        let graph = graph_for("Multinomial", dtype, Some(71));
+        let mut session = build(graph.clone())?;
+        let mut fresh = build(graph)?;
+        let read = |tensor: &Tensor| match dtype {
+            DataType::Int32 => tensor
+                .as_bytes()
+                .chunks_exact(4)
+                .map(|word| i64::from(i32::from_le_bytes(word.try_into().unwrap())))
+                .collect::<Vec<_>>(),
+            _ => tensor.to_vec_i64(),
+        };
+        let result = session.run(&[("distribution", &scores)])?;
+        assert_eq!(result[0].shape, [3, 71]);
+        assert_eq!(result[0].dtype, dtype);
+        let draws = read(&result[0]);
+        assert_eq!(draws, read(&fresh.run(&[("distribution", &scores)])?[0]));
+        assert!(draws[..71].iter().all(|&value| value == 0));
+        assert!(draws[71..142].iter().all(|&value| value == 1 || value == 2));
+        assert!((0..4).all(|value| draws[142..].contains(&value)));
+        if first_dtype.is_empty() {
+            first_dtype = draws.clone();
+        } else {
+            assert_eq!(first_dtype, draws, "INT64 packing must preserve class IDs");
+        }
+        let invalid = Tensor::from_f32(&[1, 4], &[f32::NEG_INFINITY; 4])?;
+        let error = build(graph_for("Multinomial", dtype, Some(71)))?
+            .run(&[("distribution", &invalid)])
+            .err()
+            .expect("empty support");
+        assert!(error.to_string().contains("no finite value"), "{error}");
+        let next = read(&session.run(&[("distribution", &scores)])?[0]);
+        assert_ne!(draws, next);
+        assert_eq!(next, read(&fresh.run(&[("distribution", &scores)])?[0]));
+        println!("PASS: strict FP32 Multinomial {dtype:?} seeded sampling and stable logits");
+    }
+    assert!(build(graph_for("Multinomial", DataType::Int32, Some(-1))).is_err());
+    assert!(build(graph_for("Multinomial", DataType::Float32, Some(1))).is_err());
+    Ok(())
+}
+
 fn check_random_generation(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -8148,6 +8275,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_gated_recurrence(build)?;
     check_rnn(build)?;
     check_random_generation(build)?;
+    check_gpu_sampling(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;

@@ -46,6 +46,7 @@ mod resize;
 mod reverse_sequence;
 mod roi_align;
 mod rotary;
+mod sampler;
 mod scatter;
 mod semantic_state;
 mod slice;
@@ -144,6 +145,7 @@ struct Backend {
     compile_det: det::Compile,
     compile_random: random::Compile,
     compile_loss: loss::Compile,
+    compile_sampler: sampler::Compile,
     compile_einsum: einsum::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
@@ -243,6 +245,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_random: *library
                     .get(b"nxrt_drift_compile_random")
+                    .map_err(symbol_error)?,
+                compile_sampler: *library
+                    .get(b"nxrt_drift_compile_sampler")
                     .map_err(symbol_error)?,
                 compile_einsum: *library
                     .get(b"nxrt_drift_compile_einsum")
@@ -1147,6 +1152,23 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if sampler::matches(node) {
+            if dtypes != [DataType::Float32] {
+                return KernelMatch::unsupported("ML Drift samplers require a single FP32 input");
+            }
+            if let Err(error) =
+                sampler::Sampler::parse(node, opset, shapes.first().map_or(0, Vec::len))
+                    .and_then(|_| onnx_runtime_ep_api::random::CounterStream::from_node(node))
+            {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "STFT" {
             if !stft::supports(node, dtypes)
                 || stft::parse(node, opset, shapes.first().map_or(0, Vec::len)).is_none()
@@ -1598,6 +1620,10 @@ impl ExecutionProvider for DriftProvider {
         }
         if random::matches(node) {
             return random::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if sampler::matches(node) {
+            return sampler::Sampler::parse(node, opset, shapes.first().map_or(0, Vec::len))?
+                .prepare(node, Arc::clone(&self.backend));
         }
         if let Some(value) = constant_fill(node, opset) {
             let rank = fill_rank(shapes).ok_or_else(|| {

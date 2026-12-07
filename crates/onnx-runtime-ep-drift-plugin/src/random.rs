@@ -25,6 +25,15 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift random generator: {reason}"))
 }
 
+pub(super) fn state_words(key: u64, start: u64) -> [u32; 4] {
+    [
+        key as u32,
+        (key >> 32) as u32,
+        start as u32,
+        (start >> 32) as u32,
+    ]
+}
+
 pub(super) fn validate(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<()> {
     let generator = Generator::from_node(node, opset)?;
     let input = input_dtypes.first().copied();
@@ -116,12 +125,7 @@ impl Kernel for RandomKernel {
             }
         };
         let (key, start) = self.generator.reserve(count as usize)?;
-        let state = [
-            key as u32,
-            (key >> 32) as u32,
-            start as u32,
-            (start >> 32) as u32,
-        ];
+        let state = state_words(key, start);
         // SAFETY: the state is exactly four INT32 words, and the output has
         // the validated element count for the compiled graph.
         let status = unsafe {

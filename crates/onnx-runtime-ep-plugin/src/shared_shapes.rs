@@ -102,6 +102,8 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         }
         match (op, opset) {
             ("RandomNormal" | "RandomNormalLike" | "RandomUniform" | "RandomUniformLike", 1..)
+            | ("Bernoulli", 15..)
+            | ("Multinomial", 7..)
             | ("Det", 11..)
             | ("NegativeLogLikelihoodLoss" | "SoftmaxCrossEntropyLoss", 12..)
             | ("RNN", 1)

@@ -372,6 +372,13 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_loss(const int32_t geometry[3], int32_t reduction,
                        uint32_t flags, char *error, size_t error_size);
 
+// Mode 0 draws FP32 Bernoulli values; mode 1 draws multinomial class indices
+// as one INT32 word or two little-endian words for each INT64 result.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_sampler(int32_t mode, int32_t rows, int32_t classes,
+                          int32_t samples, int32_t result_words,
+                          char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size);
