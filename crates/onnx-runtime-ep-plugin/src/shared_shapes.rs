@@ -196,28 +196,26 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         if opset >= 29 && onnx_runtime_ir::packed_routed::OPS.contains(&op) {
             return Some(if op == "Unpack" { &[1] } else { &[] });
         }
-    } else if node.domain == "com.microsoft"
+    } else if (node.domain == "com.microsoft"
         && matches!(
             op,
             "GatherBlockQuantized"
                 | onnx_runtime_ir::packed_ssm::VARLEN_CONV
                 | onnx_runtime_ir::packed_ssm::GATED_DELTA
         )
-        && opset >= 1
-    {
-        return Some(&[]);
-    } else if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
-        && matches!(
-            op,
-            "BlockQuantizedMatMul"
-                | "BlockQuantizedMoE"
-                | onnx_runtime_ir::affine_gather::OP
-                | onnx_runtime_ir::quantized_grouped::OP
-                | onnx_runtime_ir::dequantize_packed_gather::OP
-                | onnx_runtime_ir::quantized_grouped::PACKED_OP
-                | onnx_runtime_ir::routed_moe::OP
-                | onnx_runtime_ir::routed_moe::softmax_first::OP
-        )
+        && opset >= 1)
+        || (node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && matches!(
+                op,
+                "BlockQuantizedMatMul"
+                    | "BlockQuantizedMoE"
+                    | onnx_runtime_ir::affine_gather::OP
+                    | onnx_runtime_ir::quantized_grouped::OP
+                    | onnx_runtime_ir::dequantize_packed_gather::OP
+                    | onnx_runtime_ir::quantized_grouped::PACKED_OP
+                    | onnx_runtime_ir::routed_moe::OP
+                    | onnx_runtime_ir::routed_moe::softmax_first::OP
+            ))
     {
         return Some(&[]);
     }

@@ -30,7 +30,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout}
 
 use crate::CpuMemoryResources;
 use crate::kernels::build_cpu_registry_with_resources;
-use crate::optimizer::cpu_optimization_passes;
+use crate::optimizer::{cpu_compute_optimization_passes, cpu_partition_preparation_passes};
 
 /// CPU execution provider. Always available; the fallback EP for any op.
 ///
@@ -137,6 +137,32 @@ fn default_cpu_memory() -> std::sync::Arc<dyn onnx_runtime_memory_api::DeviceAll
 }
 
 impl CpuExecutionProvider {
+    /// The explicit expert target determines which boundaries must survive an
+    /// enclosing device claim. Ordinary CPU/plugin placement retains its prior
+    /// optimization order and does not preempt standard grouped device kernels.
+    fn expert_boundary_passes(
+        &self,
+    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        let mut passes = cpu_partition_preparation_passes();
+        if self.context.registry.supports(
+            onnx_runtime_ir::routed_moe::softmax_first::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ) {
+            // Source arithmetic must be recognized before CPU SiLU/identity
+            // rewrites; this remains immediately after grouped normalization.
+            passes.insert(
+                1,
+                Box::new(
+                    onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
+                        crate::kernels::routed_moe::softmax_first::admits,
+                    ),
+                ),
+            );
+        }
+        passes
+    }
+
     /// Construct a CPU EP bound to `CPU:0` with all Phase-1 kernels registered.
     pub fn new() -> Result<Self> {
         Self::with_resources(CpuMemoryResources::default())
@@ -1194,29 +1220,30 @@ impl ExecutionProvider for CpuExecutionProvider {
         factory.create(&versioned, shapes)
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes = cpu_optimization_passes();
-        if self.context.registry.supports(
-            onnx_runtime_ir::routed_moe::softmax_first::OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ) {
-            // Keep explicit source arithmetic intact until this topology pass.
-            passes.insert(
-                1,
-                Box::new(
-                    onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
-                        crate::kernels::routed_moe::softmax_first::admits,
-                    ),
-                ),
-            );
+    fn partition_preparation_passes(
+        &self,
+    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        if self.expert_target.is_some() {
+            self.expert_boundary_passes()
+        } else {
+            Vec::new()
         }
+    }
+
+    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        let mut passes = if self.expert_target.is_some() {
+            Vec::new()
+        } else {
+            self.expert_boundary_passes()
+        };
+        passes.extend(cpu_compute_optimization_passes());
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
         ) {
-            // Run after the affine grouped projection rewrite.
+            // This consumes the earlier grouped rewrite and CPU compute
+            // normalizations. Keep its established position after those passes.
             passes.push(Box::new(
                 onnx_runtime_optimizer::routed_moe::RoutedMoeFusion,
             ));
@@ -2497,6 +2524,54 @@ mod tests {
             .unwrap();
         assert_eq!(next.managed_owner().unwrap().identity(), identity);
         ep.deallocate_workspace(next).unwrap();
+    }
+
+    #[test]
+    fn expert_partition_preparation_preserves_cpu_order_and_is_explicit() {
+        let mut cpu = CpuExecutionProvider::with_resources_and_backend(
+            CpuMemoryResources::default(),
+            crate::CpuBackend::Generic,
+        );
+        cpu.initialize(&EpConfig::default()).unwrap();
+        let names = |passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>>| {
+            passes
+                .iter()
+                .map(|pass| pass.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(cpu.partition_preparation_passes().is_empty());
+        let ordinary = names(cpu.custom_passes());
+        let target = std::sync::Arc::new(CpuExecutionProvider::with_resources_and_backend(
+            CpuMemoryResources::default(),
+            crate::CpuBackend::Generic,
+        ));
+        let hybrid = cpu
+            .fork_with_all_expert_body_provider(
+                target,
+                onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(
+                    onnx_runtime_ep_api::ExpertCachePolicy::new(2 << 20, 0.5, 8).unwrap(),
+                ),
+            )
+            .unwrap();
+        let preparation = names(hybrid.partition_preparation_passes());
+        assert!(
+            preparation
+                .iter()
+                .any(|name| name == "QuantizedGroupedFusion")
+        );
+        assert!(
+            preparation
+                .iter()
+                .any(|name| name == "DequantizePackedGatherFusion")
+        );
+        let compute = names(hybrid.custom_passes());
+        assert!(!compute.iter().any(|name| preparation.contains(name)));
+        let mut combined = preparation;
+        combined.extend(compute);
+        assert_eq!(
+            combined, ordinary,
+            "direct CPU arithmetic/pass order must be unchanged"
+        );
     }
 
     #[test]

@@ -82,12 +82,24 @@ impl Default for ProjectionFusion {
 
 /// The ordered CPU EP optimization registry.
 pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
-    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+    let mut passes = cpu_partition_preparation_passes();
+    passes.extend(cpu_compute_optimization_passes());
+    passes
+}
+
+/// Preserve sparse reads and routed projection boundaries before an enclosing
+/// device provider claims the remaining standard compute. In particular, a
+/// rejected device decode must not materialize an entire sparse table on CPU.
+pub(crate) fn cpu_partition_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
+    vec![
         Box::new(onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(onnx_runtime_optimizer::affine_gather::AffineGatherFusion),
         Box::new(onnx_runtime_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
-        Box::new(CpuSiluFusion),
-    ];
+    ]
+}
+
+pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
+    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(CpuSiluFusion)];
     let projection_fusion = ProjectionFusion::new();
     if projection_fusion.enabled() {
         passes.push(Box::new(projection_fusion));

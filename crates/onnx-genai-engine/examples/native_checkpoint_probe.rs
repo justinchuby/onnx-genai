@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     let mut plan_only = false;
     let mut benchmark = None;
     let mut device = NativeDecodeDevice::Cpu;
+    let mut offload_graph = false;
     loop {
         match args.first().map(String::as_str) {
             Some("--plan-only") => {
@@ -34,6 +35,10 @@ fn main() -> anyhow::Result<()> {
                 benchmark = Some((values[0], values[1], values[2]));
                 args.drain(..4);
             }
+            Some("--hybrid-graph") => {
+                offload_graph = true;
+                args.remove(0);
+            }
             Some("--hybrid-experts") => {
                 ensure!(
                     args.len() >= 10,
@@ -44,6 +49,7 @@ fn main() -> anyhow::Result<()> {
                     registration_name: None,
                     provider_name: args[2].clone(),
                     device_label: args[3].clone(),
+                    offload_graph: false,
                     cache: onnx_runtime_ep_api::ExpertCachePolicy::new(
                         args[4]
                             .parse()
@@ -72,12 +78,20 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-graph] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
         "--plan-only and --benchmark are mutually exclusive"
     );
+    if offload_graph {
+        let NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut device else {
+            anyhow::bail!(
+                "--hybrid-graph requires --hybrid-experts with an explicit plugin and arenas"
+            );
+        };
+        *offload_graph = true;
+    }
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
         .parse()

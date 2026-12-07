@@ -343,9 +343,13 @@ activation and reduction contracts without a second routing authority.
 ## Engine hybrid expert placement
 
 `NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a
-strict plugin only for exported expert programs. It does not place the whole
-graph on the plugin or use ORT. Routing, independent projection boundaries,
-activations and model state remain with their original graph operations.
+strict plugin for exported expert programs. With `offload_graph: false`, other
+graph operations remain on CPU. With `offload_graph: true`, the same plugin may
+claim supported non-expert partitions, with CPU fallback for the remainder.
+Sparse-gather and routed-packed normalization precede plugin claims so indirect
+embedding lookup does not decode an entire table and expert cache boundaries
+remain visible. Both modes preserve original routing, projection boundaries,
+activations and state semantics, and execute without ORT.
 The explicit choice requires Native support and rejects an ORT backend selection.
 
 ```rust
@@ -366,6 +370,7 @@ let config = EngineConfig {
             step_workspace: 64 << 20,
         },
         cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
+        offload_graph: false,
     }),
     ..Default::default()
 };
@@ -408,3 +413,10 @@ Use the same binary, checkpoint, inputs and thread configuration for CPU and
 hybrid arms; inspect target traces separately to establish actual target calls.
 Successful graph construction or a CPU output alone does not establish target
 execution or a performance improvement.
+
+The checkpoint probe accepts `--hybrid-graph` together with `--hybrid-experts`
+to measure the explicit graph-offload mode. Inspect the compiled graph and
+actual target trace before interpreting performance: capability and partition
+cost determine which partitions the plugin accepts. Unsupported target expert
+programs remain errors; ordinary unclaimed graph nodes use the declared CPU
+fallback. This is synchronous execution and does not imply overlap.
