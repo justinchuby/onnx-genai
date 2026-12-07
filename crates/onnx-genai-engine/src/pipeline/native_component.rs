@@ -1132,6 +1132,13 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
         NativeDecodeDevice::Plugin { provider_name, .. } => {
             format!("native-plugin:{provider_name}")
         }
+        NativeDecodeDevice::HybridExperts {
+            provider_name,
+            device_label,
+            ..
+        } => {
+            format!("native-cpu+experts:{provider_name}:{device_label}")
+        }
     }
 }
 
@@ -1151,12 +1158,13 @@ fn load_native_component(
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
     let governed_host = cpu_resources.buffer_memory().is_some();
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
+    let host = Arc::new(
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
             .with_context(|| {
                 format!("initialize CPU fallback resources for workflow component '{component}'")
             })?,
     );
+    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
     let sibling_storage =
         onnx_runtime_session::SiblingStoragePolicy::from_host_provider(cpu.as_ref()).with_context(
             || format!("prepare actual Host header storage for workflow component '{component}'"),
@@ -1210,6 +1218,14 @@ fn load_native_component(
             builder = builder
                 .device(DevicePreference::Cpu)
                 .execution_provider(Arc::clone(&cpu));
+        }
+        NativeDecodeDevice::HybridExperts { .. } => {
+            let (provider, resources) =
+                crate::native_decode_device::hybrid_expert_execution_provider(device, host)?;
+            builder = builder
+                .device(DevicePreference::Cpu)
+                .execution_provider(provider)
+                .execution_resources(resources);
         }
         #[cfg(feature = "native-cuda")]
         NativeDecodeDevice::Cuda { index } => {

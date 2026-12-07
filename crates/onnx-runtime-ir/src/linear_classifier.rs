@@ -81,13 +81,13 @@ impl<'a> Attributes<'a> {
         let scores = intercepts
             .map(<[f32]>::len)
             .or_else(|| (classes > 2).then_some(classes));
-        if let Some(scores) = scores {
-            if classes != scores.max(2) || coefficients.len() % scores != 0 {
-                return Err(format!(
-                    "{scores} scored classes require {} labels and an evenly divided coefficient array",
-                    scores.max(2)
-                ));
-            }
+        if let Some(scores) = scores
+            && (classes != scores.max(2) || coefficients.len() % scores != 0)
+        {
+            return Err(format!(
+                "{scores} scored classes require {} labels and an evenly divided coefficient array",
+                scores.max(2)
+            ));
         }
         Ok(Self {
             coefficients,

@@ -9,10 +9,10 @@ use onnx_runtime_ir::routed_moe::{BankEncoding as BankFormat, OP, THRESHOLD};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
 mod banks;
-mod cache;
+pub(crate) mod cache;
 mod metadata;
 use banks::{Bank, Dot, Prepared};
-mod dispatch;
+pub(crate) mod dispatch;
 mod geometry;
 mod tiles;
 use super::host_rows::Rows;

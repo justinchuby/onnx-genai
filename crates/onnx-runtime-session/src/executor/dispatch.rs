@@ -4,6 +4,125 @@ use onnx_runtime_ep_api::{
 };
 use smallvec::SmallVec;
 
+/// Validate a metadata-only graph-kernel response while output storage is still
+/// unallocated. The kernel reports positional slots; execution stores present
+/// outputs compactly. A rejection publishes no partial shape facts.
+pub(super) fn validate_graph_metadata_output_shapes(
+    graph: &Graph,
+    node: &Node,
+    inputs: &[Option<ValueId>],
+    shapes: Vec<Vec<usize>>,
+    resolved: &HashMap<ValueId, Vec<usize>>,
+    provider: &str,
+) -> Result<Vec<Vec<usize>>> {
+    let fail = |detail: String| {
+        SessionError::Ep(EpError::KernelFailed(format!(
+            "provider '{provider}' graph node #{} ('{}') metadata output shapes: {detail}",
+            node.id.0, node.op_type,
+        )))
+    };
+    if shapes.len() != node.outputs.len() {
+        return Err(fail(format!(
+            "kernel returned {} output slots, expected {}; preserve every positional output slot, including omitted outputs",
+            shapes.len(),
+            node.outputs.len(),
+        )));
+    }
+    // Keep already declared symbolic equalities local to this boundary. The
+    // unresolved output may bind new symbols, but cannot disagree with an
+    // actual input or another axis/output bearing the same symbol.
+    let mut symbols = HashMap::<SymbolId, usize>::new();
+    let mut bind = |fact: &Dim,
+                    actual: usize,
+                    kind: &str,
+                    index: usize,
+                    axis: usize|
+     -> Result<()> {
+        if let Dim::Symbolic(symbol) = fact {
+            if let Some(expected) = symbols.get(symbol)
+                && *expected != actual
+            {
+                return Err(fail(format!(
+                    "{kind} {index} axis {axis} returned {actual}, but symbolic dimension {symbol:?} already resolves to {expected}; preserve declared dimension equalities",
+                )));
+            }
+            symbols.insert(*symbol, actual);
+        }
+        Ok(())
+    };
+    for &input in inputs.iter().flatten() {
+        if let Some(actual) = resolved.get(&input)
+            && let Some(declared) = graph.value(input).tensor_shape()
+        {
+            for (axis, (fact, &extent)) in declared.iter().zip(actual).enumerate() {
+                bind(fact, extent, "input value", input.0 as usize, axis)?;
+            }
+        }
+    }
+    let mut present = Vec::with_capacity(node.outputs.len());
+    for (slot, (output, shape)) in node.outputs.iter().zip(shapes).enumerate() {
+        let Some(output) = output else {
+            continue;
+        };
+        let value = graph.value(*output);
+        if let Some(declared) = value.tensor_shape() {
+            if declared.len() != shape.len() {
+                return Err(fail(format!(
+                    "output slot {slot} value#{} {:?} returned rank {} shape {shape:?}, but the graph declares rank {}; preserve declared rank",
+                    output.0,
+                    value.name,
+                    shape.len(),
+                    declared.len(),
+                )));
+            }
+            for (axis, (fact, &actual)) in declared.iter().zip(&shape).enumerate() {
+                bind(fact, actual, "output slot", slot, axis)?;
+                if let Some(expected) = fact.as_static()
+                    && expected != actual
+                {
+                    return Err(fail(format!(
+                        "output slot {slot} value#{} {:?} axis {axis} returned {actual}, but the graph declares static extent {expected}; preserve the source's static shape facts",
+                        output.0, value.name,
+                    )));
+                }
+            }
+        }
+        if let Some(expected) = resolved.get(output)
+            && expected != &shape
+        {
+            return Err(fail(format!(
+                "output slot {slot} value#{} {:?} returned {shape:?}, but this execution resolved {expected:?}; return shapes consistent with the actual input/boundary facts",
+                output.0, value.name,
+            )));
+        }
+        let dtype = value.tensor_dtype().ok_or_else(|| fail(format!(
+            "output slot {slot} value#{} has no tensor dtype; declare a concrete raw tensor boundary", output.0,
+        )))?;
+        if dtype.bit_size() == 0 {
+            return Err(fail(format!(
+                "output slot {slot} value#{} has unsupported variable-width or undefined dtype {dtype:?}; declare a raw tensor output",
+                output.0,
+            )));
+        }
+        if shape.iter().any(|&extent| extent > i64::MAX as usize) {
+            return Err(fail(format!(
+                "output slot {slot} value#{} shape {shape:?} exceeds representable tensor dimensions; return extents at most INT64_MAX",
+                output.0,
+            )));
+        }
+        let bytes = onnx_runtime_ir::checked_numel(&shape)
+            .and_then(|elements| dtype.checked_storage_bytes(elements))
+            .ok_or_else(|| fail(format!(
+                "output slot {slot} value#{} {dtype:?} shape {shape:?} exceeds addressable storage; return checked concrete output geometry", output.0,
+            )))?;
+        std::alloc::Layout::array::<u8>(bytes).map_err(|_| fail(format!(
+            "output slot {slot} value#{} {dtype:?} shape {shape:?} ({bytes} bytes) exceeds addressable allocation layout; reduce the output extent", output.0,
+        )))?;
+        present.push(shape);
+    }
+    Ok(present)
+}
+
 /// Bindings retain actual source borrows or page owners until compute settles.
 enum LazyInputBinding<'a> {
     Paged {
@@ -630,7 +749,7 @@ impl Executor {
         // then data-dependent just-in-time sizing, then the Attention present-KV
         // capacity widening. Mutates `resolved`; returns the final shapes.
         let output_shape_scratch = std::mem::take(&mut self.scratch_output_shapes);
-        let output_shapes = if graph_kernel {
+        let mut output_shapes = if graph_kernel {
             let mut shapes = output_shape_scratch;
             shapes.clear();
             if outputs.iter().all(|value| resolved.contains_key(value)) {
@@ -952,7 +1071,40 @@ impl Executor {
             return Ok(());
         }
         if graph_kernel && output_shapes.len() != outputs.len() {
-            return Err(EpError::KernelFailed(format!("provider '{}' graph node #{} ('{}') has unresolved output shapes; implement kernel-sized outputs or provide static graph output metadata", ep.name(), node_id.0, node.op_type)).into());
+            let metadata: SmallVec<[TensorMetadata<'_>; 16]> = in_infos
+                .iter()
+                .map(|info| {
+                    TensorMetadata::new(
+                        info.dtype,
+                        &info.shape,
+                        info.present || info.lazy_unresolved,
+                    )
+                })
+                .collect();
+            let shapes = kernel.resolve_output_shapes(&metadata).map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "provider '{}' graph node #{} ('{}') metadata-only output shape resolution failed: {error}",
+                    ep.name(), node_id.0, node.op_type,
+                ))
+            })?;
+            if let Some(shapes) = shapes {
+                output_shapes = validate_graph_metadata_output_shapes(
+                    ctx.graph,
+                    node,
+                    inputs,
+                    shapes,
+                    resolved,
+                    ep.name(),
+                )?;
+                // Validate the entire response before publishing any shape fact
+                // or admitting output/workspace storage. Omitted slots are not
+                // part of the executor's compact output list.
+                for (&output, shape) in outputs.iter().zip(&output_shapes) {
+                    resolved.insert(output, shape.clone());
+                }
+            } else {
+                return Err(EpError::KernelFailed(format!("provider '{}' graph node #{} ('{}') has unresolved output shapes; implement metadata-only resolve_output_shapes, kernel-sized outputs, or provide static graph output metadata", ep.name(), node_id.0, node.op_type)).into());
+            }
         }
 
         // --- Zero-copy view fast path ---------------------------------------

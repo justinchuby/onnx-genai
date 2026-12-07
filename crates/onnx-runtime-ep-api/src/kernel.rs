@@ -1546,6 +1546,26 @@ pub trait Kernel: Send + KernelType {
         let _ = facts;
     }
 
+    /// Resolve concrete output shapes from actual input metadata before allocation.
+    ///
+    /// This is an optional metadata-only capability for graph-backed kernels
+    /// whose output geometry follows input shapes/dtypes. Implementations must
+    /// not read tensor payloads, execute a body, allocate output storage or change
+    /// semantic state. Returning `None` leaves the executor's existing shape or
+    /// kernel-sized output path in charge.
+    ///
+    /// `Some` returns one shape per positional output slot, including omitted
+    /// optional slots (whose placeholder shape is ignored). The executor must
+    /// validate arity, present outputs' graph facts and addressable byte extents
+    /// before allocating through its ordinary output owner. A scalar is `[]`;
+    /// an unknown shape must not be represented as a scalar.
+    fn resolve_output_shapes(
+        &self,
+        _inputs: &[crate::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        Ok(None)
+    }
+
     /// Execute over device-resident inputs/outputs.
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()>;
 

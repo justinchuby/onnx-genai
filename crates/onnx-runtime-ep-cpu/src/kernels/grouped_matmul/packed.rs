@@ -15,6 +15,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{
     dequantize_packed::Metadata, packed_routed::Op, quantized_grouped::PACKED_OP,
 };
+pub(super) mod dispatch;
 mod tiles;
 
 pub(super) struct Packed {

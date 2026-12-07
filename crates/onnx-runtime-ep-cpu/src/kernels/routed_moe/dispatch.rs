@@ -88,7 +88,7 @@ impl ExpertProgramBuilder for Builder {
         }
         let cache = match placement {
             ExpertPlacementPolicy::Cached(policy) => Some(RefCell::new(
-                super::cache::ExpertCache::new(policy, &self.source, self.cold_sources)?,
+                super::cache::ExpertCache::new(policy, self.source.program(), self.cold_sources)?,
             )),
             _ => None,
         };
@@ -124,60 +124,22 @@ impl Dispatched {
     // Metadata only, bounded by the staging tile budget. Prefix entries never
     // change when a larger batch extends the cache. No query in the expert loop.
     fn scratch_plans(&self, rows: usize) -> Result<Ref<'_, ScratchPlans>> {
-        let context = self.context.read();
-        let cache = self.scratch.borrow();
-        let same_context = cache.context == Some(context);
-        let cached = if same_context { cache.entries.len() } else { 0 };
-        let mut prefix = if same_context {
-            cache.entries.last().map(|e| e.layout)
-        } else {
-            None
-        }
-        .unwrap_or(Layout::new::<()>());
-        drop(cache);
-        if cached < rows {
-            let mut added = Vec::new();
-            for count in cached + 1..=rows {
-                let shape = [count, self.source.hidden()];
-                let mut inputs: smallvec::SmallVec<[_; 8]> =
-                    smallvec::smallvec![TensorMetadata::new(DataType::Float32, &shape, true)];
-                for operand in self.source.operands() {
-                    inputs.push(TensorMetadata::new(
-                        operand.dtype(),
-                        operand.body_shape(),
-                        true,
-                    ));
-                }
-                let preparation = self
-                    .body
-                    .workspace_requirement(
-                        &inputs,
-                        &[OutputMetadata::tensor(DataType::Float32, &shape)],
-                    )
-                    .map_err(|e| {
-                        error(format!(
-                            "expert body scratch preparation for {count} rows: {e}"
-                        ))
-                    })?;
-                prefix = ScratchPlans::extend(prefix, preparation, count)?;
-                added.push(ScratchEntry {
-                    layout: prefix,
-                    preparation,
-                });
-            }
-            if self.context.read() != context {
-                return Err(error(
-                    "target EP workspace context changed during expert scratch preparation; retry with a stable execution context",
+        ScratchPlans::prepare(&self.scratch, &self.context, rows, |count| {
+            let shape = [count, self.source.hidden()];
+            let mut inputs: smallvec::SmallVec<[_; 8]> =
+                smallvec::smallvec![TensorMetadata::new(DataType::Float32, &shape, true)];
+            for operand in self.source.operands() {
+                inputs.push(TensorMetadata::new(
+                    operand.dtype(),
+                    operand.body_shape(),
+                    true,
                 ));
             }
-            let mut cache = self.scratch.borrow_mut();
-            if !same_context {
-                cache.entries.clear();
-            }
-            cache.context = Some(context);
-            cache.entries.extend(added);
-        }
-        Ok(self.scratch.borrow())
+            self.body.workspace_requirement(
+                &inputs,
+                &[OutputMetadata::tensor(DataType::Float32, &shape)],
+            )
+        })
     }
     fn geometry(
         &self,
@@ -398,9 +360,12 @@ impl Dispatched {
             .cache
             .as_ref()
             .map(|cache| {
-                cache
-                    .borrow_mut()
-                    .prepare(&self.source, inputs, kernel_execution_context, g.tokens)
+                cache.borrow_mut().prepare(
+                    self.source.program(),
+                    inputs,
+                    kernel_execution_context,
+                    g.tokens,
+                )
             })
             .transpose()?
             .unwrap_or(false);
@@ -609,7 +574,7 @@ impl Dispatched {
             .map(|cache| cache.borrow_mut());
         let body: &dyn Kernel = if let Some(cache) = cache.as_mut() {
             let body = cache.program(
-                &self.source,
+                self.source.program(),
                 group.expert(),
                 self._target.as_ref(),
                 &self.compile_context,
@@ -664,6 +629,18 @@ impl Dispatched {
     }
 }
 impl Kernel for Dispatched {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        self.geometry(
+            inputs,
+            &[OutputMetadata::Unresolved {
+                dtype: DataType::Float32,
+            }],
+        )?;
+        Ok(Some(vec![inputs[0].shape.to_vec()]))
+    }
     fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
         if self.cache.is_some() {
             onnx_runtime_ep_api::CaptureSupport::unsupported(
@@ -815,7 +792,7 @@ fn select_targets<'a>(
 // Scratch need not grow monotonically with group size (backend algorithms can
 // switch). A prefix maximum covers every subgroup of an admitted tile.
 #[derive(Default)]
-struct ScratchPlans {
+pub(crate) struct ScratchPlans {
     context: Option<WorkspaceContextKey>,
     entries: Vec<ScratchEntry>,
 }
@@ -823,8 +800,63 @@ struct ScratchEntry {
     layout: Layout,
     preparation: WorkspacePreparation,
 }
+fn scratch_error(message: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("expert body workspace: {message}"))
+}
 impl ScratchPlans {
-    fn bounded_layout(
+    /// Prepare only missing group sizes under one stable target context. Failed
+    /// growth or a changing context leaves the previous prefix cache intact.
+    pub(crate) fn prepare<'a>(
+        storage: &'a RefCell<Self>,
+        reader: &WorkspaceContextReader,
+        rows: usize,
+        mut query: impl FnMut(usize) -> Result<WorkspacePreparation>,
+    ) -> Result<Ref<'a, Self>> {
+        let context = reader.read();
+        let cache = storage.borrow();
+        let same_context = cache.context == Some(context);
+        let cached = if same_context { cache.entries.len() } else { 0 };
+        let mut prefix = if same_context {
+            cache.entries.last().map(|e| e.layout)
+        } else {
+            None
+        }
+        .unwrap_or(Layout::new::<()>());
+        drop(cache);
+        if cached < rows {
+            let mut added = Vec::new();
+            for count in cached + 1..=rows {
+                let preparation = query(count).map_err(|e| {
+                    scratch_error(format!("metadata preparation for {count} rows: {e}"))
+                })?;
+                prefix = Self::extend(prefix, preparation, count)?;
+                added.push(ScratchEntry {
+                    layout: prefix,
+                    preparation,
+                });
+            }
+            if reader.read() != context {
+                return Err(scratch_error(
+                    "target EP workspace context changed during scratch preparation; retry with a stable context",
+                ));
+            }
+            let mut cache = storage.borrow_mut();
+            if !same_context {
+                cache.entries.clear();
+            }
+            cache.context = Some(context);
+            cache.entries.extend(added);
+        }
+        Ok(storage.borrow())
+    }
+    pub(crate) fn layout(&self, rows: usize) -> Layout {
+        self.entries[rows - 1].layout
+    }
+    pub(crate) fn preparation(&self, rows: usize) -> WorkspacePreparation {
+        self.entries[rows - 1].preparation
+    }
+
+    pub(crate) fn bounded_layout(
         requirement: WorkspaceRequirement,
         bound: WorkspaceRequirement,
         rows: usize,
@@ -835,30 +867,34 @@ impl ScratchPlans {
             rows,
         )?;
         if layout.size() as u64 > bound.capacity.minimum() || layout.align() > bound.alignment {
-            return Err(error(format!(
+            return Err(scratch_error(format!(
                 "expert body execution scratch {requirement:?} exceeds its metadata bound {bound:?} for {rows} rows; declare a safe metadata upper bound before operation admission"
             )));
         }
         Ok(layout)
     }
-    fn extend(previous: Layout, preparation: WorkspacePreparation, rows: usize) -> Result<Layout> {
-        let requirement = preparation.require_ready().map_err(|e| error(format!(
+    pub(crate) fn extend(
+        previous: Layout,
+        preparation: WorkspacePreparation,
+        rows: usize,
+    ) -> Result<Layout> {
+        let requirement = preparation.require_ready().map_err(|e| scratch_error(format!(
             "expert body scratch for {rows} rows must resolve from metadata before operation admission: {e}; provide a metadata-ready target body"
         )))?;
         if requirement.lifetime != WorkspaceLifetime::StepScoped {
-            return Err(error(format!(
+            return Err(scratch_error(format!(
                 "expert body scratch for {rows} rows requests SessionPersistent retention; use a StepScoped body workspace because the operation lends only synchronous scratch"
             )));
         }
         let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
-            error(format!(
+            scratch_error(format!(
                 "expert body scratch for {rows} rows exceeds addressable capacity"
             ))
         })?;
         let current = Layout::from_size_align(bytes, requirement.alignment)
-            .map_err(|e| error(format!("invalid expert body scratch for {rows} rows ({bytes} bytes, alignment {}): {e}; declare an addressable layout", requirement.alignment)))?;
+            .map_err(|e| scratch_error(format!("invalid expert body scratch for {rows} rows ({bytes} bytes, alignment {}): {e}; declare an addressable layout", requirement.alignment)))?;
         Layout::from_size_align(previous.size().max(current.size()), previous.align().max(current.align()))
-            .map_err(|e| error(format!("expert scratch prefix through {rows} rows is unaddressable: {e}; reduce the target scratch requirement")))
+            .map_err(|e| scratch_error(format!("expert scratch prefix through {rows} rows is unaddressable: {e}; reduce the target scratch requirement")))
     }
 }
 
@@ -1044,6 +1080,53 @@ mod scratch_tests {
             alignment,
             ..WorkspaceRequirement::NONE
         })
+    }
+    #[test]
+    fn scratch_metadata_prefix_is_reused_and_growth_is_transactional() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static EPOCH: AtomicU64 = AtomicU64::new(1);
+        fn context() -> WorkspaceContextKey {
+            WorkspaceContextKey::new(EPOCH.load(Ordering::Relaxed))
+        }
+        let reader = WorkspaceContextReader::new(context);
+        let storage = RefCell::new(ScratchPlans::default());
+        let mut queries = Vec::new();
+        let prepared = ScratchPlans::prepare(&storage, &reader, 3, |row| {
+            queries.push(row);
+            Ok(ready((4 - row) as u64 * 16, 16))
+        })
+        .unwrap();
+        assert_eq!(queries, [1, 2, 3]);
+        assert_eq!(prepared.layout(3).size(), 48);
+        drop(prepared);
+        let prepared = ScratchPlans::prepare(&storage, &reader, 2, |_| {
+            panic!("warm metadata must not be queried again")
+        })
+        .unwrap();
+        assert_eq!(prepared.layout(2).size(), 48);
+        drop(prepared);
+        let failure = ScratchPlans::prepare(&storage, &reader, 5, |row| {
+            if row == 5 {
+                Err(error("injected metadata failure"))
+            } else {
+                Ok(ready(128, 16))
+            }
+        });
+        assert!(failure.is_err());
+        assert_eq!(storage.borrow().entries.len(), 3);
+        EPOCH.store(2, Ordering::Relaxed);
+        let prepared = ScratchPlans::prepare(&storage, &reader, 2, |_| Ok(ready(32, 16))).unwrap();
+        assert_eq!(prepared.entries.len(), 2);
+        assert_eq!(prepared.layout(2).size(), 32);
+        drop(prepared);
+        EPOCH.store(3, Ordering::Relaxed);
+        let failure = ScratchPlans::prepare(&storage, &reader, 2, |_| {
+            EPOCH.store(4, Ordering::Relaxed);
+            Ok(ready(64, 16))
+        });
+        assert!(failure.is_err());
+        assert_eq!(storage.borrow().context, Some(WorkspaceContextKey::new(2)));
+        assert_eq!(storage.borrow().entries.len(), 2);
     }
     #[test]
     fn scratch_prefix_covers_nonmonotone_sizes_and_alignment() {

@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Expert offloading is a Native execution request. An explicit ORT choice
+/// (including Auto resolved through the environment) must never ignore it.
+pub(crate) fn admit_hybrid_expert_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
+    if !matches!(
+        config.native_device,
+        Some(crate::NativeDecodeDevice::HybridExperts { .. })
+    ) {
+        return Ok(config);
+    }
+    anyhow::ensure!(
+        requested_decode_backend(config.decode_backend)? != EngineDecodeBackend::Ort,
+        "hybrid expert offloading requires the Native backend; select decode_backend=Native and remove an ONNX_GENAI_BACKEND=ort override instead of silently running CPU/ORT"
+    );
+    #[cfg(feature = "native-backend")]
+    {
+        let mut config = config;
+        config.decode_backend = EngineDecodeBackend::Native;
+        Ok(config)
+    }
+    #[cfg(not(feature = "native-backend"))]
+    anyhow::bail!(
+        "hybrid expert offloading requires the native-backend build feature; rebuild with Native support before selecting HybridExperts"
+    )
+}
+
 /// Startup factor files explicitly require the proven Native low-rank capability.
 /// Resolve Auto/environment precedence once before workflow preflight; an explicit
 /// ORT choice and an unavailable build capability both fail without a fallback.
@@ -626,5 +651,68 @@ mod keyed_backend_tests {
                     .contains("native-backend build feature")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hybrid_expert_backend_tests {
+    use super::*;
+
+    fn device() -> crate::NativeDecodeDevice {
+        crate::NativeDecodeDevice::HybridExperts {
+            library: "missing-hybrid-target.dylib".into(),
+            registration_name: None,
+            provider_name: "test_target".into(),
+            device_label: "test_device".into(),
+            host_arenas: crate::NativePluginHostArenaCapacities {
+                weights: 1 << 20,
+                session_workspace: 1 << 20,
+                step_workspace: 1 << 20,
+            },
+            cache: onnx_runtime_ep_api::ExpertCachePolicy::new(1 << 20, 0.5, 8).unwrap(),
+        }
+    }
+
+    #[test]
+    fn hybrid_expert_offloading_refuses_explicit_ort_before_model_loading() {
+        let config = EngineConfig {
+            decode_backend: EngineDecodeBackend::Ort,
+            native_device: Some(device()),
+            ..Default::default()
+        };
+        let error = match admit_hybrid_expert_backend(config) {
+            Ok(_) => panic!("ORT must not ignore an explicit hybrid expert request"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("hybrid expert offloading requires the Native backend"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn hybrid_expert_offloading_preserves_explicit_native_configuration() {
+        let selected = device();
+        let config = EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(selected.clone()),
+            ..Default::default()
+        };
+        let actual = admit_hybrid_expert_backend(config).unwrap();
+        assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
+        assert_eq!(actual.native_device, Some(selected));
+    }
+
+    #[test]
+    fn hybrid_expert_missing_library_has_configuration_context() {
+        let error = crate::native_decode_device::validate_hybrid_expert_configuration(&device())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("hybrid expert target plugin library"),
+            "{error}"
+        );
+        assert!(error.contains("missing-hybrid-target.dylib"), "{error}");
     }
 }

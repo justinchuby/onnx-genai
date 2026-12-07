@@ -1,6 +1,6 @@
-//! Canonical no-routing body of the proved SelectedLogits source contract.
-//! Runtime expert slices replace whole-bank initializers. Routing, threshold
-//! masking, weighting and final reduction remain with the enclosing operation.
+//! Canonical no-routing expert programs from proved source contracts.
+//! Runtime expert slices replace whole-bank initializers. Routing, activation
+//! lane selection, weighting and final reduction remain with the source operator.
 use super::{Attributes, BankEncoding};
 use crate::{
     Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_shape, static_shape,
@@ -45,15 +45,16 @@ impl ExpertOperand {
     }
 }
 
-pub struct SelectedExpertBody {
+/// Complete per-expert tensor program without routing or final reduction.
+/// Operands identify exact original expert-major byte slices; providers decide
+/// whether the standard decoding graph is supported on their target.
+pub struct ExpertTensorProgram {
     graph: Graph,
     activation: ValueId,
     operands: Vec<ExpertOperand>,
     experts: usize,
-    hidden: usize,
-    intermediate: usize,
 }
-impl SelectedExpertBody {
+impl ExpertTensorProgram {
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
@@ -65,6 +66,214 @@ impl SelectedExpertBody {
     }
     pub fn experts(&self) -> usize {
         self.experts
+    }
+
+    /// Export the exact decoded projection of one original packed expert.
+    /// Expert slicing is legal when every expert ends on a complete encoded
+    /// block boundary. Routing and activation lane selection stay with the
+    /// source operator, so gate/up/down may be placed independently without
+    /// regrouping activation functions or changing source reduction order.
+    pub fn from_packed_projection(source: &Graph, node: &Node) -> Result<Self, String> {
+        let fail = |detail: &str| {
+            format!(
+                "{} node {:?} '{}': {detail}",
+                node.op_type, node.id, node.name
+            )
+        };
+        if node.op_type != crate::quantized_grouped::PACKED_OP
+            || node.domain != crate::RUNTIME_DOMAIN
+            || !node.overload.is_empty()
+            || source.effective_opset(node) != Some(1)
+        {
+            return Err(fail(
+                "expert projection requires PackedGroupedMatMul-1 in pkg.nxrt._private",
+            ));
+        }
+        let [Some(x), Some(w), Some(routes)] = node.inputs.as_slice() else {
+            return Err(fail(
+                "expected activation, original encoded bank and group_indices inputs",
+            ));
+        };
+        let [Some(y)] = node.outputs.as_slice() else {
+            return Err(fail("expected exactly one projection output"));
+        };
+        for &id in [x, w, routes, y] {
+            if source.try_value(id).is_none() {
+                return Err(fail(&format!(
+                    "value {id:?} is not live; supply a complete source graph"
+                )));
+            }
+        }
+        let metadata = crate::dequantize_packed::Metadata::from_node(node)
+            .map_err(|detail| fail(&format!("original bank metadata: {detail}")))?;
+        let [experts, width, depth] = metadata.shape() else {
+            return Err(fail(
+                "encoded expert bank must describe logical [experts,N,K] geometry",
+            ));
+        };
+        if *experts == 0 || *width == 0 || *depth == 0 {
+            return Err(fail(&format!(
+                "expert count, N and K must be positive, got {:?}; supply a nonempty expert-major bank",
+                metadata.shape()
+            )));
+        }
+        if metadata.dtype() != DataType::Float32
+            || source.value(*x).dtype != DataType::Float32
+            || source.value(*y).dtype != DataType::Float32
+        {
+            return Err(fail(&format!(
+                "projection requires FLOAT activation, decoded weights and output, got {:?}/{:?}/{:?}; retain the original output_dtype or use a supported source projection",
+                source.value(*x).dtype,
+                metadata.dtype(),
+                source.value(*y).dtype,
+            )));
+        }
+        let input_shape = source.value(*x).tensor_shape().ok_or_else(|| {
+            fail("activation must have declared rank and a concrete last dimension K")
+        })?;
+        if input_shape.len() != 2
+            || input_shape.last().and_then(|dim| dim.as_static()) != Some(*depth)
+        {
+            return Err(fail(&format!(
+                "activation must have rank two and last dimension equal to original bank K={depth}, got {input_shape:?}; preserve original projection geometry",
+            )));
+        }
+        let output_shape = source
+            .value(*y)
+            .tensor_shape()
+            .ok_or_else(|| fail("projection output must declare its last dimension N"))?;
+        if output_shape.last().and_then(|dim| dim.as_static()) != Some(*width) {
+            return Err(fail(&format!(
+                "projection output last dimension must equal original bank N={width}, got {output_shape:?}; preserve original projection geometry",
+            )));
+        }
+        if !matches!(
+            source.value(*routes).dtype,
+            DataType::Int32 | DataType::Int64
+        ) {
+            return Err(fail(&format!(
+                "group_indices must retain INT32 or INT64 source routing, got {:?}; supply the original integer route tensor",
+                source.value(*routes).dtype,
+            )));
+        }
+        let source_shape = source
+            .value(*w)
+            .tensor_shape()
+            .and_then(|shape| as_static_shape(shape))
+            .ok_or_else(|| fail("original byte bank must have a concrete physical extent"))?;
+        metadata
+            .validate_input(source.value(*w).dtype, &source_shape)
+            .map_err(|detail| fail(&format!("original encoded bank input 1: {detail}")))?;
+        let mut graph = Graph::new();
+        graph.ir_version = source.ir_version;
+        graph.model_metadata_props = source.model_metadata_props.clone();
+        graph.opset_imports.insert(String::new(), 29);
+        let rows = graph.intern_symbol("expert_rows");
+        let activation = graph.create_named_value(
+            "expert_input",
+            DataType::Float32,
+            vec![Dim::Symbolic(rows), Dim::Static(*depth)],
+        );
+        graph.add_input(activation);
+        let mut decode = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
+        decode.attributes.insert(
+            "format".into(),
+            Attribute::String(metadata.format().name().as_bytes().to_vec()),
+        );
+        decode.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(
+                [*width, *depth]
+                    .into_iter()
+                    .map(|n| {
+                        i64::try_from(n)
+                            .map_err(|_| fail("expert projection dimension exceeds INT64"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+        );
+        decode.attributes.insert(
+            "output_dtype".into(),
+            Attribute::Int(i64::from(metadata.dtype().to_onnx())),
+        );
+        let expert_metadata = crate::dequantize_packed::Metadata::from_node(&decode)
+            .map_err(|detail| fail(&format!("expert decoding metadata: {detail}")))?;
+        let bytes = expert_metadata.packed_bytes();
+        if bytes.checked_mul(*experts) != Some(metadata.packed_bytes()) {
+            return Err(fail(
+                "expert byte slices must exactly partition the complete original encoded bank",
+            ));
+        }
+        let encoded =
+            graph.create_named_value("source_input_1", DataType::Uint8, static_shape([bytes]));
+        graph.add_input(encoded);
+        let decoded = graph.create_value(metadata.dtype(), static_shape([*width, *depth]));
+        decode.inputs = vec![Some(encoded)];
+        decode.outputs = vec![Some(decoded)];
+        graph.insert_node(decode);
+        let transposed = graph.create_value(metadata.dtype(), static_shape([*depth, *width]));
+        let mut transpose = Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![transposed],
+        );
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+        graph.insert_node(transpose);
+        let output = graph.create_value(
+            metadata.dtype(),
+            vec![Dim::Symbolic(rows), Dim::Static(*width)],
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(activation), Some(transposed)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        graph.validate().map_err(|errors| {
+            fail(&format!(
+                "generated expert projection is invalid: {errors:?}"
+            ))
+        })?;
+        Ok(Self {
+            graph,
+            activation,
+            experts: *experts,
+            operands: vec![ExpertOperand {
+                source: SourceInputSlot(1),
+                value: encoded,
+                source_shape,
+                body_shape: vec![bytes],
+                bytes,
+                dtype: DataType::Uint8,
+            }],
+        })
+    }
+}
+
+pub struct SelectedExpertBody {
+    program: ExpertTensorProgram,
+    hidden: usize,
+    intermediate: usize,
+}
+impl SelectedExpertBody {
+    pub fn program(&self) -> &ExpertTensorProgram {
+        &self.program
+    }
+    pub fn graph(&self) -> &Graph {
+        self.program.graph()
+    }
+    pub fn activation(&self) -> ValueId {
+        self.program.activation()
+    }
+    pub fn operands(&self) -> &[ExpertOperand] {
+        self.program.operands()
+    }
+    pub fn experts(&self) -> usize {
+        self.program.experts()
     }
     pub fn hidden(&self) -> usize {
         self.hidden
@@ -472,10 +681,12 @@ impl SelectedExpertBody {
             .validate()
             .map_err(|errors| fail(&format!("generated body graph is invalid: {errors:?}")))?;
         Ok(Self {
-            graph,
-            activation,
-            operands,
-            experts: *experts,
+            program: ExpertTensorProgram {
+                graph,
+                activation,
+                operands,
+                experts: *experts,
+            },
             hidden,
             intermediate,
         })
@@ -485,6 +696,138 @@ impl SelectedExpertBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn packed_projection(
+        format: crate::dequantize_packed::Format,
+        selected_input: bool,
+    ) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        let depth = format.block().0 * 2;
+        let width = 5;
+        let experts = 3;
+        let mut node = Node::new(
+            NodeId(0),
+            crate::quantized_grouped::PACKED_OP,
+            vec![],
+            vec![],
+        );
+        node.domain = crate::RUNTIME_DOMAIN.into();
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![experts, width, depth as i64]),
+        );
+        node.attributes
+            .insert("output_dtype".into(), Attribute::Int(1));
+        let metadata = crate::dequantize_packed::Metadata::from_node(&node).unwrap();
+        let activation_shape = if selected_input {
+            vec![2, 2, depth]
+        } else {
+            vec![2, depth]
+        };
+        let x = graph.create_value(DataType::Float32, static_shape(activation_shape));
+        let w = graph.create_value(DataType::Uint8, static_shape([metadata.packed_bytes()]));
+        let routes = graph.create_value(DataType::Int64, static_shape([2, 2]));
+        let y = graph.create_value(DataType::Float32, static_shape([2, 2, width as usize]));
+        for id in [x, w, routes] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        node.inputs = vec![Some(x), Some(w), Some(routes)];
+        node.outputs = vec![Some(y)];
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn packed_projection_preserves_all_source_formats_and_exact_expert_extents() {
+        use crate::dequantize_packed::{Format, Metadata};
+        for &format in Format::ALL {
+            // Routed flattening remains in the source graph, before this
+            // rank-two projection contract.
+            let (graph, id) = packed_projection(format, false);
+            let program =
+                ExpertTensorProgram::from_packed_projection(&graph, graph.node(id)).unwrap();
+            assert_eq!(program.experts(), 3);
+            assert_eq!(program.graph().inputs.len(), 2);
+            assert!(program.graph().initializers.is_empty());
+            let operand = &program.operands()[0];
+            assert_eq!(operand.source().get(), 1);
+            let expert_bytes = 5 * 2 * format.block().1;
+            assert_eq!(operand.expert_bytes(), expert_bytes);
+            assert_eq!(operand.body_shape(), &[expert_bytes]);
+            assert_eq!(operand.source_shape(), &[3 * expert_bytes]);
+            assert_eq!(operand.dtype(), DataType::Uint8);
+            let order = program.graph().topological_order().unwrap();
+            let ops: Vec<_> = order
+                .iter()
+                .map(|&id| program.graph().node(id).op_type.as_str())
+                .collect();
+            assert_eq!(ops, ["DequantizePacked", "Transpose", "MatMul"]);
+            let decoded = Metadata::from_node(program.graph().node(order[0])).unwrap();
+            assert_eq!(decoded.format(), format);
+            assert_eq!(decoded.shape(), &[5, format.block().0 * 2]);
+            assert_eq!(decoded.dtype(), DataType::Float32);
+            assert_eq!(decoded.packed_bytes(), expert_bytes);
+            program.graph().validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn packed_projection_rejects_unproved_source_geometry_and_type_changes() {
+        use crate::dequantize_packed::Format;
+        for change in 0..7 {
+            let (mut graph, id) = packed_projection(Format::Q4K, false);
+            let node = graph.node(id).clone();
+            let x = node.inputs[0].unwrap();
+            let w = node.inputs[1].unwrap();
+            let routes = node.inputs[2].unwrap();
+            let y = node.outputs[0].unwrap();
+            let expected = match change {
+                0 => {
+                    graph.value_mut(w).shape = static_shape([1]);
+                    "encoded bank input 1"
+                }
+                1 => {
+                    graph.value_mut(x).shape = static_shape([2, 256]);
+                    "last dimension equal"
+                }
+                2 => {
+                    graph.value_mut(y).dtype = DataType::Float16;
+                    "requires FLOAT"
+                }
+                3 => {
+                    graph.value_mut(routes).dtype = DataType::Float32;
+                    "INT32 or INT64"
+                }
+                4 => {
+                    graph.value_mut(y).shape = static_shape([2, 2, 7]);
+                    "last dimension must equal"
+                }
+                5 => {
+                    graph.value_mut(x).shape = static_shape([2, 2, 512]);
+                    "rank two"
+                }
+                _ => {
+                    graph
+                        .node_mut(id)
+                        .attributes
+                        .insert("shape".into(), Attribute::Ints(vec![0, 5, 512]));
+                    "must be positive"
+                }
+            };
+            let error = match ExpertTensorProgram::from_packed_projection(&graph, graph.node(id)) {
+                Ok(_) => panic!("malformed source must fail"),
+                Err(error) => error,
+            };
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("PackedGroupedMatMul"), "{error}");
+        }
+    }
+
     fn source() -> (Graph, NodeId) {
         let mut graph = Graph::new();
         graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
@@ -674,31 +1017,36 @@ mod tests {
     fn body_has_complete_interleaved_math_runtime_slices_and_no_routing() {
         let (graph, node) = source();
         let body = SelectedExpertBody::from_source(&graph, graph.node(node)).unwrap();
-        assert_eq!((body.experts, body.hidden, body.intermediate), (3, 16, 16));
         assert_eq!(
-            body.graph.initializers.len(),
+            (body.program.experts, body.hidden, body.intermediate),
+            (3, 16, 16)
+        );
+        assert_eq!(
+            body.program.graph.initializers.len(),
             8,
             "only fixed source literals are initializers"
         );
         assert!(
-            body.graph
-                .inputs
-                .iter()
-                .all(|id| !body.graph.initializers.contains_key(id)),
+            body.program.graph.inputs.iter().all(|id| !body
+                .program
+                .graph
+                .initializers
+                .contains_key(id)),
             "activation and every expert bank slice stay runtime operands"
         );
-        assert_eq!(body.graph.inputs.len(), 7);
+        assert_eq!(body.program.graph.inputs.len(), 7);
         assert_eq!(
-            body.operands
+            body.program
+                .operands
                 .iter()
                 .map(|x| x.source().get())
                 .collect::<Vec<_>>(),
             [2, 3, 4, 5, 6, 7]
         );
-        assert_eq!(body.operands[0].body_shape(), [32, 1, 8]);
-        assert_eq!(body.operands[0].source_shape(), [3, 32, 8]);
-        assert_eq!(body.operands[0].expert_bytes(), 256);
-        let nodes: Vec<_> = body.graph.nodes.values().collect();
+        assert_eq!(body.program.operands[0].body_shape(), [32, 1, 8]);
+        assert_eq!(body.program.operands[0].source_shape(), [3, 32, 8]);
+        assert_eq!(body.program.operands[0].expert_bytes(), 256);
+        let nodes: Vec<_> = body.program.graph.nodes.values().collect();
         assert_eq!(
             nodes.iter().filter(|x| x.op_type == "MatMulNBits").count(),
             2
@@ -716,7 +1064,7 @@ mod tests {
                 .and_then(Attribute::as_float),
             Some(1.7)
         );
-        body.graph.validate().unwrap();
+        body.program.graph.validate().unwrap();
     }
     #[test]
     fn conversion_declines_incompatible_block_and_implicit_zero_without_changing_math() {
