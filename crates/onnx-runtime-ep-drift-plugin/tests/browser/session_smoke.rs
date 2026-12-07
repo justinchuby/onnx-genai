@@ -79,6 +79,53 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+fn run_grouped_matmul(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let dtype = DataType::Float32;
+    let x = graph.create_named_value("x", dtype, static_shape([1, 2]));
+    let weights = graph.create_named_value("weights", dtype, static_shape([2, 2, 1]));
+    let routes = graph.create_named_value("routes", DataType::Int64, static_shape([1, 2]));
+    let output = graph.create_named_value("output", dtype, static_shape([1, 2, 1]));
+    for input in [x, weights, routes] {
+        graph.add_input(input);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "GroupedMatMul",
+        vec![Some(x), Some(weights), Some(routes)],
+        vec![output],
+    ));
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    let compiled: Vec<_> = session
+        .graph()
+        .nodes
+        .values()
+        .map(|node| node.op_type.as_str())
+        .collect();
+    if compiled != ["NativePluginFused"] {
+        return Err(format!("expected one Drift GroupedMatMul partition, got {compiled:?}").into());
+    }
+    let x = Tensor::from_f32(&[1, 2], &[2.0, 3.0])?;
+    let weights = Tensor::from_f32(&[2, 2, 1], &[4.0, 5.0, -1.0, 2.0])?;
+    for (ids, expected) in [([0, 1], [23.0, 4.0]), ([1, 0], [4.0, 23.0])] {
+        let routes = Tensor::from_i64(&[1, 2], &ids)?;
+        let actual = session.run(&[("x", &x), ("weights", &weights), ("routes", &routes)])?;
+        if actual[0].shape != [1, 2, 1] || actual[0].to_vec_f32() != expected {
+            return Err(format!("incorrect strict WebGPU GroupedMatMul output for {ids:?}").into());
+        }
+    }
+    println!("PASS strict browser GroupedMatMul with changing INT64 routes");
+    Ok(())
+}
+
 fn run_image_decoder(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -169,6 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("PASS strict nxrt Session WebGPU Add with one Drift partition, CPU fallback disabled");
     run_qmoe(provider.clone())?;
+    run_grouped_matmul(provider.clone())?;
     run_image_decoder(provider)
 }
 
