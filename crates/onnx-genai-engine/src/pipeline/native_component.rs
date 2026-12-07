@@ -1703,6 +1703,140 @@ impl NativeProposerGraph {
     }
 }
 
+impl NativeComponentSet {
+    pub(crate) fn prepare_program_sources(
+        &self,
+        names: &std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<NativeProgramSources> {
+        let mut graphs = BTreeMap::new();
+        for name in names {
+            if let Some(component) = self.components.get(name) {
+                graphs.insert(
+                    name.clone(),
+                    NativeBoundComponentGraph {
+                        graph: component.session.graph().clone(),
+                        weights: Arc::clone(component.session.initializer_store()),
+                    },
+                );
+            }
+        }
+        Ok(NativeProgramSources {
+            graphs,
+            reload: self.reload.clone(),
+            scope: self.semantic_payload_scope.clone(),
+        })
+    }
+    pub(crate) fn loaded_graph_io(
+        &self,
+    ) -> anyhow::Result<BTreeMap<String, onnx_genai_model_io::GraphIoMetadata>> {
+        self.components
+            .iter()
+            .map(|(name, component)| {
+                Ok((
+                    name.clone(),
+                    onnx_genai_model_io::graph_io_from_ir(component.session.graph())?,
+                ))
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn shares_program_weights(&self, other: &Self, name: &str) -> bool {
+        match (self.components.get(name), other.components.get(name)) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a.session.initializer_store(), b.session.initializer_store())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Cold owned sources: release the originating Set's RefCell borrow BEFORE
+/// provider factories/allocators can reenter while constructing new executors.
+pub(crate) struct NativeProgramSources {
+    graphs: BTreeMap<String, NativeBoundComponentGraph>,
+    reload: crate::native_model_source::NativeExecutorContext,
+    scope: Option<crate::ProcessorAllocationScope>,
+}
+impl NativeProgramSources {
+    pub(crate) fn include(&mut self, other: Self) -> anyhow::Result<()> {
+        for (name, graph) in other.graphs {
+            anyhow::ensure!(
+                !self.graphs.contains_key(&name),
+                "hosted workflow source '{name}' is declared twice; keep one actual executor per component"
+            );
+            self.graphs.insert(name, graph);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
+        let mut sibling = NativeComponentSet::load(
+            NativeComponentSources::BoundGraphs(&self.graphs),
+            &self.reload.device,
+            self.reload.cpu_resources,
+            None,
+            &self.reload.limits,
+        )?;
+        if let Some(scope) = self.scope {
+            sibling.bind_semantic_payload_scope(scope)?;
+        }
+        Ok(sibling)
+    }
+}
+
+impl NativeProgramSources {
+    pub(crate) fn from_loaded_session(
+        name: &str,
+        session: &InferenceSession,
+        reload: crate::native_model_source::NativeExecutorContext,
+        scope: Option<crate::ProcessorAllocationScope>,
+    ) -> Self {
+        Self {
+            graphs: BTreeMap::from([(
+                name.to_owned(),
+                NativeBoundComponentGraph {
+                    graph: session.graph().clone(),
+                    weights: Arc::clone(session.initializer_store()),
+                },
+            )]),
+            reload,
+            scope,
+        }
+    }
+    pub(crate) fn subset(&self, names: &std::collections::BTreeSet<String>) -> Self {
+        Self {
+            graphs: self
+                .graphs
+                .iter()
+                .filter(|(name, _)| names.contains(*name))
+                .map(|(name, model)| {
+                    (
+                        name.clone(),
+                        NativeBoundComponentGraph {
+                            graph: model.graph.clone(),
+                            weights: Arc::clone(&model.weights),
+                        },
+                    )
+                })
+                .collect(),
+            reload: self.reload.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn shares_loaded_weights(&self, set: &NativeComponentSet, name: &str) -> bool {
+        match (self.graphs.get(name), set.components.get(name)) {
+            (Some(source), Some(component)) => {
+                Arc::ptr_eq(&source.weights, component.session.initializer_store())
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.graphs.contains_key(name)
+    }
+}
+
 #[cfg(test)]
 mod mtp_execution_tests {
     use super::*;
@@ -2329,137 +2463,3 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
 #[cfg(all(test, target_os = "macos"))]
 #[path = "native_plugin_arena_tests.rs"]
 mod native_plugin_arena_tests;
-
-impl NativeComponentSet {
-    pub(crate) fn prepare_program_sources(
-        &self,
-        names: &std::collections::BTreeSet<String>,
-    ) -> anyhow::Result<NativeProgramSources> {
-        let mut graphs = BTreeMap::new();
-        for name in names {
-            if let Some(component) = self.components.get(name) {
-                graphs.insert(
-                    name.clone(),
-                    NativeBoundComponentGraph {
-                        graph: component.session.graph().clone(),
-                        weights: Arc::clone(component.session.initializer_store()),
-                    },
-                );
-            }
-        }
-        Ok(NativeProgramSources {
-            graphs,
-            reload: self.reload.clone(),
-            scope: self.semantic_payload_scope.clone(),
-        })
-    }
-    pub(crate) fn loaded_graph_io(
-        &self,
-    ) -> anyhow::Result<BTreeMap<String, onnx_genai_model_io::GraphIoMetadata>> {
-        self.components
-            .iter()
-            .map(|(name, component)| {
-                Ok((
-                    name.clone(),
-                    onnx_genai_model_io::graph_io_from_ir(component.session.graph())?,
-                ))
-            })
-            .collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn shares_program_weights(&self, other: &Self, name: &str) -> bool {
-        match (self.components.get(name), other.components.get(name)) {
-            (Some(a), Some(b)) => {
-                Arc::ptr_eq(a.session.initializer_store(), b.session.initializer_store())
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Cold owned sources: release the originating Set's RefCell borrow BEFORE
-/// provider factories/allocators can reenter while constructing new executors.
-pub(crate) struct NativeProgramSources {
-    graphs: BTreeMap<String, NativeBoundComponentGraph>,
-    reload: crate::native_model_source::NativeExecutorContext,
-    scope: Option<crate::ProcessorAllocationScope>,
-}
-impl NativeProgramSources {
-    pub(crate) fn include(&mut self, other: Self) -> anyhow::Result<()> {
-        for (name, graph) in other.graphs {
-            anyhow::ensure!(
-                !self.graphs.contains_key(&name),
-                "hosted workflow source '{name}' is declared twice; keep one actual executor per component"
-            );
-            self.graphs.insert(name, graph);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
-        let mut sibling = NativeComponentSet::load(
-            NativeComponentSources::BoundGraphs(&self.graphs),
-            &self.reload.device,
-            self.reload.cpu_resources,
-            None,
-            &self.reload.limits,
-        )?;
-        if let Some(scope) = self.scope {
-            sibling.bind_semantic_payload_scope(scope)?;
-        }
-        Ok(sibling)
-    }
-}
-
-impl NativeProgramSources {
-    pub(crate) fn from_loaded_session(
-        name: &str,
-        session: &InferenceSession,
-        reload: crate::native_model_source::NativeExecutorContext,
-        scope: Option<crate::ProcessorAllocationScope>,
-    ) -> Self {
-        Self {
-            graphs: BTreeMap::from([(
-                name.to_owned(),
-                NativeBoundComponentGraph {
-                    graph: session.graph().clone(),
-                    weights: Arc::clone(session.initializer_store()),
-                },
-            )]),
-            reload,
-            scope,
-        }
-    }
-    pub(crate) fn subset(&self, names: &std::collections::BTreeSet<String>) -> Self {
-        Self {
-            graphs: self
-                .graphs
-                .iter()
-                .filter(|(name, _)| names.contains(*name))
-                .map(|(name, model)| {
-                    (
-                        name.clone(),
-                        NativeBoundComponentGraph {
-                            graph: model.graph.clone(),
-                            weights: Arc::clone(&model.weights),
-                        },
-                    )
-                })
-                .collect(),
-            reload: self.reload.clone(),
-            scope: self.scope.clone(),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn shares_loaded_weights(&self, set: &NativeComponentSet, name: &str) -> bool {
-        match (self.graphs.get(name), set.components.get(name)) {
-            (Some(source), Some(component)) => {
-                Arc::ptr_eq(&source.weights, component.session.initializer_store())
-            }
-            _ => false,
-        }
-    }
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.graphs.contains_key(name)
-    }
-}
