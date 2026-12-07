@@ -74,7 +74,7 @@ while IFS= read -r crate; do
   rust_externs+=(--extern "$crate")
 done < "$scratch/externs"
 
-rustc --edition=2024 --target "$target" --crate-type staticlib -C opt-level=s \
+"${RUSTC:-rustc}" --edition=2024 --target "$target" --crate-type staticlib -C opt-level=s \
   -L "dependency=$build/deps" -L "dependency=$CARGO_TARGET_DIR/release/deps" \
   "${rust_externs[@]}" "$session_source" -o "$scratch/session.a"
 cp "$build/onnx_runtime_ep_drift_plugin.wasm" "$output/"

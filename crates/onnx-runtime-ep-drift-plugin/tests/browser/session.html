@@ -15,6 +15,7 @@ const say = message => { output.textContent += message + '\n'; };
     if (typeof WebAssembly.promising !== 'function') throw Error('WebAssembly JSPI unavailable');
     const {vendor, device, architecture, description, isFallbackAdapter} = adapter.info;
     say('Adapter: ' + JSON.stringify({vendor, device, architecture, description, isFallbackAdapter}));
+    if (isFallbackAdapter !== false) throw Error('Expected an identified hardware WebGPU adapter');
     const optionalFeatures = ['shader-f16', 'subgroups'].filter(f => adapter.features.has(f));
     const gpuDevice = await adapter.requestDevice({requiredFeatures: optionalFeatures});
     let dispatches = 0;
