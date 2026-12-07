@@ -390,11 +390,19 @@ fn reject_unsupported_operators(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
     ordered_probe: bool,
+    defer_model_functions: bool,
 ) -> Result<()> {
     if ep.device_type() == DeviceType::Cuda {
         return Ok(());
     }
-    check_operator_coverage(graph, graph, ep, ordered_probe, "graph")
+    check_operator_coverage(
+        graph,
+        graph,
+        ep,
+        ordered_probe,
+        "graph",
+        defer_model_functions,
+    )
 }
 
 fn check_operator_coverage(
@@ -403,6 +411,7 @@ fn check_operator_coverage(
     ep: &dyn ExecutionProvider,
     ordered_probe: bool,
     scope: &str,
+    defer_model_functions: bool,
 ) -> Result<()> {
     let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
     for (node_id, node) in graph.nodes.iter() {
@@ -452,6 +461,34 @@ fn check_operator_coverage(
             .collect::<Vec<_>>();
         let layouts = vec![TensorLayout::contiguous(); shapes.len()];
         let opset = effective_opset(opset_graph, node);
+        if defer_model_functions {
+            let key = onnx_runtime_ir::ModelFunctionKey::from_node(node);
+            if graph
+                .model_functions
+                .get(&key)
+                .or_else(|| opset_graph.model_functions.get(&key))
+                .is_some_and(|function| {
+                    let has_local_calls = onnx_runtime_ir::function_has_local_calls(
+                        &function.declaration,
+                        |domain, name, overload| {
+                            let key =
+                                onnx_runtime_ir::ModelFunctionKey::new(domain, name, overload);
+                            graph.model_functions.contains_key(&key)
+                                || opset_graph.model_functions.contains_key(&key)
+                        },
+                    );
+                    ep.retains_model_function(
+                        node,
+                        opset,
+                        &input_dtypes,
+                        &function.declaration,
+                        has_local_calls,
+                    )
+                })
+            {
+                continue;
+            }
+        }
         if let KernelMatch::Unsupported { reason } =
             ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
         {
@@ -489,6 +526,7 @@ fn check_operator_coverage(
                     ep,
                     true,
                     &format!("{scope}/node#{}/{attribute}", node_id.0),
+                    defer_model_functions,
                 )?;
             }
         }
@@ -2248,13 +2286,15 @@ impl Executor {
         // Validate operator coverage against their compiled claims instead.
         let exclusive = ep.requires_exclusive_graph_claim();
         if !exclusive {
-            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;
+            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, true)?;
         }
         let graph_before_ep_passes = graph.clone();
         let ep_pass_nodes_before = graph.num_nodes();
         run_ep_scoped_passes(graph, weights, ep.as_ref())?;
-        if exclusive {
-            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe)?;
+        let expanded =
+            !exclusive && crate::hetero::legalize_declined_model_functions(graph, ep, limits)?;
+        if exclusive || expanded {
+            reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, false)?;
         }
         let ep_pass_nodes_after = graph.num_nodes();
         rewrite_kv_capacity_appends(graph, ep.as_ref());
@@ -3845,7 +3885,7 @@ impl Executor {
         self.plan.iter().find_map(|planned| {
             let node = self.graph.node(planned.node_id);
             (planned.managed_strings
-                || is_sequence_op(&node.op_type, &node.domain)
+                || is_container_op(&node.op_type, &node.domain)
                 || (!planned.graph_kernel && is_control_flow_op(&node.op_type, &node.domain)))
             .then_some(node)
         })

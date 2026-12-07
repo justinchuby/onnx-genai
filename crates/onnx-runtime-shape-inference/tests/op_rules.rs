@@ -666,11 +666,213 @@ fn assert_symbolic(dim: &DimExpr) {
 }
 
 #[test]
+fn mrotary_embedding_preserves_symbolic_activation_geometry() {
+    let rotary = with_domain(node("MRotaryEmbedding", 4, 1), "com.microsoft");
+    let activation = vec![sym(99), c(2), sym(100), c(11)];
+    let out = run(
+        &rotary,
+        vec![
+            f32in(activation.clone()),
+            tin(DataType::Int64, vec![c(3), sym(99), sym(100)]),
+            f32in(vec![c(9), c(5)]),
+            f32in(vec![c(9), c(5)]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&out), activation);
+    assert_eq!(out_dtype(&out), DataType::Float32);
+}
+
+#[test]
+fn packed_multi_head_attention_infers_both_token_major_outputs() {
+    let attention = with_domain(node("PackedMultiHeadAttention", 6, 1), "com.microsoft");
+    let separate = run(
+        &attention,
+        vec![
+            f32in(vec![sym(92), c(4)]),
+            f32in(vec![sym(92), c(4)]),
+            f32in(vec![sym(92), c(6)]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&separate), vec![sym(92), c(6)]);
+    let packed = run(&attention, vec![f32in(vec![sym(92), c(2), c(3), c(5)])], 25);
+    assert_eq!(out_shape(&packed), vec![sym(92), c(10)]);
+}
+
+#[test]
+fn block_fp8_matmul_replaces_the_activation_inner_dimension() {
+    let node = with_domain(node("MatMulBlockQuantizedFp8Weight", 3, 1), "com.microsoft");
+    let inputs = vec![
+        tin(DataType::BFloat16, vec![sym(93), c(5)]),
+        tin(DataType::Float8E4M3FN, vec![c(7), c(5)]),
+        f32in(vec![c(7), c(1)]),
+    ];
+    let output = run(&node, inputs, 1);
+    assert_eq!(out_shape(&output), vec![sym(93), c(7)]);
+    assert_eq!(out_dtype(&output), DataType::BFloat16);
+}
+
+#[test]
+fn paged_attention_resolves_context_and_physical_cache_shapes() {
+    let attention = with_attr(
+        with_domain(node("PagedAttention", 8, 3), "com.microsoft"),
+        "num_heads",
+        Attribute::Int(4),
+    );
+    let cache = vec![c(3), c(16), c(2), c(5)];
+    let output = run(
+        &attention,
+        vec![
+            tin(DataType::Float16, vec![sym(92), c(20)]),
+            tin(DataType::Float16, vec![sym(92), c(10)]),
+            tin(DataType::Float16, vec![sym(92), c(10)]),
+            tin(DataType::Float16, cache.clone()),
+            tin(DataType::Float16, cache.clone()),
+            tin(DataType::Int32, vec![c(3)]),
+            tin(DataType::Int32, vec![c(2)]),
+            tin(DataType::Int32, vec![c(2), c(3)]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&output), vec![sym(92), c(20)]);
+    assert_eq!(output[1].type_info.as_ref().unwrap().shape, cache);
+    assert_eq!(output[2].type_info.as_ref().unwrap().shape, cache);
+}
+
+#[test]
+fn block_fp4_matmul_preserves_prefix_and_checks_packed_k() {
+    let op = with_domain(node("MatMulBlockQuantizedFp4Weight", 4, 1), "com.microsoft");
+    let actual = run(
+        &op,
+        vec![
+            tin(DataType::BFloat16, vec![sym(99), c(2), c(6)]),
+            tin(DataType::Uint8, vec![c(5), c(3)]),
+            tin(DataType::Uint8, vec![c(5), c(1)]),
+            f32in(vec![]),
+        ],
+        25,
+    );
+    assert_eq!(out_shape(&actual), vec![sym(99), c(2), c(5)]);
+    assert_eq!(out_dtype(&actual), DataType::BFloat16);
+    assert!(
+        try_run(
+            &op,
+            vec![
+                tin(DataType::Float16, vec![sym(99), c(5)]),
+                tin(DataType::Uint8, vec![c(2), c(3)]),
+                tin(DataType::Uint8, vec![c(2), c(1)]),
+                f32in(vec![]),
+            ],
+            25
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn contrib_cdist_and_inverse_validate_matrix_geometry() {
+    let distance = with_domain(node("CDist", 2, 1), "com.microsoft");
+    let inputs = vec![
+        tin(DataType::Float64, vec![sym(1), c(3)]),
+        tin(DataType::Float64, vec![c(5), c(3)]),
+    ];
+    let output = run(&distance, inputs, 1);
+    assert_eq!(out_shape(&output), vec![sym(1), c(5)]);
+    assert_eq!(out_dtype(&output), DataType::Float64);
+    assert!(
+        try_run(
+            &distance,
+            vec![f32in(vec![c(2), c(3)]), f32in(vec![c(5), c(4)])],
+            1
+        )
+        .is_err()
+    );
+
+    let inverse = with_domain(node("Inverse", 1, 1), "com.microsoft");
+    let shape = vec![sym(1), c(5), c(5)];
+    let output = run(&inverse, vec![f32in(shape.clone())], 1);
+    assert_eq!(out_shape(&output), shape);
+    assert!(try_run(&inverse, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
+}
+
+#[test]
+fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
+    let mut conv = node("VarlenCausalConvWithState", 6, 3);
+    conv.domain = "com.microsoft".into();
+    conv.inputs[3] = None;
+    conv.attributes
+        .insert("state_update_capacity".into(), Attribute::Int(3));
+    let shapes = run(
+        &conv,
+        vec![
+            tin(DataType::BFloat16, vec![sym(10), c(5)]),
+            tin(DataType::BFloat16, vec![c(5), c(1), c(4)]),
+            tin(DataType::Int32, vec![c(3)]),
+            NodeIo::default(),
+            tin(DataType::BFloat16, vec![c(2), c(5), c(3)]),
+            tin(DataType::Int32, vec![c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&shapes), [sym(10), c(5)]);
+    assert_eq!(out_shape(&shapes[1..]), [c(2), c(5), c(3)]);
+    assert_eq!(out_shape(&shapes[2..]), [c(2), c(3), c(5)]);
+    assert_eq!(out_dtype(&shapes[2..]), DataType::BFloat16);
+
+    let mut delta = node("GatedDeltaNet", 10, 3);
+    delta.domain = "com.microsoft".into();
+    for slot in [1, 2, 4, 5, 7, 8] {
+        delta.inputs[slot] = None;
+    }
+    delta
+        .attributes
+        .insert("state_update_capacity".into(), Attribute::Int(2));
+    let shapes = run(
+        &delta,
+        vec![
+            tin(DataType::Float16, vec![sym(11), c(24)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            tin(DataType::Int32, vec![c(3)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            f32in(vec![c(2), c(4), c(4), c(2)]),
+            NodeIo::default(),
+            NodeIo::default(),
+            tin(DataType::Int32, vec![c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&shapes), [sym(11), c(4), c(4)]);
+    assert_eq!(out_shape(&shapes[1..]), [c(2), c(4), c(4), c(2)]);
+    assert_eq!(out_shape(&shapes[2..]), [c(2), c(48)]);
+    assert_eq!(out_dtype(&shapes[2..]), DataType::Float32);
+}
+
+#[test]
+fn sum_to_shape_preserves_symbolic_targets_and_rejects_invalid_broadcasts() {
+    let op = with_domain(node("SumToShape", 2, 1), "pkg.onnax");
+    let input = |target| {
+        vec![
+            tin(DataType::BFloat16, vec![c(2), c(4), sym(7)]),
+            sd_vec(target),
+        ]
+    };
+    let result = run(&op, input(vec![c(1), sym(7)]), 1);
+    assert_eq!(out_shape(&result), vec![c(1), sym(7)]);
+    assert_eq!(out_dtype(&result), DataType::BFloat16);
+    assert!(try_run(&op, input(vec![c(3), sym(7)]), 1).is_err());
+    assert!(try_run(&op, input(vec![c(-1), sym(7)]), 1).is_err());
+    assert!(out_shape(&run(&op, input(vec![]), 1)).is_empty());
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        247,
+        274,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +881,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        310,
+        339,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -1019,6 +1221,24 @@ fn ml_tensor_rules_preserve_symbolic_shapes_and_gate_versions() {
 }
 
 #[test]
+fn one_hot_encoder_appends_category_extent() {
+    let node = with_domain(node("OneHotEncoder", 1, 1), "ai.onnx.ml");
+    assert!(try_run(&node, vec![tin(DataType::Int64, vec![c(2)])], 1).is_err());
+    let numeric = with_attr(node.clone(), "cats_int64s", Attribute::Ints(vec![4, 2, 4]));
+    let output = run(&numeric, vec![tin(DataType::Int64, vec![sym(74), c(0)])], 1);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(74), c(0), c(3)]);
+    let scalar = run(&numeric, vec![tin(DataType::Float32, vec![])], 1);
+    assert_eq!(out_shape(&scalar), vec![c(3)]);
+    let strings = Attribute::Strings(vec![b"x".to_vec()]);
+    let ambiguous = with_attr(numeric, "cats_strings", strings.clone());
+    assert!(try_run(&ambiguous, vec![tin(DataType::String, vec![c(2)])], 1).is_err());
+    let strings = with_attr(node, "cats_strings", strings);
+    let output = run(&strings, vec![tin(DataType::String, vec![c(2)])], 1);
+    assert_eq!(out_shape(&output), vec![c(2), c(1)]);
+}
+
+#[test]
 fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
     let category = with_attr(
         with_domain(node("CategoryMapper", 1, 1), "ai.onnx.ml"),
@@ -1101,6 +1321,19 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
         DataType::Int16
     );
 
+    let vectorizer = with_attr(
+        with_domain(node("FeatureVectorizer", 2, 1), "ai.onnx.ml"),
+        "inputdimensions",
+        Attribute::Ints(vec![3, 5]),
+    );
+    let output = run(
+        &vectorizer,
+        vec![f32in(vec![sym(77), c(8)]), f32in(vec![sym(77), c(2)])],
+        25,
+    );
+    assert_eq!(out_shape(&output), vec![sym(77), c(8)]);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+
     let extractor = with_domain(node("ArrayFeatureExtractor", 2, 1), "ai.onnx.ml");
     let output = run(
         &extractor,
@@ -1111,13 +1344,101 @@ fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
         25,
     );
     assert_eq!(out_shape(&output), vec![sym(77), sym(78)]);
-    assert!(
-        try_run(
+    assert_eq!(
+        out_shape(&run(
             &extractor,
-            vec![f32in(vec![c(2)]), tin(DataType::Int64, vec![c(1), c(1)])],
+            vec![f32in(vec![c(4)]), tin(DataType::Int64, vec![c(1), c(2)])],
             25,
-        )
-        .is_err()
+        )),
+        vec![c(1), c(2)]
+    );
+}
+
+#[test]
+fn linear_classifier_infers_exact_label_type_and_class_count() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("LinearClassifier", 1, 2), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0; 6]),
+        ),
+        "classlabels_ints",
+        Attribute::Ints(vec![-41, 0, 99]),
+    );
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(76), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Int64);
+    assert_eq!(out_dtype(&output[1..]), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(76)]);
+    assert_eq!(out_shape(&output[1..]), vec![sym(76), c(3)]);
+}
+
+#[test]
+fn svm_classifier_shapes_include_full_pair_count() {
+    let mut model = with_domain(node("SVMClassifier", 1, 2), "ai.onnx.ml");
+    for (name, value) in [
+        ("classlabels_ints", Attribute::Ints(vec![1, 7, 12, 40])),
+        ("vectors_per_class", Attribute::Ints(vec![1; 4])),
+        ("coefficients", Attribute::Floats(vec![1.0; 12])),
+        ("support_vectors", Attribute::Floats(vec![1.0; 8])),
+        ("rho", Attribute::Floats(vec![0.0; 6])),
+    ] {
+        model = with_attr(model, name, value);
+    }
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(77), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Int64);
+    assert_eq!(out_shape(&output), vec![sym(77)]);
+    assert_eq!(out_dtype(&output[1..]), DataType::Float32);
+    assert_eq!(out_shape(&output[1..]), vec![sym(77), c(6)]);
+}
+
+#[test]
+fn svm_regressor_infers_scalar_score_per_symbolic_batch_row() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("SVMRegressor", 1, 1), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0, 2.0]),
+        ),
+        "rho",
+        Attribute::Floats(vec![0.25]),
+    );
+    let output = run(&model, vec![tin(DataType::Int64, vec![sym(77), c(2)])], 18);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+    assert_eq!(out_shape(&output), vec![sym(77), c(1)]);
+    assert_invalid(
+        try_run(&model, vec![f32in(vec![c(3)])], 18).unwrap_err(),
+        "SVMRegressor",
+        "requires 2 input",
+    );
+}
+
+#[test]
+fn linear_regressor_infers_fp32_outputs_and_preserves_symbolic_batch() {
+    let model = with_attr(
+        with_attr(
+            with_domain(node("LinearRegressor", 1, 1), "ai.onnx.ml"),
+            "coefficients",
+            Attribute::Floats(vec![1.0; 6]),
+        ),
+        "targets",
+        Attribute::Int(2),
+    );
+    let vector = run(&model, vec![tin(DataType::Int64, vec![c(3)])], 18);
+    assert_eq!(out_shape(&vector), vec![c(1), c(2)]);
+    assert_eq!(out_dtype(&vector), DataType::Float32);
+    let matrix = run(&model, vec![tin(DataType::Int32, vec![sym(77), c(3)])], 18);
+    assert_eq!(out_shape(&matrix), vec![sym(77), c(2)]);
+    assert_eq!(out_dtype(&matrix), DataType::Float32);
+    assert_invalid(
+        try_run(&model, vec![f32in(vec![c(4)])], 18).unwrap_err(),
+        "LinearRegressor",
+        "require 3 features",
+    );
+    let bad_bias = with_attr(model, "intercepts", Attribute::Floats(vec![0.0]));
+    assert_invalid(
+        try_run(&bad_bias, vec![f32in(vec![c(3)])], 18).unwrap_err(),
+        "LinearRegressor",
+        "exactly 2 values",
     );
 }
 
@@ -1358,6 +1679,21 @@ fn matmul_contraction_mismatch_errors() {
         &mut interner,
     );
     assert!(res.is_err());
+}
+
+#[test]
+fn matmul_integer_promotes_vector_and_outputs_int32() {
+    let n = node("MatMulInteger", 2, 1);
+    let outs = run(
+        &n,
+        vec![
+            tin(DataType::Uint8, vec![c(3)]),
+            tin(DataType::Int8, vec![c(2), c(3), c(4)]),
+        ],
+        10,
+    );
+    assert_eq!(out_shape(&outs), vec![c(2), c(4)]);
+    assert_eq!(out_dtype(&outs), DataType::Int32);
 }
 
 #[test]
@@ -2665,6 +3001,34 @@ fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
 }
 
 #[test]
+fn contrib_linear_attention_infers_state_window_without_past() {
+    let node = with_domain(node("LinearAttention", 3, 2), "com.microsoft");
+    let node = with_attr(node, "q_num_heads", Attribute::Int(2));
+    let node = with_attr(node, "kv_num_heads", Attribute::Int(4));
+    let node = with_attr(node, "state_window", Attribute::Int(3));
+    let inputs = || {
+        vec![
+            tin(DataType::Float32, vec![sym(71), sym(72), c(6)]),
+            tin(DataType::Float32, vec![sym(71), sym(72), c(3)]),
+            tin(DataType::Float32, vec![sym(71), sym(72), c(20)]),
+        ]
+    };
+    let result = run(&node, inputs(), 1);
+    assert_eq!(out_shape(&result), vec![sym(71), sym(72), c(20)]);
+    let state = result[1].type_info.as_ref().unwrap();
+    assert_eq!(state.dtype, DataType::Float32);
+    assert_eq!(state.shape, vec![c(3), sym(71), c(4), c(3), c(5)]);
+    assert!(
+        try_run(
+            &with_attr(node, "state_window", Attribute::Int(-1)),
+            inputs(),
+            1
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn linear_attention_29_infers_independent_state_heads_and_trajectory() {
     let t = |dt, shape: &[i64]| tin(dt, shape.iter().copied().map(c).collect());
     let f16 = DataType::Float16;
@@ -2889,6 +3253,55 @@ fn squeeze_and_unsqueeze_static_axes_and_dynamic_axes() {
         24,
     );
     assert!(dynamic_axes[0].type_info.is_none());
+}
+
+#[test]
+fn elementary_contrib_output_shapes_follow_operator_contracts() {
+    let shape = vec![c(2), sym(0), c(5)];
+    let mut op = node("BiasAdd", 3, 1);
+    op.domain = "com.microsoft".into();
+    let output = run(
+        &op,
+        vec![
+            f32in(shape.clone()),
+            f32in(vec![c(5)]),
+            f32in(shape.clone()),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&output), shape);
+    let mut op = node("ScaledSiLU", 2, 1);
+    op.domain = "com.microsoft".into();
+    assert_eq!(
+        out_shape(&run(&op, vec![f32in(shape.clone()), f32in(vec![])], 1)),
+        shape
+    );
+    assert!(try_run(&op, vec![f32in(shape.clone()), f32in(vec![c(1)])], 1).is_err());
+    let mut op = node("IsAllFinite", 2, 1);
+    op.domain = "com.microsoft".into();
+    let output = run(&op, vec![f32in(shape), f32in(vec![c(0)])], 1);
+    assert!(out_shape(&output).is_empty());
+    assert_eq!(out_dtype(&output), DataType::Bool);
+}
+
+#[test]
+fn image_decoder_infers_channel_and_runtime_dimensions() {
+    let mut op = node("ImageDecoder", 1, 1);
+    for (format, channels) in [(b"RGB".as_slice(), 3), (b"BGR", 3), (b"Grayscale", 1)] {
+        op.attributes
+            .insert("pixel_format".into(), Attribute::String(format.to_vec()));
+        let output = run(&op, vec![tin(DataType::Uint8, vec![sym(0)])], 20);
+        let shape = out_shape(&output);
+        assert_eq!(shape.len(), 3);
+        assert!(shape[0].as_symbol().is_some());
+        assert!(shape[1].as_symbol().is_some());
+        assert_ne!(shape[0], shape[1]);
+        assert_eq!(shape[2], c(channels));
+        assert_eq!(out_dtype(&output), DataType::Uint8);
+    }
+    op.attributes
+        .insert("pixel_format".into(), Attribute::String(b"RGBA".to_vec()));
+    assert!(try_run(&op, vec![tin(DataType::Uint8, vec![sym(0)])], 20).is_err());
 }
 
 #[test]
@@ -5152,6 +5565,39 @@ fn conv_spatial_formula() {
 }
 
 #[test]
+fn quantized_conv_infers_weight_geometry_and_result_dtype() {
+    let x = || tin(DataType::Uint8, vec![sym(0), c(2), c(3), c(4)]);
+    let w = || tin(DataType::Int8, vec![c(4), c(1), c(2), c(2)]);
+    let node = |op, inputs| {
+        with_attr(
+            with_attr(node(op, inputs, 1), "strides", Attribute::Ints(vec![1, 2])),
+            "auto_pad",
+            Attribute::String("SAME_LOWER".into()),
+        )
+    };
+    let i32_out = run(&node("ConvInteger", 2), vec![x(), w()], 10);
+    let i8_out = run(
+        &node("QLinearConv", 8),
+        vec![
+            x(),
+            f32in(vec![]),
+            tin(DataType::Uint8, vec![]),
+            w(),
+            f32in(vec![c(4)]),
+            tin(DataType::Int8, vec![c(4)]),
+            f32in(vec![]),
+            tin(DataType::Int8, vec![]),
+        ],
+        10,
+    );
+    assert_eq!(out_dtype(&i32_out), DataType::Int32);
+    assert_eq!(out_dtype(&i8_out), DataType::Int8);
+    for out in [i32_out, i8_out] {
+        assert_eq!(out_shape(&out), vec![sym(0), c(4), c(3), c(2)]);
+    }
+}
+
+#[test]
 fn maxpool_spatial_formula() {
     // X [N, 64, 112, 112], kernel 3, stride 2, pad 1 -> [N, 64, 56, 56]
     let n = {
@@ -6949,6 +7395,13 @@ fn dft_v20_irfft_int32_length_on_nondefault_axis_and_dynamic_length() {
 
 #[test]
 fn stft_frame_length_window_and_onesided_default() {
+    let full_signal = run(
+        &node("STFT", 2, 1),
+        vec![f32in(vec![c(2), c(64), c(1)]), i64_scalar(4)],
+        17,
+    );
+    assert_eq!(out_shape(&full_signal), vec![c(2), c(1), c(33), c(2)]);
+
     // frame_length = 16, frame_step = 4, signal_length = 64, onesided default 1
     // -> frames = (64-16)/4 + 1 = 13, bins = 16/2 + 1 = 9.
     let mut frame_length_node = node("STFT", 4, 1);
@@ -8007,6 +8460,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Constant", 1),
     ("", "ConstantOfShape", 1),
     ("", "Conv", 1),
+    ("", "ConvInteger", 10),
     ("", "ConvTranspose", 1),
     ("", "Cos", 7),
     ("", "Cosh", 9),
@@ -8068,6 +8522,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "HardSwish", 14),
     ("", "Hardmax", 13),
     ("", "Identity", 1),
+    ("", "ImageDecoder", 20),
     ("", "InstanceNormalization", 6),
     ("", "IsInf", 10),
     ("", "IsNaN", 9),
@@ -8088,6 +8543,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "LpNormalization", 1),
     ("", "LpPool", 1),
     ("", "MatMul", 1),
+    ("", "MatMulInteger", 10),
     ("", "Max", 1),
     ("", "MaxPool", 1),
     ("", "MaxPool", 22),
@@ -8121,6 +8577,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Pack", 29),
     ("", "Pad", 1),
     ("", "Pow", 1),
+    ("", "QLinearConv", 10),
     ("", "QLinearMatMul", 10),
     ("", "QuantizeLinear", 10),
     ("", "QuantizeLinear", 13),
@@ -8221,19 +8678,30 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Unpack", 29),
     ("", "Unsqueeze", 1),
     ("", "Unsqueeze", 13),
+    ("", "Upsample", 1),
+    ("", "Upsample", 7),
+    ("", "Upsample", 9),
     ("", "Where", 1),
     ("", "Xor", 1),
     ("ai.onnx.ml", "ArrayFeatureExtractor", 1),
     ("ai.onnx.ml", "Binarizer", 1),
     ("ai.onnx.ml", "CategoryMapper", 1),
+    ("ai.onnx.ml", "FeatureVectorizer", 1),
     ("ai.onnx.ml", "Imputer", 1),
     ("ai.onnx.ml", "LabelEncoder", 1),
     ("ai.onnx.ml", "LabelEncoder", 2),
     ("ai.onnx.ml", "LabelEncoder", 4),
+    ("ai.onnx.ml", "LinearClassifier", 1),
+    ("ai.onnx.ml", "LinearRegressor", 1),
     ("ai.onnx.ml", "Normalizer", 1),
+    ("ai.onnx.ml", "OneHotEncoder", 1),
+    ("ai.onnx.ml", "SVMClassifier", 1),
+    ("ai.onnx.ml", "SVMRegressor", 1),
     ("ai.onnx.ml", "Scaler", 1),
     ("com.microsoft", "Attention", 1),
+    ("com.microsoft", "BiasAdd", 1),
     ("com.microsoft", "BiasGelu", 1),
+    ("com.microsoft", "CDist", 1),
     ("com.microsoft", "CausalConvWithState", 1),
     ("com.microsoft", "CompressedSparseAttention", 1),
     ("com.microsoft", "FastGelu", 1),
@@ -8241,21 +8709,34 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "FusedGemm", 1),
     ("com.microsoft", "FusedMatMul", 1),
     ("com.microsoft", "FusedMatMulBias", 1),
+    ("com.microsoft", "GatedAdd", 1),
+    ("com.microsoft", "GatedDeltaNet", 1),
+    ("com.microsoft", "GatedRMSNorm", 1),
     ("com.microsoft", "GatherBlockQuantized", 1),
     ("com.microsoft", "Gelu", 1),
     ("com.microsoft", "GroupQueryAttention", 1),
+    ("com.microsoft", "Inverse", 1),
+    ("com.microsoft", "IsAllFinite", 1),
     ("com.microsoft", "LayerNormalization", 1),
     ("com.microsoft", "LinearAttention", 1),
+    ("com.microsoft", "LinearAttentionGate", 1),
+    ("com.microsoft", "MRotaryEmbedding", 1),
+    ("com.microsoft", "MatMulBlockQuantizedFp4Weight", 1),
+    ("com.microsoft", "MatMulBlockQuantizedFp8Weight", 1),
     ("com.microsoft", "MatMulNBits", 1),
     ("com.microsoft", "MoE", 1),
     ("com.microsoft", "MultiHeadAttention", 1),
+    ("com.microsoft", "PackedMultiHeadAttention", 1),
+    ("com.microsoft", "PagedAttention", 1),
     ("com.microsoft", "QMoE", 1),
     ("com.microsoft", "QuickGelu", 1),
     ("com.microsoft", "RotaryEmbedding", 1),
+    ("com.microsoft", "ScaledSiLU", 1),
     ("com.microsoft", "Silu", 1),
     ("com.microsoft", "SimplifiedLayerNormalization", 1),
     ("com.microsoft", "SkipLayerNormalization", 1),
     ("com.microsoft", "SkipSimplifiedLayerNormalization", 1),
+    ("com.microsoft", "VarlenCausalConvWithState", 1),
     ("pkg.nxrt._private", "AffineQuantizedGather", 1),
     ("pkg.nxrt._private", "AffineQuantizedGroupedMatMul", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMul", 1),
@@ -8269,6 +8750,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
+    ("pkg.onnax", "SumToShape", 1),
 ];
 
 /// `""` is the normalized spelling of the default ONNX domain (see

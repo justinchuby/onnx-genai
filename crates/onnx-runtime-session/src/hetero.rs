@@ -950,6 +950,46 @@ pub fn plan(
     plan_assigned(graph, legalized, providers, placement)
 }
 
+pub(crate) fn contains_model_function_calls(graph: &Graph) -> bool {
+    fn contains(graph: &Graph, inherited_catalog: &Graph) -> bool {
+        let catalog = if graph.model_functions.is_empty() {
+            inherited_catalog
+        } else {
+            graph
+        };
+        graph.nodes.values().any(|node| {
+            catalog
+                .model_functions
+                .contains_key(&model_function_key(node))
+        }) || graph
+            .subgraphs
+            .values()
+            .any(|subgraph| contains(subgraph, catalog))
+    }
+    contains(graph, graph)
+}
+
+/// Expand model-local calls that did not acquire a kernel in the primary
+/// provider's graph pass. The single-provider path shares the same bounded ONNX
+/// IR legalization used by heterogeneous placement.
+pub(crate) fn legalize_declined_model_functions(
+    graph: &mut Graph,
+    provider: &Arc<dyn ExecutionProvider>,
+    limits: &OnnxLoadLimits,
+) -> Result<bool> {
+    if !contains_model_function_calls(graph) {
+        return Ok(false);
+    }
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::clone(provider),
+    }];
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    budget.graph(graph, 0)?;
+    let bound = function_like_node_bound(graph) + graph.model_functions.len();
+    legalize_function_fallbacks(graph, &providers, bound, &mut budget, 0)
+}
+
 fn legalize_for_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],

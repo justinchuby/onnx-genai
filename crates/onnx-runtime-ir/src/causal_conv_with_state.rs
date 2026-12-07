@@ -23,6 +23,14 @@ impl Dilation {
         }
     }
 
+    pub fn from_value(value: i64) -> Result<Self, String> {
+        if value > 0 {
+            Ok(Self(value))
+        } else {
+            Err(format!("dilation must be positive, got {value}"))
+        }
+    }
+
     pub fn value(self) -> i64 {
         self.0
     }

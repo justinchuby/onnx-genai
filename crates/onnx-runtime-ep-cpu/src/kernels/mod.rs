@@ -554,6 +554,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("IsInf", "") | ("IsNaN", "") => FLOAT_DTYPES,
         ("EyeLike", "") => onnx_runtime_ir::eye_like::DTYPES,
         ("Det", "") => onnx_runtime_ep_api::det::DTYPES,
+        ("CDist" | "Inverse", "com.microsoft") => &[DataType::Float64],
 
         // Quantization: specific types but advertise broad.
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::DTYPES,
@@ -732,6 +733,7 @@ pub mod logical;
 pub mod lp_normalization;
 pub mod matmul;
 pub mod matmul_nbits;
+mod matrix_ops;
 pub mod moe;
 pub mod movement_ops;
 pub mod msft_attention;
@@ -1273,6 +1275,13 @@ pub(crate) fn build_cpu_registry_with_resources(
             OpKey::new(name, "", 29),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(bit_packing::Factory),
+        );
+    }
+    for name in ["CDist", "Inverse"] {
+        rec.register(
+            OpKey::new(name, "com.microsoft", 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(matrix_ops::Factory),
         );
     }
     rec.register(

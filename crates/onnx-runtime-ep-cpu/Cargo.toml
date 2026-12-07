@@ -63,9 +63,9 @@ libm = "0.2"
 [build-dependencies]
 cc = "1"
 
-# Linux and Android use the crate-local, syscall-ABI-typed futex wrapper. Other
+# Linux, Android, and Emscripten use their native futex interfaces. Other
 # platforms retain atomic-wait's __ulock/WaitOnAddress/_umtx implementations.
-[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "android", target_os = "emscripten")))'.dependencies]
 atomic-wait = "1"
 
 # Windows NUMA topology discovery (GetLogicalProcessorInformationEx) and

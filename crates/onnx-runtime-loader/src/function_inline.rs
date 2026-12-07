@@ -78,7 +78,7 @@ use prost::Message;
 /// [`DataType::Undefined`] where unknown). Returning `true` keeps the node;
 /// `false` (or an unresolved dtype the caller declines on) inlines it, so the
 /// default behavior is preserved for every op no kernel claims.
-pub type KeepAsOp<'a> = dyn Fn(&Node, u64, &[DataType]) -> bool + 'a;
+pub type KeepAsOp<'a> = dyn Fn(&Node, u64, &[DataType], &FunctionProto, bool) -> bool + 'a;
 
 /// Cold expansion guard. Visits include function-call nodes and transient cloned
 /// body nodes, so even an acyclic function DAG with no final outputs is bounded.
@@ -707,7 +707,12 @@ struct InlineFilter<'a> {
 impl InlineFilter<'_> {
     /// Whether `np` (already known to match a declared function) should be kept
     /// as an op rather than inlined.
-    fn should_keep(&self, np: &NodeProto) -> bool {
+    fn should_keep(
+        &self,
+        np: &NodeProto,
+        function: &FunctionProto,
+        funcs: &HashMap<FnKey, &FunctionProto>,
+    ) -> bool {
         let node = claim_view_node(np);
         let opset = self
             .opset_of
@@ -724,7 +729,11 @@ impl InlineFilter<'_> {
                     .unwrap_or(DataType::Undefined)
             })
             .collect();
-        (self.keep_as_op)(&node, opset, &dtypes)
+        let local_calls =
+            onnx_runtime_ir::function_has_local_calls(function, |domain, name, overload| {
+                funcs.contains_key(&(domain.to_owned(), name.to_owned(), overload.to_owned()))
+            });
+        (self.keep_as_op)(&node, opset, &dtypes, function, local_calls)
     }
 }
 
@@ -1142,7 +1151,7 @@ fn expand_node(
         // Keep-as-op: a fused kernel claims this call, so leave it as an op node
         // for the executor to dispatch (still inline any control-flow subgraph
         // bodies it carries, for generality).
-        if filter.is_some_and(|f| f.should_keep(node)) {
+        if filter.is_some_and(|f| f.should_keep(node, func, funcs)) {
             sink.push(inline_subgraph_attrs(
                 node,
                 funcs,
@@ -1772,7 +1781,7 @@ mod expansion_limit_tests {
             expanded_nodes: NonZeroUsize::new(3).unwrap(),
             ..Default::default()
         };
-        let result = inline_functions_filtered(&source, &|_, _, _| true, &limits).unwrap();
+        let result = inline_functions_filtered(&source, &|_, _, _, _, _| true, &limits).unwrap();
         assert_eq!(result.graph.as_ref().unwrap().node[0].op_type, "Top");
     }
     #[test]

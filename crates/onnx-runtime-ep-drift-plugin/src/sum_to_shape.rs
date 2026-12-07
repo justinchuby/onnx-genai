@@ -1,0 +1,237 @@
+use std::{
+    ffi::{c_char, c_void},
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::{DataType, Node, Shape};
+
+use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
+
+pub(super) type Compile =
+    unsafe extern "C" fn(*const i32, *const i32, usize, *mut c_char, usize) -> *mut c_void;
+
+pub(super) fn matches(node: &Node, opset: u64) -> bool {
+    node.domain == "pkg.onnax" && node.op_type == "SumToShape" && opset == 1
+}
+
+fn failure(reason: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift SumToShape: {reason}"))
+}
+
+fn storage(dtype: DataType) -> Option<i32> {
+    match dtype {
+        DataType::Float32 => Some(0),
+        DataType::Float16 => Some(1),
+        DataType::BFloat16 => Some(2),
+        _ => None,
+    }
+}
+
+pub(super) fn admit(node: &Node, shapes: &[Shape], types: &[DataType]) -> Result<()> {
+    if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !node.attributes.is_empty()
+    {
+        return Err(failure(
+            "expected a gradient, target shape, and one output with no attributes",
+        ));
+    }
+    if !matches!(types, [grad, DataType::Int64] if storage(*grad).is_some()) {
+        return Err(failure(
+            "expected FP32, FP16 or BF16 gradient and INT64 target shape",
+        ));
+    }
+    if !matches!(shapes, [grad, target] if matches!(target.as_slice(), [len]
+        if len.as_static().is_none_or(|len| len <= grad.len())))
+    {
+        return Err(failure(
+            "target shape must be a vector no longer than the gradient rank",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(SumToShape {
+        backend,
+        compiled: Mutex::new(None),
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct Plan {
+    geometry: [i32; 3],
+    // Each reduction is the width axis of a contiguous [outer, reduce, inner] view.
+    stages: Vec<[i32; 3]>,
+}
+
+impl Plan {
+    fn new(gradient: &TensorView<'_>, target: &[usize], dtype: i32) -> Result<Self> {
+        let count = |dims: &[usize]| -> Result<usize> {
+            if dims.contains(&0) {
+                return Ok(0);
+            }
+            dims.iter()
+                .try_fold(1usize, |size, &dim| size.checked_mul(dim))
+                .filter(|&size| size <= (i32::MAX - 3) as usize)
+                .ok_or_else(|| failure("gradient or target exceeds GPU addressing limits"))
+        };
+        let leading = gradient
+            .shape
+            .len()
+            .checked_sub(target.len())
+            .ok_or_else(|| failure("target rank exceeds gradient rank"))?;
+        for (axis, (&desired, &actual)) in target.iter().zip(&gradient.shape[leading..]).enumerate()
+        {
+            if desired != 1 && desired != actual {
+                return Err(failure(format_args!(
+                    "target dimension {axis} is {desired}, which cannot broadcast to gradient dimension {actual}"
+                )));
+            }
+        }
+        let (input_count, output_count) = (count(gradient.shape)?, count(target)?);
+        let mut stages = Vec::new();
+        if input_count != 0 && output_count != 0 {
+            let (mut outer, mut inner) = (input_count, 1);
+            for (axis, &original) in gradient.shape.iter().enumerate().rev() {
+                outer /= original;
+                let dimension = axis.checked_sub(leading).map_or(1, |i| target[i]);
+                if original != dimension {
+                    stages.push([outer as i32, original as i32, inner as i32]);
+                }
+                inner *= dimension;
+            }
+        }
+        Ok(Self {
+            geometry: [input_count as i32, output_count as i32, dtype],
+            stages,
+        })
+    }
+}
+
+struct SumToShape {
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(Plan, DeviceGraph)>>,
+}
+
+impl Kernel for SumToShape {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [gradient, shape] = inputs else {
+            return Err(failure("expected gradient and target shape inputs"));
+        };
+        let [output] = outputs else {
+            return Err(failure("expected exactly one output"));
+        };
+        let dtype = storage(gradient.dtype)
+            .ok_or_else(|| failure("gradient must be FP32, FP16 or BF16"))?;
+        if [gradient, shape].iter().any(|input| {
+            input.is_absent() || !input.is_contiguous() || !input.device.is_host_accessible()
+        }) || output.is_absent()
+            || !output.is_contiguous()
+            || !output.device.is_host_accessible()
+            || output.dtype != gradient.dtype
+            || shape.dtype != DataType::Int64
+            || shape.shape.len() != 1
+        {
+            return Err(failure(
+                "expected dense, host-accessible gradient, INT64 shape vector and matching output",
+            ));
+        }
+        gradient.validate()?;
+        shape.validate()?;
+        output.validate()?;
+        let target = if shape.shape[0] == 0 {
+            Vec::new()
+        } else {
+            let pointer = shape.data_ptr::<i64>();
+            if !pointer.is_aligned() {
+                return Err(failure("target shape requires aligned INT64 elements"));
+            }
+            // SAFETY: the validated tensor is a dense vector of INT64 values.
+            unsafe { std::slice::from_raw_parts(pointer, shape.shape[0]) }
+                .iter().enumerate()
+                .map(|(i, &dimension)| {
+                    i32::try_from(dimension).ok().filter(|&value| value >= 0)
+                        .map(|value| value as usize)
+                        .ok_or_else(|| failure(format_args!(
+                            "target dimension {i} must be a nonnegative int32 value; got {dimension}"
+                        )))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let plan = Plan::new(gradient, &target, dtype)?;
+        if output.shape != target {
+            return Err(failure(format_args!(
+                "output shape {:?} must match target {target:?}",
+                output.shape
+            )));
+        }
+        let out_bytes = output.byte_size();
+        if out_bytes == 0 {
+            return Ok(());
+        }
+        let destination = output.data_ptr_mut::<u8>();
+        if plan.geometry[0] == plan.geometry[1] && plan.stages.is_empty() {
+            // SAFETY: the validated gradient and output cover the same number of bytes.
+            // This is an identity view, so the data preserve every original bit.
+            unsafe { std::ptr::copy(gradient.data_ptr::<u8>(), destination, out_bytes) };
+            return Ok(());
+        }
+        let source = if gradient.byte_size() == 0 {
+            &[]
+        } else {
+            // SAFETY: the gradient is a validated, nonempty dense host tensor.
+            unsafe { std::slice::from_raw_parts(gradient.data_ptr::<u8>(), gradient.byte_size()) }
+        };
+        let mut cache = self
+            .compiled
+            .lock()
+            .map_err(|_| failure("compiled graph lock is poisoned"))?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((key, graph)) if *key == plan => graph,
+            _ => {
+                // SAFETY: both live arrays match the descriptor understood by the native compiler.
+                let handle = unsafe {
+                    (self.backend.compile_sum_to_shape)(
+                        plan.geometry.as_ptr(),
+                        plan.stages.as_ptr().cast(),
+                        plan.stages.len(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &cache
+                    .insert((
+                        plan,
+                        DeviceGraph {
+                            backend: Arc::clone(&self.backend),
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile SumToShape", &error))?,
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: the output is validated for this byte count; word staging handles alignment
+        // and the zero placeholder for an empty gradient.
+        unsafe {
+            with_word_buffers(source, destination, out_bytes, |src, dst| {
+                let result = (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    [src.cast()].as_ptr(),
+                    [dst.cast()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                );
+                if result != 0 {
+                    Err(diagnostic("execute SumToShape", &error))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+}

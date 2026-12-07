@@ -68,6 +68,13 @@ fn unsupported_attribute(name: &str, value: &str, expected: &str) -> EpError {
 
 impl KernelFactory for ResizeFactory {
     fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(self.parse(node)?))
+    }
+}
+
+impl ResizeFactory {
+    /// Parse the ONNX sampling attributes for a CPU or device kernel.
+    pub fn parse(&self, node: &Node) -> Result<ResizeKernel> {
         let mode = match node
             .attr("mode")
             .and_then(Attribute::as_str)
@@ -148,7 +155,7 @@ impl KernelFactory for ResizeFactory {
             }
         };
 
-        Ok(Box::new(ResizeKernel {
+        Ok(ResizeKernel {
             since_version: self.since_version,
             mode,
             coordinate_mode,
@@ -176,7 +183,7 @@ impl KernelFactory for ResizeFactory {
                 .and_then(Attribute::as_ints)
                 .map(<[i64]>::to_vec),
             aspect_policy,
-        }))
+        })
     }
 }
 
@@ -513,25 +520,37 @@ impl ResizeKernel {
     }
 }
 
-impl Kernel for ResizeKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+/// Validated per-axis samples shared by CPU execution and GPU upload.
+pub struct ResizeSamplingTables {
+    pub sample_maps: Vec<Vec<Vec<(usize, f64)>>>,
+    pub outside_maps: Vec<Vec<bool>>,
+    pub nearest: bool,
+    pub extrapolation: f32,
+}
+
+impl ResizeKernel {
+    /// Compute ONNX sampling coordinates and weights without reading X data.
+    pub fn sampling_tables(
+        &self,
+        inputs: &[TensorView],
+        output_shape: &[usize],
+    ) -> Result<ResizeSamplingTables> {
         if self.since_version == 10 {
-            check_arity(OP, inputs, outputs, 2, 2, 1)?;
-        } else {
-            check_arity(OP, inputs, outputs, 1, 4, 1)?;
+            if inputs.len() != 2 {
+                return Err(EpError::KernelFailed(format!(
+                    "{OP}: expected X and scales for opset 10"
+                )));
+            }
+        } else if !(1..=4).contains(&inputs.len()) {
+            return Err(EpError::KernelFailed(format!(
+                "{OP}: expected up to four input slots"
+            )));
         }
         if self.antialias {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: antialias=1 is not implemented by the native CPU kernel. \
                      WHY: ONNX antialiasing uses a widened reconstruction filter, not ordinary \
                      point interpolation. HOW: set antialias=0 or route this node to another EP."
-            )));
-        }
-        if inputs[0].dtype != outputs[0].dtype {
-            return Err(EpError::KernelFailed(format!(
-                "{OP}: WHAT: input dtype {:?} differs from output dtype {:?}. \
-                 WHY: Resize preserves the element type. HOW: allocate Y with X's dtype.",
-                inputs[0].dtype, outputs[0].dtype
             )));
         }
         if inputs[0].shape.contains(&0) {
@@ -584,7 +603,7 @@ impl Kernel for ResizeKernel {
 
         let effective_scales = self.validate_output_shape(
             inputs[0].shape,
-            outputs[0].shape,
+            output_shape,
             &axes,
             scales_data.as_deref(),
             sizes_data.as_deref(),
@@ -612,26 +631,21 @@ impl Kernel for ResizeKernel {
             vec![0.0; 2 * axes.len()]
         };
 
-        let input = to_dense_f32_widen(OP, &inputs[0])?;
-        let input_strides = contiguous_strides(inputs[0].shape)?;
-        let output_numel = checked_numel(outputs[0].shape, "output")?;
-        let mut output = Vec::with_capacity(output_numel);
-        let mut output_index = vec![0usize; outputs[0].shape.len()];
-        let mut axis_positions = vec![None; output_index.len()];
+        let mut axis_positions = vec![None; output_shape.len()];
         for (position, &axis) in axes.iter().enumerate() {
             axis_positions[axis] = Some(position);
         }
-        let mut sample_maps = Vec::with_capacity(output_index.len());
-        let mut outside_maps = Vec::with_capacity(output_index.len());
-        for axis in 0..output_index.len() {
-            let mut axis_samples = Vec::with_capacity(outputs[0].shape[axis]);
-            let mut axis_outside = Vec::with_capacity(outputs[0].shape[axis]);
-            for output_axis_index in 0..outputs[0].shape[axis] {
+        let mut sample_maps = Vec::with_capacity(output_shape.len());
+        let mut outside_maps = Vec::with_capacity(output_shape.len());
+        for axis in 0..output_shape.len() {
+            let mut axis_samples = Vec::with_capacity(output_shape[axis]);
+            let mut axis_outside = Vec::with_capacity(output_shape[axis]);
+            for output_axis_index in 0..output_shape[axis] {
                 if let Some(position) = axis_positions[axis] {
                     let coordinate = self.coordinate(
                         output_axis_index,
                         inputs[0].shape[axis],
-                        outputs[0].shape[axis],
+                        output_shape[axis],
                         effective_scales[axis],
                         roi[position],
                         roi[axes.len() + position],
@@ -650,6 +664,37 @@ impl Kernel for ResizeKernel {
             sample_maps.push(axis_samples);
             outside_maps.push(axis_outside);
         }
+
+        Ok(ResizeSamplingTables {
+            sample_maps,
+            outside_maps,
+            nearest: self.mode == Mode::Nearest,
+            extrapolation: self.extrapolation_value,
+        })
+    }
+}
+
+impl Kernel for ResizeKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        check_arity(OP, inputs, outputs, 1, 4, 1)?;
+        if inputs[0].dtype != outputs[0].dtype {
+            return Err(EpError::KernelFailed(format!(
+                "{OP}: WHAT: input dtype {:?} differs from output dtype {:?}. \
+                 WHY: Resize preserves the element type. HOW: allocate Y with X's dtype.",
+                inputs[0].dtype, outputs[0].dtype
+            )));
+        }
+        let input_strides = contiguous_strides(inputs[0].shape)?;
+        let output_numel = checked_numel(outputs[0].shape, "output")?;
+        let plan = self.sampling_tables(inputs, outputs[0].shape)?;
+        let input = to_dense_f32_widen(OP, &inputs[0])?;
+        let mut output = Vec::with_capacity(output_numel);
+        let mut output_index = vec![0usize; outputs[0].shape.len()];
+        let ResizeSamplingTables {
+            sample_maps,
+            outside_maps,
+            ..
+        } = plan;
 
         if self.mode == Mode::Nearest {
             let output_shape = outputs[0].shape.to_vec();

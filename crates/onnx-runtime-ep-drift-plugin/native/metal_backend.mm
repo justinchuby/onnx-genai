@@ -4,6 +4,8 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 #include "ml_drift/metal/environment.h"
@@ -21,27 +24,20 @@
 namespace nxrt_drift {
 namespace {
 
-struct MetalDevice {
-  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  id<MTLCommandQueue> queue = [device newCommandQueue];
-  std::mutex shared_copy_mutex;
-  id<MTLComputePipelineState> shared_copy = nil;
+bool MetalTimingEnabled() {
+  static const bool enabled = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
+  return enabled;
+}
 
-  id<MTLComputePipelineState> SharedCopyPipeline() {
-    std::lock_guard<std::mutex> lock(shared_copy_mutex);
-    if (shared_copy)
-      return shared_copy;
-    constexpr const char *source = R"(
+constexpr const char *kSharedCopySource = R"(
 #include <metal_stdlib>
 using namespace metal;
 struct Parameters {
   uint height, width, channels, batch_stride, height_stride, width_stride;
   uint slice_stride, count, pack;
 };
-kernel void nxrt_copy_drift_tensor(device uint *logical [[buffer(0)]],
-                                   device uint *packed [[buffer(1)]],
-                                   constant Parameters &p [[buffer(2)]],
-                                   uint index [[thread_position_in_grid]]) {
+inline void copy_word(device uint *logical, device uint *packed,
+                      constant Parameters &p, uint index) {
   if (index >= p.count) return;
   uint row_channels = p.pack ? (p.channels + 3) / 4 * 4 : p.channels;
   uint channel = index % row_channels;
@@ -58,10 +54,67 @@ kernel void nxrt_copy_drift_tensor(device uint *logical [[buffer(0)]],
     logical[index] = packed[packed_index];
   }
 }
+kernel void nxrt_copy_drift_tensor(device uint *logical [[buffer(0)]],
+                                   device uint *packed [[buffer(1)]],
+                                   constant Parameters &p [[buffer(2)]],
+                                   uint index [[thread_position_in_grid]]) {
+  copy_word(logical, packed, p, index);
+}
+#if NXRT_BATCH_COPY
+struct CopyEntry {
+  device uint *logical;
+  device uint *packed;
+  Parameters params;
+  uint reserved;
+};
+kernel void nxrt_copy_drift_tensors(constant CopyEntry *copies [[buffer(0)]],
+                                    uint2 position [[thread_position_in_grid]]) {
+  constant CopyEntry &copy = copies[position.y];
+  copy_word(copy.logical, copy.packed, copy.params, position.x);
+}
+#endif
 )";
+
+struct MetalDevice {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  std::mutex shared_copy_mutex;
+  id<MTLComputePipelineState> shared_copy = nil;
+  std::once_flag batch_copy_once;
+  id<MTLComputePipelineState> batch_copy = nil;
+
+  id<MTLComputePipelineState> BatchCopyPipeline() {
+    static const bool force_serial =
+        std::getenv("NXRT_DRIFT_METAL_SERIAL_SHARED_COPY") != nullptr;
+    if (force_serial)
+      return nil;
+    std::call_once(batch_copy_once, [&] {
+      if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+        if (![device supportsFamily:MTLGPUFamilyMetal3] ||
+            device.argumentBuffersSupport != MTLArgumentBuffersTier2)
+          return;
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_0;
+        options.preprocessorMacros = @{@"NXRT_BATCH_COPY" : @1};
+        id<MTLLibrary> library =
+            [device newLibraryWithSource:[NSString stringWithUTF8String:kSharedCopySource]
+                                 options:options
+                                   error:nullptr];
+        id<MTLFunction> copy = [library newFunctionWithName:@"nxrt_copy_drift_tensors"];
+        if (copy)
+          batch_copy = [device newComputePipelineStateWithFunction:copy error:nullptr];
+      }
+    });
+    return batch_copy;
+  }
+
+  id<MTLComputePipelineState> SharedCopyPipeline() {
+    std::lock_guard<std::mutex> lock(shared_copy_mutex);
+    if (shared_copy)
+      return shared_copy;
     NSError *error = nil;
     id<MTLLibrary> library =
-        [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+        [device newLibraryWithSource:[NSString stringWithUTF8String:kSharedCopySource]
                              options:nil
                                error:&error];
     id<MTLFunction> copy =
@@ -148,6 +201,7 @@ struct SharedCopy {
   } params;
   std::shared_ptr<MetalSharedTensor> logical;
   ml_drift::metal::GPUResourcesWithValue::BufferParameter packed;
+  uint64_t packed_bytes;
 };
 
 SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
@@ -204,32 +258,140 @@ SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
            static_cast<uint32_t>(pack ? packed_count : logical_count),
            pack ? 1u : 0u},
           std::move(shared),
-          target};
+          target, packed_count * sizeof(uint32_t)};
 }
 
-void EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
+// The Metal 3 argument buffer layout is the natural C layout of two GPU
+// addresses followed by the existing by-value transfer parameters.
+struct alignas(8) BatchCopyEntry {
+  uint64_t logical, packed;
+  SharedCopy::Parameters params;
+  uint32_t reserved;
+};
+static_assert(sizeof(BatchCopyEntry) == 56);
+constexpr size_t kMaxBatchCopies = 64;
+static_assert(kMaxBatchCopies * sizeof(BatchCopyEntry) <= 4096);
+
+struct AddressRange {
+  uint64_t start, end;
+  bool writes;
+};
+
+bool HasAliasedWrites(std::array<AddressRange, 2 * kMaxBatchCopies> &ranges,
+                      size_t count) {
+  std::sort(ranges.begin(), ranges.begin() + count,
+            [](const auto &a, const auto &b) { return a.start < b.start; });
+  uint64_t read_end = 0, write_end = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto &range = ranges[i];
+    if (range.start < write_end || (range.writes && range.start < read_end))
+      return true;
+    auto &end = range.writes ? write_end : read_end;
+    end = std::max(end, range.end);
+  }
+  return false;
+}
+
+bool EncodeSharedBatch(id<MTLComputeCommandEncoder> encoder,
+                       id<MTLComputePipelineState> pipeline,
+                       const SharedCopy *copies, size_t count, uint32_t width)
+    API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0)) {
+  std::array<BatchCopyEntry, kMaxBatchCopies> entries;
+  std::array<AddressRange, 2 * kMaxBatchCopies> ranges;
+  id<MTLResource> reads[kMaxBatchCopies];
+  id<MTLResource> writes[kMaxBatchCopies];
+  for (size_t i = 0; i < count; ++i) {
+    const auto &copy = copies[i];
+    id<MTLBuffer> logical = copy.logical->buffer;
+    id<MTLBuffer> packed = copy.packed.handle;
+    if (logical.gpuAddress == 0 || packed.gpuAddress == 0)
+      return false;
+    const uint64_t packed_start = packed.gpuAddress + copy.packed.offset;
+    entries[i] = {logical.gpuAddress, packed_start, copy.params, 0};
+    ranges[2 * i] = {entries[i].logical, entries[i].logical + logical.length,
+                     !copy.params.pack};
+    ranges[2 * i + 1] = {packed_start, packed_start + copy.packed_bytes,
+                         copy.params.pack != 0};
+    reads[i] = copy.params.pack ? logical : packed;
+    writes[i] = copy.params.pack ? packed : logical;
+  }
+  // The original dispatches have serial semantics. In-place aliases and
+  // overlapping writes retain that ordering rather than racing in one grid.
+  if (HasAliasedWrites(ranges, 2 * count))
+    return false;
+
+  [encoder useResources:reads count:count usage:MTLResourceUsageRead];
+  [encoder useResources:writes count:count usage:MTLResourceUsageWrite];
+  [encoder setComputePipelineState:pipeline];
+  [encoder setBytes:entries.data() length:count * sizeof(entries[0]) atIndex:0];
+  const NSUInteger lanes = pipeline.threadExecutionWidth;
+  [encoder dispatchThreadgroups:MTLSizeMake((size_t(width) + lanes - 1) / lanes,
+                                           count, 1)
+          threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
+  return true;
+}
+
+size_t EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
                         const std::vector<SharedCopy> &copies) {
   if (copies.empty())
-    return;
-  id<MTLComputePipelineState> pipeline = device.SharedCopyPipeline();
+    return 0;
+  size_t dispatches = 0;
+  id<MTLComputePipelineState> serial = nil;
+  bool serial_selected = false;
+  id<MTLComputePipelineState> batch = copies.size() >= 4 ? device.BatchCopyPipeline() : nil;
   id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
   if (!encoder) {
     throw std::runtime_error(
         "Metal could not encode ML Drift shared tensor transfers");
   }
-  [encoder setComputePipelineState:pipeline];
-  for (const auto &copy : copies) {
-    [encoder setBuffer:copy.logical->buffer offset:0 atIndex:0];
-    [encoder setBuffer:copy.packed.handle offset:copy.packed.offset atIndex:1];
-    [encoder setBytes:&copy.params length:sizeof(copy.params) atIndex:2];
-    const NSUInteger width = pipeline.threadExecutionWidth;
-    [encoder dispatchThreadgroups:MTLSizeMake(
-                                      (size_t(copy.params.count) + width - 1) /
-                                          width,
-                                      1, 1)
-            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+  for (size_t start = 0; start < copies.size();) {
+    size_t end = start + 1;
+    if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+      if (batch) {
+        uint32_t min_count = copies[start].params.count;
+        uint32_t max_count = min_count;
+        while (end < copies.size() && end - start < kMaxBatchCopies) {
+          const uint32_t next = copies[end].params.count;
+          const auto lo = std::min(min_count, next);
+          const auto hi = std::max(max_count, next);
+          if (hi > uint64_t(lo) * 2)
+            break;
+          min_count = lo;
+          max_count = hi;
+          ++end;
+        }
+        if (end - start >= 4 &&
+            EncodeSharedBatch(encoder, batch, copies.data() + start,
+                              end - start, max_count)) {
+          ++dispatches;
+          serial_selected = false;
+          start = end;
+          continue;
+        }
+      }
+    }
+    if (!serial)
+      serial = device.SharedCopyPipeline();
+    if (!serial_selected) {
+      [encoder setComputePipelineState:serial];
+      serial_selected = true;
+    }
+    const NSUInteger lanes = serial.threadExecutionWidth;
+    dispatches += end - start;
+    for (; start < end; ++start) {
+      const auto &copy = copies[start];
+      [encoder setBuffer:copy.logical->buffer offset:0 atIndex:0];
+      [encoder setBuffer:copy.packed.handle offset:copy.packed.offset atIndex:1];
+      [encoder setBytes:&copy.params length:sizeof(copy.params) atIndex:2];
+      [encoder dispatchThreadgroups:MTLSizeMake(
+                                        (size_t(copy.params.count) + lanes - 1) /
+                                            lanes,
+                                        1, 1)
+              threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
+    }
   }
   [encoder endEncoding];
+  return dispatches;
 }
 
 struct MetalUpload {
@@ -272,6 +434,15 @@ public:
   void Compile(const ml_drift::CreateGpuModelInfo &options,
                ml_drift::GpuModel &model) override {
     @autoreleasepool {
+      if (MetalTimingEnabled()) {
+        timing_graph_nodes_ = model.nodes.size();
+        if (!model.nodes.empty()) {
+          const auto &first = model.nodes.front();
+          timing_first_op_ = first.op_name.empty() ? first.name : first.op_name;
+          const auto &last = model.nodes.back();
+          timing_last_op_ = last.op_name.empty() ? last.name : last.op_name;
+        }
+      }
       Check("Compile ML Drift Metal graph",
             inference_.InitFromGpuModel(options, &model, &environment_));
     }
@@ -283,15 +454,16 @@ public:
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
     @autoreleasepool {
-      static const bool trace =
-          std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
+      const bool trace = MetalTimingEnabled();
       using Clock = std::chrono::steady_clock;
       const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
+      constexpr size_t min_staged_bytes = 64 * 1024;
       output_staging_.resize(output_ids.size());
+      input_staging_.resize(input_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (auto shared = LookupSharedTensor(outputs[i])) {
           shared_outputs.push_back(PrepareSharedCopy(
@@ -302,20 +474,13 @@ public:
         }
         // Large slice-major outputs otherwise require a scalar CPU unpack.
         // Read back a contiguous logical tensor through reusable staging.
-        constexpr size_t min_staged_bytes = 64 * 1024;
         const size_t bytes =
             size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
         auto *tensor = inference_.GetTensor(output_ids[i]);
         if (bytes >= min_staged_bytes && tensor &&
             tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer) {
           auto &staging = output_staging_[i];
-          if (!staging) {
-            id<MTLBuffer> buffer =
-                [device_->device newBufferWithLength:bytes
-                                             options:MTLResourceStorageModeShared];
-            if (buffer && buffer.contents)
-              staging = std::make_shared<MetalSharedTensor>(device_, buffer);
-          }
+          EnsureStaging(bytes, staging);
           if (staging) {
             shared_outputs.push_back(PrepareSharedCopy(
                 staging, *device_, tensor, output_ports[i], false));
@@ -334,6 +499,24 @@ public:
           shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
                                                     tensor, port, true));
           continue;
+        }
+        // Copy a large host input once into reusable shared storage. The
+        // same GPU pack operation used for shared Session inputs converts
+        // the logical layout into the allocated inference tensor.
+        const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
+        if (bytes >= min_staged_bytes &&
+            tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
+            tensor->GetDataType() == port.dtype &&
+            tensor->GetDescriptor().GetBHWCShape() == port.shape &&
+            (port.dtype == ml_drift::DataType::kFloat32 ||
+             port.dtype == ml_drift::DataType::kInt32)) {
+          auto &staging = input_staging_[i];
+          EnsureStaging(bytes, staging);
+          if (staging) {
+            std::memcpy(staging->Data(), inputs[i], bytes);
+            shared_inputs.push_back(PrepareSharedCopy(staging, *device_, tensor, port, true));
+            continue;
+          }
         }
         auto descriptor = tensor->GetDescriptor();
         if (port.dtype == ml_drift::DataType::kInt32) {
@@ -401,7 +584,8 @@ public:
         }
         [encoder endEncoding];
       }
-      EncodeSharedCopies(commands, *device_, shared_inputs);
+      const auto input_copy_dispatches =
+          EncodeSharedCopies(commands, *device_, shared_inputs);
       // Dispatches use a serial compute encoder on hazard-tracked resources.
       // Opening an encoder per operator adds submission work even inside one
       // command buffer.
@@ -412,7 +596,8 @@ public:
       }
       inference_.EncodeWithEncoder(inference_encoder);
       [inference_encoder endEncoding];
-      EncodeSharedCopies(commands, *device_, shared_outputs);
+      const auto output_copy_dispatches =
+          EncodeSharedCopies(commands, *device_, shared_outputs);
       const auto encoded = trace ? Clock::now() : Clock::time_point{};
       [commands commit];
       [commands waitUntilCompleted];
@@ -445,20 +630,37 @@ public:
         };
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
-                     "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f\n",
+                     "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
+                     "in_copies=%zu/%zu out_copies=%zu/%zu graph_nodes=%zu first_op=%s last_op=%s\n",
                      input_ids.size(), output_ids.size(),
                      milliseconds(encoded - begin),
                      milliseconds(complete - encoded),
                      (commands.GPUEndTime - commands.GPUStartTime) * 1000.0,
-                     milliseconds(Clock::now() - complete));
+                     milliseconds(Clock::now() - complete),
+                     input_copy_dispatches, shared_inputs.size(),
+                     output_copy_dispatches, shared_outputs.size(),
+                     timing_graph_nodes_, timing_first_op_.c_str(), timing_last_op_.c_str());
       }
     }
   }
 
 private:
+  void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
+    if (staging && staging->buffer.length == bytes) return;
+    staging.reset();
+    id<MTLBuffer> buffer =
+        [device_->device newBufferWithLength:bytes
+                                     options:MTLResourceStorageModeShared];
+    if (buffer && buffer.contents)
+      staging = std::make_shared<MetalSharedTensor>(device_, buffer);
+  }
+
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
+  size_t timing_graph_nodes_ = 0;
+  std::string timing_first_op_, timing_last_op_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
   std::vector<std::shared_ptr<MetalSharedTensor>> output_staging_;
 };
 

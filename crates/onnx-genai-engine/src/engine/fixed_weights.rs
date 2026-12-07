@@ -32,7 +32,7 @@ impl CpuPlanningGraph {
                 &bytes,
                 path.parent().unwrap_or_else(|| Path::new(".")),
                 files,
-                &|_, _, _| false,
+                &|_, _, _, _, _| false,
                 Some(admission),
                 limits,
             )

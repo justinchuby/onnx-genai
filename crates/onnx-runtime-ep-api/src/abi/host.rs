@@ -567,6 +567,7 @@ pub(super) struct HostOpAttr {
 #[repr(C)]
 pub(super) struct HostNode {
     id: NodeId,
+    pub(super) verified_function_specialization: Option<std::num::NonZeroU8>,
     name: CString,
     op_type: CString,
     domain: CString,
@@ -895,6 +896,7 @@ impl HostGraph {
             let node = graph.node(node_id);
             let mut host_node = Box::new(HostNode {
                 id: node_id,
+                verified_function_specialization: node.verified_function_specialization(),
                 name: cstring_lossless(&node.name, "node name", node_id)?,
                 op_type: cstring_lossless(&node.op_type, "node op_type", node_id)?,
                 domain: cstring_lossless(&node.domain, "node domain", node_id)?,
@@ -1107,6 +1109,7 @@ impl HostNode {
         // stay valid for exactly as long as the node that holds them.
         let mut node = Box::new(Self {
             id: NodeId(index as u32),
+            verified_function_specialization: None,
             name: CString::new(format!("native_plugin_fused_{index}")).unwrap(),
             op_type: c"NativePluginFused".to_owned(),
             // Our own domain: this operator is invented here and Microsoft

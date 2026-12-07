@@ -1,0 +1,537 @@
+use std::{
+    ffi::{c_char, c_void},
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
+
+use super::{Backend, DeviceGraph, bhwc, diagnostic};
+
+pub(super) type Compile = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+
+pub(super) struct AffineQuantization {
+    opset: u64,
+    data: Vec<usize>,
+    scale: Vec<usize>,
+    scale_wire: [i32; 4],
+    axis: i32,
+    block: i32,
+    zero: bool,
+    quantize: bool,
+    output_dtype: Option<DataType>,
+}
+
+impl AffineQuantization {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let quantize = match node.op_type.as_str() {
+            "QuantizeLinear" => true,
+            "DequantizeLinear" => false,
+            _ => return None,
+        };
+        if !node.is_default_domain() || opset < 10 {
+            return None;
+        }
+        let zero = match node.inputs.as_slice() {
+            [Some(_), Some(_)] | [Some(_), Some(_), None] => false,
+            [Some(_), Some(_), Some(_)] => true,
+            _ => return None,
+        };
+        if !matches!(node.outputs.as_slice(), [Some(_)]) {
+            return None;
+        }
+        let [data, scale, tail @ ..] = shapes else {
+            return None;
+        };
+        bhwc(data)?;
+        if (zero && !matches!(tail, [shape] if shape == scale)) || (!zero && tail.len() > 1) {
+            return None;
+        }
+        onnx_runtime_ir::int16_quantization::validate_revision(node, opset, Some(scale.len()))
+            .ok()?;
+        let mut axis = 1;
+        let mut block = 0;
+        let mut output_dtype = None;
+        for (name, value) in &node.attributes {
+            let value = value.as_int()?;
+            match name.as_str() {
+                "axis" => axis = value,
+                "block_size" => block = i32::try_from(value).ok().filter(|&n| n >= 0)?,
+                "output_dtype" if quantize && value != 0 => {
+                    output_dtype = Some(DataType::from_onnx(i32::try_from(value).ok()?)?);
+                }
+                "output_dtype" if value == 0 || (!quantize && value == 1) => {}
+                "precision" if quantize && matches!(value, 0 | 1) => {}
+                "saturate" if quantize && matches!(value, 0 | 1) => {}
+                _ => return None,
+            }
+        }
+        let (scale_wire, axis_wire, block) = if scale.is_empty() && block == 0 {
+            ([1; 4], 0, 1)
+        } else {
+            let axis = normalize_axes(&[axis], data.len()).ok()?[0];
+            let axis_wire = 4 - data.len() + axis;
+            if block == 0 {
+                if scale != &[data[axis]] {
+                    return None;
+                }
+                let mut wire = [1; 4];
+                wire[axis_wire] = i32::try_from(data[axis]).ok()?;
+                (wire, axis_wire as i32, 1)
+            } else {
+                let mut expected = data.clone();
+                expected[axis] = expected[axis].div_ceil(block as usize);
+                if scale != &expected {
+                    return None;
+                }
+                (bhwc(scale)?, axis_wire as i32, block)
+            }
+        };
+        Some(Self {
+            opset,
+            data: data.clone(),
+            scale: scale.clone(),
+            scale_wire,
+            axis: axis_wire,
+            block,
+            zero,
+            quantize,
+            output_dtype,
+        })
+    }
+
+    fn code_dtype(&self, dtype: DataType) -> bool {
+        match dtype {
+            DataType::Int8 | DataType::Uint8 | DataType::Int32 => true,
+            DataType::Int16 | DataType::Uint16 | DataType::Int4 | DataType::Uint4 => {
+                self.opset >= 21
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        let (data, zero) = match dtypes {
+            [data, DataType::Float32] | [data, DataType::Float32, DataType::Undefined]
+                if !self.zero =>
+            {
+                (*data, None)
+            }
+            [data, DataType::Float32, zero] if self.zero => (*data, Some(*zero)),
+            _ => return false,
+        };
+        if self.quantize {
+            let dtype = zero.or(self.output_dtype).unwrap_or(DataType::Uint8);
+            data == DataType::Float32
+                && self.code_dtype(dtype)
+                && quantized_bounds(dtype).is_some()
+                && self.output_dtype.is_none_or(|declared| declared == dtype)
+        } else {
+            self.code_dtype(data) && zero.is_none_or(|dtype| dtype == data)
+        }
+    }
+
+    pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let graph = if self.quantize {
+            None
+        } else {
+            Some(self.compile_graph(&backend, (0, 0))?)
+        };
+        Ok(Box::new(AffineKernel {
+            spec: self,
+            graph: Mutex::new(graph),
+            backend,
+        }))
+    }
+
+    fn name(&self) -> &'static str {
+        if self.quantize {
+            "QuantizeLinear"
+        } else {
+            "DequantizeLinear"
+        }
+    }
+
+    fn compile_graph(&self, backend: &Arc<Backend>, bounds: (i32, i32)) -> Result<DeviceGraph> {
+        let input = bhwc(&self.data).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift {} input dimensions exceed backend capacity",
+                self.name()
+            ))
+        })?;
+        let mut error = [0; 1024];
+        // SAFETY: both shape arrays have four entries and remain live during compilation.
+        let handle = unsafe {
+            (backend.compile_affine_quantization)(
+                input.as_ptr(),
+                self.scale_wire.as_ptr(),
+                self.axis,
+                self.block,
+                i32::from(self.zero),
+                bounds.0,
+                bounds.1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(DeviceGraph {
+            handle: NonNull::new(handle).ok_or_else(|| diagnostic(self.name(), &error))?,
+            backend: Arc::clone(backend),
+        })
+    }
+}
+
+struct AffineKernel {
+    spec: AffineQuantization,
+    graph: Mutex<Option<DeviceGraph>>,
+    backend: Arc<Backend>,
+}
+
+fn quantized_bounds(dtype: DataType) -> Option<(i32, i32)> {
+    match dtype {
+        DataType::Int4 => Some((-8, 7)),
+        DataType::Uint4 => Some((0, 15)),
+        DataType::Int8 => Some((-128, 127)),
+        DataType::Uint8 => Some((0, 255)),
+        DataType::Int16 => Some((-32768, 32767)),
+        DataType::Uint16 => Some((0, 65535)),
+        _ => None,
+    }
+}
+
+pub(super) fn code_lanes(view: &TensorView, count: usize) -> Option<Vec<i32>> {
+    let source = view.data_ptr::<u8>();
+    if source.is_null() {
+        return None;
+    }
+    // SAFETY: the caller validates a dense, host-accessible tensor with count elements.
+    Some(unsafe {
+        match view.dtype {
+            DataType::Int8 => (0..count)
+                .map(|i| i32::from(source.cast::<i8>().add(i).read()))
+                .collect(),
+            DataType::Uint8 => (0..count)
+                .map(|i| i32::from(source.add(i).read()))
+                .collect(),
+            DataType::Int16 => (0..count)
+                .map(|i| i32::from(source.cast::<i16>().add(i).read_unaligned()))
+                .collect(),
+            DataType::Uint16 => (0..count)
+                .map(|i| i32::from(source.cast::<u16>().add(i).read_unaligned()))
+                .collect(),
+            DataType::Int32 => (0..count)
+                .map(|i| source.cast::<i32>().add(i).read_unaligned())
+                .collect(),
+            DataType::Int4 | DataType::Uint4 => (0..count)
+                .map(|i| {
+                    let value = (source.add(i / 2).read() >> ((i % 2) * 4)) & 15;
+                    if view.dtype == DataType::Int4 {
+                        i32::from((value << 4) as i8 >> 4)
+                    } else {
+                        i32::from(value)
+                    }
+                })
+                .collect(),
+            _ => return None,
+        }
+    })
+}
+
+impl Kernel for AffineKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let invalid = || {
+            EpError::KernelFailed(format!(
+                "ML Drift {} requires matching dense host data, FP32 scales and optional zero points",
+                self.spec.name()
+            ))
+        };
+        let ([data, scale, tail @ ..], [output]) = (inputs, outputs) else {
+            return Err(invalid());
+        };
+        let dense = |view: &TensorView| {
+            view.device.is_host_accessible() && view.is_contiguous() && !view.is_absent()
+        };
+        let zero = match tail {
+            [zero] if self.spec.zero && dense(zero) && zero.shape == scale.shape => Some(zero),
+            [] if !self.spec.zero => None,
+            [zero] if !self.spec.zero && zero.is_absent() => None,
+            _ => return Err(invalid()),
+        };
+        let resolved_code = zero
+            .map(|view| view.dtype)
+            .or(self.spec.output_dtype)
+            .unwrap_or(DataType::Uint8);
+        let (data_dtype, output_dtype, bounds) = if self.spec.quantize {
+            if !self.spec.code_dtype(resolved_code)
+                || self
+                    .spec
+                    .output_dtype
+                    .is_some_and(|dtype| dtype != resolved_code)
+            {
+                return Err(invalid());
+            }
+            let bounds = quantized_bounds(resolved_code).ok_or_else(invalid)?;
+            (DataType::Float32, resolved_code, bounds)
+        } else {
+            if !self.spec.code_dtype(data.dtype) || zero.is_some_and(|z| z.dtype != data.dtype) {
+                return Err(invalid());
+            }
+            (data.dtype, DataType::Float32, (0, 0))
+        };
+        let scale_ptr = scale.data_ptr::<f32>();
+        let output_ptr = output.data_ptr_mut::<u8>();
+        if data.dtype != data_dtype
+            || output.dtype != output_dtype
+            || scale.dtype != DataType::Float32
+            || data.shape != self.spec.data
+            || scale.shape != self.spec.scale
+            || output.shape != self.spec.data
+            || !dense(data)
+            || !dense(scale)
+            || !output.device.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+            || scale_ptr.is_null()
+            || !scale_ptr.is_aligned()
+            || output_ptr.is_null()
+        {
+            return Err(invalid());
+        }
+        let scale_len = scale.shape.iter().product();
+        // SAFETY: the validated dense scale view has scale_len FP32 elements.
+        let scales = unsafe { std::slice::from_raw_parts(scale_ptr, scale_len) };
+        if scales
+            .iter()
+            .any(|&value| !value.is_finite() || value <= 0.)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {} scales must be positive and finite",
+                self.spec.name()
+            )));
+        }
+        let zeros = zero
+            .map(|z| code_lanes(z, scale_len).ok_or_else(invalid))
+            .transpose()?;
+        if data.dtype == DataType::Int32
+            && zeros
+                .as_ref()
+                .is_some_and(|z| z.iter().any(|&value| value != 0))
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift DequantizeLinear INT32 zero point must contain only zeros".into(),
+            ));
+        }
+        let count = data.shape.iter().product();
+        let codes;
+        let mut quantized;
+        let (source_ptr, destination) = if self.spec.quantize {
+            let source = data.data_ptr::<f32>();
+            if source.is_null() || !source.is_aligned() {
+                return Err(invalid());
+            }
+            quantized = vec![0i32; count];
+            (source.cast(), quantized.as_mut_ptr().cast())
+        } else {
+            if !output_ptr.cast::<f32>().is_aligned() {
+                return Err(invalid());
+            }
+            codes = code_lanes(data, count).ok_or_else(invalid)?;
+            quantized = Vec::new();
+            (codes.as_ptr().cast(), output_ptr.cast())
+        };
+        let mut source = vec![source_ptr, scale_ptr.cast()];
+        if let Some(zero) = &zeros {
+            source.push(zero.as_ptr().cast());
+        }
+
+        let mut compiled = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed(format!(
+                "ML Drift {} compiled graph lock is poisoned",
+                self.spec.name()
+            ))
+        })?;
+        if compiled.is_none() {
+            *compiled = Some(self.spec.compile_graph(&self.backend, bounds)?);
+        }
+        let graph = compiled.as_ref().ok_or_else(invalid)?;
+        let mut error = [0; 1024];
+        // SAFETY: pointers refer to validated live buffers matching the compiled wire ports.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                source.as_ptr(),
+                [destination].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic(self.spec.name(), &error));
+        }
+        if self.spec.quantize {
+            // SAFETY: the validated output storage matches the declared dtype and count.
+            unsafe { write_codes(output_ptr, output_dtype, &quantized) };
+        }
+        Ok(())
+    }
+}
+
+pub(super) unsafe fn write_codes(output: *mut u8, dtype: DataType, codes: &[i32]) {
+    // SAFETY: the caller supplies a dense output with the storage required by dtype.
+    unsafe {
+        match dtype {
+            DataType::Int4 | DataType::Uint4 => {
+                for (index, pair) in codes.chunks(2).enumerate() {
+                    let low = pair[0] as u8 & 15;
+                    let high = pair.get(1).copied().unwrap_or(0) as u8 & 15;
+                    output.add(index).write(low | (high << 4));
+                }
+            }
+            DataType::Int8 | DataType::Uint8 => {
+                for (index, &code) in codes.iter().enumerate() {
+                    output.add(index).write(code as u8);
+                }
+            }
+            DataType::Int16 | DataType::Uint16 => {
+                for (index, &code) in codes.iter().enumerate() {
+                    output.cast::<u16>().add(index).write_unaligned(code as u16);
+                }
+            }
+            _ => unreachable!("validated quantized output dtype"),
+        }
+    }
+}
+
+pub(super) struct DynamicQuantize {
+    input: Vec<usize>,
+    wire: [i32; 4],
+}
+
+impl DynamicQuantize {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "DynamicQuantizeLinear"
+            || !node.is_default_domain()
+            || opset < 11
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+        {
+            return None;
+        }
+        let [input] = shapes else { return None };
+        Some(Self {
+            wire: bhwc(input)?,
+            input: input.clone(),
+        })
+    }
+
+    pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        const DYNAMIC_QUANTIZE: u32 = 25;
+        let mut error = [0; 1024];
+        // SAFETY: the shape descriptor has four live entries. This layout has no parameters.
+        let handle = unsafe {
+            (backend.compile_layout)(
+                DYNAMIC_QUANTIZE,
+                self.wire.as_ptr(),
+                std::ptr::null(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(DynamicQuantizeKernel {
+            input: self.input,
+            graph: DeviceGraph {
+                handle: NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile DynamicQuantizeLinear", &error))?,
+                backend,
+            },
+        }))
+    }
+}
+
+struct DynamicQuantizeKernel {
+    input: Vec<usize>,
+    graph: DeviceGraph,
+}
+
+impl Kernel for DynamicQuantizeKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let invalid = || {
+            EpError::KernelFailed(
+            "ML Drift DynamicQuantizeLinear requires dense host FP32 input, UINT8 codes, scalar FP32 scale and scalar UINT8 zero point".into()
+        )
+        };
+        let ([input], [codes, scale, zero]) = (inputs, outputs) else {
+            return Err(invalid());
+        };
+        let dense = |output: &TensorMut, shape: &[usize], dtype| {
+            output.shape == shape
+                && output.dtype == dtype
+                && output.device.is_host_accessible()
+                && output.is_contiguous()
+                && !output.is_absent()
+        };
+        if input.dtype != DataType::Float32
+            || input.shape != self.input
+            || !input.device.is_host_accessible()
+            || !input.is_contiguous()
+            || input.is_absent()
+            || !dense(codes, &self.input, DataType::Uint8)
+            || !dense(scale, &[], DataType::Float32)
+            || !dense(zero, &[], DataType::Uint8)
+        {
+            return Err(invalid());
+        }
+        let source = input.data_ptr::<f32>();
+        let code_ptr = codes.data_ptr_mut::<u8>();
+        let scale_ptr = scale.data_ptr_mut::<f32>();
+        let zero_ptr = zero.data_ptr_mut::<u8>();
+        if source.is_null()
+            || !source.is_aligned()
+            || code_ptr.is_null()
+            || scale_ptr.is_null()
+            || !scale_ptr.is_aligned()
+            || zero_ptr.is_null()
+        {
+            return Err(invalid());
+        }
+        let mut wire_codes = vec![0i32; self.input.iter().product()];
+        let mut wire_zero = 0i32;
+        let mut error = [0; 1024];
+        // SAFETY: the live buffers match the compiled input and three output ports.
+        let status = unsafe {
+            (self.graph.backend.run)(
+                self.graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                [
+                    wire_codes.as_mut_ptr().cast(),
+                    scale_ptr.cast(),
+                    (&raw mut wire_zero).cast(),
+                ]
+                .as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute DynamicQuantizeLinear", &error));
+        }
+        // SAFETY: both validated UINT8 outputs have the required writable storage.
+        unsafe {
+            write_codes(code_ptr, DataType::Uint8, &wire_codes);
+            zero_ptr.write(wire_zero as u8);
+        }
+        Ok(())
+    }
+}

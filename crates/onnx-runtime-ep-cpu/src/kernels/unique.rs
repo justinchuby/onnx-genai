@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 
 use onnx_runtime_ep_api::{
-    EpError, Kernel, KernelFactory, KernelSizedOutput, Result, TensorMut, TensorView,
+    EpError, HostOutputBytes, Kernel, KernelFactory, KernelSizedOutput, Result, TensorMut,
+    TensorView,
 };
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
@@ -38,6 +39,20 @@ impl KernelFactory for UniqueFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(
+            self.parse(node, node.local_opset().unwrap_or(11))?,
+        ))
+    }
+}
+
+impl UniqueFactory {
+    /// Check the types supported by the shared grouping plan.
+    pub fn supports(dtype: DataType, opset: u64) -> bool {
+        unsupported_dtype_for_opset(dtype, opset).is_none() && ensure_supported_dtype(dtype).is_ok()
+    }
+
+    /// Parse attributes for CPU execution or a provider using the shared grouping plan.
+    pub fn parse(&self, node: &Node, opset: u64) -> Result<UniqueKernel> {
         let axis = optional_int_attr(node, "axis")?;
         let sorted = match optional_int_attr(node, "sorted")?.unwrap_or(1) {
             0 => false,
@@ -48,11 +63,11 @@ impl KernelFactory for UniqueFactory {
                 )));
             }
         };
-        Ok(Box::new(UniqueKernel {
+        Ok(UniqueKernel {
             axis,
             sorted,
-            opset: node.local_opset().unwrap_or(11),
-        }))
+            opset,
+        })
     }
 }
 
@@ -111,11 +126,41 @@ impl Kernel for UniqueKernel {
     }
 }
 
+/// The first representatives of unique values or slices, in output order.
+pub struct UniqueGather<'a> {
+    pub input: &'a [u8],
+    pub input_shape: &'a [usize],
+    pub output_shape: &'a [usize],
+    pub element_size: usize,
+    pub axis: Option<usize>,
+    pub indices: &'a [usize],
+}
+
 impl UniqueKernel {
     fn compute_owned_outputs(
         &self,
         inputs: &[TensorView],
         requested_outputs: &[bool],
+    ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        self.compute_with_gather(inputs, requested_outputs, |plan| {
+            Ok(gather_y(
+                plan.input,
+                plan.input_shape,
+                plan.element_size,
+                plan.axis,
+                plan.indices,
+            )
+            .into())
+        })
+    }
+
+    /// Form the shared ONNX grouping plan and let the provider materialize Y.
+    /// Optional indices, inverse indices and counts use the same plan.
+    pub fn compute_with_gather(
+        &self,
+        inputs: &[TensorView],
+        requested_outputs: &[bool],
+        gather: impl FnOnce(UniqueGather<'_>) -> Result<HostOutputBytes>,
     ) -> Result<Vec<Option<KernelSizedOutput>>> {
         if inputs.len() != 1 || !(1..=4).contains(&requested_outputs.len()) {
             return Err(EpError::KernelFailed(format!(
@@ -162,6 +207,15 @@ impl UniqueKernel {
             }
             None => vec![unique_len],
         };
+        let values = gather(UniqueGather {
+            input: &dense,
+            input_shape: input.shape,
+            output_shape: &y_shape,
+            element_size,
+            axis: plan.axis,
+            indices: &plan.first_indices,
+        })?;
+        let mut values = Some(values);
         let mut outputs = Vec::with_capacity(requested_outputs.len());
         for (slot, &requested) in requested_outputs.iter().enumerate() {
             if !requested {
@@ -172,14 +226,7 @@ impl UniqueKernel {
                 0 => KernelSizedOutput {
                     shape: y_shape.clone(),
                     dtype: input.dtype,
-                    bytes: gather_y(
-                        &dense,
-                        input.shape,
-                        element_size,
-                        plan.axis,
-                        &plan.first_indices,
-                    )
-                    .into(),
+                    bytes: values.take().expect("Y is emitted once"),
                 },
                 1 => KernelSizedOutput {
                     shape: vec![unique_len],

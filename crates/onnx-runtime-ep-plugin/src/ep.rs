@@ -2798,7 +2798,8 @@ mod tests {
             assert_eq!(
                 matches!(
                     strategy,
-                    ShapeInference::NativeRegistry { .. } | ShapeInference::CausalConvWithState
+                    ShapeInference::NativeRegistry { .. }
+                        | ShapeInference::CausalConvWithState { .. }
                 ),
                 allowed,
                 "{domain:?} {revision}"

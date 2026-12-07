@@ -2,7 +2,7 @@
 //! `Cast`, `Identity`. These are the primary *producers* of shape-data — the
 //! head of every shape-computation chain.
 
-use onnx_runtime_ir::{Attribute, DataType};
+use onnx_runtime_ir::{Attribute, DataType, image_decoder::PixelFormat};
 
 use crate::context::InferenceContext;
 use crate::dim_expr::DimExpr;
@@ -10,6 +10,41 @@ use crate::error::ShapeInferError;
 use crate::handlers::checked_axis;
 use crate::registry::InferenceRegistry;
 use crate::shape_data::ShapeData;
+
+/// Image content determines height and width, while pixel_format fixes C.
+fn image_decoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: "ImageDecoder".into(),
+        detail,
+    };
+    if let Some(rank) = ctx.input_rank(0)
+        && rank != 1
+    {
+        return Err(invalid(format!(
+            "encoded_stream must be rank 1, got rank {rank}"
+        )));
+    }
+    if let Some(dtype) = ctx.input_dtype(0)
+        && dtype != DataType::Uint8
+    {
+        return Err(invalid(format!(
+            "encoded_stream must be UINT8, got {dtype:?}"
+        )));
+    }
+    let pixel_format = PixelFormat::from_node(ctx.node).map_err(invalid)?;
+    let height = ctx.fresh_dim();
+    let width = ctx.fresh_dim();
+    ctx.set_output(
+        0,
+        DataType::Uint8,
+        vec![
+            height,
+            width,
+            DimExpr::constant(pixel_format.channels() as i64),
+        ],
+    );
+    Ok(())
+}
 
 /// `Shape`: emit the input's dims as a 1-D int64 tensor, and record those dims
 /// as shape-data so downstream `Gather`/`Slice`/`Concat`/`Reshape` resolve.
@@ -339,6 +374,7 @@ fn value_attr_scalar(node: &onnx_runtime_ir::Node) -> (DataType, Option<DimExpr>
 
 /// Register the data/shape source family.
 pub fn register(reg: &mut InferenceRegistry) {
+    reg.register("", "ImageDecoder", 20, image_decoder);
     reg.register("", "Shape", 1, shape);
     reg.register("", "Size", 1, size);
     reg.register("", "Constant", 1, constant);

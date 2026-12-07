@@ -319,6 +319,8 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         })

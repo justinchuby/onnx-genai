@@ -319,7 +319,7 @@ pub(super) fn dynamic_output_shapes(
         }
         _ => {
             // Re-run the standard, opset-aware shape rule with the concrete
-            // runtime input shapes and any small integer input values now
+            // runtime input shapes and any small shape operand values now
             // available. This covers shape-preserving movement and broadcasting
             // ops after a data-dependent node without duplicating their ONNX
             // semantics here (notably Unsqueeze axis normalization).
@@ -331,26 +331,18 @@ pub(super) fn dynamic_output_shapes(
                     if input.is_none() {
                         return Some(NodeIo::default());
                     }
-                    let shape = input_shapes
-                        .get(i)?
+                    let concrete_shape = input_shapes.get(i)?;
+                    let shape = concrete_shape
                         .iter()
                         .map(|&dim| i64::try_from(dim).ok().map(DimExpr::constant))
                         .collect::<Option<Vec<_>>>()?;
                     let dtype = *input_dtypes.get(i)?;
-                    let shape_data = input_values.get(i)?.as_ref().and_then(|values| {
-                        let elems = values
-                            .iter()
-                            .copied()
-                            .map(DimExpr::constant)
-                            .collect::<Vec<_>>();
-                        match input_shapes[i].as_slice() {
-                            [] if elems.len() == 1 => {
-                                Some(ShapeData::scalar(dtype, elems[0].clone()))
-                            }
-                            [len] if *len == elems.len() => Some(ShapeData::vector(dtype, elems)),
-                            _ => None,
-                        }
-                    });
+                    let shape_data = shape_data_from_runtime_input(
+                        dtype,
+                        concrete_shape,
+                        input_values.get(i).and_then(Option::as_ref),
+                        input_float_values.get(i).and_then(Option::as_ref),
+                    );
                     Some(NodeIo {
                         type_info: Some(TypeInfo::new(dtype, shape)),
                         shape_data,

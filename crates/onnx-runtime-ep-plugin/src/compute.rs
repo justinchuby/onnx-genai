@@ -84,6 +84,8 @@ pub enum ShapeInference {
     SameAsInputMultiOutput { idx: usize, count: usize },
     /// MatMul / MatMulNBits semantics (handles 1-D, 2-D, batched-ND).
     MatMul,
+    /// MatMulInteger uses concrete vector promotion and broadcast batch dimensions.
+    MatMulInteger,
     /// `com.microsoft::MatMulNBits`: `A[.., K] x dequant(B)[K, N]`.
     ///
     /// Not [`Self::MatMul`]. `B` is the *packed* quantized weight, shaped
@@ -131,6 +133,10 @@ pub enum ShapeInference {
     GatherBlockQuantized,
     /// Shape op — emits [len(dims[start:end])] as a 1-D int64 tensor.
     ShapeOp { start: i64, end: Option<i64> },
+    /// NCHW space/depth permutation.
+    SpaceDepth(onnx_runtime_ir::space_depth::SpaceDepth),
+    /// Flatten the dimensions before and after a split axis.
+    Flatten { axis: i64 },
     /// Squeeze: remove dimensions listed in an explicitly provided axes list.
     Squeeze { axes: Vec<i64> },
     /// Squeeze with absent axes: remove every unit dimension.
@@ -141,8 +147,21 @@ pub enum ShapeInference {
     Unsqueeze { axes: Vec<i64> },
     /// Reshape — output shape read from input[1] at Compute time.
     ReshapeData { allowzero: bool },
+    /// Pad — output shape from signed pads and optional axes.
+    Pad(onnx_runtime_ir::pad::Parameters),
+    /// Split — output shapes from the axis and static or runtime sizes.
+    Split(onnx_runtime_ir::split::Split),
     /// Slice — output shape derived from inputs[1..=4] at Compute time.
     SliceData,
+    /// Two-dimensional pooling with explicit padding.
+    WindowPool(onnx_runtime_ir::pooling::Window2d),
+    /// Global pooling preserves N and C and reduces every spatial axis.
+    GlobalPool,
+    /// DynamicQuantizeLinear returns codes and two scalar parameters.
+    DynamicQuantizeLinear,
+    /// TopK returns two tensors whose selected axis is the legacy K
+    /// attribute or the value of the runtime K input.
+    TopK { axis: i64, legacy_k: Option<i64> },
     /// Reduction ops with keepdims / axes.
     Reduction {
         keepdims: bool,
@@ -158,15 +177,12 @@ pub enum ShapeInference {
         keepdims: bool,
         noop_with_empty_axes: bool,
     },
+    /// NCHW transposed convolution with explicit spatial parameters.
+    ConvTranspose(onnx_runtime_ir::conv::Transpose2d),
     /// Conv with explicit spatial axis rules.
     Conv {
         out_channels: usize,
         per_axis: Vec<ConvSpatialAxis>,
-    },
-    /// MultiHeadAttention: [B,S,hidden], optional present_key/value.
-    MultiHeadAttention {
-        num_heads: usize,
-        num_outputs: usize,
     },
     /// GroupQueryAttention.
     GroupQueryAttention {
@@ -190,12 +206,6 @@ pub enum ShapeInference {
         num_heads: usize,
         num_outputs: usize,
     },
-    /// `com.microsoft::PackedMultiHeadAttention`: output
-    /// `[token_count, v_hidden]` = `[input[0].dim0, input[2].dim1]`.
-    ///
-    /// Tokens are packed across the batch with no padding, so the output is
-    /// rank-2 and neither dim can be read off input[0] alone.
-    PackedMultiHeadAttention,
     /// Standard `ai.onnx::Attention` (opset 23+): scaled dot-product attention.
     ///
     /// Q/K/V are rank-3 `(batch, seq, hidden)` or rank-4
@@ -230,14 +240,10 @@ pub enum ShapeInference {
         /// e.g. the `input_skip_bias_sum` output of SkipLayerNormalization.
         full_shape_outputs: Vec<usize>,
     },
-    /// `CausalConvWithState`: two outputs with *different* shapes, which is why
-    /// neither `SameAsInput` nor `SameAsInputMultiOutput` covers it.
-    ///
-    /// Output 0 is the convolution result and keeps the input's `[B, C, L]`.
-    /// Output 1 is the carry state `[B, C, K-1]`, whose width comes from the
-    /// depthwise weight `[C, 1, K]` — not from any input's outer shape — so it
-    /// has to be read off input 1.
-    CausalConvWithState,
+    /// Legacy unit-dilation `CausalConvWithState`. Output 0 keeps the input
+    /// shape `[B, C, L]`. When requested, output 1 is the carry state
+    /// `[B, C, K-1]`, whose width comes from the depthwise weight `[C, 1, K]`.
+    CausalConvWithState { present: bool },
     /// `ai.onnx::ConstantOfShape`: output dims come from input 0's *values*, a
     /// 1-D int64 tensor. Rank equals that tensor's length; an empty one yields a
     /// scalar.
@@ -531,6 +537,7 @@ impl ShapeInference {
             | "Mish"
             | "Softplus"
             | "Softsign"
+            | "Shrink"
             // Trigonometric and hyperbolic unaries, plus the remaining
             // shape-preserving activations. Every one is registered by the
             // CPU EP (`onnx-runtime-ep-cpu`'s `kernels/mod.rs`) and every one
@@ -550,6 +557,7 @@ impl ShapeInference {
             | "Atanh"
             | "ThresholdedRelu"
             | "Swish"
+            | "SwiGLU"
             // `com.microsoft` shape-preserving activations, same mechanism.
             // `Silu` is listed even though ORT 1.28 does not register it:
             // this EP does, and an op the host cannot run is precisely one it
@@ -573,11 +581,13 @@ impl ShapeInference {
             | "MeanVarianceNormalization"
             | "GroupNormalization"
             | "LpNormalization"
+            | "LRN"
             // Shape-preserving attention / MoE / KV-cache ops. Absent from this
             // table they resolve to `Declined` and `GetCapability` hands them
             // to ORT's CPU EP.
             | "MoE"
             | "QMoE"
+            | "Scatter"
             | "ScatterND"
             | "ScatterElements"
             | "TensorScatter"
@@ -589,7 +599,7 @@ impl ShapeInference {
             // contrib spelling and the standard ai.onnx opset-27 one, which
             // share a contract. Declining handed it to ORT, which has no
             // kernel for it at all — a load failure, not a slower run.
-            "CausalConvWithState" => Self::CausalConvWithState,
+            "CausalConvWithState" => Self::CausalConvWithState { present: num_outputs == 2 },
 
             // ── LayerNorm / SkipLayerNorm family ──────────────────────────
             "LayerNormalization" | "RMSNormalization" | "SimplifiedLayerNormalization" => {
@@ -619,6 +629,7 @@ impl ShapeInference {
 
             // ── MatMul ────────────────────────────────────────────────────
             "MatMul" => Self::MatMul,
+            "MatMulInteger" => Self::MatMulInteger,
             "QLinearMatMul" => Self::QLinearMatMul,
             "MatMulNBits" => match int_attr("N").and_then(|n| usize::try_from(n).ok()) {
                 Some(n) if n > 0 => Self::MatMulNBits { n },
@@ -680,6 +691,7 @@ impl ShapeInference {
                 let batch_dims = int_attr("batch_dims").unwrap_or(0) as usize;
                 Self::GatherND { batch_dims }
             }
+            "GatherElements" => Self::SameAsInput(1),
             "GatherBlockQuantized" => Self::GatherBlockQuantized,
 
             // ── Shape ─────────────────────────────────────────────────────
@@ -688,6 +700,17 @@ impl ShapeInference {
                 let end = int_attr("end");
                 Self::ShapeOp { start, end }
             }
+
+            "SpaceToDepth" | "DepthToSpace" => {
+                match onnx_runtime_ir::space_depth::SpaceDepth::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::SpaceDepth(spec),
+                    Err(_) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable("space/depth permutation needs valid blocksize and mode attributes"),
+                    },
+                }
+            }
+            "Flatten" => Self::Flatten { axis: int_attr("axis").unwrap_or(1) },
 
             // ── Squeeze ───────────────────────────────────────────────────
             "Squeeze" => {
@@ -725,8 +748,52 @@ impl ShapeInference {
 
             // ── Slice ─────────────────────────────────────────────────────
             "Slice" => Self::SliceData,
+            "Pad" => {
+                match onnx_runtime_ir::pad::Parameters::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::Pad(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
+            "Split" => {
+                match onnx_runtime_ir::split::Split::parse(node, u64::try_from(opset).unwrap_or(0)) {
+                    Ok(spec) => Self::Split(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
+
+
+            "AveragePool" | "MaxPool" | "LpPool" if num_outputs == 1 => {
+                match onnx_runtime_ir::pooling::Window2d::parse(node) {
+                    Ok(spec) => Self::WindowPool(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
+            "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
+            "DynamicQuantizeLinear" => Self::DynamicQuantizeLinear,
+            "TopK" if opset >= 10 => Self::TopK {
+                axis: int_attr("axis").unwrap_or(-1),
+                legacy_k: None,
+            },
+            "TopK" if int_attr("k").is_some() => Self::TopK {
+                axis: int_attr("axis").unwrap_or(-1),
+                legacy_k: int_attr("k"),
+            },
+            "ArgMax" | "ArgMin" => Self::Reduction {
+                keepdims: int_attr("keepdims").unwrap_or(1) != 0,
+                axes: Some(vec![int_attr("axis").unwrap_or(0)]),
+                noop_with_empty_axes: false,
+            },
             op_name if reduction_axes_input_since(op_name).is_some() => {
                 let keepdims = int_attr("keepdims").unwrap_or(1) != 0;
                 let noop_with_empty_axes = int_attr("noop_with_empty_axes").unwrap_or(0) != 0;
@@ -746,6 +813,15 @@ impl ShapeInference {
             }
 
             // ── Conv ──────────────────────────────────────────────────────
+            "ConvTranspose" => {
+                match onnx_runtime_ir::conv::Transpose2d::parse(node) {
+                    Ok(spec) => Self::ConvTranspose(spec),
+                    Err(reason) => Self::Declined {
+                        op_type: op.into(), domain: domain.into(),
+                        reason: DeclineReason::NodeNotShapeable(reason),
+                    },
+                }
+            }
             "Conv" | "ConvInteger" => {
                 if let Some(conv) = build_conv(node, input_shapes) {
                     conv
@@ -759,13 +835,6 @@ impl ShapeInference {
             }
 
             // ── Attention family (com.microsoft) ──────────────────────────
-            "MultiHeadAttention" => {
-                let num_heads = int_attr("num_heads").unwrap_or(0) as usize;
-                Self::MultiHeadAttention {
-                    num_heads,
-                    num_outputs,
-                }
-            }
             "GroupQueryAttention" => {
                 let num_heads = int_attr("num_heads").unwrap_or(0) as usize;
                 let kv_num_heads = int_attr("kv_num_heads").unwrap_or(num_heads as i64) as usize;
@@ -775,7 +844,6 @@ impl ShapeInference {
                 }
             }
             "RotaryEmbedding" => Self::RotaryEmbedding,
-            "PackedMultiHeadAttention" => Self::PackedMultiHeadAttention,
 
             // `com.microsoft::Attention` — packed QKV, guarded on domain so the
             // opset-23 `ai.onnx::Attention` arm below still owns its own
@@ -822,7 +890,7 @@ impl ShapeInference {
             // `Quantize`/`DequantizeLinear` take scale and zero-point, which
             // change how values map, not the extent — including under blocked
             // quantization. `CumSum` accumulates along an axis.
-            "BitwiseNot" | "CastLike" | "CumSum" | "DequantizeLinear" | "EyeLike"
+            "BitwiseNot" | "CastLike" | "CumProd" | "CumSum" | "DequantizeLinear" | "EyeLike"
             | "QuantizeLinear" => Self::SameAsInput(0),
 
             // ── Shapes carried in input values ────────────────────────────
@@ -2416,8 +2484,18 @@ fn host_operand_indices(strategy: &ShapeInference) -> &'static [usize] {
         ShapeInference::NativeRegistry { shape_operands, .. } => shape_operands,
         ShapeInference::SharedNative { fallback, .. } => host_operand_indices(fallback),
         ShapeInference::ReshapeData { .. } | ShapeInference::SqueezeFromInput => &[1],
+        ShapeInference::Pad(spec) if spec.axes_input => &[1, 3],
+        ShapeInference::Pad(spec) if spec.pads.is_none() => &[1],
+        ShapeInference::Split(spec)
+            if matches!(spec.parts, onnx_runtime_ir::split::Parts::Input) =>
+        {
+            &[1]
+        }
         ShapeInference::SliceData => &[1, 2, 3, 4],
-        ShapeInference::ReductionFromInput { .. } => &[1],
+        ShapeInference::ReductionFromInput { .. } | ShapeInference::TopK { legacy_k: None, .. } => {
+            &[1]
+        }
+        ShapeInference::GroupQueryAttention { .. } => &[6],
         _ => &[],
     }
 }
@@ -5528,7 +5606,7 @@ fn infer_shapes(
             Ok(vec![vec![query[0], 1, query[1], *top_k]])
         }
 
-        ShapeInference::CausalConvWithState => {
+        ShapeInference::CausalConvWithState { present } => {
             if inputs.len() < 2 {
                 return Err(format!(
                     "CausalConvWithState: needs input and weight, got {} inputs",
@@ -5552,7 +5630,11 @@ fn infer_shapes(
             let carry = weight[2]
                 .checked_sub(1)
                 .ok_or_else(|| "CausalConvWithState: kernel width must be non-zero".to_string())?;
-            Ok(vec![input.to_vec(), vec![input[0], input[1], carry]])
+            let mut outputs = vec![input.to_vec()];
+            if *present {
+                outputs.push(vec![input[0], input[1], carry]);
+            }
+            Ok(outputs)
         }
 
         ShapeInference::SameAsInputMultiOutput { idx, count } => {
@@ -5606,6 +5688,14 @@ fn infer_shapes(
             Ok(out)
         }
 
+        ShapeInference::MatMulInteger => {
+            let [left, right, ..] = inputs else {
+                return Err("MatMulInteger: requires two matrix operands".into());
+            };
+            let geometry = onnx_runtime_ir::matmul::Geometry::new(left.shape, right.shape)?;
+            Ok(vec![geometry.output_shape()])
+        }
+
         ShapeInference::MatMul => {
             if inputs.len() < 2 {
                 return Err(format!("MatMul: expected ≥2 inputs, got {}", inputs.len()));
@@ -5636,8 +5726,9 @@ fn infer_shapes(
                     inputs.len()
                 ));
             }
-            let shape = matmul_output_shape(inputs[0].shape, inputs[3].shape)?;
-            Ok(vec![shape])
+            let geometry =
+                onnx_runtime_ir::matmul::Geometry::new(inputs[0].shape, inputs[3].shape)?;
+            Ok(vec![geometry.output_shape()])
         }
 
         ShapeInference::Gemm {
@@ -5719,18 +5810,22 @@ fn infer_shapes(
             if indices.is_empty() {
                 return Err("GatherND: indices must have rank ≥1".into());
             }
-            let k = *indices.last().unwrap();
-            if b + k > data.len() {
+            let (&k, index_prefix) = indices.split_last().unwrap();
+            let end = b
+                .checked_add(k)
+                .ok_or("GatherND: batch_dims and tuple width overflow")?;
+            if b > index_prefix.len() || end > data.len() {
                 return Err(format!(
-                    "GatherND: batch_dims+k ({}) > data rank ({})",
-                    b + k,
-                    data.len()
+                    "GatherND: batch_dims {b} and tuple width {k} are incompatible with data shape {data:?} and indices shape {indices:?}"
                 ));
             }
-            // output = data[:b] ++ indices[:-1] ++ data[b+k:]
-            let mut out: Vec<usize> = data[..b].to_vec();
-            out.extend_from_slice(&indices[..indices.len() - 1]);
-            out.extend_from_slice(&data[b + k..]);
+            if data[..b] != index_prefix[..b] {
+                return Err(
+                    "GatherND: data and indices leading batch dimensions must match".into(),
+                );
+            }
+            let mut out = index_prefix.to_vec();
+            out.extend_from_slice(&data[end..]);
             Ok(vec![out])
         }
 
@@ -5776,6 +5871,32 @@ fn infer_shapes(
             };
             let len = e.saturating_sub(s);
             Ok(vec![vec![len]])
+        }
+
+        ShapeInference::SpaceDepth(spec) => {
+            let [input] = inputs else {
+                return Err("space/depth permutation requires one input".into());
+            };
+            Ok(vec![spec.output_shape(input.shape)?.to_vec()])
+        }
+
+        ShapeInference::Flatten { axis } => {
+            let [input] = inputs else {
+                return Err("Flatten: expected one input".into());
+            };
+            let rank =
+                i64::try_from(input.shape.len()).map_err(|_| "Flatten: input rank is too large")?;
+            let axis = if *axis < 0 { axis + rank } else { *axis };
+            let split = usize::try_from(axis).ok();
+            let (before, after) = split
+                .and_then(|axis| input.shape.split_at_checked(axis))
+                .ok_or_else(|| format!("Flatten: axis must be within [-{rank}, {rank}]"))?;
+            let product = |dims: &[usize]| {
+                dims.iter()
+                    .try_fold(1usize, |total, &dim| total.checked_mul(dim))
+                    .ok_or("Flatten: output extent overflows usize")
+            };
+            Ok(vec![vec![product(before)?, product(after)?]])
         }
 
         ShapeInference::Squeeze { axes } => {
@@ -5908,6 +6029,52 @@ fn infer_shapes(
             Ok(vec![out])
         }
 
+        ShapeInference::Pad(spec) => {
+            let input = inputs.first().ok_or("Pad requires data")?;
+            let pads = if spec.pads.is_none() {
+                Some(read_i64_vec(
+                    inputs.get(1).ok_or("Pad pads input is missing")?,
+                    "Pad pads",
+                )?)
+            } else {
+                None
+            };
+            let axes = if spec.axes_input {
+                Some(read_i64_vec(
+                    inputs.get(3).ok_or("Pad axes input is missing")?,
+                    "Pad axes",
+                )?)
+            } else {
+                None
+            };
+            Ok(vec![
+                spec.plan(input.shape, pads.as_deref(), axes.as_deref())?
+                    .into_iter()
+                    .map(|axis| axis.output)
+                    .collect(),
+            ])
+        }
+
+        ShapeInference::Split(spec) => {
+            use onnx_runtime_ir::split::Parts;
+            let input = inputs.first().ok_or("Split requires data")?;
+            let runtime = if matches!(spec.parts, Parts::Input) {
+                let sizes = inputs.get(1).ok_or("Split sizes input is missing")?;
+                Some(read_i64_vec(sizes, "Split sizes")?)
+            } else {
+                None
+            };
+            let (axis, sizes) = spec.plan(input.shape, runtime.as_deref())?;
+            Ok(sizes
+                .into_iter()
+                .map(|size| {
+                    let mut shape = input.shape.to_vec();
+                    shape[axis] = size;
+                    shape
+                })
+                .collect())
+        }
+
         ShapeInference::SliceData => {
             let [data, starts, ends, optional @ ..] = inputs else {
                 return Err("Slice: expected data, starts, and ends".into());
@@ -5932,6 +6099,61 @@ fn infer_shapes(
                 onnx_runtime_ep_api::slice::slice_plan(data.shape, &starts, &ends, &axes, &steps)
                     .map_err(|error| error.to_string())?;
             Ok(vec![plan.into_iter().map(|axis| axis.count).collect()])
+        }
+
+        ShapeInference::WindowPool(spec) => {
+            let [input] = inputs else {
+                return Err("Pool requires one input".into());
+            };
+            Ok(vec![spec.output_shape(input.shape)?.to_vec()])
+        }
+
+        ShapeInference::GlobalPool => {
+            let [input] = inputs else {
+                return Err("Global pooling requires one input".into());
+            };
+            if input.shape.len() < 3 {
+                return Err(format!(
+                    "Global pooling requires [N, C, spatial...] input, got {:?}",
+                    input.shape
+                ));
+            }
+            let mut output = input.shape.to_vec();
+            output[2..].fill(1);
+            Ok(vec![output])
+        }
+
+        ShapeInference::DynamicQuantizeLinear => {
+            let [input] = inputs else {
+                return Err("DynamicQuantizeLinear: expected one input".into());
+            };
+            Ok(vec![input.shape.to_vec(), vec![], vec![]])
+        }
+
+        ShapeInference::TopK { axis, legacy_k } => {
+            let (data, requested) = match (legacy_k, inputs) {
+                (Some(k), [data]) => (data, *k),
+                (None, [data, k]) => {
+                    if k.dtype != DataType::Int64 || k.shape != [1] {
+                        return Err("TopK: K must be a one-element INT64 vector".into());
+                    }
+                    (data, read_scalar_i64(k, "TopK K")?)
+                }
+                _ => {
+                    return Err(
+                        "TopK: provide data and K input, or data with a legacy K attribute".into(),
+                    );
+                }
+            };
+            let axis = normalize_axis(*axis, data.shape.len(), "TopK axis")?;
+            let extent = data.shape[axis];
+            let k = usize::try_from(requested)
+                .ok()
+                .filter(|&k| (1..=extent).contains(&k))
+                .ok_or_else(|| format!("TopK: K must be in 1..={extent}, got {requested}"))?;
+            let mut shape = data.shape.to_vec();
+            shape[axis] = k;
+            Ok(vec![shape.clone(), shape])
         }
 
         ShapeInference::Reduction {
@@ -5972,6 +6194,13 @@ fn infer_shapes(
             )?])
         }
 
+        ShapeInference::ConvTranspose(spec) => {
+            let [data, weights, ..] = inputs else {
+                return Err("ConvTranspose requires data and weights".into());
+            };
+            Ok(vec![spec.output_shape(data.shape, weights.shape)?.to_vec()])
+        }
+
         ShapeInference::Conv {
             out_channels,
             per_axis,
@@ -6002,72 +6231,50 @@ fn infer_shapes(
             Ok(vec![out])
         }
 
-        ShapeInference::MultiHeadAttention {
-            num_heads,
-            num_outputs,
-        } => {
-            // query: [B, S, hidden]
-            // output[0]: same as query
-            // output[1] present_key:   [B, num_heads, P+S, head_size]  (if present)
-            // output[2] present_value: same as output[1]
-            if inputs.is_empty() {
-                return Err("MultiHeadAttention: no inputs".into());
-            }
-            let q = inputs[0].shape;
-            if q.len() < 2 {
-                return Err("MultiHeadAttention: query rank must be ≥2".into());
-            }
-            let attn_out = q.to_vec();
-            let mut outputs = vec![attn_out];
-
-            if *num_outputs > 1 && *num_heads > 0 {
-                let b = q[0];
-                let s = q[1];
-                let hidden = if q.len() > 2 { q[2] } else { 0 };
-                let head_size = if *num_heads > 0 {
-                    hidden / num_heads
-                } else {
-                    0
-                };
-                // past_key is input[6] when present.
-                let past_seq = inputs
-                    .get(6)
-                    .map(|v| if v.shape.len() >= 3 { v.shape[2] } else { 0 })
-                    .unwrap_or(0);
-                let present_shape = vec![b, *num_heads, past_seq + s, head_size];
-                for _ in 1..*num_outputs {
-                    outputs.push(present_shape.clone());
-                }
-            }
-            Ok(outputs)
-        }
-
         ShapeInference::GroupQueryAttention {
             num_heads,
             kv_num_heads,
         } => {
-            if inputs.is_empty() {
-                return Err("GroupQueryAttention: no inputs".into());
-            }
-            let q = inputs[0].shape;
-            if q.len() < 2 {
-                return Err("GroupQueryAttention: query rank must be ≥2".into());
-            }
-            let b = q[0];
-            let s = q[1];
-            let hidden = if q.len() > 2 { q[2] } else { 0 };
-            let head_size = if *num_heads > 0 {
-                hidden / num_heads
-            } else {
-                0
+            let [query, key, _, past, _, _, total, ..] = inputs else {
+                return Err("GroupQueryAttention: expected Q, K, V, past K/V, sequence lengths and total length".into());
             };
-            let attn_out = q.to_vec();
-            let past_seq = inputs
-                .get(3)
-                .map(|v| if v.shape.len() >= 3 { v.shape[2] } else { 0 })
-                .unwrap_or(0);
-            let present_shape = vec![b, *kv_num_heads, past_seq + s, head_size];
-            Ok(vec![attn_out, present_shape.clone(), present_shape])
+            let [batch, sequence, hidden] = query.shape else {
+                return Err("GroupQueryAttention: query must be rank three".into());
+            };
+            let packed = key.is_absent();
+            let packed_heads = if packed {
+                kv_num_heads
+                    .checked_mul(2)
+                    .and_then(|heads| heads.checked_add(*num_heads))
+                    .ok_or("GroupQueryAttention: packed head count exceeds index capacity")?
+            } else {
+                *num_heads
+            };
+            if packed_heads == 0 || !hidden.is_multiple_of(packed_heads) {
+                return Err(format!(
+                    "GroupQueryAttention: hidden width {hidden} is incompatible with head count {packed_heads}"
+                ));
+            }
+            let depth = hidden / packed_heads;
+            let output_width = num_heads
+                .checked_mul(depth)
+                .ok_or("GroupQueryAttention: output width exceeds index capacity")?;
+            if !matches!(total.shape, [] | [1]) {
+                return Err("GroupQueryAttention: total_sequence_length must be a scalar".into());
+            }
+            let value = read_scalar_i64(total, "GroupQueryAttention total_sequence_length")?;
+            let total = usize::try_from(value).map_err(|_| {
+                format!(
+                    "GroupQueryAttention: total_sequence_length must be nonnegative, got {value}"
+                )
+            })?;
+            let past_capacity = past.shape.get(2).copied().unwrap_or(0);
+            let present = vec![*batch, *kv_num_heads, past_capacity.max(total), depth];
+            Ok(vec![
+                vec![*batch, *sequence, output_width],
+                present.clone(),
+                present,
+            ])
         }
 
         ShapeInference::RotaryEmbedding => {
@@ -6141,30 +6348,6 @@ fn infer_shapes(
                 }
             }
             Ok(outputs)
-        }
-
-        ShapeInference::PackedMultiHeadAttention => {
-            // Tokens are packed with padding removed, so the output is rank-2:
-            // [token_count, v_hidden] = [query.dim0, value.dim1]. Neither dim
-            // can be read off input[0] alone, which is why this is not
-            // `SameAsInput(0)`.
-            if inputs.len() < 3 {
-                return Err(
-                    "PackedMultiHeadAttention: expected at least query, key and value".into(),
-                );
-            }
-            let q = inputs[0].shape;
-            let v = inputs[2].shape;
-            if q.is_empty() {
-                return Err("PackedMultiHeadAttention: query must not be rank-0".into());
-            }
-            if v.len() < 2 {
-                return Err(format!(
-                    "PackedMultiHeadAttention: value rank must be >= 2, got {}",
-                    v.len()
-                ));
-            }
-            Ok(vec![vec![q[0], v[1]]])
         }
 
         ShapeInference::AttentionStd {
@@ -7288,7 +7471,12 @@ fn after() {}
         let input = view(&[1, 2, 5], &[10, 5, 1]);
         let weight = view(&[2, 1, 3], &[3, 3, 1]);
         let fill_two = |buf: &mut Vec<crate::dim_vec::DimVec<usize>>| {
-            infer_shapes_into(&ShapeInference::CausalConvWithState, &[input, weight], buf).unwrap();
+            infer_shapes_into(
+                &ShapeInference::CausalConvWithState { present: true },
+                &[input, weight],
+                buf,
+            )
+            .unwrap();
             assert_eq!(buf.len(), 2, "two outputs");
         };
 
@@ -8653,6 +8841,34 @@ fn after() {}
         )
         .unwrap();
         assert_eq!(res, vec![vec![2]]); // dims [-2:] = [3,4] → 2 dims
+    }
+
+    #[test]
+    fn flatten_shape_accepts_negative_and_end_axes_and_rejects_invalid_axes() {
+        let shape = [2, 3, 5];
+        let strides = [15, 5, 1];
+        for (axis, expected) in [(-1, [6, 5]), (0, [1, 30]), (3, [30, 1])] {
+            let result =
+                infer(&ShapeInference::Flatten { axis }, &[view(&shape, &strides)]).unwrap();
+            assert_eq!(result, vec![expected.to_vec()]);
+        }
+        assert!(
+            infer(
+                &ShapeInference::Flatten { axis: -4 },
+                &[view(&shape, &strides)]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gather_nd_shape_does_not_duplicate_shared_batch_dimensions() {
+        let data = view(&[2, 2, 3, 2], &[12, 6, 2, 1]);
+        let indices = view(&[2, 2, 2], &[4, 2, 1]);
+        let rule = ShapeInference::GatherND { batch_dims: 1 };
+        assert_eq!(infer(&rule, &[data, indices]).unwrap(), vec![vec![2, 2, 2]]);
+        let wrong_batch = view(&[1, 2, 2], &[4, 2, 1]);
+        assert!(infer(&rule, &[data, wrong_batch]).is_err());
     }
 
     // ── Squeeze / Unsqueeze ───────────────────────────────────────────────────

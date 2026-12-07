@@ -479,8 +479,12 @@ fn shard_index(bytes: usize, align: usize) -> usize {
     // Mix the size class rather than the raw byte count: sizes in one decode
     // loop are often related by small factors, and the low bits of a byte count
     // are usually zero.
-    let class = bytes.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ align;
-    class % SHARDS
+    // Use the same mixing width on 32-bit and 64-bit hosts.
+    let class = (bytes as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(17)
+        ^ align as u64;
+    (class % SHARDS as u64) as usize
 }
 
 /// Cached free lists for one shard.

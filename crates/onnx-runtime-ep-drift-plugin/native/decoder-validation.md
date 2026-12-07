@@ -1,8 +1,13 @@
 # ONNX decoder validation
 
-The Session example compares standalone CPU with the ML Drift plugin on one
+The validation executable uses `SessionBuilder::dimension_override` to fix
+the model's batch, query and cache dimensions before provider compilation.
+Each binding names a model port and axis. The Session applies the supplied
+extent throughout the graph wherever that ONNX dimension symbol occurs.
+
+The Session benchmark compares standalone CPU with the ML Drift plugin on one
 multi-token prefill and one cached, single-token decode. Each Session receives
-its own prefill-produced key/value tensors. The example compares all logits
+its own prefill-produced key/value tensors. The benchmark compares all logits
 and caches, checks greedy token agreement, and requires a trace event for each
 compiled Drift partition. Remaining nodes run on the native CPU provider and
 are reported separately. Use the strict Session integration test to verify
@@ -24,13 +29,13 @@ printf '%s  %s\n' \
 python crates/onnx-runtime-ep-drift-plugin/native/decoder_prepare.py "$model_dir/model.onnx" "$model_dir/model-inferred.onnx"
 cargo build -p onnx-runtime-ep-drift-plugin
 NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  cargo run -p onnx-runtime-session --example ml_drift_decoder -- \
+  cargo bench -p onnx-runtime-session --bench ml_drift_decoder -- \
   "$model_dir/model-inferred.onnx" \
   target/debug/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 8
 ```
 
 Preparation uses the Python ONNX package. It adds type and shape annotations
-because the original export omits intermediate value information. The example
+because the original export omits intermediate value information. The benchmark
 specializes input/output sequence and cache extents independently for prefill
 and decode to exercise the plugin's current static shape support. The command
 takes explicit token IDs so it does not require a tokenizer or text sampling.
@@ -42,7 +47,7 @@ compiled Metal partitions, with 572 host nodes remaining in each plan. The maxim
 difference across logits and caches was approximately 0.000005 for prefill
 and 0.000003 for decode. CPU and the mixed path selected token IDs 38513 and
 3419 for the two respective phases. These are parity and placement results
-for this shape and host-staged implementation. The example reports Session
+for this shape and host-staged implementation. The benchmark reports Session
 construction time and median execution separately for each device and
 phase.
 
@@ -150,15 +155,31 @@ the maximum deviations from ONNX Runtime CPU were 0.005927 for Drift
 and 0.046339 for nxrt CPU. These prompts did not pass the parity gate
 and are excluded from the timing table.
 
+A repeat with the later fused Metal backend, shared KV bindings and two
+cached decode steps used the same sequential prompts. Both prefill runs
+kept the CPU greedy token and had zero host nodes. The unchanged parity
+check still failed against nxrt CPU at 64 and 128 tokens, with maximum
+absolute errors of 0.053843 and 0.010327 respectively. The trace confirmed
+60 device-written KV outputs per step with zero host binding transfers.
+
+A separate 64-token diagnostic exposed intermediate values and compared
+Metal and nxrt CPU with ONNX Runtime CPU. Through layer 10, all sampled
+Metal values met the tolerance. The first sampled nxrt CPU deviation was
+in the layer 10 MLP output projection. In layer 11, the post-attention
+normalization outputs differed from ONNX Runtime CPU by at most 4.19e-5
+(Metal) and 4.89e-5 (nxrt CPU). The gated MLP amplified those differences,
+reaching 0.5601 and 0.7314 at the output projection. Each inspected operator
+passed the unchanged tolerance when recomputed in FP64 using that provider's
+own captured inputs. The tolerance is `3e-4 + 3e-4 * abs(reference)`.
+
 ```sh
-cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib \
-  -p onnx-runtime-session --example ml_drift_decoder
+cargo build --release --locked -p onnx-runtime-ep-drift-plugin --lib
 NXRT_DECODER_REQUIRE_FULL_EP=1 \
   NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
 NXRT_DECODER_REQUIRE_FULL_EP=1 \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   /absolute/path/libonnxruntime_mlx_ep.dylib 1,42,314 5 mlx
 ```
 
@@ -217,7 +238,7 @@ currently a capability of the Metal backend.
 NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_SHARED_KV=1 \
   NXRT_DRIFT_DECODE_STEPS=2 \
   NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
-  target/release/examples/ml_drift_decoder "$model_dir/model-inferred.onnx" \
+  cargo bench --locked -p onnx-runtime-session --bench ml_drift_decoder -- "$model_dir/model-inferred.onnx" \
   target/release/libonnx_runtime_ep_drift_plugin.dylib 1,42,314 5 metal
 ```
 
@@ -273,3 +294,364 @@ and 1.63e-4 at 32-token prefill. Cached decode errors were at most
 5.1e-5. Session construction across the measured stages took
 411–540 ms for Drift and
 463–561 ms for MLX.
+
+### Repeat after FP32 Einsum and FP16 Det integration
+
+On the same M1 Max and FP32 export, the Release harness ran the eight-token
+package prompt and the recorded 32-token prompt serially. Both EPs used one
+partition and zero host nodes in each stage. Drift kept its shared Metal KV
+bindings, and MLX used its ordinary bindings. Each cell is the median of nine
+runs after one warmup and excludes Session construction.
+
+| Prompt tokens | Stage | Drift Metal | MLX |
+| ---: | --- | ---: | ---: |
+| 8 | Prefill | 12.221 ms | 16.282 ms |
+| 8 | Cached decode 1 | 10.535 ms | 9.274 ms |
+| 8 | Cached decode 2 | 10.380 ms | 10.599 ms |
+| 32 | Prefill | 17.841 ms | 17.226 ms |
+| 32 | Cached decode 1 | 10.615 ms | 9.798 ms |
+| 32 | Cached decode 2 | 10.639 ms | 9.352 ms |
+
+The eight-token run matched native CPU tokens 4093, 198 and 1780. The
+recorded 32-token run matched 44, 18 and 23. A separate sequential prompt
+`1..32` matched the CPU greedy token on both EPs, but both exceeded the
+unchanged prefill tolerance. Its max absolute errors against nxrt CPU were
+0.053688 for Drift and 0.049275 for MLX. It is excluded from the timing table.
+
+### Eight-token package workload
+
+On Apple M1 Max, both EPs ran one partition per stage with CPU fallback
+disabled. The prompt was `1,42,314,209,15,7,91,12`, and both matched the CPU
+tokens `4093,198,1780`. The fixed-shape Release medians use nine runs after
+warmup, exclude Session creation, and use shared KV for Drift and ordinary
+cache bindings for MLX.
+
+| Stage | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 10.627 ms | 16.473 ms |
+| Cached decode 1 | 9.481 ms | 10.625 ms |
+| Cached decode 2 | 9.361 ms | 9.586 ms |
+
+Session creation took 467–634 ms per Drift shape and 479–517 ms per MLX
+shape. The MLX plugin SHA-256 was
+`dcf63a0d57db9e9bdd5af3106f9bb3205459634928d4c74fc5b3de4b12a8564f`.
+
+Set `NXRT_ML_DRIFT_TEST_MLX_PLUGIN` alongside the SmolLM2 Engine test
+environment in the [native README](README.md) to check the same package's
+ordinary dynamic-shape Engine route with strict MLX placement. The tested
+MLX plugin declined the dynamic `/model/Trilu` node at load. An earlier
+installed MLX image declined `/model/Range_1`. Drift generated the expected
+tokens using its shared KV shape profiles. The fixed-shape table measures
+the execution of admitted profiles. A standard Engine request also pays
+for creating its exact profiles and compiling their native graphs.
+
+With the optional three-profile cache enabled, the standard Drift Engine test
+also repeats the same request with a fresh KV prefix. In one M1 Max Debug run,
+the first request took 19.75 s and the repeat took 185.7 ms. Both matched
+`4093,198,1780` and reported zero reused prompt tokens. These request timings
+include Engine overhead and are Debug measurements. New shapes still need
+their own exact profiles.
+
+Three separate Release runs on the M1 Max used the same eight-token prompt
+and a three-profile cache. The timed interval starts after Engine package
+load and covers the complete `Engine::generate` request. The second request
+in each process starts with an empty KV prefix.
+
+| Request | Median | Observed range |
+| --- | ---: | ---: |
+| First request, empty profile cache | 8.325 s | 7.894–8.530 s |
+| Second request, three resident profiles | 75.878 ms | 63.473–80.292 ms |
+
+Both requests matched CPU tokens `4093,198,1780` in every run. The second
+request's median prefill time was 21.836 ms and its median combined time
+for two decode forwards was 53.022 ms. The tested MLX build did not admit
+the dynamic Engine graph under strict placement, so the fixed-shape
+MLX numbers above use a different timing boundary.
+
+### Direct FP32 initializer packing
+
+A 5 ms process sample of the first Release Engine request on the M1 Max
+found repetitive layout conversion in `GpuModelBuilder::AddConstantTensor`.
+It accounted for 652 of the 1,249 stack samples under the standard generation
+workflow in that capture. Profile construction in the Session builder also
+remained visible. Native Metal dispatch timing for the three large regions
+was about 13.4, 9.2 and 12.3 ms on the sampled cold request.
+
+Drift now writes constant FP32 bytes directly in the buffer descriptor's
+slice-major layout, including zero-filled tail channels. It uses the
+generic Drift packer when the backend cannot use the requested buffer
+descriptor. The same code prepares constants for fused regions and row Gather.
+
+With the same Release Engine binary, package, machine, and eight-token
+prompt as above, changing only the native backend library produced:
+
+| Backend run, in order | First request | Second request, resident profiles |
+| --- | ---: | ---: |
+| Direct packing, first run | 3.526 s | 57.789 ms |
+| Previous packing | 8.004 s | 74.619 ms |
+| Direct packing, second run | 3.514 s | 68.031 ms |
+
+All six requests matched the CPU tokens. The first-request reduction was
+about 56% on this workload. The short resident-profile timings overlap
+the earlier observed range.
+
+The packing regression uses a two-batch tensor with multiple spatial rows and
+a partial last slice. The full strict Session test passed 262 checks on
+macOS Metal and the iPhone 17 simulator, and 261 each on OpenCL, Dawn WebGPU,
+and ANGLE SwiftShader OpenGL ES.
+
+An immutable matrix consumed only by the fused projection no longer gets a
+second packed buffer in the region. The fully connected kernel still prepares
+its own layout. The strict regression also exercises a matrix read by both a
+projection and a separate elementwise operation.
+
+On the same eight-token Release Engine workload, removing the duplicate
+packing gave first-request samples of 3.193 s and 2.889 s, with a 3.452 s
+control run between them using direct packing alone. All requests matched the
+same CPU tokens. Warm timings varied from 65.851 to 101.026 ms across the
+three runs.
+
+### Metal and MLX repeat after packed DeformConv
+
+On M1 Max, both EPs ran one full GPU partition per phase, matched CPU
+greedy tokens, and used the same FP32 export and prompts as above. The
+Release medians cover nine runs after warmup. Drift used shared Metal KV
+bindings and MLX used ordinary ones. The MLX rerun used the original
+plugin and native libraries with the Metal library from the official
+MLX 0.32.4 wheel.
+
+| Prompt tokens | Stage | Drift Metal | MLX |
+| ---: | --- | ---: | ---: |
+| 8 | Prefill | 11.141 ms | 16.220 ms |
+| 8 | Cached decode 1 | 10.017 ms | 10.172 ms |
+| 8 | Cached decode 2 | 11.917 ms | 9.454 ms |
+| 32 | Prefill | 16.530 ms | 17.339 ms |
+| 32 | Cached decode 1 | 10.053 ms | 9.778 ms |
+| 32 | Cached decode 2 | 10.963 ms | 9.730 ms |
+
+### Batched Metal KV copies
+
+On M1 Max, two runs of each copy mode on the same Metal build used the
+32-token prompt above and one strict GPU partition per phase. Each result
+is the range of the two nine-run medians after warmup. The serial runs
+bracketed the batched runs. Both modes matched CPU tokens 44, 18 and 23.
+
+| Phase | Serial copy | Batched copy |
+| --- | ---: | ---: |
+| Prefill | 16.878–17.334 ms | 16.740–17.186 ms |
+| Cached decode 1 | 10.104–10.953 ms | 9.127–9.925 ms |
+| Cached decode 2 | 10.149–10.223 ms | 9.734–9.792 ms |
+
+Timing traces for the eight-token prompt showed that batching reduced
+shared-buffer copy dispatches in each cached step from 121 to 3.
+
+### Release comparison on `ea0e32cdb`
+
+On M1 Max, the FP32 export and 32-token prompt above produced greedy tokens
+44, 18, and 23 on both providers. Each phase ran as one GPU partition with
+CPU fallback disabled. Drift used shared Metal KV bindings. MLX used ordinary
+bindings and the Metal library from MLX 0.32.4. The medians cover nine timed
+runs per phase after warmup.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 16.684 ms | 17.380 ms |
+| Cached decode 1 | 9.367 ms | 9.603 ms |
+| Cached decode 2 | 9.772 ms | 9.678 ms |
+
+### Release comparison on `ec530cd7f`
+
+A repeat used the same M1 Max, FP32 model, 32-token prompt, and nine
+timed runs per phase. Both EPs reached each phase as one GPU partition
+with zero host nodes and returned tokens 44, 18 and 23. Drift wrote 60
+shared KV tensors per phase with zero host binding transfers.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 17.083 ms | 17.182 ms |
+| Cached decode 1 | 10.231 ms | 9.370 ms |
+| Cached decode 2 | 10.019 ms | 10.854 ms |
+
+### Release comparison on `b78bcfa84`
+
+The same 32-token prompt ran on the M1 Max in Drift, MLX, MLX, Drift order.
+Each entry gives the range of two medians of nine runs, excluding Session
+construction. Every phase ran in one GPU partition with zero host nodes
+and matched the nxrt CPU greedy tokens 44, 18 and 23. Drift used shared Metal
+KV bindings and MLX used ordinary KV bindings.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 16.308–17.607 ms | 17.239–17.290 ms |
+| Cached decode 1 | 9.540–10.371 ms | 9.287–9.362 ms |
+| Cached decode 2 | 9.807–10.593 ms | 9.341–10.169 ms |
+
+### 128-token comparison on `75eee4ac8`
+
+The 128-token prompt repeated the recorded 32-token prompt four times.
+Two nine-run medians per phase reversed the order of the EPs. Both
+ran one GPU partition with zero host nodes and matched the CPU greedy
+tokens 1, 42 and 314.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 23.377–24.675 ms | 23.824–23.833 ms |
+| Cached decode 1 | 11.197–12.266 ms | 9.572–9.756 ms |
+| Cached decode 2 | 10.361–10.725 ms | 10.373–11.136 ms |
+
+A separate run with `NXRT_DRIFT_METAL_TIMING=1` measured 7.079 and
+8.255 ms of GPU time for the main command buffer in cached decode 1 and 2.
+Each main buffer used one dispatch to pack 60 input KV tensors and one to
+unpack the outputs. CPU readback of the main buffer took under 0.01 ms
+at the median. A trace with native graph labels identified four smaller
+command buffers per decode in the same nxrt partition: embedding Gather,
+two INT64-to-FP32 casts, and a float binary graph with a Tile. Direct
+broadcast indexing in the float binary kernel removed that Tile dispatch
+from prefill and both cached decode stages. The same three greedy tokens
+and logit errors were reproduced. The instrumented timing describes the
+Drift command-buffer breakdown separately from the cross-EP latency above.
+
+### Metal command-buffer count after cast fusion
+
+On `eeb4060d7`, a private INT64-to-FP32 view feeding a MatMul is
+compiled into the consuming GPU region. The same 128-token prompt and
+Metal instrumentation recorded five to four command-buffer submissions
+per invocation in prefill and both cached decode stages, or 60 to 48
+across 12 invocations. All three stages still used one nxrt GPU partition
+with zero host nodes and matched the CPU greedy tokens `1, 42, 314`.
+The maximum absolute logit errors were 0.000122, 0.000071 and 0.000055.
+The instrumented replay establishes the submission count. The cross-EP
+latencies above are from the earlier revision.
+
+### Metal command-buffer count after Pow fusion
+
+On `75dcbe3a6`, a private FP32 Pow feeding ReduceMean can join the
+consuming region across an independent node. The instrumented 128-token
+run reduced each phase from four to three submissions, or 48 to 36 across
+12 invocations. The standalone Pow command buffer disappeared. Each phase
+kept one GPU partition with zero host nodes. Greedy tokens matched nxrt
+CPU at `1, 42, 314` with maximum absolute logit errors of 0.000118,
+0.000074 and 0.000055. The remaining small submissions are embedding Gather
+and a separate INT64-to-FP32 conversion.
+
+The uninstrumented M1 Max comparison used the same FP32 model and
+128-token prompt in Drift, MLX, MLX, Drift order. Each range contains
+two medians of nine executions with Session construction excluded.
+Both EPs ran one GPU partition with zero host nodes per phase. Drift
+used shared KV bindings and MLX used ordinary KV bindings.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 22.569–22.789 ms | 23.617–23.889 ms |
+| Cached decode 1 | 10.260–11.017 ms | 10.195–10.434 ms |
+| Cached decode 2 | 10.372–10.480 ms | 10.078–10.102 ms |
+
+### Metal command-buffer count after the second cast fusion
+
+On `fc486ee83`, a private INT64 CastView feeding a supported FP32 Add
+can use the same typed GPU input as the earlier MatMul case. In the
+instrumented 128-token replay, each stage fell from three to two Metal
+submissions. Only the embedding Gather and the main graph submitted
+command buffers. Each stage still had one GPU partition and zero host
+nodes, and CPU parity preserved the three tokens and logit errors above.
+
+The uninstrumented comparison repeated the same alternating order and
+nine-run medians. The ranges overlapped after the second cast fusion.
+The replay establishes the submission reduction, while the observed
+latency difference depended on the run.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 22.595–24.308 ms | 23.708–23.984 ms |
+| Cached decode 1 | 9.192–10.549 ms | 9.797–10.136 ms |
+| Cached decode 2 | 10.541–10.563 ms | 9.494–10.948 ms |
+
+### Native GenAI validation after the matrix operator batch
+
+The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
+and the eight-token package prompt. On the Apple M1 Max, Metal, OpenCL, and
+Dawn WebGPU each ran one GPU partition per stage with CPU fallback disabled.
+ANGLE SwiftShader also ran one partition per stage through OpenGL ES. All
+four returned greedy tokens `4093, 198, 1780` and matched the native CPU
+reference within `1.4e-4` maximum absolute logit error across the three stages.
+The Metal package test used `Engine::from_dir` and `Engine::generate`,
+wrote 60 shared KV outputs per stage, and verified zero host binding transfers
+and reuse across requests.
+
+A rebuilt native GenAI Engine also passed this Metal test after the
+model-local function loader changed. A repeat at `b78bcfa84` returned the
+same three greedy tokens through `Engine::generate` and reproduced the
+maximum absolute logit errors of 0.000132, 0.0000610 and 0.0000534.
+
+### Browser WebGPU decoder
+
+Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with
+external initializer data. The Release fixture built one Drift partition
+for each fixed-shape profile with CPU fallback disabled. An independent
+nxrt CPU Session processed the same eight-token prompt and generated
+tokens. The test compared every score at the last token of each profile.
+
+| Stage | Greedy token, both EPs | Maximum absolute logit error |
+| --- | ---: | ---: |
+| Eight-token prefill | 4093 | 0.000051498413 |
+| Cached decode 1 | 198 | 0.00009536743 |
+| Cached decode 2 | 1780 | 0.000036239624 |
+
+All errors were below the native decoder regression's unchanged 0.005
+limit. Each stage returned 60 KV tensors through ordinary Session host
+bindings, and the next decoder stage reused those tensors. Chrome
+recorded 271 GPU queue submissions and 198 asynchronous buffer maps across
+the three stages. A repeat on `d939700e8` with hardware WebGPU also
+matched all three expected tokens, returned 60 caches per stage, and kept
+the same submission and readback counts. A rebuild at `b78bcfa84` repeated
+the independent CPU comparison and reproduced all three maximum errors in
+the table on the hardware Metal adapter. With the cast and Pow fusions
+through `fc486ee83`, the same hardware fixture passed again with one Drift
+partition and 60 KV tensors per phase. It recorded 253 queue submissions
+and 189 asynchronous buffer maps. The three greedy tokens stayed the same
+and the maximum absolute logit error across phases fell within 0.000085.
+
+The embedded-weight protobuf failed while reading the original 514 MiB
+file into the Wasm heap. The verified browser host used external weights
+and a 4 GiB maximum Wasm heap. The [browser decoder fixture](../tests/browser/README.md#real-decoder-regression)
+records how to prepare the external model, build the browser host, and
+enable the independent CPU comparison.
+
+### Packed GatedDeltaNet prefill on Metal
+
+The FP16 packed recurrent benchmark uses one sequence, 16 value heads,
+eight query/key heads, and key and value widths of 128. The fixture creates
+deterministic activations and nonzero FP32 state, then runs one nxrt Session
+with CPU fallback disabled. Timings include host transfers. Each column
+reports the range of two nine-run medians after warmup. The two runs reverse
+baseline and candidate order on the same Apple M1 Max.
+
+| Tokens | Production baseline | SIMD recurrence and GPU input packing |
+| ---: | ---: | ---: |
+| 1 | 4.08–4.11 ms | 1.13–1.14 ms |
+| 64 | 12.53–12.97 ms | 1.72–1.74 ms |
+| 256 | 29.23–29.75 ms | 2.51–2.60 ms |
+| 1024 | 108.98–115.71 ms | 6.64–6.69 ms |
+| 2048 | 220.98–226.36 ms | 13.58–13.74 ms |
+
+Paired validation compared every FP16 output and FP32 state element.
+Maximum absolute differences were 0.00001526 and 0.0000000447 respectively.
+At 2,048 tokens, the SIMD recurrence reduced GPU execution to roughly
+16–18 ms before the host transfer change. Reusable GPU input packing
+brought median host encoding to 0.46–0.47 ms and GPU execution to
+12.34–12.51 ms. The portable recurrence
+also handles Metal decode, small key dimensions, and raw gates.
+
+Set `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` to
+matched libraries and run
+`cargo test -p onnx-runtime-ep-drift-plugin --release --test gated_delta_prefill -- --ignored --nocapture`.
+Set `NXRT_DRIFT_METAL_TIMING=1` for dispatch and transfer timing.
+`NXRT_GDN_OUTPUTS` writes paired baseline tensors into an existing directory
+and `NXRT_GDN_REFERENCE` reads them for comparison.
+
+A temporal tile can express its updates as a lower-triangular solve over
+within-tile key dot products, with direct products of intervening decay
+factors. The direct products allow zero decay and preserve compact replay
+records. This factorization matched the reference recurrence in an
+independent FP32 check for tile lengths 4, 8, 16 and 32. A tiled GPU
+implementation remains a separate performance investigation.

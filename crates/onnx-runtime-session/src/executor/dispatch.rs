@@ -1190,7 +1190,7 @@ impl Executor {
                 })
                 .collect();
             // Only materialize a *float* input value for the specific inputs an
-            // op actually reads as float shape data (today: `Resize` scales).
+            // op actually reads as float shape data.
             // Downloading any other float input here would both waste a host copy
             // and break the "reject an invalid shape input before any host
             // materialization" contract — e.g. a data tensor feeding an

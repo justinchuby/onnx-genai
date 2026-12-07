@@ -159,7 +159,8 @@ impl Kernel for Rnn {
             i32::from(self.config.reverse_first),
         );
         let clip = self.config.clip.unwrap_or(-1.0);
-        let [a, b_act] = self.config.activations;
+        let a = self.config.activation(0, 0);
+        let b_act = self.config.activation(1, 0);
         let (act0, act1) = (a.kind as i32, b_act.kind as i32);
         let mut launch = self.runtime.stream().launch_builder(&function);
         launch

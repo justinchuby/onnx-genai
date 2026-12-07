@@ -7,25 +7,71 @@
 #include "ml_drift/webgpu/environment.h"
 #include "ml_drift/webgpu/inference_context.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/em_macros.h>
+
+EM_JS_DEPS(nxrt_webgpu_browser_dependencies, "$WebGPU,$stringToUTF8")
+
+EM_JS(WGPUDevice, NxrtWebGpuImportDevice, (), {
+  const device = Module['nxrtWebGpuDevice'];
+  if (!device) return 0;
+  if (!Module['nxrtWebGpuDeviceStatus']) Module['nxrtWebGpuDeviceStatus'] = new WeakMap();
+  const status = Module['nxrtWebGpuDeviceStatus'];
+  if (!status.has(device)) {
+    const state = {error: ""};
+    status.set(device, state);
+    device.addEventListener('uncapturederror', event => {
+      state.error ||= event.error?.message || 'Uncaptured WebGPU device error';
+    });
+    device.lost.then(info => {
+      state.error ||= info.message || 'WebGPU device lost';
+    });
+  }
+  return WebGPU.importJsDevice(device);
+});
+
+EM_JS(int, NxrtWebGpuBrowserError, (WGPUDevice handle, char *error, int capacity), {
+  const device = WebGPU.getJsObject(handle);
+  const message = Module['nxrtWebGpuDeviceStatus']?.get(device)?.error || "";
+  if (!message) return 0;
+  stringToUTF8(message, error, capacity);
+  return 1;
+});
+#endif
+
 namespace nxrt_drift {
 namespace {
 
 class WebGpuBackend final : public Backend {
 public:
   WebGpuBackend() {
+#ifdef __EMSCRIPTEN__
+    const auto device = wgpu::Device::Acquire(NxrtWebGpuImportDevice());
+    if (!device) {
+      throw std::runtime_error(
+          "ML Drift WebGPU requires Module.nxrtWebGpuDevice; request a browser GPUDevice before creating the Session");
+    }
+#else
     Check(
         "Select a WebGPU adapter for ML Drift (check Dawn and the GPU driver)",
         environment_.Initialize());
+    const auto &device = environment_.device();
+#endif
     wgpu::AdapterInfo adapter_info;
-    if (environment_.device().GetAdapterInfo(&adapter_info) !=
-        wgpu::Status::Success) {
+    if (device.GetAdapterInfo(&adapter_info) != wgpu::Status::Success) {
       throw std::runtime_error(
           "ML Drift could not identify the selected WebGPU adapter");
     }
     if (adapter_info.adapterType == wgpu::AdapterType::CPU) {
-      throw std::runtime_error("ML Drift WebGPU requires a GPU adapter; Dawn "
-                               "selected a CPU adapter");
+      throw std::runtime_error("ML Drift WebGPU requires a GPU adapter; the host selected a CPU adapter");
     }
+#ifdef __EMSCRIPTEN__
+    environment_.RequestExtension("shader_f16");
+    environment_.RequestExtension("subgroups");
+    Check("Initialize ML Drift with the browser WebGPU device",
+          environment_.Initialize(device, adapter_info));
+#endif
   }
 
   const ml_drift::GpuInfo &Info() const override {
@@ -64,11 +110,20 @@ public:
 
 private:
   void CheckDevice() const {
+#ifdef __EMSCRIPTEN__
+    char message[512]{};
+    if (NxrtWebGpuBrowserError(environment_.device().Get(), message,
+                             sizeof(message))) {
+      throw std::runtime_error("The browser WebGPU device reported an error: " +
+                               std::string(message));
+    }
+#else
     if (environment_.GetDeviceUnhandledErrorsTotalCount() != 0) {
       throw std::runtime_error(
           "The ML Drift WebGPU device reported an error; inspect the Dawn "
           "diagnostic and recreate the session");
     }
+#endif
   }
 
   ml_drift::webgpu::Environment environment_;

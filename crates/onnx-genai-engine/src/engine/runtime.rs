@@ -2723,6 +2723,221 @@ impl Engine {
         self.generate_with_callback(request, None)
     }
 
+    /// Run a single text generation request through the package workflow with
+    /// caller-owned device KV. Supply a fresh decoder for the same package and
+    /// allocator compatible with its plugin device. The request owns the decoder
+    /// until completion, including when generation returns an error.
+    #[cfg(feature = "native-backend")]
+    pub fn generate_with_external_kv<B: crate::NativeExternalKvBuffer>(
+        &mut self,
+        request: GenerateRequest,
+        decoder: crate::NativeExternalKvDecoder<B>,
+        allocate: impl FnMut(DataType, &[usize]) -> anyhow::Result<B>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.validate_external_kv_model(decoder.model_path())?;
+        self.run_external_kv_request(request, decoder, allocate, None, None, callback)
+    }
+
+    /// Enable caller-owned device KV for ordinary text requests on this Engine.
+    /// Requests share the admitted ONNX source and immutable weights, while each
+    /// gets a fresh prefix and its own execution state.
+    #[cfg(feature = "native-backend")]
+    pub fn configure_external_kv<B: crate::NativeExternalKvBuffer + 'static>(
+        &mut self,
+        decoder: crate::NativeExternalKvDecoder<B>,
+        allocate: impl Fn(DataType, &[usize]) -> anyhow::Result<B> + Send + Sync + 'static,
+    ) -> anyhow::Result<()> {
+        self.validate_external_kv_model(decoder.model_path())?;
+        anyhow::ensure!(
+            decoder.prefix_len() == 0,
+            "configure external KV with a fresh decoder"
+        );
+        let factory = decoder.request_factory();
+        self.external_kv_request = Some(Arc::new(
+            move |engine, request, control, admission, callback| {
+                engine.run_external_kv_request(
+                    request,
+                    factory(),
+                    &allocate,
+                    control,
+                    admission,
+                    callback,
+                )
+            },
+        ));
+        Ok(())
+    }
+
+    /// Enable shared KV by discovering an allocator on the selected native plugin.
+    /// The decoder ABI and varying axes describe the package's ONNX ports.
+    #[cfg(feature = "native-backend")]
+    pub fn configure_plugin_shared_kv(
+        &mut self,
+        device: crate::NativeDecodeDevice,
+        abi: onnx_genai_metadata::DecoderAbi,
+        axes: Vec<(String, usize, crate::NativeDecodeExtent)>,
+        profile_cache: Option<std::num::NonZeroUsize>,
+    ) -> anyhow::Result<()> {
+        let crate::NativeDecodeDevice::Plugin {
+            library,
+            registration_name,
+            require_full_graph: true,
+            ..
+        } = &device
+        else {
+            anyhow::bail!(
+                "shared KV discovery requires a native plugin with require_full_graph=true"
+            );
+        };
+        let model = self.external_kv_model_path()?;
+        // SAFETY: the caller selected this native library for execution. Discovery uses
+        // the same registration and plugin artifact as decoder compilation.
+        let allocator = unsafe {
+            onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
+                library,
+                registration_name.as_deref(),
+            )
+        }?
+        .with_context(|| format!(
+            "plugin '{}' has no shared tensor allocator for registration {:?}; select a backend advertising this capability",
+            library.display(), registration_name
+        ))?;
+        let decoder = crate::NativeExternalKvDecoder::with_host_resources(
+            model,
+            device,
+            abi,
+            axes,
+            self.governor.cpu_memory_resources(Default::default()),
+        )?;
+        let decoder = match profile_cache {
+            Some(capacity) => decoder.with_profile_cache(capacity),
+            None => decoder,
+        };
+        self.configure_external_kv(decoder, move |dtype, shape| {
+            Ok(allocator.allocate(dtype, shape)?)
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn external_kv_model_path(&self) -> anyhow::Result<std::path::PathBuf> {
+        self.require_workflow_execution_admitted()?;
+        anyhow::ensure!(
+            self.decode_backend == EngineDecodeBackend::Native,
+            "shared KV requires a Native Engine"
+        );
+        let Some(crate::native_model_source::NativeModelSource::File(path)) = self
+            ._prepared_model
+            .as_ref()
+            .map(|model| model.native_source())
+        else {
+            anyhow::bail!(
+                "external KV generation requires a package with a file-backed ONNX decoder"
+            );
+        };
+        Ok(path)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn validate_external_kv_model(&self, decoder_path: &std::path::Path) -> anyhow::Result<()> {
+        let path = self.external_kv_model_path()?;
+        let model_path = path
+            .canonicalize()
+            .with_context(|| format!("resolve the Engine decoder '{}'", path.display()))?;
+        anyhow::ensure!(
+            self.decode_backend == EngineDecodeBackend::Native && model_path == decoder_path,
+            "external KV decoder '{}' must match the Engine's native ONNX decoder '{}'",
+            decoder_path.display(),
+            model_path.display()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn run_external_kv_request<B: crate::NativeExternalKvBuffer>(
+        &mut self,
+        request: GenerateRequest,
+        mut decoder: crate::NativeExternalKvDecoder<B>,
+        allocate: impl FnMut(DataType, &[usize]) -> anyhow::Result<B>,
+        control: Option<&crate::pipeline::GenerationControl>,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            request.options.adapter_selection.is_none() && self.native_adapters.is_none(),
+            "external KV generation does not bind adapter weights; use an unadapted package and request"
+        );
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            request.options.speculative_mode.is_none() && decoder.prefix_len() == 0,
+            "external KV generation requires a fresh decoder and ordinary token steps; clear the prefix and disable speculative generation"
+        );
+        let mut options = request.options;
+        options.validate()?;
+        self.apply_eos_defaults(&mut options)?;
+        let prompt = self.tokenize_prompt(&request.prompt)?;
+        anyhow::ensure!(
+            !prompt.is_empty(),
+            "external KV generation requires a nonempty token prompt"
+        );
+        options.max_context = self.max_context_for_request(&options);
+        self.apply_generation_context_limit(prompt.len(), &mut options)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+            &ToolCallPolicy::Disabled,
+        )?;
+        let tokenizer = self
+            .tokenizer
+            .clone()
+            .context("external KV generation requires the package tokenizer")?;
+        let session = self.next_native_session_id();
+        let scheduled = self.admit_generate_request_with_scheduler(
+            session,
+            prompt.len(),
+            options.max_new_tokens,
+            Priority::Normal,
+        )?;
+        options.max_new_tokens = scheduled.max_tokens;
+        if let Some(admission) = admission {
+            admission();
+        }
+        let mut state = crate::decode_loop::DecodeLoopState::new(
+            0,
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
+        let mut backend = crate::native_decode::ExternalKvLoop {
+            decoder: &mut decoder,
+            prompt: &prompt,
+            pending: prompt.clone(),
+            allocate,
+        };
+        let result = crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
+            &self.workflow,
+            &mut backend,
+            &mut state,
+            &prompt,
+            crate::pipeline::generation::GenerationRequest {
+                control,
+                options: &options,
+                chain: &chain,
+                tokenizer: &tokenizer,
+                max_context: options.max_context,
+            },
+            None,
+            callback,
+            None,
+        );
+        self.scheduler.complete(session);
+        result.map(|mut result| {
+            result.budget_cap = scheduled.budget_cap.map(generation_budget_cap);
+            result
+        })
+    }
+
     /// Generate text using a caller-supplied [`Sampler`] for final token
     /// selection.
     ///
@@ -3250,6 +3465,20 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
+        #[cfg(feature = "native-backend")]
+        if let Some(generate) = self.external_kv_request.clone() {
+            anyhow::ensure!(
+                !tool_call_policy.observes_output(),
+                "external KV generation requires tool-call interpretation to be disabled"
+            );
+            return generate(
+                self,
+                request,
+                control.as_ref(),
+                admission_callback,
+                token_callback,
+            );
+        }
         self.validate_adapter_request(&request.options)?;
         self.admit_stateful_ngram_request(&request.options)?;
         // Resolve the exact protocol and request policy before a cold path can
@@ -9195,6 +9424,8 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         };
@@ -9823,6 +10054,8 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            #[cfg(feature = "native-backend")]
+            external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         };

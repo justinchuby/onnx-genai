@@ -138,15 +138,13 @@ impl crate::NodeRunState for Stream {
 }
 
 pub struct Generator {
-    op: String,
     version: u64,
     // None means the input supplies the shape. A missing dtype is allowed
     // only in that case and also comes from the input.
     shape: Option<Vec<usize>>,
     dtype: Option<DataType>,
-    seed: Option<u64>,
     pub distribution: Distribution,
-    stream: Arc<dyn crate::NodeRunState>,
+    stream: CounterStream,
 }
 
 fn invalid(op: &str, detail: impl std::fmt::Display) -> EpError {
@@ -215,25 +213,6 @@ impl Generator {
             Some(Attribute::Float(value)) if value.is_finite() => Ok(f64::from(*value)),
             _ => Err(invalid(op, format!("`{name}` must be a finite FLOAT"))),
         };
-        let seed = match node.attr("seed") {
-            None => None,
-            Some(Attribute::Float(seed)) if seed.is_nan() => None,
-            Some(Attribute::Float(seed)) if seed.is_finite() => {
-                // Preserve distinct fractional and negative seeds. Signed zero
-                // is one numeric seed, and an explicit zero is not auto-seeding.
-                Some(if *seed == 0.0 {
-                    0
-                } else {
-                    u64::from(seed.to_bits())
-                })
-            }
-            _ => {
-                return Err(invalid(
-                    op,
-                    "`seed` must be a finite FLOAT or omitted for automatic seeding",
-                ));
-            }
-        };
         let distribution = if normal {
             let mean = read_float("mean", 0.0)?;
             let scale = read_float("scale", 1.0)?;
@@ -256,19 +235,18 @@ impl Generator {
             Distribution::Uniform { low, high }
         };
         let generator = Self {
-            op: op.into(),
             version,
             shape,
             dtype,
-            seed,
             distribution,
-            stream: Arc::new(Stream::default()),
+            stream: CounterStream::from_node(node)?,
         };
         generator.resolve_dtype(None)?;
         Ok(generator)
     }
 
-    fn resolve_dtype(&self, input: Option<DataType>) -> Result<Option<DataType>> {
+    /// Resolve the output type from the operator attribute and Like input metadata.
+    pub fn resolve_dtype(&self, input: Option<DataType>) -> Result<Option<DataType>> {
         if self.shape.is_none()
             && let Some(input) = input
             && !matches!(
@@ -292,7 +270,7 @@ impl Generator {
             && !(input == DataType::BFloat16 && self.version >= 22)
         {
             return Err(invalid(
-                &self.op,
+                &self.stream.op,
                 format!(
                     "opset {} cannot take {input:?} as its Like input; use an opset-compatible tensor dtype (BF16 requires opset 22)",
                     self.version
@@ -305,7 +283,7 @@ impl Generator {
                 || (dtype == DataType::BFloat16 && self.version < 22))
         {
             return Err(invalid(
-                &self.op,
+                &self.stream.op,
                 format!(
                     "opset {} cannot generate {dtype:?}; choose a float `dtype` (FP16, FP32, FP64, or BF16 starting at opset 22)",
                     self.version
@@ -319,7 +297,7 @@ impl Generator {
         let like = self.shape.is_none();
         if inputs.len() != usize::from(like) || outputs.len() != 1 {
             return Err(invalid(
-                &self.op,
+                &self.stream.op,
                 "bind the schema's required inputs and single output",
             ));
         }
@@ -328,7 +306,7 @@ impl Generator {
         let out = &outputs[0];
         if Some(out.dtype) != dtype || out.shape != shape {
             return Err(invalid(
-                &self.op,
+                &self.stream.op,
                 format!(
                     "expected output {dtype:?} {shape:?}, got {:?} {:?}; bind the inferred shape and dtype",
                     out.dtype, out.shape
@@ -341,13 +319,13 @@ impl Generator {
     pub fn host_string_output(&self, shape: &[usize]) -> Result<(DataType, usize)> {
         let dtype = self.resolve_dtype(Some(DataType::String))?.ok_or_else(|| {
             invalid(
-                &self.op,
+                &self.stream.op,
                 "a string Like input needs an explicit float `dtype`",
             )
         })?;
         if self.shape.is_some() {
             return Err(invalid(
-                &self.op,
+                &self.stream.op,
                 "only Like generators accept a shape input",
             ));
         }
@@ -359,7 +337,7 @@ impl Generator {
             .filter(|&n| dtype.checked_storage_bytes(n).is_some())
             .ok_or_else(|| {
                 invalid(
-                    &self.op,
+                    &self.stream.op,
                     format!(
                         "output shape {shape:?} exceeds addressable storage; reduce the extents"
                     ),
@@ -371,26 +349,76 @@ impl Generator {
         &mut self,
         bind: &mut dyn FnMut(Arc<dyn crate::NodeRunState>) -> Arc<dyn crate::NodeRunState>,
     ) -> Result<()> {
-        let owner = bind(self.stream.clone());
+        self.stream.bind_node_run_state(bind)
+    }
+
+    /// Reserve a disjoint span of words without tying state to a concrete shape.
+    pub fn reserve(&self, samples: usize) -> Result<(u64, u64)> {
+        let exhausted = || invalid(&self.stream.op, "RNG stream exhausted; start a new session");
+        let words = u64::try_from(samples)
+            .ok()
+            .and_then(|n| n.checked_mul(self.distribution.words_per_sample()))
+            .ok_or_else(exhausted)?;
+        self.stream.reserve_words(words)
+    }
+}
+
+/// A node-local stream of SplitMix64 words. Consumers reserve disjoint spans
+/// without coupling initialization or progression to a concrete tensor shape.
+pub struct CounterStream {
+    op: String,
+    seed: Option<u64>,
+    state: Arc<dyn crate::NodeRunState>,
+}
+
+impl CounterStream {
+    pub fn from_node(node: &Node) -> Result<Self> {
+        let op = node.op_type.as_str();
+        let seed = match node.attr("seed") {
+            None => None,
+            Some(Attribute::Float(seed)) if seed.is_nan() => None,
+            Some(Attribute::Float(seed)) if seed.is_finite() => {
+                // Preserve distinct fractional and negative seeds. Signed zero
+                // is one numeric seed, and an explicit zero is not auto-seeding.
+                Some(if *seed == 0.0 {
+                    0
+                } else {
+                    u64::from(seed.to_bits())
+                })
+            }
+            _ => {
+                return Err(invalid(
+                    op,
+                    "`seed` must be a finite FLOAT or omitted for automatic seeding",
+                ));
+            }
+        };
+        Ok(Self {
+            op: op.into(),
+            seed,
+            state: Arc::new(Stream::default()),
+        })
+    }
+
+    fn bind_node_run_state(
+        &mut self,
+        bind: &mut dyn FnMut(Arc<dyn crate::NodeRunState>) -> Arc<dyn crate::NodeRunState>,
+    ) -> Result<()> {
+        let owner = bind(self.state.clone());
         if !owner.as_any().is::<Stream>() {
             return Err(invalid(
                 &self.op,
                 "executor supplied incompatible RNG state; recreate the session",
             ));
         }
-        self.stream = owner;
+        self.state = owner;
         Ok(())
     }
 
-    /// Reserve a disjoint span of words without tying state to a concrete shape.
-    pub fn reserve(&self, samples: usize) -> Result<(u64, u64)> {
+    pub fn reserve_words(&self, words: u64) -> Result<(u64, u64)> {
         let exhausted = || invalid(&self.op, "RNG stream exhausted; start a new session");
-        let words = u64::try_from(samples)
-            .ok()
-            .and_then(|n| n.checked_mul(self.distribution.words_per_sample()))
-            .ok_or_else(exhausted)?;
         let stream = self
-            .stream
+            .state
             .as_any()
             .downcast_ref::<Stream>()
             .ok_or_else(|| {
@@ -443,16 +471,18 @@ mod portable_tests {
 
     fn generator() -> Generator {
         Generator {
-            op: "RandomUniform".into(),
             version: 1,
             shape: Some(vec![4]),
             dtype: Some(DataType::Float64),
-            seed: Some(123),
             distribution: Distribution::Uniform {
                 low: -2.0,
                 high: 3.0,
             },
-            stream: Arc::new(Stream::default()),
+            stream: CounterStream {
+                op: "RandomUniform".into(),
+                seed: Some(123),
+                state: Arc::new(Stream::default()),
+            },
         }
     }
 
@@ -461,10 +491,10 @@ mod portable_tests {
         let source = generator();
         source.reserve(7).unwrap();
         let mut saved = [0; 17];
-        source.stream.write_portable(&mut saved).unwrap();
+        source.stream.state.write_portable(&mut saved).unwrap();
         let fresh = generator();
         assert_ne!(source.reserve(3).unwrap(), fresh.reserve(3).unwrap());
-        fresh.stream.restore_portable(&saved).unwrap();
+        fresh.stream.state.restore_portable(&saved).unwrap();
         let (key, start) = fresh.reserve(3).unwrap();
         assert_eq!(start, 7);
         assert_eq!(u64::from_le_bytes(saved[1..9].try_into().unwrap()), key);
@@ -524,7 +554,11 @@ mod portable_tests {
         assert!(!released.load(Ordering::SeqCst));
         assert_eq!(generator.reserve(3).unwrap().1, 0);
         let mut snapshot = [0; 17];
-        generator.stream.write_portable(&mut snapshot).unwrap();
+        generator
+            .stream
+            .state
+            .write_portable(&mut snapshot)
+            .unwrap();
         assert_eq!(u64::from_le_bytes(snapshot[9..].try_into().unwrap()), 3);
         drop(generator);
         assert!(released.load(Ordering::SeqCst));
@@ -535,20 +569,20 @@ mod portable_tests {
         let owner = generator();
         owner.reserve(5).unwrap();
         let mut baseline = [0; 17];
-        owner.stream.write_portable(&mut baseline).unwrap();
+        owner.stream.state.write_portable(&mut baseline).unwrap();
         for invalid in [vec![], vec![0; 16], vec![0; 18], vec![2; 17], {
             let mut invalid = vec![0; 17];
             invalid[9] = 1;
             invalid
         }] {
-            assert!(owner.stream.restore_portable(&invalid).is_err());
+            assert!(owner.stream.state.restore_portable(&invalid).is_err());
             let mut after = [0; 17];
-            owner.stream.write_portable(&mut after).unwrap();
+            owner.stream.state.write_portable(&mut after).unwrap();
             assert_eq!(after, baseline);
         }
         let mut empty = [0; 17];
         Stream::default().write_portable(&mut empty).unwrap();
-        owner.stream.restore_portable(&empty).unwrap();
+        owner.stream.state.restore_portable(&empty).unwrap();
         assert_eq!(owner.reserve(1).unwrap().1, 0);
     }
 }

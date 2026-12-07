@@ -76,29 +76,18 @@ fn tile(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 enum RangeLength {
     Known(i64),
     Unknown,
+    ZeroDelta,
     TooLarge,
 }
 
 /// Compute a `Range` length for integer scalar inputs, if all values are known.
 fn range_len(start: i64, limit: i64, delta: i64) -> RangeLength {
     if delta == 0 {
-        return RangeLength::Unknown;
+        return RangeLength::ZeroDelta;
     }
-    let start = i128::from(start);
-    let limit = i128::from(limit);
-    let delta = i128::from(delta);
-    let distance = limit - start;
-    let count = if (distance > 0 && delta > 0) || (distance < 0 && delta < 0) {
-        let distance = distance.abs();
-        let step = delta.abs();
-        (distance + step - 1) / step
-    } else {
-        0
-    };
-    if count > isize::MAX as i128 {
-        RangeLength::TooLarge
-    } else {
-        RangeLength::Known(count as i64)
+    match onnx_runtime_ir::range::integer_len(start, limit, delta) {
+        Ok(count) if count <= isize::MAX as usize => RangeLength::Known(count as i64),
+        _ => RangeLength::TooLarge,
     }
 }
 
@@ -108,16 +97,16 @@ fn range_len_f32(start: f64, limit: f64, delta: f64) -> RangeLength {
     let start = start as f32;
     let limit = limit as f32;
     let delta = delta as f32;
-    if delta == 0.0 || !start.is_finite() || !limit.is_finite() || !delta.is_finite() {
+    if delta == 0.0 {
+        return RangeLength::ZeroDelta;
+    }
+    if !start.is_finite() || !limit.is_finite() || !delta.is_finite() {
         return RangeLength::Unknown;
     }
-    let count = ((limit - start) / delta).ceil().max(0.0);
-    // `isize::MAX` rounds up to the next power of two in f32. Equality is
-    // therefore already outside the representable positive-isize range.
-    if !count.is_finite() || count >= isize::MAX as f32 {
-        return RangeLength::TooLarge;
+    match onnx_runtime_ir::range::float32_len(start, limit, delta) {
+        Ok(count) if count <= isize::MAX as usize => RangeLength::Known(count as i64),
+        _ => RangeLength::TooLarge,
     }
-    RangeLength::Known(count as i64)
 }
 
 /// Compute a Float64 `Range` length. Handles negative `delta` (descending
@@ -176,6 +165,12 @@ fn infer_range(ctx: &mut InferenceContext, stash: Option<i64>) -> Result<(), Sha
     let dim = match length {
         RangeLength::Known(length) => DimExpr::constant(length),
         RangeLength::Unknown => ctx.fresh_dim(),
+        RangeLength::ZeroDelta => {
+            return Err(ShapeInferError::Invalid {
+                op: "Range".into(),
+                detail: "delta must not be zero; use a positive or negative step".into(),
+            });
+        }
         RangeLength::TooLarge => {
             return Err(ShapeInferError::Invalid {
                 op: "Range".into(),

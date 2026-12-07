@@ -161,12 +161,14 @@ impl StftKernel {
             (Some(window_length), None) => Some(window_length),
             (None, Some(frame_length)) => Some(frame_length),
             (None, None) if frame_length_input.is_some() => None,
-            (None, None) => {
-                return Err(EpError::KernelFailed(
-                    "STFT: either optional `window` or `frame_length` must be provided".into(),
-                ));
-            }
+            (None, None) => Some(signal.shape[1]),
         };
+
+        if frame_length == Some(0) {
+            return Err(EpError::KernelFailed(
+                "STFT: frame length must be greater than zero".into(),
+            ));
+        }
 
         if let Some(length) = frame_length
             && length > signal.shape[1]

@@ -9,7 +9,7 @@
 use crate::registry::InferenceRegistry;
 
 mod container;
-mod custom_ops;
+pub(crate) mod custom_ops;
 mod data_ops;
 mod dequantize_packed;
 mod einsum;

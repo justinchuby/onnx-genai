@@ -11,15 +11,21 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+half.workspace = true
+hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["image"] }
+image = { workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 libloading.workspace = true
+rustfft.workspace = true
 onnx-runtime-ep-api.workspace = true
 onnx-runtime-ep-cpu.workspace = true
 onnx-runtime-ir.workspace = true
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin" }
+onnx-runtime-session.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-onnx-runtime-session.workspace = true
+onnx-runtime-loader.workspace = true
+prost.workspace = true
 
 [lints]
 workspace = true

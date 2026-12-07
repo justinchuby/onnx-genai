@@ -1,0 +1,69 @@
+diff --git a/ml_drift/cmake/modules/dawn.cmake b/ml_drift/cmake/modules/dawn.cmake
+index 84f06ce..a4ccc45 100644
+--- a/ml_drift/cmake/modules/dawn.cmake
++++ b/ml_drift/cmake/modules/dawn.cmake
+@@ -18,8 +18,9 @@ include(FindPackageHandleStandardArgs)
+ if(EMSCRIPTEN)
+   if(NOT TARGET dawn)
+     add_library(dawn INTERFACE)
+-    target_compile_options(dawn INTERFACE "-sUSE_WEBGPU=1")
+-    target_link_options(dawn INTERFACE "-sUSE_WEBGPU=1")
++    target_compile_features(dawn INTERFACE cxx_std_20)
++    target_compile_options(dawn INTERFACE "--use-port=emdawnwebgpu")
++    target_link_options(dawn INTERFACE "--use-port=emdawnwebgpu")
+   endif()
+   set(DAWN_FOUND TRUE)
+ else()
+diff --git a/ml_drift/webgpu/metrics_collector.cc b/ml_drift/webgpu/metrics_collector.cc
+index 95d260a..4c608b2 100644
+--- a/ml_drift/webgpu/metrics_collector.cc
++++ b/ml_drift/webgpu/metrics_collector.cc
+@@ -20,6 +20,7 @@
+
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/time/time.h"
+ #include "ml_drift/webgpu/buffer.h"
+ #include "ml_drift/webgpu/environment.h"
+--- a/ml_drift/CMakeLists.txt
++++ b/ml_drift/CMakeLists.txt
+@@ -18,7 +18,7 @@
+
+ enable_testing()
+
+-set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+ option(MLD_BUILD_SAMPLES "Build sample applications" OFF)
+@@ -153,3 +153,7 @@
+     message(STATUS "ML Drift: No GPU backend specified.")
+ endif()
+
++
++if(EMSCRIPTEN AND DEFINED NXRT_DRIFT_BROWSER_TARGET_FILE)
++  include("${NXRT_DRIFT_BROWSER_TARGET_FILE}")
++endif()
+--- a/ml_drift/cmake/modules/fp16.cmake
++++ b/ml_drift/cmake/modules/fp16.cmake
+@@ -25,7 +25,18 @@
+ set(FP16_BUILD_TESTS OFF)
+ set(BUILD_TESTING OFF)
+
+-FetchContent_MakeAvailable(FP16)
++if(EMSCRIPTEN)
++  # Drift needs only this header dependency. Skip native PSIMD targets and
++  # subprojects for tests/benchmarks which do not build in the browser.
++  FetchContent_GetProperties(fp16)
++  if(NOT fp16_POPULATED)
++    FetchContent_Populate(fp16)
++  endif()
++  add_library(fp16 INTERFACE)
++  target_include_directories(fp16 SYSTEM INTERFACE "${fp16_SOURCE_DIR}/include")
++else()
++  FetchContent_MakeAvailable(FP16)
++endif()
+
+ # Restore BUILD_TESTING to its original value if needed
+ # This depends on whether the main project enables tests. Default is ON.

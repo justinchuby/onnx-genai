@@ -1,6 +1,6 @@
-//! Compile topologically contiguous static FP32 regions into one ML Drift graph.
+//! Compile static FP32 regions into one ML Drift graph.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,8 +11,8 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
 
 use super::{
-    Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SelectOp, WordLayout, bhwc, concat_shape,
-    diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
+    ADD_CODE, Backend, DeviceGraph, DriftNode, LayoutOp, Lowering, SUB_CODE, SelectOp, WordLayout,
+    bhwc, concat_shape, diagnostic, expand_bhwc, is_expand, layout_shape, matmul_shape, opcode,
 };
 
 static COMPILED_REGIONS: AtomicUsize = AtomicUsize::new(0);
@@ -31,10 +31,14 @@ pub extern "C" fn nxrt_drift_region_operations() -> usize {
     COMPILED_OPERATIONS.load(Ordering::Relaxed)
 }
 
-/// Monotonic count of initializer bindings compiled into Drift regions.
+/// Monotonic count of initializer bindings compiled into Drift device graphs.
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_drift_resident_initializers() -> usize {
     RESIDENT_INITIALIZERS.load(Ordering::Relaxed)
+}
+
+pub(super) fn record_resident_initializers(count: usize) {
+    RESIDENT_INITIALIZERS.fetch_add(count, Ordering::Relaxed);
 }
 
 const DOMAIN: &str = "nxrt.ml_drift";
@@ -43,11 +47,45 @@ const MATMUL: u32 = 9;
 const RESHAPE: u32 = 10;
 const TRANSPOSE: u32 = 11;
 const SOFTMAX: u32 = 12;
+const LOG_SOFTMAX: u32 = 57;
+const HARDMAX: u32 = 58;
+const LP_NORMALIZATION: u32 = 59;
+const LRN_HEIGHT: u32 = 60;
+const LRN_WIDTH: u32 = 61;
+const LRN_CHANNELS: u32 = 62;
+const MEAN_VARIANCE_NORMALIZATION: u32 = 63;
+const SHRINK: u32 = 69;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
 const SLICE: u32 = 16;
 const RECORD_WORDS: usize = 15;
+
+const FP32_REGION_INPUT: u32 = 0;
+const I64_CAST_REGION_INPUT: u32 = 1;
+
+#[repr(C)]
+pub(super) struct RegionInput {
+    shape: [i32; 4],
+    storage: u32,
+}
+
+impl RegionInput {
+    fn float(shape: [i32; 4]) -> Self {
+        Self {
+            shape,
+            storage: FP32_REGION_INPUT,
+        }
+    }
+
+    fn dtype(&self) -> DataType {
+        if self.storage == I64_CAST_REGION_INPUT {
+            DataType::Int64
+        } else {
+            DataType::Float32
+        }
+    }
+}
 
 #[repr(C)]
 pub(super) struct RegionNode {
@@ -71,7 +109,7 @@ impl Instruction {
     fn arity(&self) -> usize {
         if self.op == COMPARE_SELECT_CODE {
             4
-        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT) {
+        } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT | SUB_CODE) {
             2
         } else {
             1
@@ -128,12 +166,13 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return None;
     }
     if let Some(layout) = WordLayout::for_node(node, opset) {
-        let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
-            return None;
+        let (data, values) = match node.inputs.as_slice() {
+            [Some(data), Some(parameter)] => (*data, constant_i64(graph, *parameter)?),
+            [Some(data)] => (*data, Vec::new()),
+            _ => return None,
         };
-        let input = fp32_shape(*data)?;
+        let input = fp32_shape(data)?;
         expand_bhwc(&input)?;
-        let values = constant_i64(graph, *parameter)?;
         return (layout.output_shape(&input, &values)? == output).then_some(Instruction {
             op: RESHAPE,
             first_operand: 0,
@@ -265,13 +304,21 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             })
         }
         Lowering::Layout(op) => {
-            let layout = layout_shape(op, node, &inputs)?;
+            let layout = layout_shape(op, node, opset, &inputs)?;
             let mut parameters = [0; 8];
             parameters[..4].copy_from_slice(&layout.permutation);
-            let code = match op {
+            let code = match layout.native_op {
                 LayoutOp::Transpose => TRANSPOSE,
                 LayoutOp::Softmax => SOFTMAX,
+                LayoutOp::LogSoftmax => LOG_SOFTMAX,
+                LayoutOp::Hardmax => HARDMAX,
+                LayoutOp::LpNormalization => LP_NORMALIZATION,
+                LayoutOp::LrnHeight => LRN_HEIGHT,
+                LayoutOp::LrnWidth => LRN_WIDTH,
+                LayoutOp::LrnChannels => LRN_CHANNELS,
                 LayoutOp::Mean => MEAN,
+                LayoutOp::MeanVarianceNormalization => MEAN_VARIANCE_NORMALIZATION,
+                LayoutOp::Shrink => SHRINK,
             };
             (output == layout.output).then_some(Instruction {
                 op: code,
@@ -465,15 +512,26 @@ impl OptimizationPass for FuseRegions {
         // Contiguous topological intervals are convex. The rewrite cannot
         // create a dependency cycle through an external operation.
         let mut groups = Vec::new();
-        for members in order.split(|id| !supported.contains_key(id)) {
+        let mut standalone_powers = HashMap::new();
+        for (position, members) in order.split(|id| !supported.contains_key(id)).enumerate() {
             let Some(&last) = members.last() else {
                 continue;
             };
-            if members.len() == 1 && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE) {
+            let mut absorbed = absorb_mean_powers(graph, members, &standalone_powers, &captured);
+            if members.len() == 1
+                && absorbed.is_empty()
+                && !matches!(supported[&last].op, MATMUL | COMPARE_SELECT_CODE)
+            {
+                if graph.node(last).op_type == "Pow" {
+                    standalone_powers.insert(last, position);
+                }
                 continue;
             }
-            if let Some(replacement) = make_node(graph, &supported, members) {
-                groups.push((members.to_vec(), replacement));
+            absorbed.extend_from_slice(members);
+            if let Some((replacement, imports)) = make_node(graph, &supported, &absorbed, &captured)
+            {
+                let group = imports.into_iter().chain(absorbed).collect();
+                groups.push((group, replacement));
             }
         }
         let outputs = graph.outputs.iter().copied().collect();
@@ -482,13 +540,100 @@ impl OptimizationPass for FuseRegions {
     }
 }
 
+/// A private singleton Pow used by a region's reduction can cross an
+/// unrelated topological separator. Every predecessor comes before Pow in
+/// the original order and every successor remains within the region, so
+/// adding Pow to the interval preserves convexity even across the separator.
+fn absorb_mean_powers(
+    graph: &Graph,
+    members: &[NodeId],
+    standalone_powers: &HashMap<NodeId, usize>,
+    captured: &HashSet<ValueId>,
+) -> Vec<NodeId> {
+    if standalone_powers.is_empty() {
+        return Vec::new();
+    }
+    let internal: HashSet<_> = members.iter().copied().collect();
+    members
+        .iter()
+        .map(|&id| graph.node(id))
+        .filter(|node| node.op_type == "ReduceMean" && node.is_default_domain())
+        .flat_map(Node::input_values)
+        .filter_map(|operand| {
+            let value = graph.value(operand);
+            let producer = value.producer?;
+            let &position = standalone_powers.get(&producer)?;
+            (!value.is_graph_output
+                && !captured.contains(&operand)
+                && graph.node(producer).outputs.as_slice() == [Some(operand)]
+                && graph
+                    .consumers(operand)
+                    .iter()
+                    .all(|id| internal.contains(id)))
+            .then_some((position, producer))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Absorb an internal CastView used by a region Add or MatMul even when the cast
+/// comes before the region's contiguous source interval.
+fn cast_import(
+    graph: &Graph,
+    instructions: &HashMap<NodeId, Instruction>,
+    internal: &HashSet<NodeId>,
+    captured: &HashSet<ValueId>,
+    operand: ValueId,
+) -> Option<(NodeId, ValueId, [i32; 4])> {
+    let value = graph.try_value(operand)?;
+    let producer = value.producer?;
+    let cast = graph.node(producer);
+    if !cfg!(target_endian = "little")
+        || !is_cast_view(cast)
+        || cast.has_runtime_artifact()
+        || cast.outputs.as_slice() != [Some(operand)]
+        || value.dtype != DataType::Float32
+        || value.is_graph_output
+        || captured.contains(&operand)
+    {
+        return None;
+    }
+    let users = graph.consumers(operand);
+    if !users.iter().all(|id| internal.contains(id))
+        || !users
+            .iter()
+            .any(|id| matches!(instructions[id].op, ADD_CODE | MATMUL))
+    {
+        return None;
+    }
+    let [Some(source)] = cast.inputs.as_slice() else {
+        return None;
+    };
+    let raw = graph.try_value(*source)?;
+    if raw.dtype != DataType::Int64
+        || graph.is_constant_initializer(*source)
+        || raw.producer.is_some_and(|id| internal.contains(&id))
+    {
+        return None;
+    }
+    let raw_shape = as_static_shape(raw.tensor_shape()?)?;
+    let elements = super::cast_elements(std::slice::from_ref(&raw_shape))?;
+    let view = expand_bhwc(&as_static_shape(value.tensor_shape()?)?)?;
+    (view.iter().product::<i32>() == elements).then_some((producer, *source, view))
+}
+
 fn make_node(
     graph: &Graph,
     instructions: &HashMap<NodeId, Instruction>,
     members: &[NodeId],
-) -> Option<Node> {
+    captured: &HashSet<ValueId>,
+) -> Option<(Node, Vec<NodeId>)> {
     let internal: HashSet<_> = members.iter().copied().collect();
     let mut boundary = Vec::new();
+    let mut imports = Vec::new();
+    let mut cast_slots = Vec::new();
     let mut slots = HashMap::new();
     for &id in members {
         for operand in graph
@@ -504,7 +649,16 @@ fn make_node(
             {
                 let next = boundary.len();
                 slots.entry(operand).or_insert_with(|| {
-                    boundary.push(Some(operand));
+                    if let Some((cast, source, shape)) =
+                        cast_import(graph, instructions, &internal, captured, operand)
+                    {
+                        boundary.push(Some(source));
+                        imports.push(cast);
+                        cast_slots.push(next as i64);
+                        cast_slots.extend(shape.map(i64::from));
+                    } else {
+                        boundary.push(Some(operand));
+                    }
                     next
                 });
             }
@@ -562,7 +716,11 @@ fn make_node(
         .insert("instructions".into(), Attribute::Ints(program));
     node.attributes
         .insert("output_slots".into(), Attribute::Ints(output_slots));
-    Some(node)
+    if !cast_slots.is_empty() {
+        node.attributes
+            .insert("cast_imports".into(), Attribute::Ints(cast_slots));
+    }
+    Some((node, imports))
 }
 
 pub(super) fn compile(
@@ -573,7 +731,7 @@ pub(super) fn compile(
 ) -> Result<Box<dyn Kernel>> {
     let invalid = || {
         EpError::KernelFailed(format!(
-            "ML Drift region '{}' needs well-formed static FP32 inputs, instructions and output",
+            "ML Drift region '{}' needs well-formed static inputs, FP32 instructions and outputs",
             node.name
         ))
     };
@@ -581,19 +739,49 @@ pub(super) fn compile(
         .attr("instructions")
         .and_then(Attribute::as_ints)
         .ok_or_else(invalid)?;
-    let dimensions = shapes
+    let mut dimensions = shapes
         .iter()
-        .map(|shape| expand_bhwc(shape))
+        .map(|shape| expand_bhwc(shape).map(RegionInput::float))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(invalid)?;
     if dimensions.is_empty()
         || dimensions.len() != node.inputs.len()
-        || node
-            .input_values()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
         || data.len() < RECORD_WORDS
         || data.len() % RECORD_WORDS != 0
     {
+        return Err(invalid());
+    }
+    if let Some(imports) = node.attr("cast_imports") {
+        let imports = imports.as_ints().ok_or_else(invalid)?;
+        if !cfg!(target_endian = "little") || imports.len() % 5 != 0 {
+            return Err(invalid());
+        }
+        for record in imports.chunks_exact(5) {
+            let slot = usize::try_from(record[0]).map_err(|_| invalid())?;
+            let port = dimensions.get_mut(slot).ok_or_else(invalid)?;
+            let source_shape = shapes.get(slot).ok_or_else(invalid)?;
+            let count =
+                super::cast_elements(std::slice::from_ref(source_shape)).ok_or_else(invalid)?;
+            let logical_shape = record[1..]
+                .iter()
+                .map(|&dim| usize::try_from(dim))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?;
+            let logical = expand_bhwc(&logical_shape).ok_or_else(invalid)?;
+            if port.storage != FP32_REGION_INPUT || logical.iter().product::<i32>() != count {
+                return Err(invalid());
+            }
+            *port = RegionInput {
+                shape: logical,
+                storage: I64_CAST_REGION_INPUT,
+            };
+        }
+    }
+    if node.inputs.iter().zip(&dimensions).any(|(value, port)| {
+        value
+            .and_then(|id| graph.try_value(id))
+            .is_none_or(|input| input.dtype != port.dtype())
+    }) {
         return Err(invalid());
     }
     let output_shapes = node
@@ -658,7 +846,7 @@ pub(super) fn compile(
 
 struct RegionKernel {
     backend: Arc<Backend>,
-    dimensions: Vec<[i32; 4]>,
+    dimensions: Vec<RegionInput>,
     instructions: Vec<RegionNode>,
     output_shapes: Vec<Vec<usize>>,
     output_slots: Vec<u32>,
@@ -671,6 +859,9 @@ impl Kernel for RegionKernel {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         if constants.len() == self.constants.len() {
             self.constants.copy_from_slice(constants);
+            for (constant, port) in self.constants.iter_mut().zip(&self.dimensions) {
+                *constant &= port.storage == FP32_REGION_INPUT;
+            }
             // The native graph carries at least one runtime argument.
             if self.constants.iter().all(|&constant| constant) {
                 self.constants[0] = false;
@@ -680,13 +871,16 @@ impl Kernel for RegionKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != self.input_shapes.len()
-            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
-                input.dtype != DataType::Float32
-                    || input.shape != shape
-                    || !input.device.device_type.is_host_accessible()
-                    || !input.is_contiguous()
-                    || input.is_absent()
-            })
+            || inputs
+                .iter()
+                .zip(self.input_shapes.iter().zip(&self.dimensions))
+                .any(|(input, (shape, port))| {
+                    input.dtype != port.dtype()
+                        || input.shape != shape
+                        || !input.device.device_type.is_host_accessible()
+                        || !input.is_contiguous()
+                        || input.is_absent()
+                })
             || outputs.len() != self.output_shapes.len()
             || outputs
                 .iter()
@@ -700,7 +894,7 @@ impl Kernel for RegionKernel {
                 })
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift region requires dense host FP32 inputs {:?} and outputs {:?}",
+                "ML Drift region requires compatible dense host inputs {:?} and FP32 outputs {:?}",
                 self.input_shapes, self.output_shapes
             )));
         }
@@ -719,8 +913,12 @@ impl Kernel for RegionKernel {
         let mut sources = Vec::with_capacity(inputs.len());
         let mut constant_data = Vec::with_capacity(inputs.len());
         for (input, &constant) in inputs.iter().zip(&self.constants) {
+            input.validate()?;
             let source = input.data_ptr::<f32>();
-            if source.is_null() || !source.is_aligned() {
+            if source.is_null()
+                || !source.is_aligned()
+                || (input.dtype == DataType::Int64 && !source.cast::<i64>().is_aligned())
+            {
                 return Err(EpError::KernelFailed(
                     "ML Drift region input is null or unaligned".into(),
                 ));
@@ -742,7 +940,7 @@ impl Kernel for RegionKernel {
                 // The native compiler copies initializer contents before returning.
                 let handle = unsafe {
                     (self.backend.compile_region)(
-                        self.dimensions.as_ptr().cast(),
+                        self.dimensions.as_ptr(),
                         self.dimensions.len(),
                         constant_data.as_ptr(),
                         self.instructions.as_ptr(),
@@ -757,9 +955,8 @@ impl Kernel for RegionKernel {
                     NonNull::new(handle).ok_or_else(|| diagnostic("compile region", &error))?;
                 COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
                 COMPILED_OPERATIONS.fetch_add(self.instructions.len(), Ordering::Relaxed);
-                RESIDENT_INITIALIZERS.fetch_add(
+                record_resident_initializers(
                     self.constants.iter().filter(|&&constant| constant).count(),
-                    Ordering::Relaxed,
                 );
                 guard.insert(DeviceGraph {
                     handle,
@@ -781,5 +978,2094 @@ impl Kernel for RegionKernel {
             return Err(diagnostic("execute region", &error));
         }
         Ok(())
+    }
+}
+
+pub(super) enum GatedOperation {
+    Add {
+        matrix: [i32; 4],
+        gate: [i32; 4],
+    },
+    Rms {
+        matrix: [i32; 4],
+        scale: [i32; 4],
+        epsilon: f32,
+        sigmoid_only: bool,
+    },
+}
+
+impl GatedOperation {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain != "com.microsoft"
+            || opset != 1
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [x, value, gate] = shapes else {
+            return None;
+        };
+        let (&last, leading) = x.split_last()?;
+        if last == 0 {
+            return None;
+        }
+        let outer = onnx_runtime_ir::gemm::checked_elements(leading)?;
+        match node.op_type.as_str() {
+            "GatedAdd" if node.attributes.is_empty() && x == value => {
+                let mut gate_shape = x.clone();
+                *gate_shape.last_mut()? = 1;
+                if gate != &gate_shape {
+                    return None;
+                }
+                Some(Self::Add {
+                    matrix: bhwc(&[outer, last])?,
+                    gate: bhwc(&[outer, 1])?,
+                })
+            }
+            "GatedRMSNorm" if x == gate => {
+                let &[channels] = value.as_slice() else {
+                    return None;
+                };
+                if channels == 0 || !last.is_multiple_of(channels) {
+                    return None;
+                }
+                let mut epsilon = 1e-5;
+                let mut sigmoid_only = false;
+                for (name, attr) in &node.attributes {
+                    match name.as_str() {
+                        "epsilon" => epsilon = attr.as_float()?,
+                        "activation" => match attr.as_str()? {
+                            "silu" | "swish" => {}
+                            "sigmoid" => sigmoid_only = true,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                if !epsilon.is_finite() || epsilon < 0.0 {
+                    return None;
+                }
+                Some(Self::Rms {
+                    matrix: bhwc(&[outer.checked_mul(last / channels)?, channels])?,
+                    scale: bhwc(&[channels])?,
+                    epsilon,
+                    sigmoid_only,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let (program, result) = match self {
+            Self::Add { matrix, gate } => {
+                let mut program = RegionProgram::new(vec![matrix, matrix, gate]);
+                let update = program.pointwise(1, 1, 2, matrix);
+                let sum = program.pointwise(0, 0, update, matrix);
+                (program, sum)
+            }
+            Self::Rms {
+                matrix,
+                scale,
+                epsilon,
+                sigmoid_only,
+            } => {
+                let mut program = RegionProgram::new(vec![matrix, scale, matrix]);
+                let epsilon = program.constant(epsilon);
+                let one = program.constant(1.0);
+                let (normalized, _, _) = program.normalize_rows(0, matrix, epsilon, one, true);
+                let scaled = program.pointwise(1, normalized, 1, matrix);
+                let sigmoid = program.pointwise(7, 2, 0, matrix);
+                let gate = if sigmoid_only {
+                    sigmoid
+                } else {
+                    program.pointwise(1, 2, sigmoid, matrix)
+                };
+                let result = program.pointwise(1, scaled, gate, matrix);
+                (program, result)
+            }
+        };
+        program.compile(
+            backend,
+            shapes,
+            shapes[0].clone(),
+            result,
+            "compile gated FP32 operation",
+        )
+    }
+}
+
+pub(super) struct LinearAttentionGate {
+    activation: [i32; 4],
+    param: [i32; 4],
+    with_beta: bool,
+    output_slots: usize,
+}
+
+impl LinearAttentionGate {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain != "com.microsoft"
+            || node.op_type != "LinearAttentionGate"
+            || opset != 1
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), ..] if node.inputs.len() <= 4)
+            || !matches!(node.outputs.as_slice(), [Some(_)] | [Some(_), _])
+            || shapes.len() != node.inputs.len()
+        {
+            return None;
+        }
+        let [_, _, heads] = shapes[0].as_slice() else {
+            return None;
+        };
+        if shapes[1] != [*heads] || shapes[2] != [*heads] {
+            return None;
+        }
+        let with_beta = node.outputs.get(1).is_some_and(Option::is_some);
+        let has_b = node.inputs.get(3).is_some_and(Option::is_some);
+        if (with_beta && !has_b) || (has_b && shapes[3] != shapes[0]) {
+            return None;
+        }
+        Some(Self {
+            activation: bhwc(&shapes[0])?,
+            param: bhwc(&shapes[1])?,
+            with_beta,
+            output_slots: node.outputs.len(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut inputs = vec![self.activation, self.param, self.param];
+        if self.with_beta {
+            inputs.push(self.activation);
+        }
+        let mut program = RegionProgram::new(inputs);
+        let shifted = program.pointwise(0, 0, 1, self.activation);
+        let positive = program.pointwise(51, shifted, 0, self.activation);
+        let decay = program.pointwise(1, positive, 2, self.activation);
+        let mut results = vec![decay];
+        let mut output_shapes = vec![Some(shapes[0].clone())];
+        if self.with_beta {
+            results.push(program.pointwise(7, 3, 0, self.activation));
+            output_shapes.push(Some(shapes[0].clone()));
+        }
+        output_shapes.resize(self.output_slots, None);
+        let handle = program.compile_handle(backend, &results, "compile LinearAttentionGate")?;
+        Ok(Box::new(LinearAttentionGateKernel {
+            bound_inputs: shapes.len(),
+            inner: super::DriftKernel {
+                handle,
+                output_shapes,
+                input_shapes: shapes[..if self.with_beta { 4 } else { 3 }].to_vec(),
+                backend: Arc::clone(backend),
+            },
+        }))
+    }
+}
+
+struct LinearAttentionGateKernel {
+    bound_inputs: usize,
+    inner: super::DriftKernel,
+}
+
+impl Kernel for LinearAttentionGateKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.bound_inputs {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift LinearAttentionGate expected {} input slots, got {}",
+                self.bound_inputs,
+                inputs.len()
+            )));
+        }
+        self.inner
+            .execute(&inputs[..self.inner.input_shapes.len()], outputs)
+    }
+}
+
+struct RegionProgram {
+    inputs: Vec<[i32; 4]>,
+    constants: Vec<Option<f32>>,
+    nodes: Vec<RegionNode>,
+}
+
+impl RegionProgram {
+    fn new(inputs: Vec<[i32; 4]>) -> Self {
+        let constants = vec![None; inputs.len()];
+        Self {
+            inputs,
+            constants,
+            nodes: Vec::new(),
+        }
+    }
+
+    fn constant(&mut self, value: f32) -> u32 {
+        let id = self.inputs.len() as u32;
+        self.inputs.push([1; 4]);
+        self.constants.push(Some(value));
+        id
+    }
+
+    fn emit(
+        &mut self,
+        op: u32,
+        left: u32,
+        right: u32,
+        output: [i32; 4],
+        geometry: [i32; 8],
+    ) -> u32 {
+        let id = (self.inputs.len() + self.nodes.len()) as u32;
+        self.nodes.push(RegionNode {
+            node: DriftNode { op, left, right },
+            output,
+            geometry,
+        });
+        id
+    }
+
+    fn pointwise(&mut self, op: u32, left: u32, right: u32, output: [i32; 4]) -> u32 {
+        self.emit(op, left, right, output, [0; 8])
+    }
+
+    fn normalize_rows(
+        &mut self,
+        x: u32,
+        matrix: [i32; 4],
+        epsilon: u32,
+        one: u32,
+        rms: bool,
+    ) -> (u32, Option<u32>, u32) {
+        let reduced = [matrix[0], matrix[1], matrix[2], 1];
+        let mean = (!rms).then(|| self.pointwise(MEAN, x, 0, reduced));
+        let centered = mean.map_or(x, |mean| self.pointwise(SUB_CODE, x, mean, matrix));
+        let squared = self.pointwise(1, centered, centered, matrix);
+        let variance = self.pointwise(MEAN, squared, 0, reduced);
+        let stable = self.pointwise(0, variance, epsilon, reduced);
+        let stdev = self.pointwise(8, stable, 0, reduced);
+        let inverse = self.pointwise(2, one, stdev, reduced);
+        let normalized = self.pointwise(1, centered, inverse, matrix);
+        (normalized, mean, inverse)
+    }
+
+    fn compile(
+        &self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+        output: Vec<usize>,
+        result: u32,
+        action: &str,
+    ) -> Result<Box<dyn Kernel>> {
+        let handle = self.compile_handle(backend, &[result], action)?;
+        Ok(Box::new(super::DriftKernel {
+            handle,
+            output_shapes: vec![Some(output)],
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
+    }
+
+    fn compile_handle(
+        &self,
+        backend: &Arc<Backend>,
+        results: &[u32],
+        action: &str,
+    ) -> Result<NonNull<c_void>> {
+        let constants: Vec<_> = self
+            .constants
+            .iter()
+            .map(|value| value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref))
+            .collect();
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .copied()
+            .map(RegionInput::float)
+            .collect();
+        let mut error = [0; 1024];
+        // SAFETY: the validated program descriptors and scalar constants remain live until
+        // native compilation finishes copying them into a new owned graph.
+        let handle = unsafe {
+            (backend.compile_region)(
+                inputs.as_ptr(),
+                inputs.len(),
+                constants.as_ptr(),
+                self.nodes.as_ptr(),
+                self.nodes.len(),
+                results.as_ptr(),
+                results.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))
+    }
+}
+
+pub(super) struct Gemm {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    matrix: onnx_runtime_ir::gemm::GemmGeometry,
+    transpose_b: bool,
+    alpha: f32,
+    beta: f32,
+}
+
+impl Gemm {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        use onnx_runtime_ir::gemm::{GemmGeometry, ND_GEMM_OPSET, validate_bias};
+
+        if node.op_type != "Gemm"
+            || !node.is_default_domain()
+            || opset < 7
+            || node.outputs.len() != 1
+            || !matches!(
+                node.inputs.as_slice(),
+                [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
+            )
+        {
+            return None;
+        }
+        let [a, b, bias @ ..] = shapes else {
+            return None;
+        };
+        if bias.len() > 1 || shapes.len() != node.inputs.len() {
+            return None;
+        }
+        let mut trans_a = false;
+        let mut trans_b = false;
+        let mut alpha = 1.0;
+        let mut beta = 1.0;
+        let flag = |attribute: &Attribute| match attribute.as_int()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        for (name, value) in &node.attributes {
+            match name.as_str() {
+                "transA" => trans_a = flag(value)?,
+                "transB" => trans_b = flag(value)?,
+                "alpha" => alpha = value.as_float()?,
+                "beta" => beta = value.as_float()?,
+                _ => return None,
+            }
+        }
+        let matrix = GemmGeometry::new(a, b, trans_a, trans_b, opset >= ND_GEMM_OPSET).ok()?;
+        let output: Vec<_> = matrix.axes.output_dims(a, b).copied().collect();
+        bhwc(&output)?;
+        if let [bias] = bias {
+            validate_bias(bias, &output).ok()?;
+        }
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output,
+            matrix,
+            transpose_b: trans_b,
+            alpha,
+            beta,
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut program = RegionProgram::new(self.inputs);
+        let alpha = (self.alpha != 1.0).then(|| program.constant(self.alpha));
+        let beta = (shapes.len() == 3 && self.beta != 0.0 && self.beta != 1.0)
+            .then(|| program.constant(self.beta));
+        let mut transpose = |index: u32| {
+            let mut shape = program.inputs[index as usize];
+            shape.swap(2, 3);
+            program.emit(TRANSPOSE, index, 0, shape, [0, 1, 3, 2, 0, 0, 0, 0])
+        };
+        let a = if self.matrix.axes.trans_a {
+            transpose(0)
+        } else {
+            0
+        };
+        let b = if self.transpose_b { transpose(1) } else { 1 };
+        let out = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Gemm output dimensions exceed backend capacity".into())
+        })?;
+        let mut result = program.emit(
+            MATMUL,
+            a,
+            b,
+            out,
+            [
+                self.matrix.batch as i32,
+                1,
+                self.matrix.m as i32,
+                self.matrix.k as i32,
+                self.matrix.n as i32,
+                0,
+                0,
+                0,
+            ],
+        );
+        if let Some(alpha) = alpha {
+            result = program.pointwise(1, result, alpha, out);
+        }
+        if shapes.len() == 3 && self.beta != 0.0 {
+            let bias = if let Some(beta) = beta {
+                program.pointwise(1, 2, beta, program.inputs[2])
+            } else {
+                2
+            };
+            result = program.pointwise(0, result, bias, out);
+        }
+        program.compile(backend, shapes, self.output, result, "compile Gemm")
+    }
+}
+
+pub(super) struct Variadic {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    operation: u32,
+    mean: bool,
+}
+
+impl Variadic {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || opset < 8
+            || !node.attributes.is_empty()
+            || node.outputs.len() != 1
+            || shapes.is_empty()
+            || shapes.len() != node.inputs.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let operation = match node.op_type.as_str() {
+            "Sum" | "Mean" => 0,
+            "Max" => 40,
+            "Min" => 41,
+            _ => return None,
+        };
+        let output = shapes.iter().try_fold(Vec::new(), |out, shape| {
+            onnx_runtime_ir::broadcast_shapes(&out, shape).ok()
+        })?;
+        bhwc(&output)?;
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output,
+            operation,
+            mean: node.op_type == "Mean",
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut program = RegionProgram::new(self.inputs);
+        let denominator =
+            (self.mean && shapes.len() > 1).then(|| program.constant(shapes.len() as f32));
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed(
+                "ML Drift variadic output dimensions exceed backend capacity".into(),
+            )
+        })?;
+        let mut result = 0;
+        // Materialize the declared broadcast shape even for the first pair.
+        for input in 1..shapes.len() {
+            result = program.pointwise(self.operation, result, input as u32, output);
+        }
+        if let Some(denominator) = denominator {
+            result = program.pointwise(2, result, denominator, output);
+        } else if shapes.len() == 1 {
+            result = program.pointwise(RESHAPE, 0, 0, output);
+        }
+        program.compile(
+            backend,
+            shapes,
+            self.output,
+            result,
+            "compile variadic operation",
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormKind {
+    Layer,
+    Rms,
+    Instance,
+    Group,
+    Batch,
+}
+
+pub(super) struct Normalization {
+    kind: NormKind,
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    matrix: [i32; 4],
+    channel_shape: [i32; 4],
+    grouped_affine: Option<[i32; 4]>,
+    stats_shape: Option<Vec<usize>>,
+    output_count: usize,
+    epsilon: f32,
+}
+
+impl Normalization {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let simplified = node.op_type == "SimplifiedLayerNormalization";
+        let kind = match node.op_type.as_str() {
+            "LayerNormalization" if opset >= 17 => NormKind::Layer,
+            "RMSNormalization" if opset >= 23 => NormKind::Rms,
+            "SimplifiedLayerNormalization" if opset >= 1 => NormKind::Rms,
+            "InstanceNormalization" if opset >= 6 => NormKind::Instance,
+            "GroupNormalization" if opset >= 18 => NormKind::Group,
+            "BatchNormalization" if opset >= 7 => NormKind::Batch,
+            _ => return None,
+        };
+        let domain_ok = node.is_default_domain() || (simplified && node.domain == "com.microsoft");
+        let output_ok = matches!(node.outputs.as_slice(), [Some(_)])
+            || (simplified && matches!(node.outputs.as_slice(), [Some(_), _]));
+        if !domain_ok
+            || !output_ok
+            || shapes.len() != node.inputs.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        if !match kind {
+            NormKind::Layer => matches!(shapes.len(), 2 | 3),
+            NormKind::Rms => shapes.len() == 2,
+            NormKind::Instance | NormKind::Group => shapes.len() == 3,
+            NormKind::Batch => shapes.len() == 5,
+        } {
+            return None;
+        }
+        let [input, params @ ..] = shapes else {
+            return None;
+        };
+        let mut axis = -1;
+        let mut epsilon = 1e-5;
+        let mut groups = None;
+        for (name, value) in &node.attributes {
+            match name.as_str() {
+                "axis" if matches!(kind, NormKind::Layer | NormKind::Rms) => {
+                    axis = value.as_int()?
+                }
+                "epsilon" => epsilon = value.as_float()?,
+                "num_groups" if kind == NormKind::Group => {
+                    groups = usize::try_from(value.as_int()?)
+                        .ok()
+                        .filter(|&groups| groups != 0);
+                }
+                "stash_type"
+                    if kind == NormKind::Group && opset >= 21 && value.as_int() == Some(1) => {}
+
+                "stash_type"
+                    if matches!(kind, NormKind::Layer | NormKind::Rms)
+                        && value.as_int() == Some(1) => {}
+                "training_mode" if kind == NormKind::Batch && value.as_int() == Some(0) => {}
+                "momentum" if kind == NormKind::Batch => {
+                    value.as_float()?;
+                }
+                _ => return None,
+            }
+        }
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return None;
+        }
+        let inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<Vec<_>>>()?;
+        use onnx_runtime_ir::gemm::{checked_elements, validate_bias};
+        let mut channel_shape = [1; 4];
+        let mut grouped_affine = None;
+        let mut stats_shape = None;
+        let matrix = if kind == NormKind::Group {
+            let [batch, channels, spatial @ ..] = input.as_slice() else {
+                return None;
+            };
+            let groups = groups?;
+            if spatial.is_empty() || !channels.is_multiple_of(groups) {
+                return None;
+            }
+            let affine_extent = if opset < 21 { groups } else { *channels };
+            if params.iter().any(|shape| shape != &[affine_extent]) {
+                return None;
+            }
+            let width = (channels / groups).checked_mul(checked_elements(spatial)?)?;
+            if opset < 21 {
+                grouped_affine = Some(bhwc(&[*batch, groups, width])?);
+                channel_shape = bhwc(&[groups, 1])?;
+            } else {
+                channel_shape[5 - input.len()] = i32::try_from(*channels).ok()?;
+            }
+            bhwc(&[batch.checked_mul(groups)?, width])?
+        } else if matches!(kind, NormKind::Batch | NormKind::Instance) {
+            let [_, channels, spatial @ ..] = input.as_slice() else {
+                return None;
+            };
+            if params.iter().any(|shape| shape != &[*channels])
+                || (kind == NormKind::Instance && spatial.is_empty())
+            {
+                return None;
+            }
+            channel_shape[5 - input.len()] = i32::try_from(*channels).ok()?;
+            bhwc(&[checked_elements(&input[..2])?, checked_elements(spatial)?])?
+        } else {
+            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], input.len()).ok()?[0];
+            let (outer, inner) = input.split_at(axis);
+            if simplified && node.outputs.get(1).is_some_and(Option::is_some) {
+                let mut reduced = input.clone();
+                reduced[axis..].fill(1);
+                stats_shape = Some(reduced);
+            }
+            for param in params {
+                validate_bias(param, input).ok()?;
+            }
+            bhwc(&[checked_elements(outer)?, checked_elements(inner)?])?
+        };
+        Some(Self {
+            kind,
+            epsilon,
+            matrix,
+            channel_shape,
+            grouped_affine,
+            stats_shape,
+            output_count: node.outputs.len(),
+            inputs,
+            output: input.clone(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let out = self.inputs[0];
+        let affine_shape = self.grouped_affine.unwrap_or(out);
+        let mut program = RegionProgram::new(self.inputs);
+        let epsilon = program.constant(self.epsilon);
+        let mut stats = None;
+        let normalized = if self.kind == NormKind::Batch {
+            let mean = program.pointwise(RESHAPE, 3, 0, self.channel_shape);
+            let variance = program.pointwise(RESHAPE, 4, 0, self.channel_shape);
+            let centered = program.pointwise(SUB_CODE, 0, mean, out);
+            let stable = program.pointwise(0, variance, epsilon, self.channel_shape);
+            let stdev = program.pointwise(8, stable, 0, self.channel_shape);
+            program.pointwise(2, centered, stdev, out)
+        } else {
+            let numerator = program.constant(1.0);
+            let x = program.pointwise(RESHAPE, 0, 0, self.matrix);
+            let (normalized, _, reciprocal) = program.normalize_rows(
+                x,
+                self.matrix,
+                epsilon,
+                numerator,
+                self.kind == NormKind::Rms,
+            );
+            if let Some(shape) = &self.stats_shape {
+                let stats_dims = bhwc(shape).ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift normalization statistic shape exceeds backend capacity".into(),
+                    )
+                })?;
+                stats = Some(program.pointwise(RESHAPE, reciprocal, 0, stats_dims));
+            }
+            program.pointwise(RESHAPE, normalized, 0, affine_shape)
+        };
+        let channel_params = matches!(
+            self.kind,
+            NormKind::Batch | NormKind::Instance | NormKind::Group
+        );
+        let scale = if channel_params {
+            program.pointwise(RESHAPE, 1, 0, self.channel_shape)
+        } else {
+            1
+        };
+        let scaled = program.pointwise(1, normalized, scale, affine_shape);
+        let result = if shapes.len() >= 3 {
+            let bias = if channel_params {
+                program.pointwise(RESHAPE, 2, 0, self.channel_shape)
+            } else {
+                2
+            };
+            program.pointwise(0, scaled, bias, affine_shape)
+        } else {
+            scaled
+        };
+        let result = if affine_shape != out {
+            program.pointwise(RESHAPE, result, 0, out)
+        } else {
+            result
+        };
+        if self.output_count == 1 {
+            return program.compile(
+                backend,
+                shapes,
+                self.output,
+                result,
+                "compile normalization",
+            );
+        }
+        let results: Vec<_> = std::iter::once(result).chain(stats).collect();
+        let handle = program.compile_handle(backend, &results, "compile normalization")?;
+        Ok(Box::new(super::DriftKernel {
+            handle,
+            output_shapes: vec![Some(self.output), self.stats_shape],
+            input_shapes: shapes.to_vec(),
+            backend: Arc::clone(backend),
+        }))
+    }
+}
+
+pub(super) struct SkipNormalization {
+    rms: bool,
+    epsilon: f32,
+    slots: Vec<usize>,
+    slot_count: usize,
+    shapes: Vec<Vec<usize>>,
+    inputs: Vec<[i32; 4]>,
+    output_shapes: Vec<Option<Vec<usize>>>,
+    matrix: [i32; 4],
+    reduced: [i32; 4],
+}
+
+impl SkipNormalization {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let rms = match node.op_type.as_str() {
+            "SkipLayerNormalization" => false,
+            "SkipSimplifiedLayerNormalization" => true,
+            _ => return None,
+        };
+        if node.domain != "com.microsoft"
+            || opset != 1
+            || !(3..=if rms { 4 } else { 5 }).contains(&node.inputs.len())
+            || node.inputs[..3].iter().any(Option::is_none)
+            || !(1..=4).contains(&node.outputs.len())
+            || node.outputs[0].is_none()
+            || node.attributes.keys().any(|key| key != "epsilon")
+        {
+            return None;
+        }
+        let epsilon = match node.attr("epsilon") {
+            Some(value) => value.as_float()?,
+            None if rms => 1e-5,
+            None => 1e-12,
+        };
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return None;
+        }
+        let slots: Vec<_> = node
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, value)| value.is_some().then_some(slot))
+            .collect();
+        let shapes = if shapes.len() == node.inputs.len() {
+            slots
+                .iter()
+                .map(|&slot| shapes[slot].clone())
+                .collect::<Vec<_>>()
+        } else if shapes.len() == slots.len() {
+            shapes.to_vec()
+        } else {
+            return None;
+        };
+        let [activation, skip, params @ ..] = shapes.as_slice() else {
+            return None;
+        };
+        let (&width, outer) = activation.split_last()?;
+        if (rms && onnx_runtime_ir::broadcast_shapes(activation, skip).ok()? != *activation)
+            || (!rms && skip != activation)
+            || params
+                .iter()
+                .any(|shape| onnx_runtime_ir::checked_numel(shape) != Some(width))
+            || (rms && params.iter().any(|shape| shape.as_slice() != [width]))
+        {
+            return None;
+        }
+        let matrix = bhwc(&[onnx_runtime_ir::checked_numel(outer)?, width])?;
+        let mut stats_shape = outer.to_vec();
+        stats_shape.push(1);
+        let reduced = bhwc(&stats_shape)?;
+        let mut inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<Vec<_>>>()?;
+        // The skip-layer schema treats affine inputs as dense hidden vectors.
+        for input in &mut inputs[2..] {
+            *input = bhwc(&[width])?;
+        }
+        let output_shapes = node
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(slot, value)| {
+                value.map(|_| {
+                    if matches!(slot, 0 | 3) {
+                        activation.clone()
+                    } else {
+                        stats_shape.clone()
+                    }
+                })
+            })
+            .collect();
+        Some(Self {
+            rms,
+            epsilon,
+            slots,
+            slot_count: node.inputs.len(),
+            shapes,
+            inputs,
+            output_shapes,
+            matrix,
+            reduced,
+        })
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        if dtypes.len() == self.slot_count {
+            self.slots
+                .iter()
+                .all(|&slot| dtypes[slot] == DataType::Float32)
+        } else {
+            dtypes.len() == self.slots.len()
+                && dtypes.iter().all(|&dtype| dtype == DataType::Float32)
+        }
+    }
+
+    pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let out = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let epsilon = program.constant(self.epsilon);
+        let one = program.constant(1.0);
+        let zero = program.constant(0.0);
+        let position = |slot| {
+            self.slots
+                .iter()
+                .position(|&input| input == slot)
+                .map(|i| i as u32)
+        };
+        let residual = program.pointwise(0, 0, 1, out);
+        let bias = position(if self.rms { 3 } else { 4 });
+        let residual = if !self.rms || bias.is_some() {
+            program.pointwise(0, residual, bias.unwrap_or(zero), out)
+        } else {
+            residual
+        };
+        let data = program.pointwise(RESHAPE, residual, 0, self.matrix);
+        let (normalized, mean, inverse) =
+            program.normalize_rows(data, self.matrix, epsilon, one, self.rms);
+        let normalized = program.pointwise(RESHAPE, normalized, 0, out);
+        let scaled = program.pointwise(1, normalized, 2, out);
+        let result = if let Some(beta) = (!self.rms).then(|| position(3)).flatten() {
+            program.pointwise(0, scaled, beta, out)
+        } else {
+            scaled
+        };
+        let results = self
+            .output_shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, shape)| {
+                shape.as_ref().map(|_| match slot {
+                    0 => result,
+                    1 => match mean {
+                        Some(mean) => program.pointwise(RESHAPE, mean, 0, self.reduced),
+                        None => program.pointwise(EXPAND, zero, 0, self.reduced),
+                    },
+                    2 => program.pointwise(RESHAPE, inverse, 0, self.reduced),
+                    _ => residual,
+                })
+            })
+            .collect::<Vec<_>>();
+        let handle = program.compile_handle(backend, &results, "compile skip normalization")?;
+        Ok(Box::new(SkipNormalizationKernel {
+            slots: self.slots,
+            slot_count: self.slot_count,
+            inner: super::DriftKernel {
+                handle,
+                output_shapes: self.output_shapes,
+                input_shapes: self.shapes,
+                backend: Arc::clone(backend),
+            },
+        }))
+    }
+}
+
+struct SkipNormalizationKernel {
+    slots: Vec<usize>,
+    slot_count: usize,
+    inner: super::DriftKernel,
+}
+
+impl Kernel for SkipNormalizationKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() == self.slots.len() {
+            return self.inner.execute(inputs, outputs);
+        }
+        if inputs.len() != self.slot_count
+            || inputs
+                .iter()
+                .enumerate()
+                .any(|(slot, input)| !self.slots.contains(&slot) && !input.is_absent())
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift skip normalization input slots differ from the compiled signature".into(),
+            ));
+        }
+        let present: Vec<_> = self.slots.iter().map(|&slot| inputs[slot]).collect();
+        self.inner.execute(&present, outputs)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClipBound {
+    Input(u32),
+    Constant(f32),
+}
+
+pub(super) struct Clip {
+    bounds: [Option<ClipBound>; 2],
+    inputs: Vec<[i32; 4]>,
+    slots: Vec<usize>,
+    shapes: Vec<Vec<usize>>,
+}
+
+impl Clip {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Clip"
+            || !node.is_default_domain()
+            || opset < 6
+            || node.outputs.len() != 1
+            || !node.inputs.first().is_some_and(Option::is_some)
+        {
+            return None;
+        }
+        let mut bounds = [None, None];
+        let slots: Vec<_> = node
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| input.is_some().then_some(index))
+            .collect();
+        let selected = if shapes.len() == node.inputs.len() {
+            slots.iter().map(|&index| shapes[index].clone()).collect()
+        } else if shapes.len() == slots.len() {
+            shapes.to_vec()
+        } else {
+            return None;
+        };
+        if opset < 11 {
+            if node.inputs.len() != 1 {
+                return None;
+            }
+            for (name, value) in &node.attributes {
+                let index = match name.as_str() {
+                    "min" => 0,
+                    "max" => 1,
+                    _ => return None,
+                };
+                bounds[index] = Some(ClipBound::Constant(value.as_float()?));
+            }
+        } else {
+            if node.inputs.len() > 3 || !node.attributes.is_empty() {
+                return None;
+            }
+            for (runtime, &slot) in slots.iter().enumerate().skip(1) {
+                if !selected[runtime].is_empty() {
+                    return None;
+                }
+                bounds[slot - 1] = Some(ClipBound::Input(runtime as u32));
+            }
+        }
+        Some(Self {
+            bounds,
+            slots,
+            inputs: selected
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            shapes: selected,
+        })
+    }
+
+    pub(super) fn accepts_dtypes(&self, dtypes: &[DataType]) -> bool {
+        if dtypes.len() == self.slots.len() {
+            return dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+        }
+        self.slots
+            .iter()
+            .all(|&slot| dtypes.get(slot) == Some(&DataType::Float32))
+    }
+
+    pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        let bounds = self.bounds.map(|bound| {
+            bound.map(|bound| match bound {
+                ClipBound::Input(index) => index,
+                ClipBound::Constant(value) => program.constant(value),
+            })
+        });
+        let mut result = 0;
+        for (op, bound) in [40, 41].into_iter().zip(bounds) {
+            if let Some(bound) = bound {
+                result = program.pointwise(op, result, bound, output);
+            }
+        }
+        if result == 0 {
+            result = program.pointwise(RESHAPE, 0, 0, output);
+        }
+        let inner = program.compile(
+            backend,
+            &self.shapes,
+            self.shapes[0].clone(),
+            result,
+            "compile Clip",
+        )?;
+        Ok(Box::new(ClipKernel {
+            inner,
+            slots: self.slots,
+        }))
+    }
+}
+
+struct ClipKernel {
+    inner: Box<dyn Kernel>,
+    slots: Vec<usize>,
+}
+
+impl Kernel for ClipKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() == self.slots.len() {
+            return self.inner.execute(inputs, outputs);
+        }
+        let selected = self
+            .slots
+            .iter()
+            .map(|&index| inputs.get(index).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Clip inputs differ from the compiled bounds".into())
+            })?;
+        self.inner.execute(&selected, outputs)
+    }
+}
+
+pub(super) struct Activation {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    alpha: f32,
+    beta: Option<f32>,
+    piecewise: Option<u32>,
+    gamma: Option<f32>,
+}
+
+impl Activation {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.outputs.len() != 1
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let mut alpha = 1.0;
+        let mut beta = None;
+        let mut piecewise = None;
+        let mut gamma = None;
+        match (node.op_type.as_str(), shapes) {
+            ("Swish", [_]) if opset >= 24 => {}
+            ("SwiGLU", [x, y]) if opset >= 28 && x == y => {}
+            ("HardSigmoid", [_]) if opset >= 6 => {
+                alpha = 0.2;
+                beta = Some(0.5);
+            }
+            ("LeakyRelu", [_]) if opset >= 6 => {
+                piecewise = Some(46);
+                alpha = 0.01;
+            }
+            ("PRelu", [input, slope])
+                if opset >= 7
+                    && node.attributes.is_empty()
+                    && slope.len() <= input.len()
+                    && slope
+                        .iter()
+                        .rev()
+                        .zip(input.iter().rev())
+                        .all(|(slope, input)| *slope == 1 || slope == input) =>
+            {
+                piecewise = Some(46);
+            }
+            ("Elu", [_]) if opset >= 6 => {
+                piecewise = Some(47);
+            }
+            ("Celu", [_]) if opset >= 12 => {
+                piecewise = Some(48);
+            }
+            ("ThresholdedRelu", [_]) if opset >= 10 => {
+                piecewise = Some(49);
+            }
+            ("Selu", [_]) if opset >= 6 => {
+                piecewise = Some(47);
+                alpha = 1.6732632;
+                gamma = Some(1.050701);
+            }
+            _ => return None,
+        }
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "alpha" => alpha = value.as_float()?,
+                "beta" if beta.is_some() => beta = Some(value.as_float()?),
+                "gamma" if gamma.is_some() => gamma = Some(value.as_float()?),
+                _ => return None,
+            }
+        }
+        if piecewise == Some(48) && !(alpha > 0. && alpha.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output: shapes[0].clone(),
+            alpha,
+            beta,
+            piecewise,
+            gamma,
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs);
+        if let Some(op) = self.piecewise {
+            let alpha = if shapes.len() == 2 {
+                1
+            } else {
+                program.constant(self.alpha)
+            };
+            let gamma = self.gamma.map(|value| program.constant(value));
+            let activation = program.pointwise(op, 0, alpha, output);
+            let result = gamma.map_or(activation, |gamma| {
+                program.pointwise(1, activation, gamma, output)
+            });
+            return program.compile(
+                backend,
+                shapes,
+                self.output,
+                result,
+                "compile piecewise activation",
+            );
+        }
+        let alpha = (self.alpha != 1.).then(|| program.constant(self.alpha));
+        let range = self.beta.map(|beta| {
+            (
+                program.constant(beta),
+                program.constant(0.),
+                program.constant(1.),
+            )
+        });
+        let scaled = alpha.map_or(0, |alpha| program.pointwise(1, 0, alpha, output));
+        let result = if let Some((beta, min, max)) = range {
+            let shifted = program.pointwise(0, scaled, beta, output);
+            let clamped = program.pointwise(40, shifted, min, output);
+            program.pointwise(41, clamped, max, output)
+        } else {
+            let gate = program.pointwise(7, scaled, 0, output);
+            let activated = program.pointwise(1, 0, gate, output);
+            if shapes.len() == 2 {
+                program.pointwise(1, activated, 1, output)
+            } else {
+                activated
+            }
+        };
+        program.compile(backend, shapes, self.output, result, "compile activation")
+    }
+}
+
+pub(super) struct BiasGelu {
+    inputs: [[i32; 4]; 2],
+}
+
+impl BiasGelu {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "BiasGelu"
+            || node.domain != "com.microsoft"
+            || opset != 1
+            || !node.attributes.is_empty()
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [input, bias] = shapes else { return None };
+        let [width] = bias.as_slice() else {
+            return None;
+        };
+        if input.last()? != width {
+            return None;
+        }
+        Some(Self {
+            inputs: [bhwc(input)?, bhwc(bias)?],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = self.inputs[0];
+        let mut program = RegionProgram::new(self.inputs.into());
+        let shifted = program.pointwise(0, 0, 1, output);
+        let result = program.pointwise(38, shifted, shifted, output);
+        program.compile(
+            backend,
+            shapes,
+            shapes[0].clone(),
+            result,
+            "compile BiasGelu",
+        )
+    }
+}
+
+pub(super) struct Conv2d {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    geometry: [i32; 8],
+}
+
+impl Conv2d {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Conv"
+            || !node.is_default_domain()
+            || opset == 0
+            || node.outputs.len() != 1
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let [input, weights, bias @ ..] = shapes else {
+            return None;
+        };
+        let [batch, channels, height, width] = input.as_slice() else {
+            return None;
+        };
+        let [filters, filter_channels, kernel_h, kernel_w] = weights.as_slice() else {
+            return None;
+        };
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[*filters]) {
+            return None;
+        }
+        let mut strides = [1, 1];
+        let mut dilations = [1, 1];
+        let mut pads = [0, 0, 0, 0];
+        let mut groups = 1;
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "group" => groups = usize::try_from(value.as_int()?).ok()?,
+                "kernel_shape" if value.as_ints()? == [*kernel_h as i64, *kernel_w as i64] => {}
+                "strides" => strides = conv_attr(value, 1)?,
+                "dilations" => dilations = conv_attr(value, 1)?,
+                "pads" => pads = conv_attr(value, 0)?,
+                _ => return None,
+            }
+        }
+        if groups == 0 || filter_channels.checked_mul(groups)? != *channels || filters % groups != 0
+        {
+            return None;
+        }
+        let inputs = shapes
+            .iter()
+            .map(|shape| bhwc(shape))
+            .collect::<Option<_>>()?;
+        let mut output = vec![*batch, *filters];
+        for (axis, (&extent, &kernel)) in [height, width]
+            .into_iter()
+            .zip([kernel_h, kernel_w])
+            .enumerate()
+        {
+            let stride = strides[axis] as usize;
+            let dilation = dilations[axis] as usize;
+            let padded = extent
+                .checked_add(pads[axis] as usize)?
+                .checked_add(pads[axis + 2] as usize)?;
+            let effective = kernel
+                .checked_sub(1)?
+                .checked_mul(dilation)?
+                .checked_add(1)?;
+            i32::try_from(padded).ok()?;
+            i32::try_from(effective).ok()?;
+            output.push(padded.checked_sub(effective)? / stride + 1);
+        }
+        bhwc(&output)?;
+        let [sh, sw] = strides;
+        let [dh, dw] = dilations;
+        let [pt, pl, pb, pr] = pads;
+        Some(Self {
+            inputs,
+            output,
+            geometry: [sh, sw, dh, dw, pt, pl, pb, pr],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Conv output exceeds backend capacity".into())
+        })?;
+        let mut program = RegionProgram::new(self.inputs);
+        let conv = program.emit(42, 0, 1, output, self.geometry);
+        let result = if shapes.len() == 3 {
+            let channels = program.pointwise(RESHAPE, 2, 0, [1, output[1], 1, 1]);
+            program.pointwise(0, conv, channels, output)
+        } else {
+            conv
+        };
+        program.compile(backend, shapes, self.output, result, "compile Conv")
+    }
+}
+
+fn conv_attr<const N: usize>(value: &Attribute, minimum: i32) -> Option<[i32; N]> {
+    let values: &[i64; N] = value.as_ints()?.try_into().ok()?;
+    let mut output = [0; N];
+    for (result, &value) in output.iter_mut().zip(values) {
+        let value = i32::try_from(value).ok()?;
+        if value < minimum {
+            return None;
+        }
+        *result = value;
+    }
+    Some(output)
+}
+
+pub(super) struct WindowPool {
+    spec: onnx_runtime_ir::pooling::Window2d,
+    input: [i32; 4],
+    output: Vec<usize>,
+}
+
+impl WindowPool {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if (node.op_type == "LpPool" && opset < 18)
+            || !node.is_default_domain()
+            || !matches!(node.inputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [shape] = shapes else { return None };
+        let spec = onnx_runtime_ir::pooling::Window2d::parse(node).ok()?;
+        let output = spec.output_shape(shape).ok()?;
+        bhwc(&output)?;
+        if spec.lp_power.is_some()
+            && (0..2).any(|axis| {
+                (output[axis + 2] as i64 - 1) * i64::from(spec.strides[axis])
+                    + i64::from(spec.kernel[axis])
+                    > i64::from(i32::MAX)
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            spec,
+            input: bhwc(shape)?,
+            output: output.to_vec(),
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut program = RegionProgram::new(vec![self.input]);
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Pool output exceeds backend capacity".into())
+        })?;
+        let [kh, kw] = self.spec.kernel;
+        let [sh, sw] = self.spec.strides;
+        let [pt, pl, pb, pr] = self.spec.pads;
+        let (op, geometry) = if let Some(power) = self.spec.lp_power {
+            (70, [kh, kw, sh, sw, pt, pl, power, 0])
+        } else {
+            let op = if self.spec.max {
+                43
+            } else if self.spec.include_pad {
+                45
+            } else {
+                44
+            };
+            (op, [kh, kw, sh, sw, pt, pl, pb, pr])
+        };
+        let result = program.emit(op, 0, 0, output, geometry);
+        program.compile(backend, shapes, self.output, result, "compile Pool")
+    }
+}
+
+pub(super) struct SplitKernel {
+    backend: Arc<Backend>,
+    spec: onnx_runtime_ir::split::Split,
+    input: Vec<usize>,
+    graph: Mutex<Option<(Vec<usize>, DeviceGraph)>>,
+}
+
+impl SplitKernel {
+    pub(super) fn admits(
+        spec: &onnx_runtime_ir::split::Split,
+        shapes: &[Vec<usize>],
+        types: &[DataType],
+    ) -> bool {
+        use onnx_runtime_ir::split::Parts;
+        let Some(input) = shapes.first() else {
+            return false;
+        };
+        if input.is_empty() || bhwc(input).is_none() {
+            return false;
+        }
+        if matches!(spec.parts, Parts::Input) {
+            return types == [DataType::Float32, DataType::Int64]
+                && shapes
+                    .get(1)
+                    .is_some_and(|shape| *shape == [spec.output_count]);
+        }
+        matches!(
+            types,
+            [DataType::Float32] | [DataType::Float32, DataType::Undefined]
+        ) && spec
+            .plan(input, None)
+            .is_ok_and(|(_, sizes)| !sizes.contains(&0))
+    }
+
+    pub(super) fn prepare(
+        backend: Arc<Backend>,
+        spec: onnx_runtime_ir::split::Split,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let input = shapes
+            .first()
+            .filter(|shape| bhwc(shape).is_some())
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Split needs a static FP32 input".into())
+            })?;
+        Ok(Box::new(Self {
+            backend,
+            spec,
+            input: input.clone(),
+            graph: Mutex::new(None),
+        }))
+    }
+}
+
+impl Kernel for SplitKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        use onnx_runtime_ir::split::Parts;
+        let malformed = || {
+            EpError::KernelFailed(
+            "ML Drift Split requires dense FP32 buffers and an INT64 vector when sizes are supplied".into()
+        )
+        };
+        let dense = |value: &TensorView| {
+            value.device.device_type.is_host_accessible()
+                && value.is_contiguous()
+                && !value.is_absent()
+        };
+        let input = inputs
+            .first()
+            .filter(|input| {
+                input.dtype == DataType::Float32 && input.shape == self.input && dense(input)
+            })
+            .ok_or_else(malformed)?;
+        let sizes = if matches!(self.spec.parts, Parts::Input) {
+            let value = inputs
+                .get(1)
+                .filter(|input| {
+                    input.dtype == DataType::Int64
+                        && input.shape == [self.spec.output_count]
+                        && dense(input)
+                })
+                .ok_or_else(malformed)?;
+            let pointer = value.data_ptr::<i64>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(malformed());
+            }
+            // SAFETY: the dense host sizes tensor covers the validated count.
+            Some(unsafe { std::slice::from_raw_parts(pointer, self.spec.output_count) })
+        } else {
+            None
+        };
+        let (axis, sizes) = self
+            .spec
+            .plan(&self.input, sizes)
+            .map_err(EpError::KernelFailed)?;
+        if sizes.len() != outputs.len() || sizes.contains(&0) {
+            return Err(EpError::KernelFailed(
+                "ML Drift Split needs one nonempty tensor for each output".into(),
+            ));
+        }
+        let source = input.data_ptr::<f32>();
+        if source.is_null() || !source.is_aligned() {
+            return Err(malformed());
+        }
+        let mut destinations = Vec::with_capacity(outputs.len());
+        let mut shapes = Vec::with_capacity(outputs.len());
+        for (output, &size) in outputs.iter_mut().zip(&sizes) {
+            let mut expected = self.input.clone();
+            expected[axis] = size;
+            let pointer = output.data_ptr_mut::<f32>();
+            if output.shape != expected
+                || output.dtype != DataType::Float32
+                || !output.device.device_type.is_host_accessible()
+                || !output.is_contiguous()
+                || output.is_absent()
+                || pointer.is_null()
+                || !pointer.is_aligned()
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift Split output requires dense FP32 shape {expected:?}, got {:?}",
+                    output.shape
+                )));
+            }
+            shapes.push(bhwc(&expected).ok_or_else(malformed)?);
+            destinations.push(pointer.cast::<c_void>());
+        }
+        let mut guard = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift Split graph cache lock was poisoned".into())
+        })?;
+        if !guard
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == sizes)
+        {
+            let mut program = RegionProgram::new(vec![bhwc(&self.input).ok_or_else(malformed)?]);
+            let mut result_ids = Vec::with_capacity(shapes.len());
+            let native_axis = axis + 4 - self.input.len();
+            let mut start = 0;
+            for shape in shapes {
+                let mut geometry = [0, 0, 0, 0, 1, 1, 1, 1];
+                geometry[native_axis] = start;
+                start += shape[native_axis];
+                result_ids.push(program.emit(SLICE, 0, 0, shape, geometry));
+            }
+            let handle = program.compile_handle(&self.backend, &result_ids, "compile Split")?;
+            *guard = Some((
+                sizes,
+                DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+            ));
+        }
+        let (_, graph) = guard.as_ref().ok_or_else(malformed)?;
+        let mut error = [0; 1024];
+        // SAFETY: validated input and disjoint outputs are borrowed only for the synchronous call.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                destinations.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Split", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct PadKernel {
+    backend: Arc<Backend>,
+    spec: onnx_runtime_ir::pad::Parameters,
+    input: Vec<usize>,
+    graph: Mutex<Option<(PadGeometry, DeviceGraph)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PadGeometry {
+    starts: [i32; 4],
+    cropped: [i32; 4],
+    padding: [i32; 8],
+    output: [i32; 4],
+    fill: u32,
+}
+
+impl PadKernel {
+    pub(super) fn admits(
+        spec: &onnx_runtime_ir::pad::Parameters,
+        shapes: &[Vec<usize>],
+        types: &[DataType],
+    ) -> bool {
+        if types.first() != Some(&DataType::Float32) {
+            return false;
+        }
+        let Some(input) = shapes.first().filter(|shape| bhwc(shape).is_some()) else {
+            return false;
+        };
+        if spec.pads.is_some() {
+            return spec.plan(input, None, None).is_ok_and(|axes| {
+                axes.iter()
+                    .all(|axis| axis.output != 0 && axis.cropped != 0)
+            });
+        }
+        let vector_len = |slot| match (types.get(slot), shapes.get(slot).map(Vec::as_slice)) {
+            (Some(DataType::Int64 | DataType::Int32), Some([count])) => Some(*count),
+            _ => None,
+        };
+        if spec.value_input
+            && (types.get(2) != Some(&DataType::Float32)
+                || shapes.get(2).is_none_or(|shape| !shape.is_empty()))
+        {
+            return false;
+        }
+        let axis_count = if spec.axes_input {
+            let Some(count) = vector_len(3) else {
+                return false;
+            };
+            count
+        } else {
+            input.len()
+        };
+        types.get(1) == Some(&DataType::Int64)
+            && axis_count <= input.len()
+            && vector_len(1) == Some(2 * axis_count)
+    }
+
+    pub(super) fn prepare(
+        backend: Arc<Backend>,
+        spec: onnx_runtime_ir::pad::Parameters,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let input = shapes
+            .first()
+            .filter(|shape| bhwc(shape).is_some())
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift Pad needs a static rank-four-or-less input".into())
+            })?;
+        Ok(Box::new(Self {
+            backend,
+            spec,
+            input: input.clone(),
+            graph: Mutex::new(None),
+        }))
+    }
+}
+
+impl Kernel for PadKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        use onnx_runtime_ir::pad::Mode;
+        let dense = |input: &TensorView| {
+            input.device.device_type.is_host_accessible()
+                && input.is_contiguous()
+                && !input.is_absent()
+        };
+        let data = inputs
+            .first()
+            .filter(|input| {
+                dense(input) && input.dtype == DataType::Float32 && input.shape == self.input
+            })
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "ML Drift Pad data must be a dense host FP32 tensor of the compiled shape"
+                        .into(),
+                )
+            })?;
+        let values = |slot, name, int32| -> Result<Vec<i64>> {
+            let bad = || {
+                EpError::KernelFailed(format!(
+                    "ML Drift Pad {name} must be a dense host integer vector"
+                ))
+            };
+            let input: &TensorView = inputs.get(slot).ok_or_else(bad)?;
+            let [count] = input.shape else {
+                return Err(bad());
+            };
+            if !dense(input) {
+                return Err(bad());
+            }
+            if *count == 0 {
+                return Ok(Vec::new());
+            }
+            if input.dtype == DataType::Int64 {
+                let pointer = input.data_ptr::<i64>();
+                if pointer.is_null() || !pointer.is_aligned() {
+                    return Err(bad());
+                }
+                // SAFETY: the dense INT64 input spans the validated number of entries.
+                return Ok(unsafe { std::slice::from_raw_parts(pointer, *count) }.to_vec());
+            }
+            if int32 && input.dtype == DataType::Int32 {
+                let pointer = input.data_ptr::<i32>();
+                if pointer.is_null() || !pointer.is_aligned() {
+                    return Err(bad());
+                }
+                // SAFETY: the dense INT32 input spans the validated number of entries.
+                return Ok(unsafe { std::slice::from_raw_parts(pointer, *count) }
+                    .iter()
+                    .map(|&value| i64::from(value))
+                    .collect());
+            }
+            Err(bad())
+        };
+        let pads = self
+            .spec
+            .pads
+            .is_none()
+            .then(|| values(1, "pads", false))
+            .transpose()?;
+        let axes = self
+            .spec
+            .axes_input
+            .then(|| values(3, "axes", true))
+            .transpose()?;
+        let mut fill = self.spec.value;
+        if self.spec.mode == Mode::Constant && self.spec.value_input {
+            let bad = || {
+                EpError::KernelFailed(
+                    "ML Drift Pad constant value must be a dense host FP32 scalar".into(),
+                )
+            };
+            let scalar = inputs
+                .get(2)
+                .filter(|value| {
+                    dense(value) && value.dtype == DataType::Float32 && value.shape.is_empty()
+                })
+                .ok_or_else(bad)?;
+            let pointer = scalar.data_ptr::<f32>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(bad());
+            }
+            // SAFETY: the validated scalar addresses one FP32 element.
+            fill = unsafe { pointer.read() };
+        }
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Pad requires one output".into(),
+            ));
+        };
+        self.run(data, output, pads.as_deref(), axes.as_deref(), fill)
+    }
+}
+
+impl PadKernel {
+    fn run(
+        &self,
+        data: &TensorView,
+        output: &mut TensorMut,
+        pads: Option<&[i64]>,
+        axes: Option<&[i64]>,
+        fill: f32,
+    ) -> Result<()> {
+        use onnx_runtime_ir::pad::Mode;
+        let plan = self
+            .spec
+            .plan(&self.input, pads, axes)
+            .map_err(EpError::KernelFailed)?;
+        let expected: Vec<_> = plan.iter().map(|axis| axis.output).collect();
+        let invalid_geometry = || {
+            EpError::KernelFailed(
+            "ML Drift Pad requires nonempty cropped and padded tensors within GPU index capacity".into(),
+        )
+        };
+        let cropped: Vec<_> = plan.iter().map(|axis| axis.cropped).collect();
+        let mut geometry = PadGeometry {
+            starts: [0; 4],
+            cropped: bhwc(&cropped).ok_or_else(invalid_geometry)?,
+            padding: [0; 8],
+            output: bhwc(&expected).ok_or_else(invalid_geometry)?,
+            fill: fill.to_bits(),
+        };
+        let shift = 4 - self.input.len();
+        for (axis, entry) in plan.iter().enumerate() {
+            let before = i32::try_from(entry.pad_begin).map_err(|_| invalid_geometry())?;
+            let after = geometry.output[axis + shift] - geometry.cropped[axis + shift] - before;
+            if after < 0 {
+                return Err(invalid_geometry());
+            }
+            geometry.starts[axis + shift] =
+                i32::try_from(entry.crop_start).map_err(|_| invalid_geometry())?;
+            geometry.padding[axis + shift] = before;
+            geometry.padding[axis + shift + 4] = after;
+        }
+        let source = data.data_ptr::<f32>();
+        let destination = output.data_ptr_mut::<f32>();
+        if output.dtype != DataType::Float32
+            || output.shape != expected
+            || !output.is_contiguous()
+            || output.is_absent()
+            || !output.device.device_type.is_host_accessible()
+            || source.is_null()
+            || !source.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Pad requires dense FP32 output with shape {expected:?}, got {:?}",
+                output.shape
+            )));
+        }
+        let mut guard = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift Pad graph cache lock was poisoned".into())
+        })?;
+        if !guard
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == geometry)
+        {
+            let input = bhwc(&self.input).ok_or_else(invalid_geometry)?;
+            let mut program = RegionProgram::new(vec![input]);
+            let fill_id = if self.spec.mode == Mode::Constant {
+                program.constant(fill)
+            } else {
+                0
+            };
+            let crop = if geometry.cropped != input {
+                let [b, h, w, c] = geometry.starts;
+                program.emit(SLICE, 0, 0, geometry.cropped, [b, h, w, c, 1, 1, 1, 1])
+            } else {
+                0
+            };
+            let operation = match self.spec.mode {
+                Mode::Constant => 52,
+                Mode::Reflect => 53,
+                Mode::Edge => 54,
+                Mode::Wrap => 55,
+            };
+            let result = if geometry.padding == [0; 8] {
+                program.pointwise(RESHAPE, crop, 0, geometry.output)
+            } else {
+                program.emit(operation, crop, fill_id, geometry.output, geometry.padding)
+            };
+            let handle = program.compile_handle(&self.backend, &[result], "compile Pad")?;
+            *guard = Some((
+                geometry,
+                DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+            ));
+        }
+        let (_, graph) = guard.as_ref().ok_or_else(invalid_geometry)?;
+        let mut error = [0; 1024];
+        // SAFETY: buffers span the checked graph geometry through the synchronous run.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                [source.cast()].as_ptr(),
+                [destination.cast()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Pad", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct CenterCropPad {
+    axes: Vec<usize>,
+    input: Vec<usize>,
+}
+
+impl CenterCropPad {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !node.is_default_domain()
+            || node.op_type != "CenterCropPad"
+            || opset < 18
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || node.attributes.keys().any(|key| key != "axes")
+        {
+            return None;
+        }
+        let [input, target] = shapes else { return None };
+        bhwc(input)?;
+        let axes = match node.attr("axes") {
+            Some(axes) => {
+                onnx_runtime_ir::squeeze::normalize_axes(axes.as_ints()?, input.len()).ok()?
+            }
+            None => (0..input.len()).collect(),
+        };
+        if target.as_slice() != [axes.len()] {
+            return None;
+        }
+        Some(Self {
+            axes,
+            input: input.clone(),
+        })
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        Box::new(CenterCropPadKernel {
+            axes: self.axes,
+            pad: PadKernel {
+                backend,
+                input: self.input,
+                spec: onnx_runtime_ir::pad::Parameters {
+                    mode: onnx_runtime_ir::pad::Mode::Constant,
+                    pads: None,
+                    value: 0.0,
+                    value_input: false,
+                    axes_input: false,
+                },
+                graph: Mutex::new(None),
+            },
+        })
+    }
+}
+
+struct CenterCropPadKernel {
+    axes: Vec<usize>,
+    pad: PadKernel,
+}
+
+impl Kernel for CenterCropPadKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([data, shape], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift CenterCropPad requires data, a shape vector, and one output".into(),
+            ));
+        };
+        data.validate()?;
+        shape.validate()?;
+        output.validate()?;
+        if data.dtype != DataType::Float32
+            || data.shape != self.pad.input
+            || shape.dtype != DataType::Int64
+            || shape.shape != [self.axes.len()]
+            || [data, shape].iter().any(|input| {
+                !input.is_contiguous() || !input.device.device_type.is_host_accessible()
+            })
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift CenterCropPad needs dense host FP32 data and its INT64 shape vector"
+                    .into(),
+            ));
+        }
+        let target = if self.axes.is_empty() {
+            &[]
+        } else {
+            let pointer = shape.data_ptr::<i64>();
+            if !pointer.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift CenterCropPad shape vector is unaligned".into(),
+                ));
+            }
+            // SAFETY: shape is a validated contiguous INT64 vector.
+            unsafe { std::slice::from_raw_parts(pointer, self.axes.len()) }
+        };
+        let rank = self.pad.input.len();
+        let mut pads = vec![0; 2 * rank];
+        let mut expected = self.pad.input.clone();
+        for (&axis, &size) in self.axes.iter().zip(target) {
+            let size = i32::try_from(size).ok().filter(|&extent| extent >= 0).ok_or_else(|| {
+                EpError::KernelFailed(format!("ML Drift CenterCropPad shape extent {size} at axis {axis} must fit a nonnegative i32"))
+            })?;
+            let delta = i64::from(size) - self.pad.input[axis] as i64;
+            let before = delta / 2;
+            pads[axis] = before;
+            pads[rank + axis] = delta - before;
+            expected[axis] = size as usize;
+        }
+        if output.shape != expected || output.dtype != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift CenterCropPad expected FP32 output with shape {expected:?}, got {:?} {:?}",
+                output.dtype, output.shape
+            )));
+        }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        self.pad.run(data, output, Some(&pads), None, 0.0)
+    }
+}
+
+pub(super) struct Deconvolution {
+    inputs: Vec<[i32; 4]>,
+    output: Vec<usize>,
+    geometry: [i32; 8],
+}
+
+impl Deconvolution {
+    pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if !matches!(node.outputs.as_slice(), [Some(_)])
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let [input, weights, bias @ ..] = shapes else {
+            return None;
+        };
+        let spec = onnx_runtime_ir::conv::Transpose2d::parse(node).ok()?;
+        let output = spec.output_shape(input, weights).ok()?;
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[output[1]]) {
+            return None;
+        }
+        bhwc(&output)?;
+        let [sh, sw] = spec.strides;
+        let [oh, ow] = spec.output_padding;
+        let [pt, pl, pb, pr] = spec.pads;
+        Some(Self {
+            inputs: shapes
+                .iter()
+                .map(|shape| bhwc(shape))
+                .collect::<Option<_>>()?,
+            output: output.to_vec(),
+            geometry: [sh, sw, oh, ow, pt, pl, pb, pr],
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let output = bhwc(&self.output).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift ConvTranspose output exceeds backend capacity".into())
+        })?;
+        let mut program = RegionProgram::new(self.inputs);
+        let conv = program.emit(56, 0, 1, output, self.geometry);
+        let result = if shapes.len() == 3 {
+            let bias = program.pointwise(RESHAPE, 2, 0, [1, output[1], 1, 1]);
+            program.pointwise(0, conv, bias, output)
+        } else {
+            conv
+        };
+        program.compile(
+            backend,
+            shapes,
+            self.output,
+            result,
+            "compile ConvTranspose",
+        )
     }
 }

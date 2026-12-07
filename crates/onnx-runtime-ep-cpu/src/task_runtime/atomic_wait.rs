@@ -41,7 +41,36 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "emscripten")]
+mod platform {
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::AtomicU32;
+
+    unsafe extern "C" {
+        fn emscripten_futex_wait(addr: *mut c_void, expected: u32, max_wait_ms: f64) -> c_int;
+        fn emscripten_futex_wake(addr: *mut c_void, count: c_int) -> c_int;
+    }
+
+    #[inline]
+    pub(super) fn wait(atomic: &AtomicU32, expected: u32) {
+        // SAFETY: Emscripten requires an aligned, live u32 address and checks
+        // its value atomically before waiting. INFINITY disables the timeout.
+        unsafe {
+            emscripten_futex_wait(atomic.as_ptr().cast(), expected, f64::INFINITY);
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake_all(atomic: &AtomicU32) {
+        // SAFETY: The aligned atomic remains live for this call. Emscripten
+        // defines INT_MAX as a wake request for all waiters.
+        unsafe {
+            emscripten_futex_wake(atomic.as_ptr().cast(), c_int::MAX);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "emscripten")))]
 mod platform {
     use std::sync::atomic::AtomicU32;
 
