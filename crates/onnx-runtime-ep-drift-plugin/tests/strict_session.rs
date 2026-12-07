@@ -311,14 +311,16 @@ fn check_scatter_elements(
 fn check_scatter_words(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
-    for (op, dtype, update_shape) in [
-        ("ScatterElements", DataType::Int64, [3, 1]),
-        ("ScatterND", DataType::Complex128, [3, 2]),
+    for (op, opset, dtype, update_shape) in [
+        ("Scatter", 9, DataType::Int64, [2, 1]),
+        ("Scatter", 11, DataType::Int64, [2, 1]),
+        ("ScatterElements", 18, DataType::Int64, [3, 1]),
+        ("ScatterND", 18, DataType::Complex128, [3, 2]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert(String::new(), opset);
         let shape = [2, 2];
-        let index_shape = [3, 1];
+        let index_shape = [update_shape[0], 1];
         let x = graph.create_named_value("data", dtype, static_shape(shape));
         let i = graph.create_named_value("indices", DataType::Int64, static_shape(index_shape));
         let u = graph.create_named_value("updates", dtype, static_shape(update_shape));
@@ -337,14 +339,14 @@ fn check_scatter_words(
         let width = dtype.byte_size();
         let initial: Vec<_> = (0..4 * width).map(|n| (29 * n + 9) as u8).collect();
         let columns = update_shape[1];
-        let changes: Vec<_> = (0..3 * columns * width)
+        let changes: Vec<_> = (0..update_shape[0] * columns * width)
             .map(|n| (43 * n + 17) as u8)
             .collect();
         let data = Tensor::from_raw(dtype, shape.to_vec(), &initial)?;
-        let index = Tensor::from_i64(&index_shape, &[-1, 0, 1])?;
+        let index = Tensor::from_i64(&index_shape, &[1, 0, 1][..index_shape[0]])?;
         let updates = Tensor::from_raw(dtype, update_shape.to_vec(), &changes)?;
         let mut expected = initial;
-        for (source, row) in [1, 0, 1].into_iter().enumerate() {
+        for (source, row) in [1, 0, 1].into_iter().take(index_shape[0]).enumerate() {
             let bytes = columns * width;
             let target = row * 2 * width;
             expected[target..target + bytes]
@@ -358,7 +360,7 @@ fn check_scatter_words(
                 && output[0].as_bytes() == expected,
             "{op} changed {dtype:?} payloads or update order"
         );
-        println!("PASS: strict {op} replaces complete {dtype:?} elements");
+        println!("PASS: strict {op}-{opset} replaces complete {dtype:?} elements");
     }
     Ok(())
 }

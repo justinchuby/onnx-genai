@@ -601,6 +601,7 @@ impl ShapeInference {
             // to ORT's CPU EP.
             | "MoE"
             | "QMoE"
+            | "Scatter"
             | "ScatterND"
             | "ScatterElements"
             | "TensorScatter"

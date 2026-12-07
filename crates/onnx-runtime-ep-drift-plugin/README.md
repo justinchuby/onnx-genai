@@ -65,6 +65,7 @@ The host resolves output length and selected indices; the GPU copies the data.
 ScatterElements supports FP32 replacement, add, multiply, min, and max,
 plus bit-preserving replacement for 32-, 64-, and 128-bit elements. The host validates and
 groups indices, and the GPU applies updates in their input order.
+Legacy ONNX Scatter uses the replacement kernel from opset 9.
 ScatterND uses the same update kernel for indexed slices. It accepts INT64
 index tuples and INT32 tuples from opset 29.
 GatherND uses the same word-preserving indexed GPU copy as Compress for

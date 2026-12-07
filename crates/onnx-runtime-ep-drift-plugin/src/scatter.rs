@@ -28,6 +28,7 @@ enum Indexing {
 }
 
 pub(super) struct Scatter {
+    name: &'static str,
     shapes: Vec<Vec<usize>>,
     counts: [i32; 2],
     data_steps: Vec<i64>,
@@ -37,14 +38,20 @@ pub(super) struct Scatter {
 
 impl Scatter {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let (name, minimum_opset, allowed_attributes): (_, _, &[_]) = match node.op_type.as_str() {
+            "Scatter" => ("Scatter", 9, &["axis"]),
+            "ScatterElements" => ("ScatterElements", 11, &["axis", "reduction"]),
+            "ScatterND" => ("ScatterND", 11, &["reduction"]),
+            _ => return None,
+        };
         if !node.is_default_domain()
-            || !matches!(node.op_type.as_str(), "ScatterElements" | "ScatterND")
-            || opset < 11
+            || opset < minimum_opset
             || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
             || !matches!(node.outputs.as_slice(), [Some(_)])
-            || node.attributes.keys().any(|name| {
-                name != "reduction" && (name != "axis" || node.op_type != "ScatterElements")
-            })
+            || node
+                .attributes
+                .keys()
+                .any(|attr| !allowed_attributes.contains(&attr.as_str()))
         {
             return None;
         }
@@ -55,7 +62,7 @@ impl Scatter {
         if reduction == ScatterReduction::Mean {
             return None;
         }
-        let indexing = if node.op_type == "ScatterElements" {
+        let indexing = if name != "ScatterND" {
             let raw_axis = match node.attr("axis") {
                 Some(axis) => axis.as_int()?,
                 None => 0,
@@ -103,19 +110,13 @@ impl Scatter {
                 .filter(|&n| n <= i32::MAX - 3)
         };
         Some(Self {
+            name,
             shapes: shapes.to_vec(),
             counts: [count(data)?, count(updates)?],
             data_steps: compute_contiguous_strides(data).ok()?,
             indexing,
             reduction,
         })
-    }
-
-    fn name(&self) -> &'static str {
-        match self.indexing {
-            Indexing::Elements { .. } => "ScatterElements",
-            Indexing::Tuples { .. } => "ScatterND",
-        }
     }
 
     fn word_counts(&self, dtype: DataType) -> Option<[i32; 2]> {
@@ -163,9 +164,8 @@ struct ScatterKernel {
 
 impl Kernel for ScatterKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let failure = |reason: &str| {
-            EpError::KernelFailed(format!("ML Drift {}: {reason}", self.spec.name()))
-        };
+        let failure =
+            |reason: &str| EpError::KernelFailed(format!("ML Drift {}: {reason}", self.spec.name));
         let ([data, indices, updates], [output]) = (inputs, outputs) else {
             return Err(failure("expected data, indices, updates and one output"));
         };
@@ -293,7 +293,7 @@ impl Kernel for ScatterKernel {
                         count,
                         DeviceGraph {
                             handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic(&format!("compile {}", self.spec.name()), &error)
+                                diagnostic(&format!("compile {}", self.spec.name), &error)
                             })?,
                             backend: Arc::clone(&self.backend),
                         },
@@ -324,7 +324,7 @@ impl Kernel for ScatterKernel {
             )
         };
         if status != 0 {
-            return Err(diagnostic(&format!("execute {}", self.spec.name()), &error));
+            return Err(diagnostic(&format!("execute {}", self.spec.name), &error));
         }
         Ok(())
     }
