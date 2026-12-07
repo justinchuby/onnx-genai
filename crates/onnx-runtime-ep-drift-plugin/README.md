@@ -84,6 +84,9 @@ affine matrices and a runtime INT64 size, with either corner alignment mode.
 GridSample consumes FP32 2-D and 3-D grids, including dynamic AffineGrid
 outputs. It supports nearest and linear interpolation, 2-D cubic interpolation,
 and zeros, border or reflection padding.
+Resize supports rank 1–4 FP32 tensors, runtime scales or sizes, and nearest,
+linear, or cubic interpolation without antialiasing. The shared ONNX geometry
+planner supplies per-axis sampling tables for GPU interpolation.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin
 count, DFT length, sample rate, and frequency edges. The host computes
 the integer band boundaries and the GPU expands them into the dense matrix.

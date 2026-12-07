@@ -4643,6 +4643,131 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
+                         int32_t rank, int32_t nearest, float extrapolation,
+                         char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (rank < 1 || rank > 4 || words < rank * 4 || words % 4 != 0 ||
+        (nearest != 0 && nearest != 1)) {
+      throw std::invalid_argument("ML Drift Resize sampling table geometry is invalid");
+    }
+    const BHWC input_shape(1, 1, 1, Channels(&inputs, 1));
+    const BHWC output_shape(1, 1, 1, Channels(&outputs, 1));
+    const BHWC table_shape(1, 1, 1, Channels(&words, 1));
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto data = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto table = builder.AddTensor(table_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    const int slices = (outputs + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("data", data.tensor_desc);
+    op->AddSrcTensor("table", table.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("rank", rank);
+    op->args_.AddInt("nearest", nearest);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    op->args_.AddFloat("extrapolation", extrapolation);
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int remaining = index;
+    int fixed_offset = 0;
+    int combinations = 1;
+    int4 locations = ucl::Init<int4>(-1);
+    int4 counts = ucl::Init<int4>(1);
+    int4 strides = ucl::Init<int4>(0);
+    for (int axis = args.rank - 1; axis >= 0; --axis) {
+      int4 header = args.table.Read(0, 0, axis);
+      int coordinate = remaining % header.x;
+      remaining /= header.x;
+      if (header.w != 0) {
+        fixed_offset += coordinate * header.y;
+      } else {
+        int at = header.z + coordinate * 3;
+        int4 record = args.table.Read(0, 0, at);
+        if (record.x == 0) {
+          combinations = 0;
+          break;
+        }
+        if (args.nearest != 0) {
+          fixed_offset += record.y * header.y;
+        } else {
+          locations[axis] = at;
+          counts[axis] = record.x;
+          strides[axis] = header.y;
+          combinations *= record.x;
+        }
+      }
+    }
+    if (combinations == 0) {
+      result[lane] = args.extrapolation;
+    } else if (args.nearest != 0) {
+      result[lane] = args.data.Read(0, 0, fixed_offset / 4)[fixed_offset % 4];
+    } else {
+      float value = 0.0f;
+      for (int sample_id = 0; sample_id < combinations; ++sample_id) {
+        int sample_remaining = sample_id;
+        int source = fixed_offset;
+        float weight = 1.0f;
+        for (int axis = args.rank - 1; axis >= 0; --axis) {
+          int at = locations[axis];
+          if (at < 0) continue;
+          int tap = sample_remaining % counts[axis];
+          sample_remaining /= counts[axis];
+          int offset = 0;
+          if (tap < 3) {
+            offset = args.table.Read(0, 0, at)[tap + 1];
+          } else {
+            offset = args.table.Read(0, 0, at + 1).x;
+          }
+          source += offset * strides[axis];
+          int bits = args.table.Read(0, 0, at + 2)[tap];
+          weight *= ucl::Reinterpret<int, float>(bits);
+        }
+        value += weight * args.data.Read(0, 0, source / 4)[source % 4];
+      }
+      result[lane] = value;
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({data, table}, output, std::move(op), "onnx_resize");
+    graph->inputs = {data.id, table.id};
+    graph->input_ports = {{input_shape}, {table_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Resize",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_grid_sample(const int32_t shape[5], int32_t points,
                               int32_t rank, int32_t mode, int32_t padding,
                               int32_t align_corners, char *error, size_t error_size) {

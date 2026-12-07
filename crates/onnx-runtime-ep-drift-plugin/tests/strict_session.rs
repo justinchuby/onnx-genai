@@ -3868,6 +3868,126 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_resize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (opset, use_sizes, mode, coordinate, roi) in [
+        (10, false, "nearest", "asymmetric", false),
+        (13, false, "nearest", "half_pixel", false),
+        (13, false, "linear", "pytorch_half_pixel", false),
+        (13, true, "linear", "align_corners", false),
+        (18, true, "cubic", "half_pixel", false),
+        (19, false, "linear", "half_pixel_symmetric", false),
+        (19, true, "linear", "tf_crop_and_resize", true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let shape = [1, 2, 3, 4];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        let shape_slots = if opset >= 18 { 2 } else { shape.len() };
+        let geometry = graph.create_named_value(
+            "geometry",
+            if use_sizes {
+                DataType::Int64
+            } else {
+                DataType::Float32
+            },
+            static_shape([shape_slots]),
+        );
+        graph.add_input(geometry);
+        let roi_port = roi.then(|| {
+            let port =
+                graph.create_named_value("roi", DataType::Float32, static_shape([shape_slots * 2]));
+            graph.add_input(port);
+            port
+        });
+        let output_shape = (0..shape.len())
+            .map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("resize_{axis}"))))
+            .collect();
+        let output = graph.create_named_value("output", DataType::Float32, output_shape);
+        graph.add_output(output);
+        let inputs = if opset == 10 {
+            vec![Some(x), Some(geometry)]
+        } else if use_sizes {
+            vec![Some(x), roi_port, None, Some(geometry)]
+        } else {
+            vec![Some(x), roi_port, Some(geometry)]
+        };
+        let mut node = Node::new(NodeId(0), "Resize", inputs, vec![output]);
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        if opset != 10 {
+            node.attributes.insert(
+                "coordinate_transformation_mode".into(),
+                Attribute::String(coordinate.into()),
+            );
+            node.attributes.insert(
+                "nearest_mode".into(),
+                Attribute::String("round_prefer_ceil".into()),
+            );
+        }
+        if opset >= 18 {
+            node.attributes
+                .insert("axes".into(), Attribute::Ints(vec![-1, -2]));
+        }
+        if mode == "cubic" {
+            node.attributes
+                .insert("exclude_outside".into(), Attribute::Int(1));
+        }
+        if roi {
+            node.attributes
+                .insert("extrapolation_value".into(), Attribute::Float(-7.0));
+        }
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        let input_values: Vec<_> = (0..24)
+            .map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let input = Tensor::from_f32(&shape, &input_values)?;
+        let crop = Tensor::from_f32(&[4], &[-0.25, 0.125, 0.875, 1.25])?;
+        for (width, height) in [(7, 5), (1, 2), (4, 3), (7, 5)] {
+            let geometry = if use_sizes {
+                let sizes = if shape_slots == 2 {
+                    vec![width, height]
+                } else {
+                    vec![1, 2, height, width]
+                };
+                Tensor::from_i64(&[shape_slots], &sizes)?
+            } else {
+                let scales = if shape_slots == 2 {
+                    vec![width as f32 / 4.0, (height as f32 + 0.25) / 3.0]
+                } else {
+                    vec![1.0, 1.0, (height as f32 + 0.25) / 3.0, width as f32 / 4.0]
+                };
+                Tensor::from_f32(&[shape_slots], &scales)?
+            };
+            let mut feeds = vec![("x", &input), ("geometry", &geometry)];
+            if roi {
+                feeds.push(("roi", &crop));
+            }
+            let expected = reference.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, [1, 2, height as usize, width as usize]);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            let tolerance = if mode == "nearest" { 0.0 } else { 2e-5 };
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "Resize {opset} {mode} {coordinate} {width}x{height}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict Resize runtime sizes and scales, legacy nearest, linear, cubic, axis order, and ROI extrapolation"
+    );
+    Ok(())
+}
+
 fn check_grid_sample(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5961,6 +6081,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_resize(build)?;
     check_grid_sample(build)?;
     check_col2im(build)?;
     check_affine_grid(build)?;

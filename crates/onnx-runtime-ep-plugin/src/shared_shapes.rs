@@ -108,6 +108,8 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             | ("ReverseSequence", 10..) => return Some(&[]),
             ("MaxUnpool", 9 | 11 | 22) => return Some(&[2]),
             ("AffineGrid", 20..) | ("CenterCropPad", 18..) | ("OneHot", 11..) => return Some(&[1]),
+            ("Resize", 10) => return Some(&[1]),
+            ("Resize", 11..) => return Some(&[2, 3]),
             ("Col2Im", 18..) => return Some(&[1, 2]),
             ("MelWeightMatrix", 17..) => return Some(&[0, 1]),
             ("Range", 11..) => return Some(&[0, 1, 2]),

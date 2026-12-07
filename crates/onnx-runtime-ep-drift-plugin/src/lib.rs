@@ -31,6 +31,7 @@ mod one_hot;
 mod range;
 mod reduction;
 mod region;
+mod resize;
 mod reverse_sequence;
 mod rotary;
 mod scatter;
@@ -118,6 +119,7 @@ struct Backend {
     compile_affine_grid: affine_grid::Compile,
     compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
+    compile_resize: resize::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -203,6 +205,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_resize: *library
+                    .get(b"nxrt_drift_compile_resize")
                     .map_err(symbol_error)?,
                 compile_grid_sample: *library
                     .get(b"nxrt_drift_compile_grid_sample")
@@ -1057,6 +1062,24 @@ impl ExecutionProvider for DriftProvider {
         if metadata_op(node, opset) {
             return self.host.supports_op(node, opset, shapes, dtypes, layouts);
         }
+        if node.is_default_domain() && node.op_type == "Resize" {
+            if !resize::supports(node, dtypes, opset)
+                || shapes
+                    .first()
+                    .and_then(|shape| resize::parse(node, opset, shape.len()))
+                    .is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift Resize needs a rank 1–4 FP32 input, valid shape controls and antialias=0",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "GridSample" {
             let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
             if dtypes != [DataType::Float32, DataType::Float32]
@@ -1341,6 +1364,17 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "Resize" {
+            let plan = shapes
+                .first()
+                .and_then(|shape| resize::parse(node, opset, shape.len()))
+                .ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift Resize needs supported attributes and rank 1–4".into(),
+                    )
+                })?;
+            return Ok(resize::prepare(plan, Arc::clone(&self.backend)));
         }
         if node.is_default_domain() && node.op_type == "GridSample" {
             let ranks: Vec<_> = shapes.iter().map(Vec::len).collect();
