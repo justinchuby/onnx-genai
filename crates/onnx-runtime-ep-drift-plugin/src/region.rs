@@ -801,6 +801,125 @@ impl Kernel for RegionKernel {
     }
 }
 
+pub(super) enum GatedOperation {
+    Add {
+        matrix: [i32; 4],
+        gate: [i32; 4],
+    },
+    Rms {
+        matrix: [i32; 4],
+        scale: [i32; 4],
+        epsilon: f32,
+        sigmoid_only: bool,
+    },
+}
+
+impl GatedOperation {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain != "com.microsoft"
+            || opset != 1
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs.as_slice(), [Some(_)])
+        {
+            return None;
+        }
+        let [x, value, gate] = shapes else {
+            return None;
+        };
+        let (&last, leading) = x.split_last()?;
+        if last == 0 {
+            return None;
+        }
+        let outer = onnx_runtime_ir::gemm::checked_elements(leading)?;
+        match node.op_type.as_str() {
+            "GatedAdd" if node.attributes.is_empty() && x == value => {
+                let mut gate_shape = x.clone();
+                *gate_shape.last_mut()? = 1;
+                if gate != &gate_shape {
+                    return None;
+                }
+                Some(Self::Add {
+                    matrix: bhwc(&[outer, last])?,
+                    gate: bhwc(&[outer, 1])?,
+                })
+            }
+            "GatedRMSNorm" if x == gate => {
+                let &[channels] = value.as_slice() else {
+                    return None;
+                };
+                if channels == 0 || !last.is_multiple_of(channels) {
+                    return None;
+                }
+                let mut epsilon = 1e-5;
+                let mut sigmoid_only = false;
+                for (name, attr) in &node.attributes {
+                    match name.as_str() {
+                        "epsilon" => epsilon = attr.as_float()?,
+                        "activation" => match attr.as_str()? {
+                            "silu" | "swish" => {}
+                            "sigmoid" => sigmoid_only = true,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                if !epsilon.is_finite() || epsilon < 0.0 {
+                    return None;
+                }
+                Some(Self::Rms {
+                    matrix: bhwc(&[outer.checked_mul(last / channels)?, channels])?,
+                    scale: bhwc(&[channels])?,
+                    epsilon,
+                    sigmoid_only,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let (program, result) = match self {
+            Self::Add { matrix, gate } => {
+                let mut program = RegionProgram::new(vec![matrix, matrix, gate]);
+                let update = program.pointwise(1, 1, 2, matrix);
+                let sum = program.pointwise(0, 0, update, matrix);
+                (program, sum)
+            }
+            Self::Rms {
+                matrix,
+                scale,
+                epsilon,
+                sigmoid_only,
+            } => {
+                let mut program = RegionProgram::new(vec![matrix, scale, matrix]);
+                let epsilon = program.constant(epsilon);
+                let one = program.constant(1.0);
+                let (normalized, _, _) = program.normalize_rows(0, matrix, epsilon, one, true);
+                let scaled = program.pointwise(1, normalized, 1, matrix);
+                let sigmoid = program.pointwise(7, 2, 0, matrix);
+                let gate = if sigmoid_only {
+                    sigmoid
+                } else {
+                    program.pointwise(1, 2, sigmoid, matrix)
+                };
+                let result = program.pointwise(1, scaled, gate, matrix);
+                (program, result)
+            }
+        };
+        program.compile(
+            backend,
+            shapes,
+            shapes[0].clone(),
+            result,
+            "compile gated FP32 operation",
+        )
+    }
+}
+
 struct RegionProgram {
     inputs: Vec<[i32; 4]>,
     constants: Vec<Option<f32>>,

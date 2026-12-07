@@ -1510,6 +1510,9 @@ impl ExecutionProvider for DriftProvider {
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs.len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+            if region::GatedOperation::parse(node, opset, shapes).is_some() {
+                return float_inputs;
+            }
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
@@ -2028,6 +2031,9 @@ impl ExecutionProvider for DriftProvider {
                 input_shape: shapes[0].clone(),
                 parameter_count: layout.has_parameters().then(|| shapes[1][0]),
             }));
+        }
+        if let Some(gate) = region::GatedOperation::parse(node, opset, shapes) {
+            return gate.compile(&self.backend, shapes);
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);

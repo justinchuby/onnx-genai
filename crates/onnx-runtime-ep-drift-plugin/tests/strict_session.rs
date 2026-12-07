@@ -3613,6 +3613,87 @@ fn check_external_attention(
     Ok(())
 }
 
+fn check_gated_operations(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [2, 2, 6];
+    let values: Vec<_> = (0..24).map(|i| (i as f32 - 11.0) * 0.25).collect();
+    let x = Tensor::from_f32(&shape, &values)?;
+    let updates: Vec<_> = values.iter().rev().copied().collect();
+    let y = Tensor::from_f32(&shape, &updates)?;
+    let gates = [-1.0, 0.0, 0.25, 2.0];
+    let gate = Tensor::from_f32(&[2, 2, 1], &gates)?;
+    let epsilon = 0.03125;
+    let scales = [0.5, 2.0, -0.25];
+    let scale = Tensor::from_f32(&[3], &scales)?;
+    for (op, activation) in [
+        ("GatedAdd", None),
+        ("GatedRMSNorm", None),
+        ("GatedRMSNorm", Some("swish")),
+        ("GatedRMSNorm", Some("sigmoid")),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let inputs = [
+            ("x", &x),
+            ("value", if op == "GatedAdd" { &y } else { &scale }),
+            ("gate", if op == "GatedAdd" { &gate } else { &y }),
+        ];
+        let ports = inputs
+            .iter()
+            .map(|(name, tensor)| {
+                let port = graph.create_named_value(
+                    *name,
+                    DataType::Float32,
+                    static_shape(tensor.shape.iter().copied()),
+                );
+                graph.add_input(port);
+                Some(port)
+            })
+            .collect();
+        let output = graph.create_named_value("output", DataType::Float32, static_shape(shape));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, ports, vec![output]);
+        node.domain = "com.microsoft".into();
+        if op == "GatedRMSNorm" {
+            node.attributes
+                .insert("epsilon".into(), Attribute::Float(epsilon));
+        }
+        if let Some(activation) = activation {
+            node.attributes
+                .insert("activation".into(), Attribute::String(activation.into()));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let result = session.run(&inputs)?;
+        let actual = result[0].to_vec_f32();
+        assert_eq!(result[0].shape, shape);
+        for (i, &v) in values.iter().enumerate() {
+            let expected = if op == "GatedAdd" {
+                v + gates[i / 6] * updates[i]
+            } else {
+                let start = i / 3 * 3;
+                let sum: f32 = values[start..start + 3].iter().map(|v| v * v).sum();
+                let sigmoid = 1.0 / (1.0 + (-updates[i]).exp());
+                let gated = if activation == Some("sigmoid") {
+                    sigmoid
+                } else {
+                    updates[i] * sigmoid
+                };
+                v / (sum / 3.0 + epsilon).sqrt() * scales[i % 3] * gated
+            };
+            assert!(
+                (actual[i] - expected).abs() < 2e-5,
+                "{op} at {i}: {} != {expected}",
+                actual[i]
+            );
+        }
+    }
+    println!("PASS: strict FP32 GatedAdd and grouped GatedRMSNorm (SiLU, Swish, and Sigmoid)");
+    Ok(())
+}
+
 fn check_group_query_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -9956,6 +10037,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_multi_head_attention(build)?;
     check_external_attention(build)?;
     check_group_query_attention(build)?;
+    check_gated_operations(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

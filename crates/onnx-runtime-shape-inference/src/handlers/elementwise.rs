@@ -357,7 +357,15 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Where", 1, where_op);
 
     // com.microsoft elementwise activations (shape-preserving).
-    for op in ["Gelu", "FastGelu", "BiasGelu", "QuickGelu", "Silu"] {
+    for op in [
+        "Gelu",
+        "FastGelu",
+        "BiasGelu",
+        "QuickGelu",
+        "Silu",
+        "GatedAdd",
+        "GatedRMSNorm",
+    ] {
         reg.register("com.microsoft", op, 1, unary);
     }
 }
