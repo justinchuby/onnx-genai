@@ -48,6 +48,8 @@ EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
 Shape and Size use the Session host metadata path for runtime dimensions
 and element counts, without reading or uploading tensor contents.
+Dropout uses a bit-preserving GPU copy in evaluation mode and in training
+with ratio zero. Its optional boolean mask is generated on the GPU.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

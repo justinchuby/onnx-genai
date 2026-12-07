@@ -151,6 +151,71 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (opset, dtype, mask) in [
+        (13, DataType::Float16, true),
+        (22, DataType::Float8E4M3FN, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", dtype, static_shape([5]));
+        let ratio = graph.create_named_value("ratio", DataType::Float32, vec![]);
+        let training = graph.create_named_value("train", DataType::Bool, vec![]);
+        let y = graph.create_named_value("y", dtype, static_shape([5]));
+        let all_true = graph.create_named_value("mask", DataType::Bool, static_shape([5]));
+        for input in [x, ratio, training] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        let mut outputs = vec![Some(y)];
+        if mask {
+            graph.add_output(all_true);
+            outputs.push(Some(all_true));
+        } else {
+            outputs.push(None);
+        }
+        graph.insert_node(Node::new_with_output_slots(
+            NodeId(0),
+            "Dropout",
+            vec![Some(x), Some(ratio), Some(training)],
+            outputs,
+        ));
+        let mut session = build(graph)?;
+        let raw = &([0, 0x80, 0x11, 0x7e, 0xfc, 0x7c, 0x55, 0xaa, 1, 0])[..5 * dtype.byte_size()];
+        let data = Tensor::from_raw(dtype, vec![5], raw)?;
+        for (training, ratio) in [(0, f32::NAN), (1, -0.0)] {
+            let train = Tensor::from_raw(DataType::Bool, vec![], &[training])?;
+            let ratio = Tensor::from_f32(&[], &[ratio])?;
+            let actual = session.run(&[("x", &data), ("ratio", &ratio), ("train", &train)])?;
+            anyhow::ensure!(
+                actual[0].dtype == dtype && actual[0].as_bytes() == raw,
+                "Dropout changed {dtype:?} payload"
+            );
+            if mask {
+                anyhow::ensure!(
+                    actual[1].dtype == DataType::Bool
+                        && actual[1].shape == [5]
+                        && actual[1].as_bytes() == [1; 5],
+                    "Dropout mask is not all true"
+                );
+            }
+        }
+        let train = Tensor::from_raw(DataType::Bool, vec![], &[1])?;
+        let ratio = Tensor::from_f32(&[], &[0.25])?;
+        let error = session
+            .run(&[("x", &data), ("ratio", &ratio), ("train", &train)])
+            .unwrap_err();
+        anyhow::ensure!(
+            error.to_string().contains("non-zero training dropout"),
+            "unexpected Dropout error: {error:#}"
+        );
+        println!(
+            "PASS: strict Dropout-{opset} with {dtype:?}, evaluation and zero training ratio, mask={mask}"
+        );
+    }
+    Ok(())
+}
+
 fn check_shape_metadata(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4394,6 +4459,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_high_rank_transpose(build)?;
     check_eye_like(build)?;
     check_shape_metadata(build)?;
+    check_dropout(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

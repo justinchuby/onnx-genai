@@ -4408,8 +4408,8 @@ MAIN_FUNCTION($0) {
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
+static NxrtDriftGraph *CompileWordCopy(int32_t words, int32_t mask_elements,
+                                      char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     const BHWC shape(1, 1, 1, Channels(&words, 1));
@@ -4423,6 +4423,37 @@ nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
     graph->outputs = {output.id};
     graph->input_ports = {{shape, DataType::kInt32}};
     graph->output_ports = {{shape, DataType::kInt32}};
+    if (mask_elements > 0) {
+      const BHWC mask_shape(1, 1, 1, (mask_elements + 3) / 4);
+      const auto mask = builder.AddTensor(mask_shape, DataType::kInt32);
+      auto op = std::make_unique<GPUOperation>();
+      op->AddSrcTensor("src", source.tensor_desc);
+      op->AddDstTensor("mask", mask.tensor_desc);
+      // Bind the copy source for engines requiring a runtime input; mask
+      // construction uses the descriptor and never reads tensor elements.
+      const int live_bytes = 1 + (mask_elements - 1) % 4;
+      op->args_.AddInt("last_mask", 0x01010101 & (0xffffffffu >> (32 - 8 * live_bytes)));
+      op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+      op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.mask.Slices() || args.src.Channels() <= 0) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = s * 4 + lane;
+    if (word < args.mask.Channels() - 1) {
+      result[lane] = 0x01010101;
+    } else if (word == args.mask.Channels() - 1) {
+      result[lane] = args.last_mask;
+    }
+  }
+  args.mask.Write(result, 0, 0, s);
+}
+)";
+      builder.AddGpuOperation({source}, mask, std::move(op), "onnx_dropout_mask");
+      graph->outputs.push_back(mask.id);
+      graph->output_ports.push_back({mask_shape, DataType::kInt32});
+    }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift word copy",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
@@ -4435,6 +4466,21 @@ nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
     SetError(error, error_size, failure.what());
     return nullptr;
   }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size) {
+  return CompileWordCopy(words, 0, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
+                           char *error, size_t error_size) {
+  if (mask_elements < 0 || mask_elements > INT32_MAX - 3) {
+    SetError(error, error_size, "ML Drift Dropout mask exceeds backend index limits");
+    return nullptr;
+  }
+  return CompileWordCopy(words, mask_elements, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *

@@ -281,6 +281,10 @@ nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
+                           char *error, size_t error_size);
+
 // Input pointers address full dense tensors in the compiled input types.
 // Outputs use the compiled dense output types.
 // Input and output arrays have the counts supplied to compile.
