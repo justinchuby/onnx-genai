@@ -11,7 +11,14 @@ use super::{Backend, DeviceGraph, checked_dims, diagnostic, matmul_nbits::packed
 
 const OP: &str = "GatherBlockQuantized";
 
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+pub(super) type Compile = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    *const f32,
+    *const i32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
 
 pub(super) struct Gather {
     dimensions: [i32; 9],
@@ -127,36 +134,32 @@ impl Gather {
     }
 
     pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        let graph = if self.dimensions[2] == 0 {
-            None
-        } else {
-            let mut error = [0; 1024];
-            // SAFETY: the descriptor matches the nine documented ABI fields.
-            let handle = unsafe {
-                (backend.compile_gather_block_quantized)(
-                    self.dimensions.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            Some(DeviceGraph {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic(OP, &error))?,
-                backend: Arc::clone(backend),
-            })
-        };
         Ok(Box::new(GatherKernel {
             spec: self,
-            graph: Mutex::new(graph),
+            backend: Arc::clone(backend),
+            constants: [false; 3],
+            graph: Mutex::new(None),
         }))
     }
 }
 
 struct GatherKernel {
     spec: Gather,
+    backend: Arc<Backend>,
+    // Packed data, scales, zero points. Indices always remain a live port.
+    constants: [bool; 3],
     graph: Mutex<Option<DeviceGraph>>,
 }
 
 impl Kernel for GatherKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.constants = [
+            constants.first() == Some(&true),
+            constants.get(2) == Some(&true),
+            self.spec.zeros && constants.get(3) == Some(&true),
+        ];
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let invalid = || {
             EpError::KernelFailed(format!(
@@ -224,41 +227,78 @@ impl Kernel for GatherKernel {
                 .collect::<Result<Vec<_>>>()?,
             _ => return Err(invalid()),
         };
-        let pack = |view: &TensorView, dtype| {
-            if view.dtype != dtype {
-                return None;
-            }
-            let width = *view.shape.last()?;
-            let values = dense::<u8>(view)?;
-            Some(
-                values
-                    .chunks_exact(width)
-                    .flat_map(packed_words)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let packed = pack(data, DataType::Uint8).ok_or_else(invalid)?;
-        let scales = dense::<f32>(scales).ok_or_else(invalid)?;
-        let mut sources = vec![
-            packed.as_ptr().cast(),
-            indices.as_ptr().cast(),
-            scales.as_ptr().cast(),
-        ];
-        let zero_words;
-        if self.spec.zeros {
-            zero_words =
-                pack(inputs.get(3).ok_or_else(invalid)?, DataType::Uint8).ok_or_else(invalid)?;
-            sources.push(zero_words.as_ptr().cast());
-        }
         let destination = output.data_ptr_mut::<f32>();
         if destination.is_null() || !destination.is_aligned() {
             return Err(invalid());
         }
-        let graph = self.graph.lock().map_err(|_| {
+        let mut compiled = self.graph.lock().map_err(|_| {
             EpError::KernelFailed(format!("ML Drift {OP} compiled graph lock is poisoned"))
         })?;
-        let graph = graph.as_ref().ok_or_else(invalid)?;
+        let first_run = compiled.is_none();
+        let [constant_data, constant_scales, constant_zeros] = self.constants;
+        let packed = if first_run || !constant_data {
+            Some(pack_rows(data).ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        let scales = if first_run || !constant_scales {
+            Some(dense::<f32>(scales).ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        let zeros = if self.spec.zeros && (first_run || !constant_zeros) {
+            Some(pack_rows(inputs.get(3).ok_or_else(invalid)?).ok_or_else(invalid)?)
+        } else {
+            None
+        };
         let mut error = [0; 1024];
+        let graph = if let Some(graph) = compiled.as_ref() {
+            graph
+        } else {
+            let initializer = |constant, data| if constant { data } else { std::ptr::null() };
+            let data = packed
+                .as_ref()
+                .map_or(std::ptr::null(), |data| data.as_ptr());
+            let scale = scales.map_or(std::ptr::null(), |data| data.as_ptr());
+            let zero = zeros
+                .as_ref()
+                .map_or(std::ptr::null(), |data| data.as_ptr());
+            // SAFETY: the descriptor and each selected buffer match the native ports.
+            // The native compiler copies the immutable data before returning.
+            let handle = unsafe {
+                (self.backend.compile_resident_gather_block_quantized)(
+                    self.spec.dimensions.as_ptr(),
+                    initializer(constant_data, data),
+                    if constant_scales {
+                        scale
+                    } else {
+                        std::ptr::null()
+                    },
+                    initializer(constant_zeros, zero),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            let handle = NonNull::new(handle).ok_or_else(|| diagnostic(OP, &error))?;
+            super::region::record_resident_initializers(
+                self.constants.iter().filter(|&&value| value).count(),
+            );
+            compiled.insert(DeviceGraph {
+                handle,
+                backend: Arc::clone(&self.backend),
+            })
+        };
+        let mut sources = Vec::with_capacity(4);
+        if !constant_data {
+            sources.push(packed.as_ref().ok_or_else(invalid)?.as_ptr().cast());
+        }
+        sources.push(indices.as_ptr().cast());
+        if !constant_scales {
+            sources.push(scales.ok_or_else(invalid)?.as_ptr().cast());
+        }
+        if self.spec.zeros && !constant_zeros {
+            sources.push(zeros.as_ref().ok_or_else(invalid)?.as_ptr().cast());
+        }
         // SAFETY: all live, dense buffers match the device graph's ports.
         let status = unsafe {
             (graph.backend.run)(
@@ -281,4 +321,17 @@ fn dense<'a, T>(view: &'a TensorView) -> Option<&'a [T]> {
     // SAFETY: callers check the element type, dense host layout and nonempty geometry.
     (!pointer.is_null() && pointer.is_aligned())
         .then(|| unsafe { std::slice::from_raw_parts(pointer, view.numel()) })
+}
+
+fn pack_rows(view: &TensorView) -> Option<Vec<i32>> {
+    if view.dtype != DataType::Uint8 {
+        return None;
+    }
+    let width = *view.shape.last()?;
+    Some(
+        dense::<u8>(view)?
+            .chunks_exact(width)
+            .flat_map(packed_words)
+            .collect(),
+    )
 }

@@ -3047,6 +3047,88 @@ fn check_gather_block_quantized(
     Ok(())
 }
 
+fn check_resident_gather_block_quantized(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    resident_count: impl Fn() -> usize,
+) -> anyhow::Result<()> {
+    for runtime_table in [false, true] {
+        let mut graph = Graph::new();
+        graph.ir_version = Some(10);
+        graph.opset_imports.insert(String::new(), 18);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let data = Tensor::from_raw(
+            DataType::Uint8,
+            vec![2, 18],
+            &[vec![0x33; 18], vec![0x88; 18]].concat(),
+        )?;
+        let scales = Tensor::from_f32(&[2, 3], &[0.5, 0.5, 0.5, 0.25, 0.25, 0.25])?;
+        let zeros = Tensor::from_raw(DataType::Uint8, vec![2, 2], &[0x11, 0x01, 0x22, 0x02])?;
+        let mut constant = |name, tensor: &Tensor| {
+            let value =
+                graph.create_named_value(name, tensor.dtype, static_shape(tensor.shape.clone()));
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    tensor.dtype,
+                    tensor.shape.clone(),
+                    tensor.as_bytes().to_vec(),
+                ))),
+            );
+            value
+        };
+        let scales = constant("scales", &scales);
+        let zeros = constant("zeros", &zeros);
+        let table = if runtime_table {
+            graph.create_named_value("table", data.dtype, static_shape(data.shape.clone()))
+        } else {
+            constant("table", &data)
+        };
+        let indices = graph.create_named_value("indices", DataType::Int32, static_shape([]));
+        graph.add_input(indices);
+        if runtime_table {
+            graph.add_input(table);
+        }
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([36]));
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "GatherBlockQuantized",
+            vec![Some(table), Some(indices), Some(scales), Some(zeros)],
+            vec![output],
+        );
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("block_size".into(), Attribute::Int(16));
+        graph.insert_node(node);
+        let before = resident_count();
+        let mut session = build(graph)?;
+        let expected_residents = before + if runtime_table { 2 } else { 3 };
+        for (i, expected) in [(0i32, 1.0), (1, 1.5), (0, 1.0)] {
+            let indices = Tensor::from_raw(DataType::Int32, vec![], &i.to_le_bytes())?;
+            let mut feeds = vec![("indices", &indices)];
+            if runtime_table {
+                feeds.push(("table", &data));
+            }
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].to_vec_f32(), vec![expected; 36]);
+            assert_eq!(resident_count(), expected_residents);
+        }
+        if runtime_table {
+            let indices = Tensor::from_raw(DataType::Int32, vec![], &1i32.to_le_bytes())?;
+            let replacement = Tensor::from_raw(DataType::Uint8, vec![2, 18], &[0x44; 36])?;
+            let first = session.run(&[("indices", &indices), ("table", &replacement)])?;
+            assert_eq!(first[0].to_vec_f32(), vec![0.5; 36]);
+            let second = session.run(&[("indices", &indices), ("table", &data)])?;
+            assert_eq!(second[0].to_vec_f32(), vec![1.5; 36]);
+            assert_eq!(resident_count(), expected_residents);
+        }
+        println!(
+            "PASS: strict resident GatherBlockQuantized, runtime table={runtime_table}, initializer count stable across runs"
+        );
+    }
+    Ok(())
+}
+
 fn check_matmul_nbits(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -10463,6 +10545,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
     check_gather_block_quantized(build)?;
+    check_resident_gather_block_quantized(build, || unsafe { weights() })?;
     check_quantized_conv(build)?;
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;

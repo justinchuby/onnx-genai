@@ -133,15 +133,15 @@ native CPU reference for prefill and two cached decode steps.
 
 | Execution configuration | Evidence |
 | --- | --- |
-| macOS arm64, Metal | Physical M1 Max passed 312 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
-| macOS arm64, OpenCL | Physical M1 Max passed 303 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 303 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
-| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 303 strict Session checks and the SmolLM2 fixed-shape decoder test. |
-| iOS 17 target, arm64 | The iPhone 17 simulator passed 305 strict Session checks, including shared tensor ownership, native control flow, and FP32, FP16, and BF16 DeformConv. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
+| macOS arm64, Metal | Physical M1 Max passed 318 strict Session checks. SmolLM2 passed with 60 shared KV outputs per step and zero host binding transfers. |
+| macOS arm64, OpenCL | Physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| macOS arm64, OpenGL ES | ANGLE SwiftShader passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. The local ANGLE Metal driver failed GLES 3.1 context creation. |
+| macOS arm64, WebGPU | Native Dawn v20261204.172925 on the physical M1 Max passed 316 strict Session checks and the SmolLM2 fixed-shape decoder test. |
+| iOS 17 target, arm64 | The iPhone 17 simulator passed 312 strict Session checks, including batched shared tensors, native control flow, and quantized convolution. The Rust plugin and Metal backend also build for the iOS 17 arm64 device target. Signed physical-device execution remains pending. |
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
-| Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 293 strict Session checks on Mesa software OpenGL ES, including the four seeded random tensor generators. Physical GPU validation remains pending. |
+| Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 304 strict Session checks on Mesa software OpenGL ES, including MultiHeadAttention. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
-| Browser | Chrome on the Apple Metal GPU ran an FP32 Add through one Drift WebGPU Session partition with CPU fallback disabled. The Emscripten 7.0.3 JSPI host recorded two GPU queue submissions and one asynchronous GPU readback. |
+| Browser | The Linux CI build of the Emscripten 7.0.3 JSPI host and both side modules passed the strict Add integration in Chrome on the Apple GPU. A hardware run of the browser decoder fixture also passed [SmolLM2 prefill and two cached decode steps](decoder-validation.md#browser-webgpu-decoder). |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host

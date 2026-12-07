@@ -13,6 +13,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 
 #include "ml_drift/common/gpu_model_builder.h"
@@ -46,19 +47,27 @@ ml_drift::TensorFloat32 InputTensor(const ml_drift::BHWC &shape,
   return tensor;
 }
 
-// Pack dense FP32 once into the buffer descriptor's DSHWBC4 order.
+// Pack dense FP32 or INT32 into the buffer descriptor's DSHWBC4 order.
+template <typename T>
 static ml_drift::TensorHandle AddBufferConstant(
     ml_drift::GpuModelBuilder &builder, const ml_drift::GpuInfo &info,
-    const ml_drift::BHWC &shape, const float *source) {
+    const ml_drift::BHWC &shape, const T *source) {
   using namespace ml_drift;
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, int32_t>);
+  constexpr bool is_float = std::is_same_v<T, float>;
+  constexpr DataType dtype = is_float ? DataType::kFloat32 : DataType::kInt32;
   TensorDescriptor descriptor(
-      DataType::kFloat32, TensorStorageType::kBuffer,
+      dtype, TensorStorageType::kBuffer,
       shape.b == 1 ? Layout::kHWC : Layout::kBHWC,
       TensorDescriptor::PhysicalLayout1D::kDCHWBC4);
   descriptor.SetBHWCShape(shape);
-  if (!descriptor.CanCreateTensorWithShape(info, descriptor.GetBHWDCShape()).ok()) {
-    return builder.AddConstantTensor(InputTensor(shape, source),
-                                     DataType::kFloat32);
+  const auto capacity = descriptor.CanCreateTensorWithShape(info, descriptor.GetBHWDCShape());
+  if (!capacity.ok()) {
+    if constexpr (is_float) {
+      return builder.AddConstantTensor(InputTensor(shape, source), dtype);
+    } else {
+      Check("Bind ML Drift resident INT32 initializer", capacity);
+    }
   }
 
   constexpr size_t lanes = 4;
@@ -68,17 +77,17 @@ static ml_drift::TensorHandle AddBufferConstant(
   const size_t slices = (channels + lanes - 1) / lanes;
   std::vector<uint8_t> packed(descriptor.GetMemorySizeInBytes());
   if (spatial == 1 && batches == 1) {
-    std::memcpy(packed.data(), source, channels * sizeof(float));
+    std::memcpy(packed.data(), source, channels * sizeof(T));
   } else {
     auto *destination = packed.data();
     for (size_t slice = 0; slice < slices; ++slice) {
       const size_t channel = slice * lanes;
-      const size_t bytes = std::min(lanes, channels - channel) * sizeof(float);
+      const size_t bytes = std::min(lanes, channels - channel) * sizeof(T);
       for (size_t pixel = 0; pixel < spatial; ++pixel) {
         for (size_t batch = 0; batch < batches; ++batch) {
           const size_t offset = (batch * spatial + pixel) * channels + channel;
           std::memcpy(destination, source + offset, bytes);
-          destination += lanes * sizeof(float);
+          destination += lanes * sizeof(T);
         }
       }
     }
@@ -3670,8 +3679,10 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_gather_block_quantized(const int32_t geometry[9], char *error,
-                                        size_t error_size) {
+nxrt_drift_compile_resident_gather_block_quantized(
+    const int32_t geometry[9], const int32_t *immutable_data,
+    const float *immutable_scales, const int32_t *immutable_zeros,
+    char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (!geometry) {
@@ -3680,7 +3691,7 @@ nxrt_drift_compile_gather_block_quantized(const int32_t geometry[9], char *error
     const int rows = geometry[0], inner = geometry[1], count = geometry[2];
     const int width = geometry[3], groups = geometry[4], block = geometry[5];
     const int bits = geometry[6], words = geometry[7], zero_words = geometry[8];
-    if (rows <= 0 || inner <= 0 || count <= 0 || width <= 0 ||
+    if ((!zero_words && immutable_zeros) || rows <= 0 || inner <= 0 || count <= 0 || width <= 0 ||
         (bits != 2 && bits != 4 && bits != 8) || block < 16 || (block & (block - 1)) ||
         groups != (width - 1) / block + 1 || words != (width - 1) / (32 / bits) + 1 ||
         (zero_words != 0 && zero_words != (groups - 1) / (32 / bits) + 1) ||
@@ -3700,17 +3711,23 @@ nxrt_drift_compile_gather_block_quantized(const int32_t geometry[9], char *error
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     auto op = std::make_unique<GPUOperation>();
     std::vector<TensorHandle> sources;
-    const auto add_source = [&](const char *name, const BHWC &shape, DataType dtype) {
-      const auto tensor = builder.AddTensor(shape, dtype);
-      graph->input_ports.push_back({shape, dtype});
+    const auto add_source = [&](const char *name, const BHWC &shape, DataType dtype,
+                                const auto *constant) {
+      const auto tensor = constant
+          ? nxrt_drift::AddBufferConstant(builder, graph->backend->Info(), shape, constant)
+          : builder.AddTensor(shape, dtype);
+      if (!constant) {
+        graph->input_ports.push_back({shape, dtype});
+        graph->inputs.push_back(tensor.id);
+      }
       op->AddSrcTensor(name, tensor.tensor_desc);
       sources.push_back(tensor);
     };
-    add_source("words", BHWC(1, table_rows, 1, words), DataType::kInt32);
-    add_source("indices", BHWC(1, 1, 1, count), DataType::kInt32);
-    add_source("scales", BHWC(1, table_rows, 1, groups), DataType::kFloat32);
+    add_source("words", BHWC(1, table_rows, 1, words), DataType::kInt32, immutable_data);
+    add_source("indices", BHWC(1, 1, 1, count), DataType::kInt32, static_cast<const int32_t *>(nullptr));
+    add_source("scales", BHWC(1, table_rows, 1, groups), DataType::kFloat32, immutable_scales);
     if (zero_words) {
-      add_source("zeros", BHWC(1, table_rows, 1, zero_words), DataType::kInt32);
+      add_source("zeros", BHWC(1, table_rows, 1, zero_words), DataType::kInt32, immutable_zeros);
     }
     const BHWC output_shape(1, output_rows, 1, width);
     const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
@@ -3760,7 +3777,6 @@ MAIN_FUNCTION($0) {
 }
 )";
     builder.AddGpuOperation(sources, output, std::move(op), "onnx_gather_block_quantized");
-    for (const auto &source : sources) graph->inputs.push_back(source.id);
     graph->outputs = {output.id};
     graph->output_ports = {{output_shape, DataType::kFloat32}};
     GpuModel model;

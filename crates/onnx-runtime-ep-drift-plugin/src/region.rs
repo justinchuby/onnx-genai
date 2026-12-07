@@ -31,10 +31,14 @@ pub extern "C" fn nxrt_drift_region_operations() -> usize {
     COMPILED_OPERATIONS.load(Ordering::Relaxed)
 }
 
-/// Monotonic count of initializer bindings compiled into Drift regions.
+/// Monotonic count of initializer bindings compiled into Drift device graphs.
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_drift_resident_initializers() -> usize {
     RESIDENT_INITIALIZERS.load(Ordering::Relaxed)
+}
+
+pub(super) fn record_resident_initializers(count: usize) {
+    RESIDENT_INITIALIZERS.fetch_add(count, Ordering::Relaxed);
 }
 
 const DOMAIN: &str = "nxrt.ml_drift";
@@ -774,9 +778,8 @@ impl Kernel for RegionKernel {
                     NonNull::new(handle).ok_or_else(|| diagnostic("compile region", &error))?;
                 COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
                 COMPILED_OPERATIONS.fetch_add(self.instructions.len(), Ordering::Relaxed);
-                RESIDENT_INITIALIZERS.fetch_add(
+                record_resident_initializers(
                     self.constants.iter().filter(|&&constant| constant).count(),
-                    Ordering::Relaxed,
                 );
                 guard.insert(DeviceGraph {
                     handle,

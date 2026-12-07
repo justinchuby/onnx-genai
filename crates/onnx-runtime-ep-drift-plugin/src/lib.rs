@@ -132,7 +132,7 @@ struct Backend {
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
-    compile_gather_block_quantized: gather_block_quantized::Compile,
+    compile_resident_gather_block_quantized: gather_block_quantized::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
     compile_mrotary_packed: rotary::Compile,
@@ -236,8 +236,8 @@ impl Backend {
                 compile_matmul_nbits: *library
                     .get(b"nxrt_drift_compile_matmul_nbits")
                     .map_err(symbol_error)?,
-                compile_gather_block_quantized: *library
-                    .get(b"nxrt_drift_compile_gather_block_quantized")
+                compile_resident_gather_block_quantized: *library
+                    .get(b"nxrt_drift_compile_resident_gather_block_quantized")
                     .map_err(symbol_error)?,
                 compile_matmul_integer: *library
                     .get(b"nxrt_drift_compile_matmul_integer")

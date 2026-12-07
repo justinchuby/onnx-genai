@@ -278,8 +278,10 @@ with ties-to-even rounding and saturation to INT8 or UINT8.
 The `com.microsoft::GatherBlockQuantized` embedding operator accepts UINT8
 storage for 2-, 4-, and 8-bit rows, INT32/INT64 indices, FP32 per-block scales,
 and optional packed UINT8 zero points. It gathers and unpacks selected rows
-in one GPU dispatch. The host bridge validates negative and out-of-range IDs
-and stages packed words; it uploads the table and scales for each invocation.
+in one GPU dispatch. The host bridge validates negative and out-of-range IDs.
+It packs and uploads immutable table, scale, and zero-point initializers once
+per compiled kernel. Runtime feeds are staged from their current bindings on
+each run.
 MatMulNBits consumes packed 2-, 4-, or 8-bit weights with FP32 activations
 and scales. The GPU unpacks coefficients inside the dot product and supports
 optional packed zero points, group indices and bias. All supported
