@@ -5,97 +5,191 @@ use crate::{
     onnx::{AttributeProto, FunctionProto, TensorProto, attribute_proto, tensor_proto},
 };
 
-#[derive(Clone, Copy)]
-enum DvAttr {
-    None,
-    Int(&'static str, i64),
-    Ints(&'static str, &'static [i64]),
-    IntTensor(&'static [i64]),
-    GroupedHeads,
-    QueryHeads,
-    Float(u32),
-    Scale,
+struct Matcher<'a> {
+    nodes: std::slice::Iter<'a, crate::onnx::NodeProto>,
+    names: HashSet<&'a str>,
+    config: AttentionVjp,
 }
 
-// onnax 2795b70, explicit-scale FP32 dV-only rank-four pullback,
-// saved-output variant without masks or causality. Inputs 0..5 are the
-// six formals; each subsequent slot is the output of the previous steps.
-// Only the query/KV head counts and scale vary in this verified template.
-const DV: [(&str, &[usize], DvAttr); 73] = [
-    ("Shape", &[0], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[0])),
-    ("Gather", &[6, 7], DvAttr::Int("axis", 0)),
-    ("Constant", &[], DvAttr::GroupedHeads),
-    ("Shape", &[0], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Gather", &[10, 11], DvAttr::Int("axis", 0)),
-    ("Shape", &[0], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[3])),
-    ("Gather", &[13, 14], DvAttr::Int("axis", 0)),
-    ("Concat", &[8, 9, 12, 15], DvAttr::Int("axis", 0)),
-    ("Reshape", &[0, 16], DvAttr::Int("allowzero", 1)),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Unsqueeze", &[1, 18], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Unsqueeze", &[2, 20], DvAttr::None),
-    ("Constant", &[], DvAttr::Scale),
-    ("Sqrt", &[22], DvAttr::None),
-    ("Mul", &[17, 23], DvAttr::None),
-    ("Mul", &[19, 23], DvAttr::None),
-    ("Transpose", &[25], DvAttr::Ints("perm", &[0, 1, 2, 4, 3])),
-    ("MatMul", &[24, 26], DvAttr::None),
-    ("Shape", &[1], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Gather", &[28, 29], DvAttr::Int("axis", 0)),
-    ("Shape", &[0], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[0])),
-    ("Gather", &[31, 32], DvAttr::Int("axis", 0)),
-    ("Constant", &[], DvAttr::QueryHeads),
-    ("Shape", &[0], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Gather", &[35, 36], DvAttr::Int("axis", 0)),
-    ("Concat", &[33, 34, 37, 30], DvAttr::Int("axis", 0)),
-    ("Reshape", &[27, 38], DvAttr::Int("allowzero", 1)),
-    ("Cast", &[39], DvAttr::Int("to", 1)),
-    ("Constant", &[], DvAttr::IntTensor(&[-1])),
-    ("ReduceMax", &[40, 41], DvAttr::Int("keepdims", 1)),
-    ("Constant", &[], DvAttr::Float(0xff800000)),
-    ("Equal", &[42, 43], DvAttr::None),
-    ("Constant", &[], DvAttr::Float(0x00000000)),
-    ("Where", &[44, 45, 40], DvAttr::None),
-    ("Softmax", &[46], DvAttr::Int("axis", -1)),
-    ("Constant", &[], DvAttr::Float(0x00000000)),
-    ("Where", &[44, 48, 47], DvAttr::None),
-    ("Cast", &[49], DvAttr::Int("to", 1)),
-    ("Shape", &[50], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[0])),
-    ("Gather", &[51, 52], DvAttr::Int("axis", 0)),
-    ("Constant", &[], DvAttr::GroupedHeads),
-    ("Shape", &[50], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Gather", &[55, 56], DvAttr::Int("axis", 0)),
-    ("Shape", &[50], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[3])),
-    ("Gather", &[58, 59], DvAttr::Int("axis", 0)),
-    ("Concat", &[53, 54, 57, 60], DvAttr::Int("axis", 0)),
-    ("Reshape", &[50, 61], DvAttr::Int("allowzero", 1)),
-    ("Shape", &[4], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[0])),
-    ("Gather", &[63, 64], DvAttr::Int("axis", 0)),
-    ("Constant", &[], DvAttr::GroupedHeads),
-    ("Shape", &[4], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("Gather", &[67, 68], DvAttr::Int("axis", 0)),
-    ("Shape", &[4], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[3])),
-    ("Gather", &[70, 71], DvAttr::Int("axis", 0)),
-    ("Concat", &[65, 66, 69, 72], DvAttr::Int("axis", 0)),
-    ("Reshape", &[4, 73], DvAttr::Int("allowzero", 1)),
-    ("Transpose", &[62], DvAttr::Ints("perm", &[0, 1, 2, 4, 3])),
-    ("MatMul", &[75, 74], DvAttr::None),
-    ("Constant", &[], DvAttr::IntTensor(&[2])),
-    ("ReduceSum", &[76, 77], DvAttr::Int("keepdims", 0)),
-];
+impl<'a> Matcher<'a> {
+    fn node(
+        &mut self,
+        op: &str,
+        inputs: &[&str],
+        attributes: &[AttributeProto],
+    ) -> Option<&'a str> {
+        let node = self.nodes.next()?;
+        let [output] = node.output.as_slice() else {
+            return None;
+        };
+        (node.op_type == op
+            && crate::normalize_domain(&node.domain).is_empty()
+            && node.overload.is_empty()
+            && node.device_configurations.is_empty()
+            && !output.is_empty()
+            && self.names.insert(output)
+            && node
+                .input
+                .iter()
+                .map(String::as_str)
+                .eq(inputs.iter().copied())
+            && node.attribute.len() == attributes.len()
+            && attributes.iter().all(|expected| {
+                node.attribute
+                    .iter()
+                    .any(|actual| equivalent_attribute(expected, actual))
+            }))
+        .then_some(output)
+    }
+
+    fn plain(&mut self, op: &str, inputs: &[&str]) -> Option<&'a str> {
+        self.node(op, inputs, &[])
+    }
+
+    fn int(&mut self, op: &str, inputs: &[&str], name: &str, value: i64) -> Option<&'a str> {
+        self.node(op, inputs, &[integer(name, value)])
+    }
+
+    fn transpose(&mut self, x: &str, perm: &[i64]) -> Option<&'a str> {
+        self.node(
+            "Transpose",
+            &[x],
+            &[AttributeProto {
+                name: "perm".into(),
+                r#type: attribute_proto::AttributeType::Ints as i32,
+                ints: perm.to_vec(),
+                ..Default::default()
+            }],
+        )
+    }
+
+    fn ints(&mut self, values: &[i64]) -> Option<&'a str> {
+        self.constant(TensorProto {
+            data_type: tensor_proto::DataType::Int64 as i32,
+            dims: vec![values.len() as i64],
+            int64_data: values.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn float(&mut self, value: f32) -> Option<&'a str> {
+        self.constant(TensorProto {
+            data_type: tensor_proto::DataType::Float as i32,
+            float_data: vec![value],
+            ..Default::default()
+        })
+    }
+
+    fn constant(&mut self, value: TensorProto) -> Option<&'a str> {
+        self.node(
+            "Constant",
+            &[],
+            &[AttributeProto {
+                name: "value".into(),
+                r#type: attribute_proto::AttributeType::Tensor as i32,
+                t: Some(value),
+                ..Default::default()
+            }],
+        )
+    }
+
+    fn dim(&mut self, x: &str, axis: i64) -> Option<&'a str> {
+        let shape = self.plain("Shape", &[x])?;
+        let index = self.ints(&[axis])?;
+        self.int("Gather", &[shape, index], "axis", 0)
+    }
+
+    fn to_heads(&mut self, x: &'a str, heads: i64) -> Option<&'a str> {
+        if self.config.rank == 4 {
+            return Some(x);
+        }
+        let shape = self.ints(&[0, 0, heads, -1])?;
+        let value = self.plain("Reshape", &[x, shape])?;
+        self.transpose(value, &[0, 2, 1, 3])
+    }
+
+    fn group(&mut self, x: &str) -> Option<&'a str> {
+        let batch = self.dim(x, 0)?;
+        let heads = self.ints(&[
+            self.config.key_heads as i64,
+            (self.config.query_heads / self.config.key_heads) as i64,
+        ])?;
+        let tokens = self.dim(x, 2)?;
+        let width = self.dim(x, 3)?;
+        let shape = self.int("Concat", &[batch, heads, tokens, width], "axis", 0)?;
+        self.int("Reshape", &[x, shape], "allowzero", 1)
+    }
+
+    fn lift_kv(&mut self, x: &str) -> Option<&'a str> {
+        let axis = self.ints(&[2])?;
+        self.plain("Unsqueeze", &[x, axis])
+    }
+
+    // Match the body emitted by onnax 2795b70 with explicit FP32 scale, no
+    // bias or causal constraint, and only the V cotangent requested.
+    fn pullback(&mut self, q: &'a str, k: &'a str, v: &'a str, g: &'a str) -> Option<&'a str> {
+        let hq = self.config.query_heads as i64;
+        let hk = self.config.key_heads as i64;
+        let scale = f32::from_bits(self.config.scale_bits);
+        if self.config.recompute {
+            let mut attrs = vec![
+                integer("is_causal", 0),
+                AttributeProto {
+                    name: "scale".into(),
+                    r#type: attribute_proto::AttributeType::Float as i32,
+                    f: scale,
+                    ..Default::default()
+                },
+            ];
+            if self.config.rank == 3 {
+                attrs.extend([integer("q_num_heads", hq), integer("kv_num_heads", hk)]);
+            }
+            self.node("Attention", &[q, k, v], &attrs)?;
+        }
+        let q4 = self.to_heads(q, hq)?;
+        let k4 = self.to_heads(k, hk)?;
+        let v4 = self.to_heads(v, hk)?;
+        let q5 = self.group(q4)?;
+        let k5 = self.lift_kv(k4)?;
+        self.lift_kv(v4)?;
+        let scale = self.float(scale)?;
+        let root = self.plain("Sqrt", &[scale])?;
+        let sq = self.plain("Mul", &[q5, root])?;
+        let sk = self.plain("Mul", &[k5, root])?;
+        let sk = self.transpose(sk, &[0, 1, 2, 4, 3])?;
+        let raw = self.plain("MatMul", &[sq, sk])?;
+        let keys = self.dim(k4, 2)?;
+        let batch = self.dim(q4, 0)?;
+        let heads = self.ints(&[hq])?;
+        let queries = self.dim(q4, 2)?;
+        let shape = self.int("Concat", &[batch, heads, queries, keys], "axis", 0)?;
+        let scores = self.int("Reshape", &[raw, shape], "allowzero", 1)?;
+        let scores = self.int("Cast", &[scores], "to", 1)?;
+        let axis = self.ints(&[-1])?;
+        let maximum = self.int("ReduceMax", &[scores, axis], "keepdims", 1)?;
+        let inf = self.float(f32::NEG_INFINITY)?;
+        let empty = self.plain("Equal", &[maximum, inf])?;
+        let zero = self.float(0.0)?;
+        let safe = self.plain("Where", &[empty, zero, scores])?;
+        let probability = self.int("Softmax", &[safe], "axis", -1)?;
+        let zero = self.float(0.0)?;
+        let probability = self.plain("Where", &[empty, zero, probability])?;
+        let probability = self.int("Cast", &[probability], "to", 1)?;
+        let probability = self.group(probability)?;
+        let g4 = self.to_heads(g, hq)?;
+        let g5 = self.group(g4)?;
+        let probability = self.transpose(probability, &[0, 1, 2, 4, 3])?;
+        let dv = self.plain("MatMul", &[probability, g5])?;
+        let axis = self.ints(&[2])?;
+        let dv = self.int("ReduceSum", &[dv, axis], "keepdims", 0)?;
+        if self.config.rank == 3 {
+            let dv = self.transpose(dv, &[0, 2, 1, 3])?;
+            let shape = self.plain("Shape", &[v])?;
+            return self.int("Reshape", &[dv, shape], "allowzero", 1);
+        }
+        Some(dv)
+    }
+}
 
 pub(crate) fn verified_explicit_dv(function: &FunctionProto) -> bool {
     let Some(config) = AttentionVjp::parse(&function.name) else {
@@ -105,97 +199,47 @@ pub(crate) fn verified_explicit_dv(function: &FunctionProto) -> bool {
         || !function.overload.is_empty()
         || !function.attribute.is_empty()
         || !function.attribute_proto.is_empty()
-        || function.node.len() != DV.len()
-        || function.input.len() != 6
-        || function.output.len() != 1
-        || config.rank != 4
-        || config.recompute
         || config.causal
         || config.mask != 0
         || config.outputs != [2]
+        || function.output.len() != 1
         || !matches!(function.opset_import.as_slice(), [opset]
             if crate::normalize_domain(&opset.domain).is_empty() && opset.version == 25)
     {
         return false;
     }
-    let mut names = function
+
+    let names = function
         .input
         .iter()
         .map(String::as_str)
-        .collect::<Vec<_>>();
-    let mut unique = names.iter().copied().collect::<HashSet<_>>();
-    if unique.len() != 6 || unique.contains("") {
+        .collect::<HashSet<_>>();
+    if names.len() != function.input.len() || names.contains("") {
         return false;
     }
-
-    for (node, &(op, inputs, attribute)) in function.node.iter().zip(&DV) {
-        let [output] = node.output.as_slice() else {
-            return false;
-        };
-        if node.op_type != op
-            || !crate::normalize_domain(&node.domain).is_empty()
-            || !node.overload.is_empty()
-            || !node.device_configurations.is_empty()
-            || output.is_empty()
-            || !unique.insert(output.as_str())
-            || !node
-                .input
-                .iter()
-                .map(String::as_str)
-                .eq(inputs.iter().map(|&slot| names[slot]))
-            || !matches_attributes(attribute, &node.attribute, &config)
-        {
-            return false;
-        }
-        names.push(output);
-    }
-    Some(function.output[0].as_str()) == names.last().copied()
+    let (q, k, v, g) = match (config.recompute, function.input.as_slice()) {
+        (false, [q, k, v, _, g, _mask]) | (true, [q, k, v, g, _mask]) => (q, k, v, g),
+        _ => return false,
+    };
+    let mut matcher = Matcher {
+        nodes: function.node.iter(),
+        names,
+        config,
+    };
+    matcher.pullback(q, k, v, g) == Some(function.output[0].as_str())
+        && matcher.nodes.next().is_none()
 }
 
-fn matches_attributes(expected: DvAttr, actual: &[AttributeProto], config: &AttentionVjp) -> bool {
-    let int_tensor = |values: &[i64]| TensorProto {
-        data_type: tensor_proto::DataType::Int64 as i32,
-        dims: vec![values.len() as i64],
-        int64_data: values.to_vec(),
+fn integer(name: &str, value: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.into(),
+        r#type: attribute_proto::AttributeType::Int as i32,
+        i: value,
         ..Default::default()
-    };
-    let float = |bits| TensorProto {
-        data_type: tensor_proto::DataType::Float as i32,
-        float_data: vec![f32::from_bits(bits)],
-        ..Default::default()
-    };
-    let tensor = |value| AttributeProto {
-        name: "value".into(),
-        r#type: attribute_proto::AttributeType::Tensor as i32,
-        t: Some(value),
-        ..Default::default()
-    };
-    let expected = match expected {
-        DvAttr::None => return actual.is_empty(),
-        DvAttr::Int(name, value) => AttributeProto {
-            name: name.into(),
-            r#type: attribute_proto::AttributeType::Int as i32,
-            i: value,
-            ..Default::default()
-        },
-        DvAttr::Ints(name, values) => AttributeProto {
-            name: name.into(),
-            r#type: attribute_proto::AttributeType::Ints as i32,
-            ints: values.to_vec(),
-            ..Default::default()
-        },
-        DvAttr::IntTensor(values) => tensor(int_tensor(values)),
-        DvAttr::GroupedHeads => tensor(int_tensor(&[
-            config.key_heads as i64,
-            (config.query_heads / config.key_heads) as i64,
-        ])),
-        DvAttr::QueryHeads => tensor(int_tensor(&[config.query_heads as i64])),
-        DvAttr::Float(bits) => tensor(float(bits)),
-        DvAttr::Scale => tensor(float(config.scale_bits)),
-    };
-    let [actual] = actual else {
-        return false;
-    };
+    }
+}
+
+fn equivalent_attribute(expected: &AttributeProto, actual: &AttributeProto) -> bool {
     let mut normalized = actual.clone();
     normalized.doc_string.clear();
     if let Some((tensor, expected)) = normalized.t.as_mut().zip(expected.t.as_ref()) {
@@ -231,5 +275,5 @@ fn matches_attributes(expected: DvAttr, actual: &[AttributeProto], config: &Atte
             }
         }
     }
-    normalized == expected
+    normalized == *expected
 }

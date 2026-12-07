@@ -6510,13 +6510,24 @@ fn check_verified_onnax_attention_model_bytes(
     // causality, B=1, Hq=2, Hkv=1, Sq=2, Sk=3, and head width D=32.
     let dv = include_bytes!("fixtures/onnax-attention-dv-op25.onnx");
     let dqdk = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
-    for (bytes, should_retain) in [(dv.as_slice(), true), (dqdk.as_slice(), false)] {
+    let rank3 = include_bytes!("fixtures/onnax-attention-dv-rank3-op25.onnx");
+    let recompute = include_bytes!("fixtures/onnax-attention-dv-recompute-op25.onnx");
+    let rank3_recompute = include_bytes!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx");
+    for (bytes, should_retain) in [
+        (dv.as_slice(), true),
+        (rank3.as_slice(), true),
+        (recompute.as_slice(), true),
+        (rank3_recompute.as_slice(), true),
+        (dqdk.as_slice(), false),
+    ] {
         let predicate_called = std::cell::Cell::new(false);
         let (graph, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
             bytes,
             std::path::Path::new("."),
             &|node, opset, dtypes, function, has_local_calls| {
-                if node.domain == "pkg.onnax" && node.op_type.starts_with("AttentionVJP_") {
+                if node.domain == "pkg.onnax"
+                    && onnx_runtime_ir::attention_vjp::AttentionVjp::parse(&node.op_type).is_some()
+                {
                     predicate_called.set(true);
                 }
                 provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
@@ -6539,27 +6550,44 @@ fn check_verified_onnax_attention_model_bytes(
             );
         }
     }
-    let mut session = InferenceSession::builder()
-        .model_bytes(dv.to_vec())
-        .execution_provider(provider)
-        .build()?;
-    let q = Tensor::from_f32(&[1, 2, 2, 32], &[0.0; 128])?;
-    let k = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
-    let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
     let mut seed = [0.0f32; 128];
     for lane in (0..128).step_by(32) {
         seed[lane] = 1.0;
     }
-    let g = Tensor::from_f32(&[1, 2, 2, 32], &seed)?;
-    let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
-    assert_eq!(result[1].shape, [1, 1, 3, 32]);
-    for (i, value) in result[1].to_vec_f32().into_iter().enumerate() {
-        let expected = if i % 32 == 0 { 4.0 / 3.0 } else { 0.0 };
-        anyhow::ensure!(
-            (value - expected).abs() < 1e-6,
-            "exported onnax dV mismatch at {i}: {value}"
-        );
+    for (bytes, q_shape, kv_shape) in [
+        (
+            dv.as_slice(),
+            &[1usize, 2, 2, 32][..],
+            &[1usize, 1, 3, 32][..],
+        ),
+        (rank3.as_slice(), &[1, 2, 64][..], &[1, 3, 32][..]),
+        (rank3_recompute.as_slice(), &[1, 2, 64][..], &[1, 3, 32][..]),
+        (recompute.as_slice(), &[1, 2, 2, 32][..], &[1, 1, 3, 32][..]),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_bytes(bytes.to_vec())
+            .execution_provider(provider.clone())
+            .build()?;
+        let q = Tensor::from_f32(q_shape, &[0.0; 128])?;
+        let k = Tensor::from_f32(kv_shape, &[0.0; 96])?;
+        let v = Tensor::from_f32(kv_shape, &[0.0; 96])?;
+        let g = Tensor::from_f32(q_shape, &seed)?;
+        let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        assert_eq!(result[1].shape, kv_shape);
+        for (i, value) in result[1].to_vec_f32().into_iter().enumerate() {
+            let expected = if i % 32 == 0 { 4.0 / 3.0 } else { 0.0 };
+            anyhow::ensure!(
+                (value - expected).abs() < 1e-6,
+                "exported onnax dV mismatch at {i} for shape {kv_shape:?}: {value}"
+            );
+        }
     }
+    let mut session = InferenceSession::builder()
+        .model_bytes(dv.to_vec())
+        .execution_provider(provider)
+        .build()?;
+    let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
+    let g = Tensor::from_f32(&[1, 2, 2, 32], &seed)?;
     // The unscaled dot products for the first two keys overflow FP32.
     // The exporter's split scaling makes both finite and distinguishes
     // them, so softmax must select the larger key alone.

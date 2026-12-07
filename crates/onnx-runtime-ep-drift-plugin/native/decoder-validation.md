@@ -484,6 +484,10 @@ The Metal package test used `Engine::from_dir` and `Engine::generate`,
 wrote 60 shared KV outputs per stage, and verified zero host binding transfers
 and reuse across requests.
 
+A rebuilt native GenAI Engine also passed this Metal test after the
+model-local function loader changed. The three maximum absolute logit errors
+were 0.000132, 0.0000610 and 0.0000534.
+
 ### Browser WebGPU decoder
 
 Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with
