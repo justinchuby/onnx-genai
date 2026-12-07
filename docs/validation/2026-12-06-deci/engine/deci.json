@@ -1,0 +1,65 @@
+{
+  "scope": "three authored original DECI schedules and explicit test tokenizer; actual Native sparse state Engine boundary, not pretrained/HF proof",
+  "cases": [
+    {
+      "label": "deci-heterogeneous-causal",
+      "prepared_identity": "3bf53667455d8186e273e2269234d2ed26e8b374e11fa547cb0a8cd83ba385e7",
+      "cache_source_ordinals": [
+        0,
+        1,
+        2
+      ],
+      "original_sha256": "1559339e43521c67428b67f6e13b781d6b6d479ec078b0336cd03bcf7ed7febf",
+      "wrapped_sha256": "96b234b866718a7f4bb3fef64cfdd4e6a1ccdb8bbc09cb9a75e4a9b938571f66",
+      "original_bytes": 62176,
+      "wrapped_bytes": 62848,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "deci-mixed-sparse-cache",
+      "prepared_identity": "6508c098c6615f5ad092ac7cb49c1d9eb679337b5d78cd05bd62117640a7564e",
+      "cache_source_ordinals": [
+        0,
+        3
+      ],
+      "original_sha256": "3d988c5a051c219a1dba626970e1d3be381a7b310f9fe7676af6c25a046cab75",
+      "wrapped_sha256": "6599c7c8e2941623313cbe5128770cdf10b69929e47ce4583d7200a582352f86",
+      "original_bytes": 55664,
+      "wrapped_bytes": 56304,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "deci-dummy-projection-preserve",
+      "prepared_identity": "6e5b3def7fef06f5e6f6de63f2c3b685c92bb9812865dc133bb572b4488538a5",
+      "cache_source_ordinals": [
+        0
+      ],
+      "original_sha256": "4b192f3322c8170779fd73ef1d6c5fd21038c138c7245154024112837b6186b3",
+      "wrapped_sha256": "c117a9329c795b243bcc55972f49d549a5a0a13875e7455bfe5e3b861cedfc3e",
+      "original_bytes": 23104,
+      "wrapped_bytes": 23776,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ]
+}

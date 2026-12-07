@@ -91,6 +91,27 @@ Engine source-owner/whole/cache/reset/context-refusal/healthy-retry cases.
 Actual HF custom-source compatibility remains N/A (zero arrays); full-checkpoint,
 quantized-family, GPU and performance acceptance are not claimed.
 
+Original DECI uses shared closed attention/finish stages for causal, plain
+projection and absent attention, with FFN or preserved input. Per-layer original
+head/FFN schedules retain sparse semantic cache ordinals. A zero-FFN causal layer
+preserves hidden while still appending real K/V; projection-only attention applies
+its original matrix without an output bias. Original separate/whole fused QKV,
+complete mapped source extents and genuine tied output tables are preserved.
+The initial profile supports pre-RMS SiLU gated FFNs and ordinary none/linear
+adjacent-pair rotary. Static/LongRoPE banks, unsupported inactive optional biases,
+window/topology extensions and a first zero-query-head global-width schedule are
+refused. [Stage design](../../docs/architecture/MOBIUS_DENSE_STAGES.md) explains the
+six source cases and explicit typed cache contracts.
+[Validation](../../docs/validation/2026-12-06-deci/) records 126 actual Native
+definitions across 20 selected binaries, 306 complete independent Native/NumPy
+arrays (maximum absolute error `5.245208740234375e-6`) and 11 prepared Native Engine
+wrappers with 51 source/cache/reset/context-refusal/retry cases. The additional
+DECI dynamic-batch half-cache checks propagate the same independent pre-cast F32
+error interval through RNE; no new half-precision atol is introduced, and F32
+comparisons remain unchanged. Actual HF/custom sparse-cache compatibility is N/A
+(zero arrays); full checkpoints, arbitrary DECI extensions, quantized-family, GPU
+and performance acceptance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,

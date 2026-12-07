@@ -1,0 +1,175 @@
+{
+  "status": "SOURCE_ONLY_UNEXECUTED variable-sparse-output3cohorts306arrays",
+  "producer_contract_sha256": "fe4a111d559d3218e97d490d72cbd14112f31922d2ddc2896cfb446d3af54047",
+  "native_HF_scope": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+  "HF_scope": "N/A: strict same-source DECI custom implementation and sparse cache compatibility unverified",
+  "cohorts": {
+    "deci-heterogeneous-causal": {
+      "label": "deci-heterogeneous-causal",
+      "query_heads": [
+        4,
+        2,
+        4
+      ],
+      "kv_heads": [
+        2,
+        1,
+        4
+      ],
+      "feed_forward": [
+        37,
+        41,
+        43
+      ],
+      "cache_ordinals": [
+        0,
+        1,
+        2
+      ],
+      "arrays_per_step": 8,
+      "planned_arrays": 136,
+      "tied": false,
+      "fused_qkv": false,
+      "qkv_bias": true,
+      "frequency_scale": 1
+    },
+    "deci-mixed-sparse-cache": {
+      "label": "deci-mixed-sparse-cache",
+      "query_heads": [
+        4,
+        0,
+        4,
+        4
+      ],
+      "kv_heads": [
+        2,
+        0,
+        0,
+        1
+      ],
+      "feed_forward": [
+        37,
+        41,
+        43,
+        0
+      ],
+      "cache_ordinals": [
+        0,
+        3
+      ],
+      "arrays_per_step": 6,
+      "planned_arrays": 102,
+      "tied": true,
+      "fused_qkv": true,
+      "qkv_bias": true,
+      "frequency_scale": 1
+    },
+    "deci-dummy-projection-preserve": {
+      "label": "deci-dummy-projection-preserve",
+      "query_heads": [
+        4,
+        0,
+        4
+      ],
+      "kv_heads": [
+        2,
+        0,
+        0
+      ],
+      "feed_forward": [
+        37,
+        0,
+        0
+      ],
+      "cache_ordinals": [
+        0
+      ],
+      "arrays_per_step": 4,
+      "planned_arrays": 68,
+      "tied": false,
+      "fused_qkv": false,
+      "qkv_bias": false,
+      "frequency_scale": 2
+    }
+  },
+  "controls": {
+    "deci-heterogeneous-causal": [
+      "wrong_split_half"
+    ],
+    "deci-mixed-sparse-cache": [
+      "wrong_split_half",
+      "wrong_ff0_attention_residual",
+      "wrong_cache_only_values",
+      "wrong_missing_ffn_residual"
+    ],
+    "deci-dummy-projection-preserve": [
+      "wrong_split_half"
+    ]
+  },
+  "ids": [
+    1,
+    3,
+    2,
+    5,
+    4,
+    2
+  ],
+  "positions": [
+    0,
+    2,
+    4,
+    6,
+    8,
+    10
+  ],
+  "suites": [
+    {
+      "chunks": [
+        6
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "chunks": [
+        5,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "chunks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "inputs_embeds": false
+    },
+    {
+      "chunks": [
+        2,
+        1,
+        2,
+        1
+      ],
+      "inputs_embeds": true
+    }
+  ],
+  "fixed_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "planned_arrays": 306,
+  "HF_arrays": 0
+}

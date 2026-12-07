@@ -2,6 +2,7 @@
 //! owned here; Engine callers never dispatch on model-family names.
 mod arcee;
 mod companion;
+mod deci;
 mod granite;
 mod jais2;
 mod minicpm;
@@ -309,6 +310,7 @@ fn resolve_dense(
 ) -> Result<model::DenseDecoder> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("olmoe"))=>model::DenseDecoder::new(olmoe::resolve(index,options)?,options.max_inline_bytes),
+        Some(GgufMetadataValue::String("deci")) => model::DenseDecoder::new(deci::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("arcee")) => model::DenseDecoder::new(arcee::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("jais2")) => model::DenseDecoder::new(jais2::resolve(index, options)?, options.max_inline_bytes),
         Some(GgufMetadataValue::String("granite")) => model::DenseDecoder::new(granite::resolve(index, options)?, options.max_inline_bytes),
@@ -395,6 +397,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ),
         ("gguf/dense.rs", include_bytes!("dense.rs")),
         ("gguf/arcee.rs", include_bytes!("arcee.rs")),
+        ("gguf/deci.rs", include_bytes!("deci.rs")),
         ("gguf/jais2.rs", include_bytes!("jais2.rs")),
         ("gguf/granite.rs", include_bytes!("granite.rs")),
         ("gguf/minicpm.rs", include_bytes!("minicpm.rs")),

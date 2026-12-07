@@ -1,0 +1,65 @@
+{
+  "scope": "three authored canonical Qwen-v1 GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained tokenizer, dynamic NTK/logn or actualHF claim",
+  "cases": [
+    {
+      "label": "qwen-full-defaults-legacy-epsilon",
+      "prepared_identity": "9579a3c15558ad73c037d3e3f89fc0a235288387361f8b8c7c52cdf8c2440e5e",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "3afca52c922aed142c5f769b393b1fc3d42a700683b97f78a32f978015774991",
+      "wrapped_sha256": "6ad3629dad083db13d810e5ed3f805c47b098ce5771f1b138e80b8e396dbdca1",
+      "original_bytes": 43584,
+      "wrapped_bytes": 44256,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "qwen-partial-explicit-rms-epsilon",
+      "prepared_identity": "dd23f8d8b4dd08214d000e8ae7ec5e8f3b402d09897ccb8ca28cbbdfce5af569",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "d31d55cec600cbdfa4ce6d96393cd5de9210c60cb9a450a115bad1123ed7b148",
+      "wrapped_sha256": "076bf818fffd01118ec7ac0e834a5195b42f1c4ef39e040a8c0ed445b6569cbb",
+      "original_bytes": 70624,
+      "wrapped_bytes": 71296,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "qwen-full-explicit-linear2",
+      "prepared_identity": "85e2db5dbf2bb51db5a6eff7d9e5c15fd53db157b31e4ac2782b90411f4c8783",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "a6c3038f84a027ef87cc581d4b1efc68451543f96f4610a0b407aa1490dfd862",
+      "wrapped_sha256": "61192c8776faee2b5a629c3337fb254ad4bd67c1ac6dbde96430fb00ef403be4",
+      "original_bytes": 43872,
+      "wrapped_bytes": 44544,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ]
+}

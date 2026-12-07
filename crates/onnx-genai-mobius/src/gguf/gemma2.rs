@@ -7,9 +7,9 @@ use crate::{
     MobiusError, Result,
     component::LinearWeights,
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm,
-        ResidualKind, ResolvedDenseModel, RotaryLayout,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        NormalizationKind, NormalizationWeights, QkvWeights, QueryKeyNorm, ResidualKind,
+        ResolvedDenseModel, RotaryLayout,
     },
     nn::Activation,
 };
@@ -305,50 +305,54 @@ pub(super) fn resolve(
         }
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
-            attention_window: local.then_some(window),
-            query_heads: qh,
-            kv_heads: kh,
-            rotary_width: Some(rotary),
-            declared_key_width: Some(key_width),
-            declared_value_width: Some(value_width),
-            declared_feed_forward: Some(layer_integer(
-                index,
-                "gemma2.feed_forward_length",
-                layer,
-                count,
-                None,
-            )?),
-            weights: DenseLayerWeights {
-                attention_post_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.post_attention_norm.weight"),
-                    bias: None,
-                }),
-                feed_forward_post_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.post_ffw_norm.weight"),
-                    bias: None,
-                }),
-                query_key_norm: QueryKeyNorm::None,
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: None,
-                }),
-                qkv: QkvWeights::Separate {
-                    query: unbiased(&format!("{stem}.attn_q"))?,
-                    key: unbiased(&format!("{stem}.attn_k"))?,
-                    value: unbiased(&format!("{stem}.attn_v"))?,
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: None,
+                    }),
+                    post_norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.post_attention_norm.weight"),
+                        bias: None,
+                    }),
+                    qkv: QkvWeights::Separate {
+                        query: unbiased(&format!("{stem}.attn_q"))?,
+                        key: unbiased(&format!("{stem}.attn_k"))?,
+                        value: unbiased(&format!("{stem}.attn_v"))?,
+                    },
+                    output: unbiased(&format!("{stem}.attn_output"))?,
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: local.then_some(window),
+                    query_heads: qh,
+                    kv_heads: kh,
+                    rotary_width: Some(rotary),
+                    declared_key_width: Some(key_width),
+                    declared_value_width: Some(value_width),
                 },
-                attention_output: unbiased(&format!("{stem}.attn_output"))?,
-                feed_forward_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.ffn_norm.weight"),
-                    bias: None,
-                }),
-                feed_forward: FeedForwardWeights::Gated {
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Gated {
                     gate_up: crate::models::dense::GateUpWeights::Separate {
                         gate: unbiased(&format!("{stem}.ffn_gate"))?,
                         up: unbiased(&format!("{stem}.ffn_up"))?,
                     },
                     down: unbiased(&format!("{stem}.ffn_down"))?,
-                },
+                }),
+                norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.ffn_norm.weight"),
+                    bias: None,
+                }),
+                post_norm: Some(NormalizationWeights {
+                    scale: format!("{stem}.post_ffw_norm.weight"),
+                    bias: None,
+                }),
+                declared_width: Some(layer_integer(
+                    index,
+                    "gemma2.feed_forward_length",
+                    layer,
+                    count,
+                    None,
+                )?),
             },
         });
     }

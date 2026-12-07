@@ -3,6 +3,10 @@
 mod dense_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/deci_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
@@ -133,13 +137,27 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
     for (name, value) in &original.metadata {
         let other = wrapped.metadata.get(name).unwrap();
         use onnx_runtime_loader::GgufMetadataValue as M;
-        let unchanged = match (*value, *other) {
-            (M::String(a), M::String(b)) => a == b,
-            (M::Uint32(a), M::Uint32(b)) => a == b,
-            (M::Float32(a), M::Float32(b)) => a.to_bits() == b.to_bits(),
-            (M::Bool(a), M::Bool(b)) => a == b,
-            _ => false,
-        };
+        fn same_original_fact(a: M<'_>, b: M<'_>) -> bool {
+            match (a, b) {
+                (M::String(a), M::String(b)) => a == b,
+                (M::Uint32(a), M::Uint32(b)) => a == b,
+                (M::Float32(a), M::Float32(b)) => a.to_bits() == b.to_bits(),
+                (M::Bool(a), M::Bool(b)) => a == b,
+                (M::Array(a), M::Array(b)) => {
+                    let mut a = a.iter();
+                    let mut b = b.iter();
+                    loop {
+                        match (a.next(), b.next()) {
+                            (None, None) => return true,
+                            (Some(Ok(a)), Some(Ok(b))) if same_original_fact(a, b) => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => false,
+            }
+        }
+        let unchanged = same_original_fact(*value, *other);
         assert!(
             unchanged,
             "{} original scalar fact {name} must remain exact",
@@ -163,6 +181,31 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
             errors.join("; ")
         )
     })?;
+    let actual_workflow = &prepared
+        .inference_metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow;
+    let actual_abi = onnx_genai_metadata::decoder_abi(
+        actual_workflow,
+        onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT,
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} prepared canonical workflow has no decoder ABI",
+            case.label
+        )
+    })?;
+    let cache_source_ordinals = actual_abi
+        .state_groups
+        .iter()
+        .flat_map(|g| &g.ports)
+        .filter_map(|p| p.layer)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let imported = prepared.import().unwrap();
     assert_eq!(imported.source_context, case.source_context);
     assert_eq!(imported.effective_context, case.effective_context);
@@ -358,7 +401,7 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
     assert_eq!(std::fs::read(&path)?, case.wrapped);
     assert_eq!(case.original, original_before);
     Ok(
-        serde_json::json!({"label":case.label,"prepared_identity":prepared_identity,"original_sha256":format!("{:x}",Sha256::digest(&case.original)),"wrapped_sha256":format!("{:x}",Sha256::digest(&case.wrapped)),"original_bytes":case.original.len(),"wrapped_bytes":case.wrapped.len(),"source_context":case.source_context,"effective_context":case.effective_context,"vocab":case.vocab,"whole_cached_reset_logits_compared":comparisons,"fixed_tolerance":case.tolerance,"request_refusal_before_forward":true,"healthy_retry_forwards":forwards.load(Ordering::SeqCst),"scope":"authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"}),
+        serde_json::json!({"label":case.label,"prepared_identity":prepared_identity,"cache_source_ordinals":cache_source_ordinals,"original_sha256":format!("{:x}",Sha256::digest(&case.original)),"wrapped_sha256":format!("{:x}",Sha256::digest(&case.wrapped)),"original_bytes":case.original.len(),"wrapped_bytes":case.wrapped.len(),"source_context":case.source_context,"effective_context":case.effective_context,"vocab":case.vocab,"whole_cached_reset_logits_compared":comparisons,"fixed_tolerance":case.tolerance,"request_refusal_before_forward":true,"healthy_retry_forwards":forwards.load(Ordering::SeqCst),"scope":"authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"}),
     )
 }
 #[test]
@@ -981,6 +1024,57 @@ fn jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_ret
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"three authored original JAIS-2 GGUF sources with explicit test tokenizer Native Engine boundary; no pretrained model/tokenizer or executed HF claim","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deci_original_prepared_native_engine_three_schedules_sparse_cache_whole_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = vec![];
+    for source in dense_frontend_engine_source::DeciSource::cohorts() {
+        let expected_ordinals = source.cache_ordinals();
+        let inactive_sources = source.inactive_sources();
+        let original = source.bytes();
+        let wrapped = source.bytes_with_tokenizer();
+        let label = source.label;
+        let vocab = source.vocab;
+        let record = check_prepared_native_frontend_source(DenseFrontendEngineCase {
+            label,
+            original,
+            wrapped,
+            source_context: 19,
+            effective_context: 6,
+            inactive_sources,
+            vocab,
+            destructive_recurrent: false,
+            tolerance: 0.00015,
+            expected_logits: move |ids: &[u32]| {
+                source.reference_positions(
+                    &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                    &(0..ids.len()).map(|v| v as i64).collect::<Vec<_>>(),
+                    1,
+                )["logits"]
+                    .clone()
+            },
+        })?;
+        assert_eq!(
+            record["cache_source_ordinals"],
+            serde_json::json!(expected_ordinals),
+            "canonical prepared ABI preserves original sparse source ordinals"
+        );
+        records.push(record);
+    }
+    assert_eq!(records.len(), 3);
+    if let Some(path) = std::env::var_os("NXRT_DECI_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"three authored original DECI schedules and explicit test tokenizer; actual Native sparse state Engine boundary, not pretrained/HF proof","cases":records}),
             )?,
         )?;
     }

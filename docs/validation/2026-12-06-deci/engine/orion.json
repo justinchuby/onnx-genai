@@ -1,0 +1,85 @@
+{
+  "scope": "four authored original Orion GGUF sources with explicit test tokenizer Native Engine boundary; not a pretrained checkpoint or tokenizer",
+  "cases": [
+    {
+      "label": "orion-mha-separate-bias0-defaults",
+      "prepared_identity": "2b7b71b98fc2a866d97df7fc14814cf2e163a8c5734f49f37f737569b51b5300",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "c137442cdb224f296194ef54d37cd59f851b2fbaa6cf8c5d8b1ae471a9eaf404",
+      "wrapped_sha256": "c3f8e2bdba0996b73112a14a4c0867628fe3009b60ae87c4a18669996540156a",
+      "original_bytes": 45664,
+      "wrapped_bytes": 46336,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-mha-fused-bias1",
+      "prepared_identity": "ba778f0e8e9f3081dd17e2baf896abdde91387eb33ea1891ef1c0cb56b4ad79f",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "73c5c6527188331b5cb403ff241f5cac3931ff599b93eb4ac720336a3b25b232",
+      "wrapped_sha256": "93c17ef093c336ec46ea57381b454aa18f695c5b268dc2ba59ba04b85226e8fd",
+      "original_bytes": 46336,
+      "wrapped_bytes": 46976,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-gqa-separate-bias1",
+      "prepared_identity": "22ea23f555ff1d977a5040e1e624d7e34f8325440cd78c9d3bac81891030be55",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "e1a6fc23624467a0a113ada28d695a2b010c025424c3aab3239697c172268966",
+      "wrapped_sha256": "c9613f2ddb414741d669b237358ddd23175415f55d43a958b14077f6590e3b74",
+      "original_bytes": 40288,
+      "wrapped_bytes": 40960,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "orion-gqa-fused-bias0-linear2",
+      "prepared_identity": "8d1c168874f2da7d93fa51fcd0459527ec0adb7b6d312fa79a1246c2a5796e07",
+      "cache_source_ordinals": [
+        0,
+        1
+      ],
+      "original_sha256": "6ddeda92ee5e889a0af935b5241ae7c0646d613b4406e233ae1a9f8c4a764a26",
+      "wrapped_sha256": "ded2ea84b146ef119de2d74a9380484fcba48f305416508a3ea4325a49f86d72",
+      "original_bytes": 39392,
+      "wrapped_bytes": 40064,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ]
+}

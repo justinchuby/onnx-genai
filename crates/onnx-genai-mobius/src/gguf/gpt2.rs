@@ -9,9 +9,9 @@ use crate::{
     MobiusError, Result,
     component::{LinearWeights, TensorBinding},
     models::dense::{
-        self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
-        FeedForwardWeights, NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights,
-        QueryKeyNorm, ResidualKind, ResolvedDenseModel,
+        self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
+        NormalizationKind, NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm,
+        ResidualKind, ResolvedDenseModel,
     },
     nn::Activation,
 };
@@ -131,41 +131,45 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         }
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
-            attention_window: None,
-            query_heads: heads,
-            kv_heads,
-            rotary_width: None,
-            declared_key_width: Some(key),
-            declared_value_width: Some(value),
-            declared_feed_forward: Some(layer_integer(
-                index,
-                "gpt2.feed_forward_length",
-                layer,
-                count,
-                None,
-            )?),
-            weights: DenseLayerWeights {
-                attention_post_norm: None,
-                feed_forward_post_norm: None,
-                query_key_norm: QueryKeyNorm::None,
-                attention_norm: Some(NormalizationWeights {
-                    scale: format!("{stem}.attn_norm.weight"),
-                    bias: Some(format!("{stem}.attn_norm.bias")),
-                }),
-                qkv: QkvWeights::Fused {
-                    projection: biased(&tensors, &format!("{stem}.attn_qkv"))?,
-                    widths: [hidden; 3],
-                    output_biases: None,
+            attention: dense::AttentionDefinition::Causal(Box::new(
+                dense::CausalAttentionDefinition {
+                    norm: Some(NormalizationWeights {
+                        scale: format!("{stem}.attn_norm.weight"),
+                        bias: Some(format!("{stem}.attn_norm.bias")),
+                    }),
+                    post_norm: None,
+                    qkv: QkvWeights::Fused {
+                        projection: biased(&tensors, &format!("{stem}.attn_qkv"))?,
+                        widths: [hidden; 3],
+                        output_biases: None,
+                    },
+                    output: biased(&tensors, &format!("{stem}.attn_output"))?,
+                    query_key_norm: QueryKeyNorm::None,
+                    attention_window: None,
+                    query_heads: heads,
+                    kv_heads,
+                    rotary_width: None,
+                    declared_key_width: Some(key),
+                    declared_value_width: Some(value),
                 },
-                attention_output: biased(&tensors, &format!("{stem}.attn_output"))?,
-                feed_forward_norm: Some(NormalizationWeights {
+            )),
+            finish: dense::FinishDefinition::FeedForward {
+                weights: Box::new(FeedForwardWeights::Plain {
+                    up: biased(&tensors, &format!("{stem}.ffn_up"))?,
+                    down: biased(&tensors, &format!("{stem}.ffn_down"))?,
+                }),
+                norm: Some(NormalizationWeights {
                     scale: format!("{stem}.ffn_norm.weight"),
                     bias: Some(format!("{stem}.ffn_norm.bias")),
                 }),
-                feed_forward: FeedForwardWeights::Plain {
-                    up: biased(&tensors, &format!("{stem}.ffn_up"))?,
-                    down: biased(&tensors, &format!("{stem}.ffn_down"))?,
-                },
+                post_norm: None,
+                declared_width: Some(layer_integer(
+                    index,
+                    "gpt2.feed_forward_length",
+                    layer,
+                    count,
+                    None,
+                )?),
             },
         });
     }

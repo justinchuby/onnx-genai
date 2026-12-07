@@ -56,7 +56,7 @@ impl BuiltModel {
 
 pub(crate) fn head_major_decoder_abi(
     sequence_source: onnx_genai_metadata::SequenceInputKind,
-    cache_bindings: &[(String, String)],
+    cache_bindings: &[onnx_genai_metadata::DecoderStatePort],
 ) -> onnx_genai_metadata::DecoderAbi {
     use onnx_genai_metadata::{
         DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
@@ -73,16 +73,30 @@ pub(crate) fn head_major_decoder_abi(
         kv_inputs: Some(
             cache_bindings
                 .iter()
-                .map(|(input, _)| input.clone())
+                .map(|port| port.input.clone())
                 .collect(),
         ),
         kv_outputs: Some(
             cache_bindings
                 .iter()
-                .map(|(_, output)| output.clone())
+                .map(|port| port.output.clone())
                 .collect(),
         ),
         aliasing: Some(StateAliasing::Forbidden),
+        state_groups: if cache_bindings.is_empty() {
+            Vec::new()
+        } else {
+            let mut group =
+                super::state_ports::group("decoder_kv".into(), cache_bindings.to_vec(), true);
+            // Match the existing canonical raw-Dense fallback, while retaining
+            // explicit original layer ordinals and actual typed port contracts.
+            group.update = None;
+            group.reuse = onnx_genai_metadata::StateReuse {
+                prefix_reusable: true,
+                evictable_prefix: true,
+            };
+            vec![group]
+        },
         ..DecoderAbi::default()
     }
 }
