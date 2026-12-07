@@ -1,8 +1,83 @@
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{
+    Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+};
 use onnx_runtime_loader::WeightStore;
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use std::{path::PathBuf, sync::Arc};
+
+fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1]));
+    let router = graph.create_named_value("router", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    graph.add_input(x);
+    graph.add_input(router);
+    graph.add_output(y);
+    let mut initializer = |name, dtype, dims: &[usize], bytes: Vec<u8>| {
+        let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims.to_vec(), bytes))),
+        );
+        id
+    };
+    let scale_bytes = [1.0_f32; 2]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let w1 = initializer("w1", DataType::Uint8, &[2, 1, 1], vec![9, 10]);
+    let w2 = initializer("w2", DataType::Uint8, &[2, 1, 1], vec![9, 10]);
+    let s1 = initializer("s1", DataType::Float32, &[2, 1], scale_bytes.clone());
+    let s2 = initializer("s2", DataType::Float32, &[2, 1], scale_bytes);
+    let mut node = Node::new(
+        NodeId(0),
+        "QMoE",
+        vec![
+            Some(x),
+            Some(router),
+            Some(w1),
+            Some(s1),
+            None,
+            Some(w2),
+            Some(s2),
+        ],
+        vec![y],
+    );
+    node.domain = "com.microsoft".into();
+    node.attributes
+        .insert("normalize_routing_weights".into(), Attribute::Int(1));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .option("optimization", "basic")
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    if session.graph().nodes.len() != 1
+        || !session
+            .graph()
+            .nodes
+            .values()
+            .any(|node| node.op_type == "NativePluginFused")
+    {
+        return Err("expected a single Drift QMoE partition".into());
+    }
+    let x = Tensor::from_f32(&[1, 1], &[2.0])?;
+    for (scores, expected) in [([-0.0, 0.0], 2.0), ([0.0, 1.0], 8.0), ([-0.0, 0.0], 2.0)] {
+        let route = Tensor::from_f32(&[1, 2], &scores)?;
+        let actual = session.run(&[("x", &x), ("router", &route)])?[0].to_vec_f32();
+        if actual != [expected] {
+            return Err(
+                format!("incorrect strict WebGPU QMoE output {actual:?} for {scores:?}").into(),
+            );
+        }
+    }
+    println!(
+        "PASS strict nxrt Session WebGPU QMoE with immutable packed banks and a changing router"
+    );
+    Ok(())
+}
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
@@ -31,11 +106,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(CpuExecutionProvider::new()?),
     )?
     .without_cpu_fallback();
+    let provider = Arc::new(provider);
     eprintln!("Session probe: building");
     let mut session = InferenceSession::builder()
         .option("optimization", "basic")
         .model_graph(graph, Arc::new(WeightStore::new()))
-        .execution_provider(Arc::new(provider))
+        .execution_provider(provider.clone())
         .build()?;
     let compiled: Vec<_> = session
         .graph()
@@ -55,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("incorrect strict WebGPU output {values:?}").into());
     }
     println!("PASS strict nxrt Session WebGPU Add with one Drift partition, CPU fallback disabled");
-    Ok(())
+    run_qmoe(provider)
 }
 
 #[unsafe(no_mangle)]

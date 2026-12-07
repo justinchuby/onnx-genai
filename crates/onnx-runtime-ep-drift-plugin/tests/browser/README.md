@@ -62,9 +62,11 @@ synchronous Session and plugin library opens can then resolve the loaded
 handles without suspension through JavaScript loader frames. JSPI handles
 suspension for the GPU output copy while preserving Wasm exception handling.
 
-The strict test requires the Session to compile a single Drift partition with
-CPU fallback disabled, produce the exact Add output, submit hardware WebGPU
-work, and map an output buffer asynchronously.
+The strict test requires the Session to compile one Drift partition per graph
+with CPU fallback disabled. It checks exact Add output and runs QMoE three
+times with immutable packed expert banks, changing router logits, and a
+signed-zero tie. The browser submits hardware WebGPU work and maps output
+buffers asynchronously.
 
 Application hosts can link `native/emscripten/preload.c`, export
 `_nxrt_drift_browser_open_library` and the `ccall` and `FS` runtime methods,
