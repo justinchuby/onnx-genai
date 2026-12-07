@@ -2367,6 +2367,106 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_dequantize(const int32_t input[4], const int32_t scale[4],
+                             int32_t axis, int32_t block, int32_t zero,
+                             char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!input || !scale || axis < 0 || axis >= 4 || block <= 0) {
+      throw std::invalid_argument("ML Drift DequantizeLinear requires valid input and scale descriptors");
+    }
+    Channels(input, 4);
+    Channels(scale, 4);
+    for (int d = 0; d < 4; ++d) {
+      const int32_t extent = d == axis ? 1 + (input[d] - 1) / block : input[d];
+      if (scale[d] != 1 && scale[d] != extent) {
+        throw std::invalid_argument("ML Drift DequantizeLinear scale dimensions cannot map to the data");
+      }
+    }
+    const BHWC shape(input[0], input[1], input[2], input[3]);
+    const BHWC scale_shape(scale[0], scale[1], scale[2], scale[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto code = builder.AddTensor(shape, DataType::kInt32);
+    const auto scale_tensor = builder.AddTensor(scale_shape, DataType::kFloat32);
+    const auto result = builder.AddTensor(shape, DataType::kFloat32);
+    graph->input_ports = {{shape, DataType::kInt32}, {scale_shape, DataType::kFloat32}};
+    std::vector<TensorHandle> sources{code, scale_tensor};
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("code", code.tensor_desc);
+    op->AddSrcTensor("scale", scale_tensor.tensor_desc);
+    if (zero) {
+      const auto zero_tensor = builder.AddTensor(scale_shape, DataType::kInt32);
+      graph->input_ports.push_back({scale_shape, DataType::kInt32});
+      sources.push_back(zero_tensor);
+      op->AddSrcTensor("zero", zero_tensor.tensor_desc);
+    }
+    op->AddDstTensor("dst", result.tensor_desc);
+    op->args_.AddInt("axis", axis);
+    op->args_.AddInt("block", block);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.dst.Batch();
+  int x = linear / args.dst.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.dst.Width() || y >= args.dst.Height() ||
+      s >= args.dst.Slices()) return;
+  int sb = b;
+  int sx = x;
+  int sy = y;
+  if (args.axis == 0) { sb = sb / args.block; }
+  if (args.axis == 1) { sy = sy / args.block; }
+  if (args.axis == 2) { sx = sx / args.block; }
+  if (args.scale.Batch() == 1) { sb = 0; }
+  if (args.scale.Height() == 1) { sy = 0; }
+  if (args.scale.Width() == 1) { sx = 0; }
+  args.code::type codes = args.code.Read(x, y, s, b);
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = s * 4 + lane;
+    if (channel < args.dst.Channels()) {
+      int sc = channel;
+      if (args.axis == 3) { sc = sc / args.block; }
+      if (args.scale.Channels() == 1) { sc = 0; }
+      float4 scales = args.scale.Read(sx, sy, sc / 4, sb);
+      int delta = codes[lane];
+)";
+    if (zero) {
+      op->code_ += R"(
+      args.zero::type zero = args.zero.Read(sx, sy, sc / 4, sb);
+      delta -= zero[sc % 4];
+)";
+    }
+    op->code_ += R"(
+      result[lane] = ucl::Convert<float>(delta) * scales[sc % 4];
+    }
+  }
+  args.dst.Write(result, x, y, s, b);
+}
+)";
+    builder.AddGpuOperation(sources, result, std::move(op), "onnx_dequantize_linear");
+    for (const auto &source : sources) graph->inputs.push_back(source.id);
+    graph->outputs = {result.id};
+    graph->output_ports = {{shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift DequantizeLinear",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
                          char *error, size_t error_size) {
   try {

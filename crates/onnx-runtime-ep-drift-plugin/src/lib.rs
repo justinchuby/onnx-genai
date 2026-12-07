@@ -13,6 +13,7 @@ use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
 mod arg_reduce;
+mod dequantize;
 mod reduction;
 mod region;
 mod slice;
@@ -84,6 +85,7 @@ struct Backend {
     compile_gather_elements: CompileGatherElements,
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
+    compile_dequantize: dequantize::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
@@ -131,6 +133,9 @@ impl Backend {
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_matmul: *library
                     .get(b"nxrt_drift_compile_matmul")
+                    .map_err(symbol_error)?,
+                compile_dequantize: *library
+                    .get(b"nxrt_drift_compile_dequantize")
                     .map_err(symbol_error)?,
                 compile_select: *library
                     .get(b"nxrt_drift_compile_select")
@@ -892,6 +897,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if node.op_type == "DequantizeLinear" {
+                return dequantize::Dequantize::parse(node, opset, shapes)
+                    .is_some_and(|spec| spec.supports(dtypes));
+            }
             if node.op_type == "TopK" {
                 return dtypes == [DataType::Float32, DataType::Int64]
                     && top_k::TopK::parse(node, opset, shapes).is_some();
@@ -1118,6 +1127,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(spec) = dequantize::Dequantize::parse(node, opset, shapes) {
+            return spec.compile(Arc::clone(&self.backend));
         }
         if let Some(top_k) = top_k::TopK::parse(node, opset, shapes) {
             return Ok(top_k.prepare(Arc::clone(&self.backend), &shapes[0]));

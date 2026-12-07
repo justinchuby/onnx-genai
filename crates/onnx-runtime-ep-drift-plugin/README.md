@@ -66,6 +66,9 @@ ArgMin return INT64 indices and support both tie policies from opset 12.
 FP32 TopK (opset 10+) accepts runtime K on any axis, returns INT64 indices,
 and resolves ties by the smaller index. It returns results in order even
 when the caller permits unsorted output.
+DequantizeLinear supports scalar, per-axis and blocked FP32 scales, with
+optional matching zero points for INT8, UINT8, INT16, UINT16, INT4, UINT4
+and INT32 codes. Packed codes are expanded to INT32 for backend transfer.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.
