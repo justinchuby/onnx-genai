@@ -41,6 +41,15 @@ const say = message => { output.textContent += message + '\n'; };
             url: new URL(name, import.meta.url),
             path: '/plugins/' + name,
           })));
+          const options = new URLSearchParams(location.search);
+          if (options.get('decoder') === '1') {
+            for (const asset of ['smollm2.onnx', 'weights.data']) {
+              const response = await fetch(new URL(asset, import.meta.url));
+              if (!response.ok) throw Error('Could not fetch ' + asset + ' (HTTP ' + response.status + ')');
+              Module.FS.writeFile('/' + asset, new Uint8Array(await response.arrayBuffer()), { canOwn: true });
+            }
+            if (options.get('cpu') === '1') Module.FS.writeFile('/compare-decoder-cpu', new Uint8Array());
+          }
           const code = await Module.ccall('nxrt_browser_session_smoke', 'number', [], [], {async: true});
           say('Queue submissions: ' + dispatches + ', GPU buffer mapAsync calls: ' + readbacks);
           say('RESULT ' + (code === 0 && dispatches > 0 && readbacks > 0

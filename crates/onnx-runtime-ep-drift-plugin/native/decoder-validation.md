@@ -411,17 +411,46 @@ control run between them using direct packing alone. All requests matched the
 same CPU tokens. Warm timings varied from 65.851 to 101.026 ms across the
 three runs.
 
+### Metal and MLX repeat after packed DeformConv
+
+On M1 Max, both EPs ran one full GPU partition per phase, matched CPU
+greedy tokens, and used the same FP32 export and prompts as above. The
+Release medians cover nine runs after warmup. Drift used shared Metal KV
+bindings and MLX used ordinary ones. The MLX rerun used the original
+plugin and native libraries with the Metal library from the official
+MLX 0.32.4 wheel.
+
+| Prompt tokens | Stage | Drift Metal | MLX |
+| ---: | --- | ---: | ---: |
+| 8 | Prefill | 11.141 ms | 16.220 ms |
+| 8 | Cached decode 1 | 10.017 ms | 10.172 ms |
+| 8 | Cached decode 2 | 11.917 ms | 9.454 ms |
+| 32 | Prefill | 16.530 ms | 17.339 ms |
+| 32 | Cached decode 1 | 10.053 ms | 9.778 ms |
+| 32 | Cached decode 2 | 10.963 ms | 9.730 ms |
+
 ### Browser WebGPU decoder
 
-Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export after
-externalizing its initializers into a separate weights file. With fixed
-model-port extents for the eight-token prefill and one-token cached decode,
-both stages compiled to one Drift partition with CPU fallback disabled.
-Prefill selected token 4093 and decode selected token 198, matching the
-native Metal run. Each stage returned the 60 KV tensors through ordinary
-Session host bindings. Chrome recorded 181 GPU queue submissions and 132
-asynchronous buffer maps across both stages.
+Chrome 158 on an Apple Metal GPU ran the same FP32 SmolLM2 export with
+external initializer data. The Release fixture built one Drift partition
+for each fixed-shape profile with CPU fallback disabled. An independent
+nxrt CPU Session processed the same eight-token prompt and generated
+tokens. The test compared every score at the last token of each profile.
+
+| Stage | Greedy token, both EPs | Maximum absolute logit error |
+| --- | ---: | ---: |
+| Eight-token prefill | 4093 | 0.000051498413 |
+| Cached decode 1 | 198 | 0.00009536743 |
+| Cached decode 2 | 1780 | 0.000036239624 |
+
+All errors were below the native decoder regression's unchanged 0.005
+limit. Each stage returned 60 KV tensors through ordinary Session host
+bindings, and the next decoder stage reused those tensors. Chrome
+recorded 271 GPU queue submissions and 198 asynchronous buffer maps across
+the three stages.
 
 The embedded-weight protobuf failed while reading the original 514 MiB
 file into the Wasm heap. The verified browser host used external weights
-and a 4 GiB maximum Wasm heap.
+and a 4 GiB maximum Wasm heap. The [browser decoder fixture](../tests/browser/README.md#real-decoder-regression)
+records how to prepare the external model, build the browser host, and
+enable the independent CPU comparison.

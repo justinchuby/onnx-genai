@@ -66,3 +66,46 @@ each library URL and its virtual path in dependency order after the main
 module initializes. Keep the paths used by Session and the Drift backend
 configuration identical to those given to the loader. The loader retains
 successful handles until the host module is destroyed.
+
+## Real decoder regression
+
+The optional decoder test uses the FP32 SmolLM2-135M-Instruct ONNX decoder
+export with `input_ids`, `attention_mask`, `position_ids`, and
+`past_key_values.*` / `present.*` ports. Externalize its initializer data
+without changing the graph or weights using Python's `onnx` package. Run
+the shared decoder preparation script first to add inferred intermediate
+value information.
+
+```sh
+python3 crates/onnx-runtime-ep-drift-plugin/native/decoder_prepare.py \
+  /path/to/model.onnx /path/to/model-inferred.onnx
+python3 - /path/to/model-inferred.onnx /tmp/nxrt-smollm2-external <<'PY'
+from pathlib import Path
+import sys
+import onnx
+
+destination = Path(sys.argv[2])
+destination.mkdir(parents=True, exist_ok=True)
+model = onnx.load(sys.argv[1])
+onnx.save_model(
+    model, destination / "smollm2.onnx", save_as_external_data=True,
+    all_tensors_to_one_file=True, location="weights.data", size_threshold=4096,
+)
+PY
+crates/onnx-runtime-ep-drift-plugin/tests/browser/build-session.sh \
+  /tmp/ml-drift-browser /tmp/nxrt-drift-browser-decoder /tmp/nxrt-smollm2-external
+python3 -m http.server 39753 --bind 127.0.0.1 --directory /tmp/nxrt-drift-browser-decoder
+```
+
+Open `http://127.0.0.1:39753/session.html?decoder=1`. The host allows Wasm
+memory growth up to 4 GiB for this fixture. It uses explicit Session port
+dimension overrides for an eight-token prefill and two one-token decode
+profiles. It requires one Drift partition at each step, disables CPU
+fallback, and reuses the previous KV outputs as the next Session's inputs.
+It checks the three expected greedy tokens and WebGPU dispatch and readback
+counters. This Session binding path stages KV values via host memory.
+
+Append `&cpu=1` to compare the complete final-position logit row at each step
+against an independent CPU Session using the same prompt and generated
+tokens. The fixture checks the greedy token and a maximum absolute logit
+error below 0.005, matching the native decoder regression.

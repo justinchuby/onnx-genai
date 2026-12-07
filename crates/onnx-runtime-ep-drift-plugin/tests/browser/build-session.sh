@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  printf 'Usage: %s /path/to/ml-drift-checkout /path/to/browser-test-dir\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  printf 'Usage: %s /path/to/ml-drift-checkout /path/to/browser-test-dir [external-decoder-dir]\n' "$0" >&2
   exit 2
 fi
 
@@ -10,6 +10,22 @@ test_dir=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$test_dir/../../../.." && pwd)
 mkdir -p "$2"
 output=$(cd "$2" && pwd)
+session_source="$test_dir/session_smoke.rs"
+maximum_memory=2147483648
+if [[ $# -eq 3 ]]; then
+  model_dir=$(cd "$3" && pwd)
+  for asset in smollm2.onnx weights.data; do
+    if [[ ! -f "$model_dir/$asset" ]]; then
+      printf 'Expected external SmolLM2 asset %s\n' "$model_dir/$asset" >&2
+      exit 2
+    fi
+    if [[ $model_dir != "$output" ]]; then
+      cp "$model_dir/$asset" "$output/$asset"
+    fi
+  done
+  session_source="$test_dir/decoder_smoke.rs"
+  maximum_memory=4294967296
+fi
 cd "$repo"
 
 NXRT_DRIFT_BROWSER_JSPI=ON "$test_dir/../../native/build-browser-backend.sh" \
@@ -56,11 +72,11 @@ done < "$scratch/externs"
 
 rustc --edition=2024 --target "$target" --crate-type staticlib -C opt-level=s \
   -L "dependency=$build/deps" -L "dependency=$CARGO_TARGET_DIR/release/deps" \
-  "${rust_externs[@]}" "$test_dir/session_smoke.rs" -o "$scratch/session.a"
+  "${rust_externs[@]}" "$session_source" -o "$scratch/session.a"
 cp "$build/onnx_runtime_ep_drift_plugin.wasm" "$output/"
 emcc -fPIC -O2 -c "$test_dir/../../native/emscripten/preload.c" -o "$scratch/preload.o"
 em++ --no-entry -fwasm-exceptions --use-port=emdawnwebgpu -O2 \
-  -sMAIN_MODULE=2 -sJSPI -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=8388608 \
+  -sMAIN_MODULE=2 -sJSPI -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=8388608 "-sMAXIMUM_MEMORY=$maximum_memory" \
   "-sJSPI_IMPORTS=['__asyncjs__ReadBufferDataJs','_dlopen_js']" \
   "-sJSPI_EXPORTS=['nxrt_browser_session_smoke']" \
   "-sEXPORTED_FUNCTIONS=['_nxrt_browser_session_smoke','_nxrt_drift_browser_open_library']" \
