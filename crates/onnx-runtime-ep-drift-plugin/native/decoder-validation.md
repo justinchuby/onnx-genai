@@ -496,3 +496,42 @@ file into the Wasm heap. The verified browser host used external weights
 and a 4 GiB maximum Wasm heap. The [browser decoder fixture](../tests/browser/README.md#real-decoder-regression)
 records how to prepare the external model, build the browser host, and
 enable the independent CPU comparison.
+
+### Packed GatedDeltaNet prefill on Metal
+
+The FP16 packed recurrent benchmark uses one sequence, 16 value heads,
+eight query/key heads, and key and value widths of 128. The fixture creates
+deterministic activations and nonzero FP32 state, then runs one nxrt Session
+with CPU fallback disabled. Timings include host transfers. Each column
+reports the range of two nine-run medians after warmup. The two runs reverse
+baseline and candidate order on the same Apple M1 Max.
+
+| Tokens | Production baseline | SIMD recurrence and GPU input packing |
+| ---: | ---: | ---: |
+| 1 | 4.08–4.11 ms | 1.13–1.14 ms |
+| 64 | 12.53–12.97 ms | 1.72–1.74 ms |
+| 256 | 29.23–29.75 ms | 2.51–2.60 ms |
+| 1024 | 108.98–115.71 ms | 6.64–6.69 ms |
+| 2048 | 220.98–226.36 ms | 13.58–13.74 ms |
+
+Paired validation compared every FP16 output and FP32 state element.
+Maximum absolute differences were 0.00001526 and 0.0000000447 respectively.
+At 2,048 tokens, the SIMD recurrence reduced GPU execution to roughly
+16–18 ms before the host transfer change. Reusable GPU input packing
+brought median host encoding to 0.46–0.47 ms and GPU execution to
+12.34–12.51 ms. The portable recurrence
+also handles Metal decode, small key dimensions, and raw gates.
+
+Set `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` to
+matched libraries and run
+`cargo test -p onnx-runtime-ep-drift-plugin --release --test gated_delta_prefill -- --ignored --nocapture`.
+Set `NXRT_DRIFT_METAL_TIMING=1` for dispatch and transfer timing.
+`NXRT_GDN_OUTPUTS` writes paired baseline tensors into an existing directory
+and `NXRT_GDN_REFERENCE` reads them for comparison.
+
+A temporal tile can express its updates as a lower-triangular solve over
+within-tile key dot products, with direct products of intervening decay
+factors. The direct products allow zero decay and preserve compact replay
+records. This factorization matched the reference recurrence in an
+independent FP32 check for tile lengths 4, 8, 16 and 32. A tiled GPU
+implementation remains a separate performance investigation.

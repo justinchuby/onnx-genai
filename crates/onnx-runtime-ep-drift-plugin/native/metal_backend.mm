@@ -447,7 +447,9 @@ public:
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
+      constexpr size_t min_staged_bytes = 64 * 1024;
       output_staging_.resize(output_ids.size());
+      input_staging_.resize(input_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (auto shared = LookupSharedTensor(outputs[i])) {
           shared_outputs.push_back(PrepareSharedCopy(
@@ -458,20 +460,13 @@ public:
         }
         // Large slice-major outputs otherwise require a scalar CPU unpack.
         // Read back a contiguous logical tensor through reusable staging.
-        constexpr size_t min_staged_bytes = 64 * 1024;
         const size_t bytes =
             size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
         auto *tensor = inference_.GetTensor(output_ids[i]);
         if (bytes >= min_staged_bytes && tensor &&
             tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer) {
           auto &staging = output_staging_[i];
-          if (!staging) {
-            id<MTLBuffer> buffer =
-                [device_->device newBufferWithLength:bytes
-                                             options:MTLResourceStorageModeShared];
-            if (buffer && buffer.contents)
-              staging = std::make_shared<MetalSharedTensor>(device_, buffer);
-          }
+          EnsureStaging(bytes, staging);
           if (staging) {
             shared_outputs.push_back(PrepareSharedCopy(
                 staging, *device_, tensor, output_ports[i], false));
@@ -490,6 +485,24 @@ public:
           shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
                                                     tensor, port, true));
           continue;
+        }
+        // Copy a large host input once into reusable shared storage. The
+        // same GPU pack operation used for shared Session inputs converts
+        // the logical layout into the allocated inference tensor.
+        const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
+        if (bytes >= min_staged_bytes &&
+            tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
+            tensor->GetDataType() == port.dtype &&
+            tensor->GetDescriptor().GetBHWCShape() == port.shape &&
+            (port.dtype == ml_drift::DataType::kFloat32 ||
+             port.dtype == ml_drift::DataType::kInt32)) {
+          auto &staging = input_staging_[i];
+          EnsureStaging(bytes, staging);
+          if (staging) {
+            std::memcpy(staging->Data(), inputs[i], bytes);
+            shared_inputs.push_back(PrepareSharedCopy(staging, *device_, tensor, port, true));
+            continue;
+          }
         }
         auto descriptor = tensor->GetDescriptor();
         if (port.dtype == ml_drift::DataType::kInt32) {
@@ -617,9 +630,20 @@ public:
   }
 
 private:
+  void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
+    if (staging && staging->buffer.length == bytes) return;
+    staging.reset();
+    id<MTLBuffer> buffer =
+        [device_->device newBufferWithLength:bytes
+                                     options:MTLResourceStorageModeShared];
+    if (buffer && buffer.contents)
+      staging = std::make_shared<MetalSharedTensor>(device_, buffer);
+  }
+
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   ml_drift::metal::InferenceContext inference_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
   std::vector<std::shared_ptr<MetalSharedTensor>> output_staging_;
 };
 

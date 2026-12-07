@@ -45,6 +45,20 @@ crates/onnx-runtime-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift me
 cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
 ```
 
+Processes using the default GenAI Session options can select the same
+plugin through the runtime configuration. Select the native decode backend
+and use automatic device selection so the runtime resolves the declared
+provider.
+
+```sh
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib
+export ONNX_GENAI_EP='plugin:/absolute/path/libonnx_runtime_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU'
+export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
+```
+
+The explicit Rust device configuration also lets callers bind model port
+dimensions and opt into shared KV storage.
+
 Verify that deployment pair on a Metal GPU through the Session integration
 test.
 

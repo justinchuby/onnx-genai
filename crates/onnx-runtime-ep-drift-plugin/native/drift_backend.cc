@@ -1048,12 +1048,24 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
 
 class FixedGridOperation final : public ml_drift::GPUOperation {
  public:
-  explicit FixedGridOperation(ml_drift::int3 grid) : grid_(grid) {}
+  explicit FixedGridOperation(ml_drift::int3 grid,
+                              std::optional<ml_drift::int3> fixed_group = std::nullopt)
+      : grid_(grid), group_(fixed_group) {
+    if (group_) work_group_size_ = *group_;
+  }
 
   ml_drift::int3 GetGridSize() const override { return grid_; }
 
+  std::vector<ml_drift::int3> GetPossibleKernelWorkGroups(
+      ml_drift::TuningType tuning, const ml_drift::GpuInfo &gpu,
+      const ml_drift::KernelInfo &kernel) const override {
+    if (group_) return {*group_};
+    return GPUOperation::GetPossibleKernelWorkGroups(tuning, gpu, kernel);
+  }
+
  private:
   ml_drift::int3 grid_;
+  std::optional<ml_drift::int3> group_;
 };
 
 static ml_drift::TensorHandle ProductScan(
@@ -11739,7 +11751,17 @@ MAIN_FUNCTION($0) {
     const auto y = builder.AddTensor(y_shape, DataType::kFloat32);
     const int rows = batch * heads, slices = (dv + 3) / 4;
     const int grid_x = std::min(rows, 1024);
-    auto delta = std::make_unique<FixedGridOperation>(int3(grid_x, (rows - 1) / grid_x + 1, slices));
+    const auto &gpu = plan.graph->backend->Info();
+    // A Metal SIMD group can split the key dimension across registers that
+    // remain private to each lane. Short decode keeps the low-overhead kernel.
+    const bool subgroup = gpu.IsApiMetal() && gpu.IsWaveSizeEqualTo32() &&
+                          gpu.metal_info.IsMslVersionEqualOrHigher(2) && norm &&
+                          (!decay || softplus) && (!beta || sigmoid) &&
+                          dk >= 32 && tokens / batch >= 32;
+    const int key_step = subgroup ? 32 : 1;
+    const auto group = subgroup ? std::optional<int3>(int3(128, 1, 1)) : std::nullopt;
+    auto delta = std::make_unique<FixedGridOperation>(
+        int3(grid_x * key_step, (rows - 1) / grid_x + 1, slices), group);
     std::vector<TensorHandle> delta_sources, delta_outputs{y};
     attach(*delta, delta_sources, "q", q);
     attach(*delta, delta_sources, "k", k);
@@ -11769,7 +11791,9 @@ MAIN_FUNCTION($0) {
     delta->args_.AddFloat("scale", scale);
     delta->code_ = R"(
 MAIN_FUNCTION($0) {
-  int x = ucl::GetGlobalId<0>();
+  int linear = ucl::GetGlobalId<0>();
+  int x = linear / KEY_STEP;
+  int start_key = linear % KEY_STEP;
   int slice = ucl::GetGlobalId<2>();
   if (x >= args.grid || slice >= args.dst.Slices()) return;
   int row = ucl::GetGlobalId<1>() * args.grid + x;
@@ -11780,18 +11804,29 @@ MAIN_FUNCTION($0) {
   int end_index = batch_index + 1;
   int start = )" + FlatRead("offsets", "batch_index") + R"(;
   int end = )" + FlatRead("offsets", "end_index") + R"(;
-  float4 state[)" + std::to_string(dk) + R"(];
-  for (int i = 0; i < args.k.Channels(); ++i) {
-    state[i] = args.initial.Read(i, row, slice);
+  float4 state[)" + std::to_string((dk + key_step - 1) / key_step) + R"(];
+  for (int i = start_key; i < args.k.Channels(); i += KEY_STEP) {
+    state[i / KEY_STEP] = args.initial.Read(i, row, slice);
   }
   for (int token = start; token < end; ++token) {
     float4 rates = args.rates.Read(0, 0, token * args.heads + head);
     float4 fetched = ucl::Init<float4>(0.0f);
-    for (int i = 0; i < args.k.Channels(); ++i) {
-      state[i] *= rates.x;
-)" + (retrieve ? std::string("      fetched += state[i] * args.k.Read(key_head, token, i / 4)[i % 4];\n")
+    for (int i = start_key; i < args.k.Channels(); i += KEY_STEP) {
+      state[i / KEY_STEP] *= rates.x;
+)" + (retrieve ? std::string("      fetched += state[i / KEY_STEP] * args.k.Read(key_head, token, i / 4)[i % 4];\n")
                : std::string()) + R"(
     }
+)";
+    const auto reduce = [](const std::string &name) {
+      std::string code;
+      for (const char lane : {'x', 'y', 'z', 'w'}) {
+        const std::string value = name + "." + lane;
+        code += "    " + value + " = ucl::SubGroupReduceAdd(" + value + ");\n";
+      }
+      return code;
+    };
+    if (subgroup && retrieve) delta->code_ += reduce("fetched");
+    delta->code_ += R"(
     float4 change = ucl::Init<float4>(0.0f);
     for (int lane = 0; lane < 4; ++lane) {
       int value = slice * 4 + lane;
@@ -11801,20 +11836,33 @@ MAIN_FUNCTION($0) {
       }
     }
     float4 readout = ucl::Init<float4>(0.0f);
-    for (int i = 0; i < args.k.Channels(); ++i) {
-      state[i] += change * args.k.Read(key_head, token, i / 4)[i % 4];
-      readout += state[i] * args.q.Read(key_head, token, i / 4)[i % 4];
+    for (int i = start_key; i < args.k.Channels(); i += KEY_STEP) {
+      state[i / KEY_STEP] += change * args.k.Read(key_head, token, i / 4)[i % 4];
+      readout += state[i / KEY_STEP] * args.q.Read(key_head, token, i / 4)[i % 4];
     }
-    args.dst.Write(readout * args.scale, head, token, slice);
 )";
+    if (subgroup) {
+      delta->code_ += reduce("readout");
+      delta->code_ += "    if (start_key == 0) {\n";
+    }
+    delta->code_ += "    args.dst.Write(readout * args.scale, head, token, slice);\n";
     if (changes) delta->code_ += "    args.changes.Write(change, head, token, slice);\n";
+    if (subgroup) delta->code_ += "    }\n";
     delta->code_ += "  }\n";
     if (final) delta->code_ += R"(
-  for (int i = 0; i < args.k.Channels(); ++i) {
-    args.final_state.Write(state[i], i, row, slice);
+  for (int i = start_key; i < args.k.Channels(); i += KEY_STEP) {
+    args.final_state.Write(state[i / KEY_STEP], i, row, slice);
   }
 )";
     delta->code_ += "}\n";
+    // Keep the stride constant in each specialized GPU program without
+    // relying on backend-specific local constant declaration syntax.
+    constexpr char stride_placeholder[] = "KEY_STEP";
+    const auto stride = std::to_string(key_step);
+    for (size_t at = delta->code_.find(stride_placeholder); at != std::string::npos;
+         at = delta->code_.find(stride_placeholder, at + stride.size())) {
+      delta->code_.replace(at, sizeof(stride_placeholder) - 1, stride);
+    }
     builder.AddGpuOperation(delta_sources, delta_outputs, std::move(delta), "onnx_gated_delta_scan");
     plan.FloatOutput(y, storage);
     if (final) plan.Output(builder.Transpose(*final, BHWC(0, 1, 3, 2)), false);

@@ -3726,6 +3726,102 @@ fn check_resident_gather_block_quantized(
     Ok(())
 }
 
+fn check_gated_delta_prefill(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    // Forces large packed activation and slice-major state uploads and a
+    // key-parallel prefill on hardware with 32-lane Metal SIMD groups.
+    let (tokens, heads, query_heads, key, value) = (80, 4, 2, 64, 65);
+    let width = 2 * query_heads * key + heads * value;
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let mut tensor = |name, dtype, dimensions: &[usize]| {
+        graph.create_named_value(name, dtype, static_shape(dimensions.iter().copied()))
+    };
+    let input = tensor("x", DataType::Float16, &[tokens, width]);
+    let offsets = tensor("offsets", DataType::Int32, &[2]);
+    let beta = tensor("beta", DataType::Float32, &[tokens, heads]);
+    let past = tensor("past", DataType::Float32, &[1, heads, value, key]);
+    let y = tensor("y", DataType::Float16, &[tokens, heads, value]);
+    let present = tensor("present", DataType::Float32, &[1, heads, value, key]);
+    for id in [input, offsets, beta, past] {
+        graph.add_input(id);
+    }
+    graph.add_output(y);
+    graph.add_output(present);
+    let mut node = Node::new(
+        NodeId(0),
+        "GatedDeltaNet",
+        vec![
+            Some(input),
+            None,
+            None,
+            Some(offsets),
+            None,
+            Some(beta),
+            Some(past),
+        ],
+        vec![y, present],
+    );
+    node.domain = "com.microsoft".into();
+    node.attributes
+        .insert("scale".into(), Attribute::Float(1.0));
+    node.attributes
+        .insert("qk_l2_norm".into(), Attribute::Int(1));
+    node.attributes.insert(
+        "beta_activation".into(),
+        Attribute::String("sigmoid".into()),
+    );
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    let initial = (0..heads * value * key)
+        .map(|i| (i % 19) as f32 / 32.0)
+        .collect::<Vec<_>>();
+    let past = Tensor::from_f32(&[1, heads, value, key], &initial)?;
+    let beta = Tensor::from_f32(&[tokens, heads], &vec![0.0; tokens * heads])?;
+    let offsets = Tensor::from_raw(
+        DataType::Int32,
+        vec![2],
+        &[0i32.to_le_bytes(), (tokens as i32).to_le_bytes()].concat(),
+    )?;
+
+    let mut packed = vec![0.0; tokens * width];
+    let mut state = initial;
+    let mut expected = Vec::with_capacity(tokens * heads * value);
+    let encode = |x: f32| half::f16::from_f32(x).to_bits().to_le_bytes();
+    for token in 0..tokens {
+        for h in 0..query_heads {
+            let feature = (token * 5 + h * 13) % key;
+            packed[token * width + h * key + feature] = 1.0;
+            packed[token * width + (query_heads + h) * key + feature] = 1.0;
+        }
+        for h in 0..heads {
+            let feature = (token * 5 + (h / (heads / query_heads)) * 13) % key;
+            for v in 0..value {
+                let x = ((token + h * 7 + v) % 23) as f32 / 16.0 - 0.5;
+                packed[token * width + 2 * query_heads * key + h * value + v] = x;
+                let entry = &mut state[(h * value + v) * key + feature];
+                *entry += 0.5 * (x - *entry);
+                expected.extend(encode(*entry));
+            }
+        }
+    }
+    let input = Tensor::from_raw(
+        DataType::Float16,
+        vec![tokens, width],
+        &packed.into_iter().flat_map(encode).collect::<Vec<_>>(),
+    )?;
+    let outputs = session.run(&[
+        ("x", &input),
+        ("offsets", &offsets),
+        ("beta", &beta),
+        ("past", &past),
+    ])?;
+    anyhow::ensure!(outputs[0].as_bytes() == expected && outputs[1].to_vec_f32() == state);
+    println!("PASS: strict GatedDeltaNet wide prefill preserves activation and replay state");
+    Ok(())
+}
+
 fn check_packed_ssm(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -14756,6 +14852,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
     check_packed_ssm(build)?;
+    check_gated_delta_prefill(build)?;
     check_linear_attention(build)?;
     check_causal_conv_with_state(build)?;
     check_gather_block_quantized(build)?;
