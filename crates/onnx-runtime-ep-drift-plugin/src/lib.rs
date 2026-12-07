@@ -1071,6 +1071,7 @@ impl ExecutionProvider for DriftProvider {
                     | "RMSNormalization"
                     | "BatchNormalization"
                     | "InstanceNormalization"
+                    | "GroupNormalization"
             ) {
                 return float_inputs && region::Normalization::new(node, opset, shapes).is_some();
             }

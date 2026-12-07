@@ -151,6 +151,77 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_group_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let data = [
+        1., 2., 3., 4., 5., 6., -2., 4., 1., 7., 2., 1., 8., 8., 8., 8., 8., 8., 3., 6., -4., 0.,
+        2., -1.,
+    ];
+    let shape = [2, 4, 1, 3];
+    let input = Tensor::from_f32(&shape, &data)?;
+    for (opset, weights, bias) in [
+        (18, &[2., -1.][..], &[0.5, -0.25][..]),
+        (21, &[2., -1., 0.5, 3.][..], &[0.5, -0.25, 2., -2.][..]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), opset);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let w = graph.create_named_value("scale", DataType::Float32, static_shape([weights.len()]));
+        let b = graph.create_named_value("bias", DataType::Float32, static_shape([bias.len()]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        for value in [x, w, b] {
+            graph.add_input(value);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(w), Some(b)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        graph.insert_node(node);
+        let scale = Tensor::from_f32(&[weights.len()], weights)?;
+        let offset = Tensor::from_f32(&[bias.len()], bias)?;
+        let output = build(graph)?.run(&[("x", &input), ("scale", &scale), ("bias", &offset)])?;
+        let mut expected = Vec::new();
+        for (group, values) in data.chunks_exact(6).enumerate() {
+            let mean = values.iter().sum::<f32>() / 6.;
+            let variance = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / 6.;
+            for (j, value) in values.iter().enumerate() {
+                let affine = if opset == 18 {
+                    group % 2
+                } else {
+                    group % 2 * 2 + j / 3
+                };
+                expected.push(
+                    (value - mean) / (variance + 0.25).sqrt() * weights[affine] + bias[affine],
+                );
+            }
+        }
+        let actual = output[0].to_vec_f32();
+        anyhow::ensure!(
+            output[0].shape == shape
+                && actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+            "strict GroupNormalization-{opset} expected {expected:?}, got {actual:?}"
+        );
+        println!("PASS: strict FP32 GroupNormalization-{opset} with runtime affine tensors");
+    }
+    Ok(())
+}
+
 fn check_center_crop_pad(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -4002,6 +4073,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_reverse_sequence(build)?;
     check_lp_pool(build)?;
     check_center_crop_pad(build)?;
+    check_group_normalization(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

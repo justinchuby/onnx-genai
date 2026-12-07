@@ -60,7 +60,9 @@ The FP32 reduction kernels accept static input tensors up to rank four and
 specialize to attribute or runtime axes. Global average/max pooling and
 global Lp pooling for p = 1 or 2 reuse those reductions. The FP32 normalization
 kernels support the primary output of LayerNormalization, RMSNormalization,
-InstanceNormalization and inference-mode BatchNormalization. LpNormalization
+InstanceNormalization and inference-mode BatchNormalization. GroupNormalization
+uses per-group scale and bias in opsets 18–20 and per-channel scale and bias
+from opset 21. LpNormalization
 supports L1 and L2 normalization along any valid axis. FP32 LRN supports
 rank-two through rank-four inputs and odd or even channel windows. FP32 CumSum and
 CumProd (opset 26) accept runtime INT32 or INT64 axes and support the reverse

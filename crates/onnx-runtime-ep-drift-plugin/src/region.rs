@@ -1092,6 +1092,7 @@ enum NormKind {
     Layer,
     Rms,
     Instance,
+    Group,
     Batch,
 }
 
@@ -1101,6 +1102,7 @@ pub(super) struct Normalization {
     output: Vec<usize>,
     matrix: [i32; 4],
     channel_shape: [i32; 4],
+    grouped_affine: Option<[i32; 4]>,
     epsilon: f32,
 }
 
@@ -1110,6 +1112,7 @@ impl Normalization {
             "LayerNormalization" if opset >= 17 => NormKind::Layer,
             "RMSNormalization" if opset >= 23 => NormKind::Rms,
             "InstanceNormalization" if opset >= 6 => NormKind::Instance,
+            "GroupNormalization" if opset >= 18 => NormKind::Group,
             "BatchNormalization" if opset >= 7 => NormKind::Batch,
             _ => return None,
         };
@@ -1123,7 +1126,7 @@ impl Normalization {
         if !match kind {
             NormKind::Layer => matches!(shapes.len(), 2 | 3),
             NormKind::Rms => shapes.len() == 2,
-            NormKind::Instance => shapes.len() == 3,
+            NormKind::Instance | NormKind::Group => shapes.len() == 3,
             NormKind::Batch => shapes.len() == 5,
         } {
             return None;
@@ -1133,12 +1136,21 @@ impl Normalization {
         };
         let mut axis = -1;
         let mut epsilon = 1e-5;
+        let mut groups = None;
         for (name, value) in &node.attributes {
             match name.as_str() {
                 "axis" if matches!(kind, NormKind::Layer | NormKind::Rms) => {
                     axis = value.as_int()?
                 }
                 "epsilon" => epsilon = value.as_float()?,
+                "num_groups" if kind == NormKind::Group => {
+                    groups = usize::try_from(value.as_int()?)
+                        .ok()
+                        .filter(|&groups| groups != 0);
+                }
+                "stash_type"
+                    if kind == NormKind::Group && opset >= 21 && value.as_int() == Some(1) => {}
+
                 "stash_type"
                     if matches!(kind, NormKind::Layer | NormKind::Rms)
                         && value.as_int() == Some(1) => {}
@@ -1158,7 +1170,28 @@ impl Normalization {
             .collect::<Option<Vec<_>>>()?;
         use onnx_runtime_ir::gemm::{checked_elements, validate_bias};
         let mut channel_shape = [1; 4];
-        let matrix = if matches!(kind, NormKind::Batch | NormKind::Instance) {
+        let mut grouped_affine = None;
+        let matrix = if kind == NormKind::Group {
+            let [batch, channels, spatial @ ..] = input.as_slice() else {
+                return None;
+            };
+            let groups = groups?;
+            if spatial.is_empty() || !channels.is_multiple_of(groups) {
+                return None;
+            }
+            let affine_extent = if opset < 21 { groups } else { *channels };
+            if params.iter().any(|shape| shape != &[affine_extent]) {
+                return None;
+            }
+            let width = (channels / groups).checked_mul(checked_elements(spatial)?)?;
+            if opset < 21 {
+                grouped_affine = Some(bhwc(&[*batch, groups, width])?);
+                channel_shape = bhwc(&[groups, 1])?;
+            } else {
+                channel_shape[5 - input.len()] = i32::try_from(*channels).ok()?;
+            }
+            bhwc(&[batch.checked_mul(groups)?, width])?
+        } else if matches!(kind, NormKind::Batch | NormKind::Instance) {
             let [_, channels, spatial @ ..] = input.as_slice() else {
                 return None;
             };
@@ -1182,6 +1215,7 @@ impl Normalization {
             epsilon,
             matrix,
             channel_shape,
+            grouped_affine,
             inputs,
             output: input.clone(),
         })
@@ -1193,6 +1227,7 @@ impl Normalization {
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
         let out = self.inputs[0];
+        let affine_shape = self.grouped_affine.unwrap_or(out);
         let mut program = RegionProgram::new(self.inputs);
         let epsilon = program.constant(self.epsilon);
         let normalized = if self.kind == NormKind::Batch {
@@ -1223,24 +1258,32 @@ impl Normalization {
             let stdev = program.pointwise(8, stable, 0, reduced);
             let reciprocal = program.pointwise(2, numerator, stdev, reduced);
             let normalized = program.pointwise(1, centered, reciprocal, self.matrix);
-            program.pointwise(RESHAPE, normalized, 0, out)
+            program.pointwise(RESHAPE, normalized, 0, affine_shape)
         };
-        let channel_params = matches!(self.kind, NormKind::Batch | NormKind::Instance);
+        let channel_params = matches!(
+            self.kind,
+            NormKind::Batch | NormKind::Instance | NormKind::Group
+        );
         let scale = if channel_params {
             program.pointwise(RESHAPE, 1, 0, self.channel_shape)
         } else {
             1
         };
-        let scaled = program.pointwise(1, normalized, scale, out);
+        let scaled = program.pointwise(1, normalized, scale, affine_shape);
         let result = if shapes.len() >= 3 {
             let bias = if channel_params {
                 program.pointwise(RESHAPE, 2, 0, self.channel_shape)
             } else {
                 2
             };
-            program.pointwise(0, scaled, bias, out)
+            program.pointwise(0, scaled, bias, affine_shape)
         } else {
             scaled
+        };
+        let result = if affine_shape != out {
+            program.pointwise(RESHAPE, result, 0, out)
+        } else {
+            result
         };
         program.compile(
             backend,
