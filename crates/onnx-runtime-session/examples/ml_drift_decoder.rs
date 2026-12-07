@@ -3,7 +3,7 @@
 //! Accepts ONNX decoder-with-past models with the standard Optimum cache ports
 //! and a batch-one workload. CPU and plugin sessions get independent caches.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{DataType, Dim, Graph, RUNTIME_DOMAIN, SymbolId, as_static_shape};
+use onnx_runtime_ir::{DataType, Graph, RUNTIME_DOMAIN, as_static_shape};
 use onnx_runtime_loader::{OnnxLoadLimits, WeightStore, load_model_with_weights};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use onnx_runtime_tracer::TraceContext;
@@ -27,36 +27,15 @@ fn invalid(message: impl Into<String>) -> IoError {
     IoError::new(ErrorKind::InvalidData, message.into())
 }
 
-fn bind_symbol(
-    bindings: &mut HashMap<SymbolId, usize>,
-    dim: Dim,
-    value: usize,
-    name: &str,
-) -> Result<()> {
-    match dim {
-        Dim::Static(actual) if actual != value => Err(invalid(format!(
-            "decoder {name} expects extent {actual}, got {value}"
-        ))
-        .into()),
-        Dim::Symbolic(id) if bindings.get(&id).is_some_and(|&previous| previous != value) => {
-            Err(invalid(format!(
-                "decoder {name} has conflicting bindings for {id:?}"
-            ))
-            .into())
-        }
-        Dim::Symbolic(id) => {
-            bindings.insert(id, value);
-            Ok(())
-        }
-        Dim::Static(_) => Ok(()),
-    }
-}
-
-fn specialize(mut graph: Graph, query: usize, past: usize) -> Result<Graph> {
+fn decoder_dimensions(
+    graph: &Graph,
+    query: usize,
+    past: usize,
+) -> Result<Vec<(&str, usize, usize)>> {
     let total = query
         .checked_add(past)
         .ok_or_else(|| invalid("query plus past overflows"))?;
-    let mut bindings = HashMap::new();
+    let mut dimensions = Vec::new();
     for &id in &graph.inputs {
         if graph.initializers.contains_key(&id) {
             continue;
@@ -76,8 +55,7 @@ fn specialize(mut graph: Graph, query: usize, past: usize) -> Result<Graph> {
             ))
             .into());
         }
-        bind_symbol(&mut bindings, value.shape[0], 1, name)?;
-        bind_symbol(&mut bindings, value.shape[time_axis], length, name)?;
+        dimensions.extend([(name, 0, 1), (name, time_axis, length)]);
     }
     for &id in &graph.outputs {
         let value = graph.value(id);
@@ -94,19 +72,9 @@ fn specialize(mut graph: Graph, query: usize, past: usize) -> Result<Graph> {
             ))
             .into());
         }
-        bind_symbol(&mut bindings, value.shape[0], 1, name)?;
-        bind_symbol(&mut bindings, value.shape[time_axis], length, name)?;
+        dimensions.extend([(name, 0, 1), (name, time_axis, length)]);
     }
-    for value in graph.values.values_mut() {
-        for dim in &mut value.shape {
-            if let Dim::Symbolic(symbol) = *dim
-                && let Some(&extent) = bindings.get(&symbol)
-            {
-                *dim = Dim::Static(extent);
-            }
-        }
-    }
-    Ok(graph)
+    Ok(dimensions)
 }
 
 fn inputs(
@@ -205,7 +173,11 @@ fn run_stage(
         return Err(invalid("shared KV requires strict ML Drift Metal execution").into());
     }
     let host = Arc::new(CpuExecutionProvider::new()?);
-    let mut builder = InferenceSession::builder().model_graph(graph, weights);
+    let mut builder = InferenceSession::builder();
+    for (port, axis, extent) in decoder_dimensions(&graph, tokens.len(), past)? {
+        builder = builder.dimension_override(port, axis, extent);
+    }
+    builder = builder.model_graph(graph, weights);
     builder = if let Some((path, device_label)) = plugin {
         let registration = (device_label != "mlx").then(|| format!("ml_drift:{device_label}"));
         let provider = PluginExecutionProvider::new(
@@ -500,9 +472,8 @@ fn main() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let (source, weights) = load_model_with_weights(&model, &OnnxLoadLimits::default())?;
-    let prefill_graph = specialize(source.clone(), prompt.len(), 0)?;
     let mut cpu_previous = run_stage(
-        prefill_graph.clone(),
+        source.clone(),
         weights.clone(),
         None,
         &prompt,
@@ -511,7 +482,7 @@ fn main() -> Result<()> {
         repeats,
     )?;
     let mut plugin_previous = run_stage(
-        prefill_graph,
+        source.clone(),
         weights.clone(),
         Some((&plugin, device_label)),
         &prompt,
@@ -536,9 +507,8 @@ fn main() -> Result<()> {
             .len()
             .checked_add(index)
             .ok_or_else(|| invalid("cache length plus decode steps overflows"))?;
-        let decode_graph = specialize(source.clone(), 1, past)?;
         let cpu_output = run_stage(
-            decode_graph.clone(),
+            source.clone(),
             weights.clone(),
             None,
             &[token],
@@ -547,7 +517,7 @@ fn main() -> Result<()> {
             repeats,
         )?;
         let plugin_output = run_stage(
-            decode_graph,
+            source.clone(),
             weights.clone(),
             Some((&plugin, device_label)),
             &[token],

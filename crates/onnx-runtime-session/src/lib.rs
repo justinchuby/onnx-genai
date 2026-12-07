@@ -44,6 +44,7 @@ pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
 pub use onnx_runtime_loader::OnnxLoadLimits;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+mod shape_specialization;
 mod sibling_storage;
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
@@ -229,6 +230,9 @@ mod error {
 
         #[error("input not found: {name}")]
         InputNotFound { name: String },
+
+        #[error("invalid model dimension overrides: {0}")]
+        InvalidDimensionOverrides(String),
 
         #[error("unknown session option: {key}")]
         UnknownOption { key: String },
@@ -674,6 +678,7 @@ enum ModelGraphSource {
 /// Builder for advanced session configuration (§20.6).
 #[derive(Default)]
 pub struct SessionBuilder {
+    dimension_overrides: Vec<(String, usize, usize)>,
     load_limits: onnx_runtime_loader::OnnxLoadLimits,
     sibling_storage: Option<SiblingStoragePolicy>,
     model_path: Option<PathBuf>,
@@ -695,6 +700,19 @@ pub struct SessionBuilder {
 }
 
 impl SessionBuilder {
+    /// Fix a named model input or output axis at build time. Every occurrence
+    /// of the same ONNX dimension symbol takes the supplied extent.
+    /// A session built this way accepts inputs consistent with that shape.
+    pub fn dimension_override(
+        mut self,
+        port: impl Into<String>,
+        axis: usize,
+        extent: usize,
+    ) -> Self {
+        self.dimension_overrides.push((port.into(), axis, extent));
+        self
+    }
+
     /// Coarse limits applied before ONNX decoding and model expansion.
     /// These do not govern caller-created IR graphs or total process RSS.
     pub fn load_limits(mut self, limits: onnx_runtime_loader::OnnxLoadLimits) -> Self {
@@ -1082,6 +1100,8 @@ impl SessionBuilder {
             }
         };
         executor::prepare_execution(&mut graph)?;
+        shape_specialization::apply(&mut graph, &self.dimension_overrides)?;
+
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
             let names =

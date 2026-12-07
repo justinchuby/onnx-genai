@@ -1,5 +1,10 @@
 # ONNX decoder validation
 
+The validation executable uses `SessionBuilder::dimension_override` to fix
+the model's batch, query and cache dimensions before provider compilation.
+Each binding names a model port and axis. The Session applies the supplied
+extent throughout the graph wherever that ONNX dimension symbol occurs.
+
 The Session example compares standalone CPU with the ML Drift plugin on one
 multi-token prefill and one cached, single-token decode. Each Session receives
 its own prefill-produced key/value tensors. The example compares all logits
