@@ -2577,11 +2577,13 @@ nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t sca
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
-                                 const int32_t *batch_map,
+                                 const int32_t *batch_map, int32_t lower, int32_t upper,
                                  char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!dimensions || !batch_map) {
+    if (!dimensions || !batch_map ||
+        !((lower == 0 && upper == 0) ||
+          (lower == -128 && upper == 127) || (lower == 0 && upper == 255))) {
       throw std::invalid_argument("ML Drift MatMulInteger requires geometry and batch indices");
     }
     const int32_t left_batch = dimensions[0], right_batch = dimensions[1];
@@ -2623,12 +2625,33 @@ nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
     const auto output = builder.AddTensor(output_shape, DataType::kInt32);
     const BHWC map_shape(1, 1, output_batch, 2);
     const auto map = builder.AddTensor(map_shape, DataType::kInt32);
+    std::vector<TensorHandle> sources{left, right, az, bz, map};
+    graph->input_ports = {{left_shape, DataType::kInt32}, {right_shape, DataType::kInt32},
+                          {az_shape, DataType::kInt32}, {bz_shape, DataType::kInt32},
+                          {map_shape, DataType::kInt32}};
     auto op = std::make_unique<GPUOperation>();
     op->AddSrcTensor("left", left.tensor_desc);
     op->AddSrcTensor("right", right.tensor_desc);
     op->AddSrcTensor("az", az.tensor_desc);
     op->AddSrcTensor("bz", bz.tensor_desc);
     op->AddSrcTensor("map", map.tensor_desc);
+    if (lower < upper) {
+      const BHWC scalar(1, 1, 1, 1);
+      const auto a_scale = builder.AddTensor(az_shape, DataType::kFloat32);
+      const auto b_scale = builder.AddTensor(bz_shape, DataType::kFloat32);
+      const auto ys = builder.AddTensor(scalar, DataType::kFloat32);
+      const auto yz = builder.AddTensor(scalar, DataType::kInt32);
+      for (const auto &tensor : {a_scale, b_scale, ys, yz}) sources.push_back(tensor);
+      graph->input_ports.insert(graph->input_ports.end(), {
+          {az_shape, DataType::kFloat32}, {bz_shape, DataType::kFloat32},
+          {scalar, DataType::kFloat32}, {scalar, DataType::kInt32}});
+      op->AddSrcTensor("a_scale", a_scale.tensor_desc);
+      op->AddSrcTensor("b_scale", b_scale.tensor_desc);
+      op->AddSrcTensor("ys", ys.tensor_desc);
+      op->AddSrcTensor("yz", yz.tensor_desc);
+      op->args_.AddInt("lower", lower);
+      op->args_.AddInt("upper", upper);
+    }
     op->AddDstTensor("dst", output.tensor_desc);
     op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
     op->code_ = R"(
@@ -2666,22 +2689,39 @@ MAIN_FUNCTION($0) {
     }
   }
   args.dst::type result;
+)";
+    if (lower < upper) {
+      op->code_ += R"(
+  float4 a_scales = args.a_scale.Read(0, az_batch, az_row / 4, 0);
+  float4 b_scales = args.b_scale.Read(0, bz_batch, bz_slice, 0);
+  float4 y_scales = args.ys.Read(0, 0, 0, 0);
+  args.yz::type output_zeros = args.yz.Read(0, 0, 0, 0);
+  int offset = output_zeros.x;
+  for (int lane = 0; lane < 4; ++lane) {
+    int b_lane = lane;
+    if (args.b_scale.Channels() == 1) { b_lane = 0; }
+    float ratio = (a_scales[az_row % 4] * b_scales[b_lane]) / y_scales.x;
+    float quotient = ucl::Convert<float>(ucl::Reinterpret<uint, int>(acc[lane])) * ratio;
+)";
+      op->code_ += QuantizedCode("args.lower", "args.upper", "offset", "result[lane]");
+    } else {
+      op->code_ += R"(
   for (int lane = 0; lane < 4; ++lane) {
     result[lane] = ucl::Reinterpret<uint, int>(acc[lane]);
+)";
+    }
+    op->code_ += R"(
   }
   args.dst.Write(result, row, batch, s, 0);
 }
 )";
-    builder.AddGpuOperation({left, right, az, bz, map}, output, std::move(op),
-                            "onnx_matmul_integer");
-    graph->inputs = {left.id, right.id, az.id, bz.id, map.id};
+    builder.AddGpuOperation(sources, output, std::move(op),
+                            lower < upper ? "onnx_qlinear_matmul" : "onnx_matmul_integer");
+    for (const auto &source : sources) graph->inputs.push_back(source.id);
     graph->outputs = {output.id};
-    graph->input_ports = {{left_shape, DataType::kInt32}, {right_shape, DataType::kInt32},
-                          {az_shape, DataType::kInt32}, {bz_shape, DataType::kInt32},
-                          {map_shape, DataType::kInt32}};
     graph->output_ports = {{output_shape, DataType::kInt32}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift MatMulInteger",
+    nxrt_drift::Check("Finalize ML Drift quantized MatMul",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

@@ -387,7 +387,7 @@ impl Kernel for AffineKernel {
     }
 }
 
-unsafe fn write_codes(output: *mut u8, dtype: DataType, codes: &[i32]) {
+pub(super) unsafe fn write_codes(output: *mut u8, dtype: DataType, codes: &[i32]) {
     // SAFETY: the caller supplies a dense output with the storage required by dtype.
     unsafe {
         match dtype {

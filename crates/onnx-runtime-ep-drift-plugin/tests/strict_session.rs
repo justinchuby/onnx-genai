@@ -911,6 +911,107 @@ fn check_matmul_integer(
     Ok(())
 }
 
+fn check_qlinear_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    for (
+        ashape,
+        a,
+        azshape,
+        az,
+        a_scale,
+        bshape,
+        b,
+        bzshape,
+        bz,
+        b_scale,
+        yshape,
+        y_dtype,
+        y_zero,
+        y_scale,
+        expected,
+    ) in [
+        (
+            vec![2, 3],
+            vec![11, 7, 3, 10, 6, 2],
+            vec![2],
+            vec![12, 10],
+            vec![0.5, 2.],
+            vec![3, 2],
+            vec![1, 4, 2, 5, 3, 6],
+            vec![2],
+            vec![0, 1],
+            vec![0.25, 1.],
+            vec![2, 2],
+            DataType::Int8,
+            251,
+            0.25,
+            vec![232, 128, 187, 128],
+        ),
+        (
+            vec![3],
+            vec![1, 2, 0],
+            vec![],
+            vec![0],
+            vec![1.],
+            vec![2, 3, 2],
+            vec![1, 2, 1, 2, 0, 0, 2, 3, 1, 1, 1, 0],
+            vec![],
+            vec![0],
+            vec![1.],
+            vec![2, 2],
+            DataType::Uint8,
+            128,
+            2.,
+            vec![130, 131, 130, 130],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let a = Tensor::from_raw(DataType::Uint8, ashape, &a)?;
+        let az = Tensor::from_raw(DataType::Uint8, azshape.clone(), &az)?;
+        let a_scale = Tensor::from_f32(&azshape, &a_scale)?;
+        let b = Tensor::from_raw(DataType::Int8, bshape, &b)?;
+        let bz = Tensor::from_raw(DataType::Int8, bzshape.clone(), &bz)?;
+        let b_scale = Tensor::from_f32(&bzshape, &b_scale)?;
+        let y_scale = Tensor::from_f32(&[], &[y_scale])?;
+        let yz = Tensor::from_raw(y_dtype, vec![], &[y_zero])?;
+        let feeds = [
+            ("a", &a),
+            ("as", &a_scale),
+            ("az", &az),
+            ("b", &b),
+            ("bs", &b_scale),
+            ("bz", &bz),
+            ("ys", &y_scale),
+            ("yz", &yz),
+        ];
+        let slots = feeds
+            .iter()
+            .map(|(name, tensor)| {
+                let id = graph.create_named_value(
+                    *name,
+                    tensor.dtype,
+                    static_shape(tensor.shape.clone()),
+                );
+                graph.add_input(id);
+                Some(id)
+            })
+            .collect();
+        let output = graph.create_named_value("y", y_dtype, static_shape(yshape.clone()));
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), "QLinearMatMul", slots, vec![output]));
+        let actual = build(graph)?.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].shape == yshape && actual[0].as_bytes() == expected,
+            "strict QLinearMatMul {y_dtype:?}: got {:?}, expected {expected:?}",
+            actual[0].as_bytes()
+        );
+        println!("PASS: strict QLinearMatMul with {y_dtype:?} output");
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2556,6 +2657,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_quantize(build)?;
     check_dynamic_quantize(build)?;
     check_matmul_integer(build)?;
+    check_qlinear_matmul(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

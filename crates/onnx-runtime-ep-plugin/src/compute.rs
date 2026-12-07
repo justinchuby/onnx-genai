@@ -5734,8 +5734,9 @@ fn infer_shapes(
                     inputs.len()
                 ));
             }
-            let shape = matmul_output_shape(inputs[0].shape, inputs[3].shape)?;
-            Ok(vec![shape])
+            let geometry =
+                onnx_runtime_ir::matmul::Geometry::new(inputs[0].shape, inputs[3].shape)?;
+            Ok(vec![geometry.output_shape()])
         }
 
         ShapeInference::Gemm {

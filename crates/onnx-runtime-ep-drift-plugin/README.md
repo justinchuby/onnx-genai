@@ -77,6 +77,9 @@ and uses both to produce UINT8 codes within the same backend graph.
 MatMulInteger accepts INT8 and UINT8 inputs, promotes vectors and broadcasts
 batch dimensions. Its GPU accumulation wraps at 32 bits. Zero points may be
 scalar, shared row or column vectors, or one such vector per operand batch.
+QLinearMatMul shares that integer kernel and requantizes inside the same GPU
+dispatch. It accepts FP32 scales with matching scalar or row/column input zero
+points, scalar output parameters, and INT8 or UINT8 output.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

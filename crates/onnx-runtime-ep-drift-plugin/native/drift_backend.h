@@ -210,9 +210,10 @@ nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t sca
 
 // MatMulInteger takes widened INT32 codes and zero points and emits INT32 accumulators.
 // The batch map pairs left and right batch indices for each output batch.
+// Nonzero output bounds select QLinearMatMul with three scales and an output zero point.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
-                                 const int32_t *batch_map,
+                                 const int32_t *batch_map, int32_t lower, int32_t upper,
                                  char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

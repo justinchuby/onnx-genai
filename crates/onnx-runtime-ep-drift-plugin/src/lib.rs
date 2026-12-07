@@ -902,7 +902,7 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
-            if node.op_type == "MatMulInteger" {
+            if matches!(node.op_type.as_str(), "MatMulInteger" | "QLinearMatMul") {
                 return matmul_integer::MatMulInteger::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
