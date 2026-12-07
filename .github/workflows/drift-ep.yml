@@ -122,6 +122,68 @@ jobs:
           name: drift-${{ matrix.os }}
           path: drift-artifacts
 
+  ios:
+    name: Drift iOS ARM64 (cross-build)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-ios-arm64
+      cancel-in-progress: false
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Build iOS Metal backend and strict Session artifacts
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          rustup target add aarch64-apple-ios
+          mkdir -p drift-artifacts
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" metal \
+            drift-artifacts/libnxrt_drift_metal.dylib -- --jobs=4 \
+            --platforms=@build_bazel_apple_support//platforms:ios_arm64 \
+            --apple_platform_type=ios --ios_minimum_os="$IPHONEOS_DEPLOYMENT_TARGET"
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $ios_sdk"
+          cargo build --locked --release --target aarch64-apple-ios \
+            -p onnx-runtime-ep-drift-plugin --lib
+          cargo test --locked --release --target aarch64-apple-ios \
+            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
+            --message-format=json-render-diagnostics > drift-ios-artifacts.jsonl
+          cp target/aarch64-apple-ios/release/libonnx_runtime_ep_drift_plugin.dylib drift-artifacts/
+          python3 - <<'PYTHON'
+          import json
+          import shutil
+
+          with open("drift-ios-artifacts.jsonl", encoding="utf-8") as artifacts:
+              executables = [
+                  event["executable"]
+                  for event in map(json.loads, artifacts)
+                  if event["reason"] == "compiler-artifact"
+                  and event["target"]["name"] == "strict_session"
+                  and event["target"]["kind"] == ["test"]
+                  and event["executable"]
+              ]
+          if len(executables) != 1:
+              raise SystemExit(f"expected one iOS strict Session executable, got {executables}")
+          shutil.copy2(executables[0], "drift-artifacts/strict_session")
+          PYTHON
+          for artifact in drift-artifacts/*; do
+            test "$(xcrun lipo -archs "$artifact")" = arm64
+            xcrun vtool -show-build "$artifact" | grep -E '^[[:space:]]*platform IOS$'
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-ios-arm64
+          path: drift-artifacts
+
   android:
     name: Drift Android ARM64 (cross-build)
     concurrency:

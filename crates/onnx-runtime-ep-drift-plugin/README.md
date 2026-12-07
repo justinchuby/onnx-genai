@@ -8,11 +8,17 @@ can use ordinary host bindings or Metal shared bindings for supported dense
 FP32 tensors. See [platform evidence](native/README.md#platform-evidence) for
 validated backend and device combinations.
 
-The deployable Session plugin is built from `src/`. It loads the native GPU
-backend built from `native/`. The strict Session integration test lives in
-`tests/`, and the decoder performance benchmark is a Cargo bench in the
-Session crate. Applications use the same Session or native GenAI APIs that
-the validation targets exercise.
+The deployable Session plugin is built from [`src/lib.rs`](src/lib.rs) and
+loads the GPU backend built from [`native/`](native/). The nxrt
+`SessionBuilder` loads the plugin through `PluginExecutionProvider`.
+Native GenAI applications can load a model package through
+`Engine::from_dir` and call `Engine::generate`. For Metal packages that use
+device-owned KV, set `EngineConfig::native_shared_kv_axes` alongside the
+plugin device to declare the cache axes. The package acceptance test
+exercises that configuration end to end, including prefill, cached decode
+and reuse across requests. The strict Session coverage lives in
+[`tests/strict_session.rs`](tests/strict_session.rs), and decoder performance
+is measured by the Session crate's `ml_drift_decoder` Cargo benchmark.
 
 Native GenAI callers can set `require_full_graph: true` on
 `NativeDecodeDevice::Plugin` and use the
@@ -47,6 +53,18 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
   NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/release/libonnx_runtime_ep_drift_plugin.dylib" \
   NXRT_ML_DRIFT_TEST_DEVICE=metal \
   cargo test --locked --release -p onnx-runtime-ep-drift-plugin --test strict_session -- --ignored --nocapture
+```
+
+Verify native GenAI package loading and generation with the same Metal
+libraries.
+
+```sh
+NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal.dylib \
+  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/release/libonnx_runtime_ep_drift_plugin.dylib" \
+  cargo test --locked --release -p onnx-genai-engine --no-default-features \
+    --features native-backend --lib -- \
+    native_decode_device::tests::engine_external_kv_runs_declared_workflow_and_releases_scheduler \
+    --exact --ignored --nocapture
 ```
 
 The plugin library provides `shared_tensor::SharedBackend` for callers that
