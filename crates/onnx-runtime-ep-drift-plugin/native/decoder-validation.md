@@ -534,6 +534,18 @@ CPU at `1, 42, 314` with maximum absolute logit errors of 0.000118,
 0.000074 and 0.000055. The remaining small submissions are embedding Gather
 and a separate INT64-to-FP32 conversion.
 
+The uninstrumented M1 Max comparison used the same FP32 model and
+128-token prompt in Drift, MLX, MLX, Drift order. Each range contains
+two medians of nine executions with Session construction excluded.
+Both EPs ran one GPU partition with zero host nodes per phase. Drift
+used shared KV bindings and MLX used ordinary KV bindings.
+
+| Phase | Drift Metal | MLX |
+| --- | ---: | ---: |
+| Prefill | 22.569–22.789 ms | 23.617–23.889 ms |
+| Cached decode 1 | 10.260–11.017 ms | 10.195–10.434 ms |
+| Cached decode 2 | 10.372–10.480 ms | 10.078–10.102 ms |
+
 ### Native GenAI validation after the matrix operator batch
 
 The native GenAI acceptance test used the pinned FP32 SmolLM2 ONNX export
