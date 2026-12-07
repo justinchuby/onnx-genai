@@ -69,6 +69,9 @@ when the caller permits unsorted output.
 DequantizeLinear supports scalar, per-axis and blocked FP32 scales, with
 optional matching zero points for INT8, UINT8, INT16, UINT16, INT4, UINT4
 and INT32 codes. Packed codes are expanded to INT32 for backend transfer.
+QuantizeLinear supports FP32 inputs and scales with the same granularity,
+round-to-nearest-even, and saturating INT4, UINT4, INT8, UINT8, INT16 or
+UINT16 outputs. The host bridge packs the integer output lanes into ONNX storage.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

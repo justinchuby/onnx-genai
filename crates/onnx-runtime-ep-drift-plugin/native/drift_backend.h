@@ -199,10 +199,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
 
-// Dequantization codes and optional zero point use signed INT32 wire lanes.
+// Integer codes and optional zero points use signed INT32 wire lanes.
+// lower < upper selects quantization and specifies its saturation bounds.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_dequantize(const int32_t input[4], const int32_t scale[4],
+nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t scale[4],
                              int32_t axis, int32_t block, int32_t zero,
+                                      int32_t lower, int32_t upper,
                              char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

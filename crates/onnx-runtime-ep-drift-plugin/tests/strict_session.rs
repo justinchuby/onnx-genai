@@ -672,6 +672,97 @@ fn check_dequantize(
     Ok(())
 }
 
+fn check_quantize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (dtype, data_shape, data, scale_shape, scales, zero, block, expected) in [
+        (
+            DataType::Uint8,
+            vec![1, 7],
+            vec![-1., 0.5, 1.5, 2.5, 3.5, 256., f32::NAN],
+            vec![],
+            vec![1.],
+            None,
+            0,
+            vec![0, 0, 2, 2, 4, 255, 0],
+        ),
+        (
+            DataType::Int16,
+            vec![2, 3],
+            vec![-1.25, 0.375, 1e6, 1.25, -0.375, -1e6],
+            vec![3],
+            vec![0.5, 0.25, 0.125],
+            Some(
+                [5_i16, -5, 0]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            ),
+            0,
+            [3_i16, -3, 32767, 7, -7, -32768]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            DataType::Int4,
+            vec![1, 5],
+            vec![-9., -2.5, 1.25, 3.75, 8.],
+            vec![1, 3],
+            vec![1., 0.5, 2.],
+            None,
+            2,
+            vec![0xe8, 0x72, 0x04],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let input =
+            graph.create_named_value("x", DataType::Float32, static_shape(data_shape.clone()));
+        let scale = graph.create_named_value(
+            "scale",
+            DataType::Float32,
+            static_shape(scale_shape.clone()),
+        );
+        let output = graph.create_named_value("y", dtype, static_shape(data_shape.clone()));
+        graph.add_input(input);
+        graph.add_input(scale);
+        graph.add_output(output);
+        let mut inputs = vec![Some(input), Some(scale)];
+        if zero.is_some() {
+            let id = graph.create_named_value("zero", dtype, static_shape(scale_shape.clone()));
+            graph.add_input(id);
+            inputs.push(Some(id));
+        }
+        let mut node = Node::new(NodeId(0), "QuantizeLinear", inputs, vec![output]);
+        if block > 0 {
+            node.attributes
+                .insert("block_size".into(), Attribute::Int(block));
+            node.attributes.insert(
+                "output_dtype".into(),
+                Attribute::Int(i64::from(dtype.to_onnx())),
+            );
+        }
+        graph.insert_node(node);
+        let input = Tensor::from_f32(&data_shape, &data)?;
+        let scale = Tensor::from_f32(&scale_shape, &scales)?;
+        let zero = match zero {
+            Some(data) => Some(Tensor::from_raw(dtype, scale_shape, &data)?),
+            None => None,
+        };
+        let mut feeds = vec![("x", &input), ("scale", &scale)];
+        if let Some(zero) = &zero {
+            feeds.push(("zero", zero));
+        }
+        let actual = build(graph)?.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].as_bytes() == expected,
+            "strict QuantizeLinear {dtype:?} block={block}: got {:?}, expected {expected:?}",
+            actual[0].as_bytes()
+        );
+        println!("PASS: strict QuantizeLinear {dtype:?} block={block}");
+    }
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2314,6 +2405,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_lp_normalization(build)?;
     check_lrn(build)?;
     check_dequantize(build)?;
+    check_quantize(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

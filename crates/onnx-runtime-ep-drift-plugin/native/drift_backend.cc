@@ -2367,20 +2367,23 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_dequantize(const int32_t input[4], const int32_t scale[4],
+nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t scale[4],
                              int32_t axis, int32_t block, int32_t zero,
+                                      int32_t lower, int32_t upper,
                              char *error, size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!input || !scale || axis < 0 || axis >= 4 || block <= 0) {
-      throw std::invalid_argument("ML Drift DequantizeLinear requires valid input and scale descriptors");
+    if (!input || !scale || axis < 0 || axis >= 4 || block <= 0 ||
+        (zero != 0 && zero != 1) || lower < -32768 || upper > 65535 ||
+        (lower >= upper && (lower != 0 || upper != 0))) {
+      throw std::invalid_argument("ML Drift affine quantization requires valid input and scale descriptors");
     }
     Channels(input, 4);
     Channels(scale, 4);
     for (int d = 0; d < 4; ++d) {
       const int32_t extent = d == axis ? 1 + (input[d] - 1) / block : input[d];
       if (scale[d] != 1 && scale[d] != extent) {
-        throw std::invalid_argument("ML Drift DequantizeLinear scale dimensions cannot map to the data");
+        throw std::invalid_argument("ML Drift affine quantization scale dimensions cannot map to the data");
       }
     }
     const BHWC shape(input[0], input[1], input[2], input[3]);
@@ -2388,10 +2391,13 @@ nxrt_drift_compile_dequantize(const int32_t input[4], const int32_t scale[4],
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto code = builder.AddTensor(shape, DataType::kInt32);
+    const bool quantize = lower < upper;
+    const auto input_type = quantize ? DataType::kFloat32 : DataType::kInt32;
+    const auto output_type = quantize ? DataType::kInt32 : DataType::kFloat32;
+    const auto code = builder.AddTensor(shape, input_type);
     const auto scale_tensor = builder.AddTensor(scale_shape, DataType::kFloat32);
-    const auto result = builder.AddTensor(shape, DataType::kFloat32);
-    graph->input_ports = {{shape, DataType::kInt32}, {scale_shape, DataType::kFloat32}};
+    const auto result = builder.AddTensor(shape, output_type);
+    graph->input_ports = {{shape, input_type}, {scale_shape, DataType::kFloat32}};
     std::vector<TensorHandle> sources{code, scale_tensor};
     auto op = std::make_unique<GPUOperation>();
     op->AddSrcTensor("code", code.tensor_desc);
@@ -2425,7 +2431,7 @@ MAIN_FUNCTION($0) {
   if (args.scale.Height() == 1) { sy = 0; }
   if (args.scale.Width() == 1) { sx = 0; }
   args.code::type codes = args.code.Read(x, y, s, b);
-  float4 result = ucl::Init<float4>(0.0f);
+  args.dst::type result = args.dst::zero_value;
   for (int lane = 0; lane < 4; ++lane) {
     int channel = s * 4 + lane;
     if (channel < args.dst.Channels()) {
@@ -2433,27 +2439,46 @@ MAIN_FUNCTION($0) {
       if (args.axis == 3) { sc = sc / args.block; }
       if (args.scale.Channels() == 1) { sc = 0; }
       float4 scales = args.scale.Read(sx, sy, sc / 4, sb);
-      int delta = codes[lane];
+      int offset = 0;
 )";
     if (zero) {
       op->code_ += R"(
       args.zero::type zero = args.zero.Read(sx, sy, sc / 4, sb);
-      delta -= zero[sc % 4];
+      offset = zero[sc % 4];
+)";
+    }
+    if (quantize) {
+      op->args_.AddInt("lower", lower);
+      op->args_.AddInt("upper", upper);
+      op->code_ += R"(
+      float quotient = codes[lane] / scales[sc % 4];
+      uint magnitude = ucl::Reinterpret<float, uint>(quotient) & 0x7fffffffu;
+      if (magnitude > 0x7f800000u) { quotient = 0.0f; }
+      float bounded = clamp(quotient, ucl::Convert<float>(args.lower - offset),
+                                     ucl::Convert<float>(args.upper - offset));
+      float integral = floor(bounded);
+      float fraction = bounded - integral;
+      bool odd = (ucl::Convert<int>(integral) & 1) != 0;
+      if (fraction > 0.5f || (fraction == 0.5f && odd)) { integral += 1.0f; }
+      result[lane] = ucl::Convert<int>(integral) + offset;
+)";
+    } else {
+      op->code_ += R"(
+      result[lane] = ucl::Convert<float>(codes[lane] - offset) * scales[sc % 4];
 )";
     }
     op->code_ += R"(
-      result[lane] = ucl::Convert<float>(delta) * scales[sc % 4];
     }
   }
   args.dst.Write(result, x, y, s, b);
 }
 )";
-    builder.AddGpuOperation(sources, result, std::move(op), "onnx_dequantize_linear");
+    builder.AddGpuOperation(sources, result, std::move(op), quantize ? "onnx_quantize_linear" : "onnx_dequantize_linear");
     for (const auto &source : sources) graph->inputs.push_back(source.id);
     graph->outputs = {result.id};
-    graph->output_ports = {{shape}};
+    graph->output_ports = {{shape, output_type}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift DequantizeLinear",
+    nxrt_drift::Check("Finalize ML Drift affine quantization",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
