@@ -625,8 +625,8 @@ MAIN_FUNCTION($0) {
         input_h = h * block + offset / block;
         input_w = w * block + offset % block;
       }
-      float4 packed = args.src.Read(input_h, input_channel, input_w / 4, batch);
-      result[lane] = packed[input_w % 4];
+      float4 packed_lanes = args.src.Read(input_h, input_channel, input_w / 4, batch);
+      result[lane] = packed_lanes[input_w % 4];
     }
   }
   args.dst.Write(result, h, channel, slice, batch);
@@ -685,8 +685,8 @@ MAIN_FUNCTION($0) {
       } else {
         src_c = clamp(src_c, 0, c - 1);
       }
-      float4 packed = args.src.Read(src_x, src_y, src_c / 4, src_b);
-      result[lane] = packed[src_c % 4];
+      float4 packed_lanes = args.src.Read(src_x, src_y, src_c / 4, src_b);
+      result[lane] = packed_lanes[src_c % 4];
     }
   }
   args.dst.Write(result, x, y, s, b);
@@ -1027,15 +1027,15 @@ static ml_drift::TensorHandle ProductScan(
   const int batches = axis == 0 ? 1 : shape.b;
   const int height = axis == 1 ? 1 : shape.h;
   const int width = axis == 2 ? 1 : shape.w;
-  const int packed = axis == 3 ? 1 : slices;
+  const int grid_slices = axis == 3 ? 1 : slices;
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
-  auto op = std::make_unique<FixedGridOperation>(int3(width * batches, height, packed));
+  auto op = std::make_unique<FixedGridOperation>(int3(width * batches, height, grid_slices));
   op->AddSrcTensor("src", source.tensor_desc);
   op->AddDstTensor("dst", output.tensor_desc);
   op->args_.AddInt("batches", batches);
   op->args_.AddInt("height", height);
   op->args_.AddInt("width", width);
-  op->args_.AddInt("packed", packed);
+  op->args_.AddInt("grid_slices", grid_slices);
   const char *coordinates[] = {"b", "y", "x", "s"};
   const char *limits[] = {"args.src.Batch()", "args.src.Height()",
                           "args.src.Width()", "args.src.Slices()"};
@@ -1048,7 +1048,7 @@ MAIN_FUNCTION($0) {
   int b = linear % args.batches;
   int y = ucl::GetGlobalId<1>();
   int s = ucl::GetGlobalId<2>();
-  if (x >= args.width || y >= args.height || s >= args.packed) return;
+  if (x >= args.width || y >= args.height || s >= args.grid_slices) return;
 )";
   const auto loop_start = [reverse](const std::string &variable, const std::string &count) {
     if (reverse) {
@@ -1119,11 +1119,11 @@ MAIN_FUNCTION($0) {
         int best_index = -1;
         float best_value = 0.0f;
         for (int in_slice = 0; in_slice < args.src.Slices(); ++in_slice) {
-          float4 packed = args.src.Read(x, y, in_slice, b);
+          float4 packed_lanes = args.src.Read(x, y, in_slice, b);
           for (int in_lane = 0; in_lane < 4; ++in_lane) {
             int index = in_slice * 4 + in_lane;
             if (index < args.src.Channels()) {
-              float candidate = packed[in_lane];
+              float candidate = packed_lanes[in_lane];
               uint bits = ucl::Reinterpret<float, uint>(candidate);
               uint key = bits ^ 0x80000000u;
               if ((bits & 0x80000000u) != 0u) key = ~bits;
@@ -1195,8 +1195,8 @@ MAIN_FUNCTION($0) {
         int src_y = args.axis == 1 ? i : y;
         int src_x = args.axis == 2 ? i : x;
         int src_c = args.axis == 3 ? i : c;
-        float4 packed = args.src.Read(src_x, src_y, src_c / 4, src_b);
-        float candidate = packed[src_c % 4];
+        float4 packed_lanes = args.src.Read(src_x, src_y, src_c / 4, src_b);
+        float candidate = packed_lanes[src_c % 4];
         bool better = args.minimum != 0 ? candidate < best : candidate > best;
         if (better || (args.last != 0 && candidate == best)) {
           best = candidate;
@@ -1316,9 +1316,9 @@ MAIN_FUNCTION($0) {
   const std::string read_y = axis == 1 ? "i" : "y";
   const std::string read_s = axis == 3 ? "i / 4" : "s";
   const std::string read_lane = axis == 3 ? "i % 4" : "lane";
-  op->code_ += "        float4 packed = args.src.Read(" + read_x + ", " +
+  op->code_ += "        float4 source_lanes = args.src.Read(" + read_x + ", " +
                read_y + ", " + read_s + ", b);\n";
-  op->code_ += "        float value = packed[" + read_lane + "];\n";
+  op->code_ += "        float value = source_lanes[" + read_lane + "];\n";
   op->code_ += R"(
         sum += value * value;
       }
@@ -1425,8 +1425,8 @@ MAIN_FUNCTION($0) {
       float sum = 0.0f;
       for (int h = max(0, top); h < min(args.src.Width(), top + args.kh); ++h) {
         for (int w = max(0, left); w < min(args.src.Channels(), left + args.kw); ++w) {
-          float4 packed = args.src.Read(h, c, w / 4, b);
-          float value = packed[w % 4];
+          float4 packed_lanes = args.src.Read(h, c, w / 4, b);
+          float value = packed_lanes[w % 4];
 )";
   if (power == 1) {
     op->code_ += "          sum += fabs(value);\n";
@@ -2805,8 +2805,8 @@ MAIN_FUNCTION($0) {
       int source_y = args.axis == 1 ? selected_index : y;
       int source_x = args.axis == 2 ? selected_index : x;
       int source_channel = args.axis == 3 ? selected_index * args.words + channel % args.words : channel;
-      int4 packed = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
-      result_values[lane] = packed[source_channel % 4];
+      int4 packed_lanes = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
+      result_values[lane] = packed_lanes[source_channel % 4];
     }
   }
   args.output.Write(result_values, x, y, slice, batch);
@@ -3562,8 +3562,8 @@ MAIN_FUNCTION($0) {
       int feature = slice * 4 + lane;
       if (feature < args.dst.Channels()) {
         args.weights::type words = args.weights.Read(feature, 0, word / 4, 0);
-        uint packed = ucl::Reinterpret<int, uint>(words[word % 4]);
-        int code = ucl::Convert<int>((packed >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+        uint packed_bits = ucl::Reinterpret<int, uint>(words[word % 4]);
+        int code = ucl::Convert<int>((packed_bits >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
         float4 scales = args.scale.Read(feature, 0, group / 4, 0);
         int zero = args.default_zero;
 )";
@@ -4541,8 +4541,8 @@ MAIN_FUNCTION($0) {
       if (axis != 0) op->code_ += "      remaining /= " + extent + ";\n";
     }
     op->code_ += R"(
-      int4 packed = args.src.Read(0, 0, source_index / 4);
-      words[lane] = packed[source_index % 4];
+      int4 packed_lanes = args.src.Read(0, 0, source_index / 4);
+      words[lane] = packed_lanes[source_index % 4];
     }
   }
   args.dst.Write(words, 0, 0, slice);
@@ -5009,8 +5009,8 @@ MAIN_FUNCTION($0) {
     int i = slice * 4 + lane;
     if (i >= args.dst.Channels()) continue;
     int word = i / 2;
-    uint packed = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    uint bits = (packed >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+    uint packed_bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+    uint bits = (packed_bits >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
     uint fraction = bits & 0x03ffu;
     uint sign = (bits & 0x8000u) << 16u;
     uint exponent = (bits >> 10u) & 31u;
@@ -5202,7 +5202,7 @@ MAIN_FUNCTION($0) {
   for (int lane = 0; lane < 4; ++lane) {
     int word = slice * 4 + lane;
     if (word >= args.dst.Channels()) continue;
-    uint packed = 0u;
+    uint packed_bits = 0u;
     for (int part = 0; part < 2; ++part) {
       int i = word * 2 + part;
       if (i >= args.batch_count) continue;
@@ -5228,9 +5228,9 @@ MAIN_FUNCTION($0) {
         if (saved.z >= -14) { exponent_base = ucl::Convert<uint>(saved.z + 14) << 10u; }
         encoded = sign | (exponent_base + truncated);
       }
-      packed |= encoded << ucl::Convert<uint>(16 * part);
+      packed_bits |= encoded << ucl::Convert<uint>(16 * part);
     }
-    result[lane] = ucl::Reinterpret<uint, int>(packed);
+    result[lane] = ucl::Reinterpret<uint, int>(packed_bits);
   }
   args.dst.Write(result, 0, 0, slice);
 }
@@ -5818,7 +5818,7 @@ MAIN_FUNCTION($0) {
     if (word >= args.dst.Channels()) continue;
     int width = args.bytes_per_element;
     if (width < 4) {
-      uint packed = 0u;
+      uint packed_bits = 0u;
       int per_word = 4 / width;
       uint bits_per_element = ucl::Convert<uint>(8 * width);
       uint mask = (1u << bits_per_element) - 1u;
@@ -5835,9 +5835,9 @@ MAIN_FUNCTION($0) {
         int bits = args.input.Read(0, 0, source_word / 4)[source_word % 4];
         uint shift = ucl::Convert<uint>(source % per_word) * bits_per_element;
         uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & mask;
-        packed |= value << (ucl::Convert<uint>(part) * bits_per_element);
+        packed_bits |= value << (ucl::Convert<uint>(part) * bits_per_element);
       }
-      result[lane] = ucl::Reinterpret<uint, int>(packed);
+      result[lane] = ucl::Reinterpret<uint, int>(packed_bits);
     } else {
       int words_per_element = width / 4;
       int element = word / words_per_element;
@@ -6806,7 +6806,7 @@ nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
 MAIN_FUNCTION($0) {
   int s = ucl::GetGlobalId<2>();
   if (s >= args.dst.Slices()) return;
-  int4 packed = ucl::Init<int4>(0);
+  int4 packed_lanes = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {
     int word_index = s * 4 + lane;
     if (word_index < args.dst.Channels()) {
@@ -6835,10 +6835,10 @@ MAIN_FUNCTION($0) {
 )";
     }
     op->code_ += R"(
-      packed[lane] = ucl::Reinterpret<uint, int>(word);
+      packed_lanes[lane] = ucl::Reinterpret<uint, int>(word);
     }
   }
-  args.dst.Write(packed, 0, 0, s);
+  args.dst.Write(packed_lanes, 0, 0, s);
 }
 )";
     builder.AddGpuOperation({zero}, output, std::move(op), "onnx_eye_like");
@@ -7070,8 +7070,8 @@ MAIN_FUNCTION($0) {
       int index = starts[lane];
       int bits = result[lane];
       while (index >= 0) {
-        int4 packed = args.values.Read(0, 0, index / 4);
-        int update = packed[index % 4];
+        int4 packed_lanes = args.values.Read(0, 0, index / 4);
+        int update = packed_lanes[index % 4];
 )";
     if (reduction == 0) {
       op->code_ += "        bits = update;\n";
