@@ -94,6 +94,8 @@ DeformConv runs 2-D FP32, FP16 and BF16 NCHW convolution with runtime offsets
 and optional mask and bias. Convolution groups and offset groups may differ.
 The GPU widens 16-bit ports to FP32, interpolates with zero padding, accumulates
 in one dispatch and rounds the output to its declared type.
+On Metal, FP32 arithmetic can flush subnormal values to zero, including
+BF16 subnormals widened for DeformConv.
 STFT frames and windows FP32 real or complex signals in the same GPU graph
 as the Fourier transform. It accepts runtime step, window and length controls.
 DFT runs FP32 real and complex transforms on the GPU with radix-2 FFT for
