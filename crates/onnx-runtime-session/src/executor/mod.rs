@@ -1264,3 +1264,6 @@ mod resources_tests;
 
 #[cfg(test)]
 mod source_catalog_tests;
+
+#[cfg(test)]
+mod metadata_output_shapes_tests;

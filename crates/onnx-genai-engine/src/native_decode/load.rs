@@ -263,7 +263,9 @@ impl NativeDecodeSession {
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
-            NativeDecodeDevice::Plugin { .. } => DevicePreference::Cpu,
+            NativeDecodeDevice::Plugin { .. } | NativeDecodeDevice::HybridExperts { .. } => {
+                DevicePreference::Cpu
+            }
         };
         let program_context = crate::native_model_source::NativeExecutorContext {
             device: device.clone(),
@@ -304,12 +306,13 @@ impl NativeDecodeSession {
         if let Some(admission) = options.external_mapping_admission {
             builder = builder.external_weight_mapping_admission(admission);
         }
-        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
+        let host = Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 options.cpu_resources,
             )
             .context("initialize session CPU execution provider and fallback resources")?,
         );
+        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
@@ -321,6 +324,13 @@ impl NativeDecodeSession {
                 ));
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
+        }
+        if matches!(&device, NativeDecodeDevice::HybridExperts { .. }) {
+            let (provider, resources) =
+                crate::native_decode_device::hybrid_expert_execution_provider(&device, host)?;
+            builder = builder
+                .execution_provider(provider)
+                .execution_resources(resources);
         }
         // A Plugin installs an envelope only after all its explicit native
         // arenas are prepared below; None retains its unscoped execution path.
@@ -594,7 +604,9 @@ impl NativeDecodeSession {
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
-            NativeDecodeDevice::Plugin { .. } => DevicePreference::Cpu,
+            NativeDecodeDevice::Plugin { .. } | NativeDecodeDevice::HybridExperts { .. } => {
+                DevicePreference::Cpu
+            }
         };
         let path = path.as_ref();
         let mut builder = InferenceSession::builder()
@@ -606,12 +618,13 @@ impl NativeDecodeSession {
         for file in native_decoder_weight_files(path)? {
             builder = builder.keyed_weight_file(file);
         }
-        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
+        let host = Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 Default::default(),
             )
             .context("initialize standalone CPU execution provider and fallback")?,
         );
+        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
@@ -623,6 +636,13 @@ impl NativeDecodeSession {
                 ));
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
+        }
+        if matches!(&device, NativeDecodeDevice::HybridExperts { .. }) {
+            let (provider, resources) =
+                crate::native_decode_device::hybrid_expert_execution_provider(&device, host)?;
+            builder = builder
+                .execution_provider(provider)
+                .execution_resources(resources);
         }
         // A Plugin installs an envelope only after all its explicit native
         // arenas are prepared below; None retains its unscoped execution path.

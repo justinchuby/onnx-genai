@@ -995,7 +995,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("original Native CPU placement"),
+        format!("{error:#}").contains("admitted Native placement Cpu"),
         "{error:#}"
     );
     let mut engine = Engine::from_prepared(prepared, policy).unwrap();

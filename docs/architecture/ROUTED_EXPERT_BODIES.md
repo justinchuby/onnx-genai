@@ -1,10 +1,11 @@
 # Independently placed expert bodies
 
 The CPU EP can retain one operator's routing and final reduction while placing
-explicit expert IDs on a tensor-body provider. This currently supports the
-SelectedLogits MoE pattern recognized from standard ONNX-29 GroupedMatMul,
-with FLOAT activations and either affine UINT4/affine UINT4 or GGUF Q4_0/Q4_0
-banks. Source alpha, beta, clipping,
+explicit expert IDs on a tensor-body provider. The SelectedLogits MoE pattern
+exports a complete interleaved first/activation/down body with FLOAT activations
+and either affine UINT4/affine UINT4 or GGUF Q4_0/Q4_0 banks. Independently routed
+packed projections export their own complete decoding/MatMul program, preserving
+the enclosing graph's separate gate/up/down and activation operations. Source alpha, beta, clipping,
 interleaved gate/up rows, threshold masking and multiplication order remain part
 of the proved source contract.
 
@@ -61,6 +62,35 @@ explicit placement refusal with the actual source encodings in the diagnostic.
 A complete plugin body claim does not imply general compilation or a single GPU
 kernel: the MLX packed path may execute eagerly or decode then call GEMM.
 
+## Independently routed packed projections
+
+`PackedGroupedMatMul` supports `Cached` placement over the source operation's
+original group indices. Its complete expert program is standard
+DequantizePacked-29 -> Transpose -> MatMul. The logical expert-major geometry,
+format and precise per-expert byte ranges come from the original bank metadata;
+no decoding format is relabeled or repacked. The exporter accepts the runtime's
+packed formats, including Q4_K; the selected provider must support the exported
+format and graph. FLOAT activation, decoded weights and outputs are required.
+Other placement policies currently return an explicit diagnostic for this
+projection path. Ordinary native execution retains its original support.
+
+This path does not fuse separate gate/up/down graphs into SelectedLogits or
+SoftmaxFirst semantics. Each projection reads its actual route IDs once, groups
+complete occurrences, gathers bounded tiles, executes its CPU or target experts,
+and scatters results into original output positions. Duplicate IDs, including
+more selections than experts, retain every occurrence. Source softmax, explicit
+activation, probability multiplication and reduction execute in their original
+graph order. Every output is staged until the whole projection succeeds.
+
+Original immutable inline owners and certified mapped sources share the same
+cache implementation as complete SelectedLogits bodies. Dynamic output extents are derived from actual input metadata through the
+ordinary graph-kernel shape protocol, validated against declared facts before
+output allocation. This does not create an output-owning sub-Executor. Workspace preparation
+shares the context-keyed scratch prefix cache; target live requirements must fit
+the operation's admitted lane. Zero expert/row/depth geometry keeps the native
+kernel's existing validation and read-free behavior rather than compiling a
+zero-work target body. Cached placement declines device graph capture.
+
 ## Explicit cost-based selection
 
 The configured IDs establish target eligibility; `StaticEligible` retains the
@@ -92,7 +122,7 @@ measurements before making a performance claim.
 
 `ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(encoded_bytes,
 cpu_miss_share, max_batch_rows)?)` opts into a bounded LRU of complete target
-programs per routed operator. Configure it through the same placement fork above. Eligibility still
+programs per compiled routed operator specialization. Configure it through the same placement fork above. Eligibility still
 comes from explicit expert IDs. This follows the hot-expert / CPU-miss split in
 [llama.cpp's MoE cache](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md).
 
@@ -309,3 +339,72 @@ region catalogs for QMoE, not this private pattern. Exposing consumed routes
 therefore does not by itself add residency guards, selective bank paging,
 device placement or overlap. Those steps must preserve the same probability,
 activation and reduction contracts without a second routing authority.
+
+## Engine hybrid expert placement
+
+`NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a
+strict plugin only for exported expert programs. It does not place the whole
+graph on the plugin or use ORT. Routing, independent projection boundaries,
+activations and model state remain with their original graph operations.
+The explicit choice requires Native support and rejects an ORT backend selection.
+
+```rust
+use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
+    NativePluginHostArenaCapacities};
+use onnx_runtime_ep_api::ExpertCachePolicy;
+
+let config = EngineConfig {
+    decode_backend: EngineDecodeBackend::Native,
+    native_device: Some(NativeDecodeDevice::HybridExperts {
+        library: plugin_library,
+        registration_name: None,
+        provider_name: plugin_provider,
+        device_label: plugin_device,
+        host_arenas: NativePluginHostArenaCapacities {
+            weights: 16 << 20,
+            session_workspace: 32 << 20,
+            step_workspace: 64 << 20,
+        },
+        cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
+    }),
+    ..Default::default()
+};
+```
+
+These numbers are explicit example capacities, not portable performance defaults.
+The cache allowance is **per compiled exporting operation specialization**: 120 independent projections
+configured with 2 MiB can retain up to 240 MiB of encoded operands, plus target
+programs and provider-derived storage. Different input-shape specializations can
+retain separate caches; they do not share a whole-model GPU memory allowance.
+An expert larger than its operation's cache allowance executes on CPU; choose a
+capacity appropriate to the original source geometry and measured device tier.
+
+Actual Host arenas, mapping admission and the initializer source catalog share
+the Engine's original Host authority. A target must export the Native arena
+factory and support each complete tensor graph it is asked to compile; target
+refusal or execution failure propagates rather than retrying that target work on
+CPU. Bare GGUF import accepts this CPU-primary placement, while retaining its
+refusal of unsupported whole-graph CUDA/plugin import paths. Existing parameter
+adapter and shared-KV capabilities remain explicitly admitted separately.
+
+The generic checkpoint probe accepts the same configuration before its positional
+model arguments:
+
+```sh
+native_checkpoint_probe --hybrid-experts \
+  /path/to/plugin.dylib PROVIDER DEVICE 2097152 0.5 8 \
+  16777216 33554432 67108864 \
+  model.gguf /tmp/fresh-hybrid-output 42949672960 32 100 200 300
+```
+
+The three final option values are Host weights/session/step arena bytes. Add
+`--plan-only` to compile without a forward. The plan records the exact placement;
+normal execution writes two complete logits rows with fixed teacher-forced
+inputs for an independent comparison. `--benchmark WARMUPS RUNS DECODE_STEPS`
+resets the same prefix between rounds, records synchronous prefill/decode wall
+and available process CPU time, and writes each complete logits row outside the
+measurement interval. It rejects empty/nonfinite or inconsistent repeated logits.
+Use the same binary, checkpoint, inputs and thread configuration for CPU and
+hybrid arms; inspect target traces separately to establish actual target calls.
+Successful graph construction or a CPU output alone does not establish target
+execution or a performance improvement.

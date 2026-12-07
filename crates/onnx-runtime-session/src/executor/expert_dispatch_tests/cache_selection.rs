@@ -324,9 +324,8 @@ fn configured_impl(
         observation: observation.clone(),
     });
     let cpu = host
-        .fork_with_expert_body_provider(
+        .fork_with_all_expert_body_provider(
             target,
-            vec![0, 1, 2],
             ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(bytes, share, max_rows).unwrap()),
         )
         .unwrap();
@@ -638,9 +637,8 @@ fn hardware_session(
         observation: observation.clone(),
     });
     let cpu = host
-        .fork_with_expert_body_provider(
+        .fork_with_all_expert_body_provider(
             target,
-            vec![0, 1, 2],
             ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(bytes, share, max_rows).unwrap()),
         )
         .unwrap();
@@ -665,3 +663,6 @@ impl Drop for CacheModelFiles {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[path = "cache_selection/packed_projection.rs"]
+mod packed_projection;
