@@ -325,6 +325,7 @@ impl NativeDecodeSession {
             registration_name,
             provider_name,
             require_full_graph,
+            dimension_overrides,
             host_arenas,
         } = device
         {
@@ -343,6 +344,9 @@ impl NativeDecodeSession {
                 Arc::clone(&cpu),
             )
             .context("initialize native plugin execution provider")?;
+            for (port, axis, extent) in dimension_overrides {
+                builder = builder.dimension_override(port, axis, extent);
+            }
             builder = builder.execution_provider(Arc::new(ep));
         }
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
@@ -494,9 +498,7 @@ impl NativeDecodeSession {
     /// and routed step inputs are bound from metadata rather than guessed from
     /// tensor shapes. The pipeline's native device-KV decoder (inc2b) uses this so
     /// an `inputs_embeds` decoder with no token input loads correctly.
-    #[cfg(not(feature = "native-cuda"))]
-    #[allow(dead_code)]
-    pub(crate) fn load_with_io(
+    pub fn load_with_io(
         path: impl AsRef<Path>,
         device: NativeDecodeDevice,
         io: Option<&DecoderAbi>,
@@ -645,6 +647,7 @@ impl NativeDecodeSession {
             registration_name,
             provider_name,
             require_full_graph,
+            dimension_overrides,
             host_arenas,
         } = device
         {
@@ -663,6 +666,9 @@ impl NativeDecodeSession {
                 Arc::clone(&cpu),
             )
             .context("initialize native plugin execution provider")?;
+            for (port, axis, extent) in dimension_overrides {
+                builder = builder.dimension_override(port, axis, extent);
+            }
             builder = builder.execution_provider(Arc::new(ep));
         }
         let session = builder.build().context("load native decoder model")?;

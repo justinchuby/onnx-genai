@@ -68,6 +68,7 @@ pub(crate) fn resolve_native_decode_device(
                         key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback") && value == "1"
                     },
                 ),
+                dimension_overrides: Vec::new(),
                 host_arenas: None,
             })?;
             log_resolved_native_decode_device(

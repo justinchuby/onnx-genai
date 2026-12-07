@@ -37,6 +37,8 @@ pub enum NativeDecodeDevice {
         provider_name: String,
         /// Require every executable node to be admitted by the selected plugin.
         require_full_graph: bool,
+        /// Explicit model port, axis and extent bindings for fixed-shape decoder compilation.
+        dimension_overrides: Vec<(String, usize, usize)>,
         /// None preserves the plugin's existing unscoped execution path.
         /// Some requires actual governed Host resources and all three arenas.
         host_arenas: Option<NativePluginHostArenaCapacities>,
@@ -150,6 +152,105 @@ mod tests {
                 require_full_graph
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires the SmolLM2 ONNX export, a Drift plugin, and a Metal device"]
+    fn drift_native_decoder_prefill_uses_one_metal_partition() -> anyhow::Result<()> {
+        use crate::NativeDecodeSession;
+
+        let model = std::env::var("NXRT_ML_DRIFT_TEST_DECODER")?;
+        let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
+            anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")
+        })?;
+        let tokens = [1, 42, 314, 209, 15, 7, 91, 12];
+        let mut dimension_overrides = Vec::new();
+        let mut kv_ports = Vec::new();
+        {
+            let (graph, _) = onnx_runtime_loader::load_model_with_weights(
+                std::path::Path::new(&model),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )?;
+            for &id in graph.inputs.iter().chain(&graph.outputs) {
+                if graph.initializers.contains_key(&id) {
+                    continue;
+                }
+                let port = graph.value(id).name.as_deref().unwrap_or_default();
+                let (axis, extent) = match port {
+                    "input_ids" | "position_ids" | "attention_mask" | "logits" => (1, tokens.len()),
+                    name if name.starts_with("past_key_values.") => {
+                        let suffix = name.strip_prefix("past_key_values.").unwrap();
+                        kv_ports.push((name.to_string(), format!("present.{suffix}")));
+                        (2, 0)
+                    }
+                    name if name.starts_with("present.") => (2, tokens.len()),
+                    _ => anyhow::bail!("unexpected SmolLM2 test port {port:?}"),
+                };
+                dimension_overrides
+                    .extend([(port.to_string(), 0, 1), (port.to_string(), axis, extent)]);
+            }
+        }
+        let (kv_inputs, kv_outputs) = kv_ports.into_iter().unzip();
+        let abi = onnx_genai_metadata::DecoderAbi {
+            token_input: Some("input_ids".into()),
+            attention_mask_input: Some("attention_mask".into()),
+            position_ids_input: Some("position_ids".into()),
+            logits_output: Some("logits".into()),
+            kv_inputs: Some(kv_inputs),
+            kv_outputs: Some(kv_outputs),
+            ..Default::default()
+        };
+        let mut decoder = NativeDecodeSession::load_with_io(
+            &model,
+            NativeDecodeDevice::Plugin {
+                library: plugin.into(),
+                registration_name: Some("ml_drift:metal".into()),
+                provider_name: "metal".into(),
+                require_full_graph: true,
+                dimension_overrides,
+                host_arenas: None,
+            },
+            Some(&abi),
+            None,
+        )?;
+        let graph = decoder.compiled_graph();
+        assert_eq!(graph.nodes.len(), 1);
+        let node = graph.nodes.values().next().unwrap();
+        assert_eq!(node.op_type, "NativePluginFused");
+        let placement = node.device.expect("Drift partition placement");
+        // The runtime's Apple GPU placement label is Mlx. The explicit
+        // ml_drift:metal registration also checks the loaded backend name.
+        assert_eq!(placement.device_type, onnx_runtime_ir::DeviceType::Mlx);
+
+        let actual = decoder.decode(&tokens, 0)?;
+        let mut reference =
+            NativeDecodeSession::load_with_io(model, NativeDecodeDevice::Cpu, Some(&abi), None)?;
+        let expected = reference.decode(&tokens, 0)?;
+        let actual = actual
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("Drift returned no logits"))?;
+        let expected = expected
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("CPU returned no logits"))?;
+        assert_eq!(actual.len(), expected.len());
+        let argmax = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(token, _)| token)
+        };
+        assert_eq!(argmax(actual), argmax(expected));
+        let max_error = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_error < 0.005, "prefill logit max error {max_error}");
+        println!(
+            "Metal prefill: one partition, greedy token {:?}, max logit error {max_error}",
+            argmax(actual)
+        );
+        Ok(())
     }
 
     #[test]

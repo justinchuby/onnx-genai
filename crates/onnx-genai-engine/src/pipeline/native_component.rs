@@ -1212,6 +1212,7 @@ fn load_native_component(
             provider_name,
             require_full_graph,
             host_arenas,
+            ..
         } => {
             if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
                 cpu.as_ref(),

@@ -13,7 +13,11 @@ Native GenAI callers can set `require_full_graph: true` on
 registration name `ml_drift:<backend>`. The Session then rejects a graph
 containing executable nodes the plugin cannot claim. For a plugin resolved
 from model configuration, `session.disable_cpu_ep_fallback=1` selects the
-same placement policy. Drift still requires concrete shapes for its GPU kernels.
+same placement policy. Drift requires concrete shapes for its GPU kernels.
+For a fixed workload, native decoder callers can supply
+`dimension_overrides` as model port, axis and extent triples. Use
+`NativeDecodeSession::load_with_io` to pass explicit decoder port roles
+for an export whose ports cannot be distinguished by shape alone.
 
 To exercise the physical GPU through the Session on macOS, first build the
 Metal backend using the pinned ML Drift checkout, then build the nxrt plugin

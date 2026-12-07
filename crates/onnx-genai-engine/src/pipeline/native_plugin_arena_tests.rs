@@ -45,6 +45,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         registration_name: None,
         provider_name: "mlx".into(),
         require_full_graph: false,
+        dimension_overrides: Vec::new(),
         host_arenas: Some(NativePluginHostArenaCapacities {
             weights: 8 << 20,
             session_workspace: 8 << 20,
