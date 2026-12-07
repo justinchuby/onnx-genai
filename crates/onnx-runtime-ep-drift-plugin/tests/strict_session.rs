@@ -587,6 +587,89 @@ fn check_lp_normalization(
     Ok(())
 }
 
+fn check_mean_variance_normalization(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let shape = [2, 2, 1, 2];
+    let input = Tensor::from_f32(&shape, &[1., 3., 5., 5., 5., 7., 5., 5.])?;
+    for (axes, expected) in [
+        (
+            None,
+            [
+                -3. / (5_f32.sqrt() + 1.),
+                -1. / (5_f32.sqrt() + 1.),
+                0.,
+                0.,
+                1. / (5_f32.sqrt() + 1.),
+                3. / (5_f32.sqrt() + 1.),
+                0.,
+                0.,
+            ],
+        ),
+        (Some(vec![-1]), [-0.5, 0.5, 0., 0., -0.5, 0.5, 0., 0.]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "MeanVarianceNormalization",
+            vec![Some(x)],
+            vec![y],
+        );
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(1.));
+        let fused = axes.is_some();
+        if let Some(axes) = axes {
+            node.attributes.insert("axes".into(), Attribute::Ints(axes));
+        }
+        graph.insert_node(node);
+        if fused {
+            let z = graph.create_named_value("z", DataType::Float32, static_shape(shape));
+            graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![z]));
+            graph.add_output(z);
+        }
+        let mut session = build(graph)?;
+        if fused {
+            anyhow::ensure!(
+                session.graph().nodes.len() == 1
+                    && session
+                        .graph()
+                        .nodes
+                        .values()
+                        .all(|node| node.op_type == "NativePluginFused"),
+                "MeanVarianceNormalization and Neg must compile as one Drift region"
+            );
+        }
+        let output = session.run(&[("x", &input)])?;
+        let actual = output[0].to_vec_f32();
+        if fused {
+            let negated = output[1].to_vec_f32();
+            anyhow::ensure!(
+                negated.len() == expected.len()
+                    && negated
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a + b).abs() < 1e-6),
+                "strict fused MeanVarianceNormalization followed by Neg got {negated:?}"
+            );
+        }
+        anyhow::ensure!(
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+            "strict MeanVarianceNormalization expected {expected:?}, got {actual:?}"
+        );
+    }
+    println!("PASS: strict FP32 MeanVarianceNormalization-29 on default and negative axes");
+    Ok(())
+}
+
 fn check_dequantize(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -3260,6 +3343,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_variadic(build)?;
     check_normalization(build)?;
     check_lp_normalization(build)?;
+    check_mean_variance_normalization(build)?;
     check_lrn(build)?;
     check_dequantize(build)?;
     check_quantize(build)?;

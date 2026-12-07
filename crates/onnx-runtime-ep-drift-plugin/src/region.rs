@@ -49,6 +49,7 @@ const LP_NORMALIZATION: u32 = 59;
 const LRN_HEIGHT: u32 = 60;
 const LRN_WIDTH: u32 = 61;
 const LRN_CHANNELS: u32 = 62;
+const MEAN_VARIANCE_NORMALIZATION: u32 = 63;
 const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
@@ -285,6 +286,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
                 LayoutOp::LrnWidth => LRN_WIDTH,
                 LayoutOp::LrnChannels => LRN_CHANNELS,
                 LayoutOp::Mean => MEAN,
+                LayoutOp::MeanVarianceNormalization => MEAN_VARIANCE_NORMALIZATION,
             };
             (output == layout.output).then_some(Instruction {
                 op: code,

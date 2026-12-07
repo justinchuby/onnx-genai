@@ -45,6 +45,8 @@ supports L1 and L2 normalization along any valid axis. FP32 LRN supports
 rank-two through rank-four inputs and odd or even channel windows. FP32 CumSum and
 CumProd (opset 26) accept runtime INT32 or INT64 axes and support the reverse
 and exclusive flags.
+FP32 MeanVarianceNormalization-29 uses centered variance and supports explicit
+or default axes with scalar epsilon.
 Tile accepts positive runtime repeats. HardSigmoid, Swish and SwiGLU
 support their scalar attributes and run inside a single Drift graph.
 

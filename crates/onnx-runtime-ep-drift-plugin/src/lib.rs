@@ -226,6 +226,7 @@ enum LayoutOp {
     LrnHeight = 22,
     LrnWidth = 23,
     LrnChannels = 24,
+    MeanVarianceNormalization = 26,
 }
 
 #[cfg(test)]
@@ -440,6 +441,14 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         {
             (Lowering::Layout(LayoutOp::LpNormalization), 1)
         }
+        "MeanVarianceNormalization"
+            if node
+                .attributes
+                .keys()
+                .all(|name| matches!(name.as_str(), "axes" | "epsilon")) =>
+        {
+            (Lowering::Layout(LayoutOp::MeanVarianceNormalization), 29)
+        }
         "ReduceMean"
             if opset <= 17
                 && node
@@ -653,6 +662,17 @@ fn layout_shape(
             let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
             let power = node.attr("p").and_then(Attribute::as_int).unwrap_or(2);
             permutation = [(4 - rank + axis) as i32, i32::try_from(power).ok()?, 0, 0];
+        }
+        LayoutOp::MeanVarianceNormalization => {
+            use onnx_runtime_ep_api::mean_variance_normalization::Attributes;
+            let attributes = Attributes::parse(node).ok()?;
+            let axes = attributes.reduction_mask(rank).ok()?;
+            let mut mask = 0;
+            for (axis, reduce) in axes.into_iter().enumerate() {
+                mask |= i32::from(reduce) << (4 - rank + axis);
+            }
+            // The scalar's single element is its own reduction group.
+            permutation = [mask.max(1), attributes.epsilon.to_bits() as i32, 0, 0];
         }
         LayoutOp::Mean => {
             match node.attr("axes") {

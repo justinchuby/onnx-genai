@@ -1100,6 +1100,36 @@ static ml_drift::TensorHandle LpNormalization(
   return FloatBinary(builder, source, norm, FloatBinaryAction::kNormalize);
 }
 
+static ml_drift::TensorHandle MeanVarianceNormalization(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
+    const int32_t *parameters) {
+  using namespace ml_drift;
+  if (!parameters || parameters[0] < 1 || parameters[0] > 15) {
+    throw std::invalid_argument(
+        "ML Drift MeanVarianceNormalization requires a nonempty set of BHWC axes");
+  }
+  const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
+  std::set<Axis> reduced;
+  for (int i = 0; i < 4; ++i) {
+    if (parameters[0] & (1 << i)) reduced.insert(axes[i]);
+  }
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const auto mean = builder.Reduce(source, Reduce::Type::kMean, reduced);
+  const auto centered = builder.Elementwise(
+      source, builder.Tile(mean, shape), OperationType::kSub);
+  const auto squares = builder.Elementwise(centered, OperationType::kSquare);
+  const auto variance = builder.Reduce(squares, Reduce::Type::kMean, reduced);
+  const auto deviation = builder.Elementwise(variance, OperationType::kSqrt);
+  const float epsilon = std::bit_cast<float>(parameters[1]);
+  const auto offset = builder.AddConstantTensor(
+      nxrt_drift::InputTensor(BHWC(1, 1, 1, 1), &epsilon), DataType::kFloat32);
+  const auto denominator = builder.Elementwise(
+      deviation, builder.Tile(offset, deviation.tensor_desc.GetBHWCShape()),
+      OperationType::kAdd);
+  return builder.Elementwise(
+      centered, builder.Tile(denominator, shape), OperationType::kDiv);
+}
+
 static ml_drift::TensorHandle LogSoftmax(
     ml_drift::GpuModelBuilder &builder,
     const ml_drift::TensorHandle &input, const int32_t *parameters) {
@@ -1191,6 +1221,7 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
           node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX &&
           node.op != NXRT_DRIFT_REGION_HARDMAX &&
           node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION &&
+          node.op != NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION &&
           (node.op < NXRT_DRIFT_REGION_LRN_HEIGHT ||
            node.op > NXRT_DRIFT_REGION_LRN_CHANNELS)) {
         throw std::invalid_argument(
@@ -1627,6 +1658,8 @@ nxrt_drift_compile_region(const int32_t *inputs, size_t input_count,
             instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LP_NORMALIZATION) {
         values.push_back(LpNormalization(builder, left, instruction.geometry));
+      } else if (node.op == NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION) {
+        values.push_back(MeanVarianceNormalization(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_HARDMAX) {
         values.push_back(Hardmax(builder, left, instruction.geometry));
       } else if (node.op == NXRT_DRIFT_REGION_LOG_SOFTMAX) {
@@ -2057,6 +2090,9 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         break;
       case NXRT_DRIFT_LP_NORMALIZATION:
         result = LpNormalization(builder, value, permutation);
+        break;
+      case NXRT_DRIFT_MEAN_VARIANCE_NORMALIZATION:
+        result = MeanVarianceNormalization(builder, value, permutation);
         break;
       case NXRT_DRIFT_HARDMAX:
         result = Hardmax(builder, value, permutation);
