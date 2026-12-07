@@ -300,6 +300,10 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
                             uint32_t one_high, char *error, size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_compress(const int32_t geometry[4], char *error,
+                           size_t error_size);
+
 NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
                                      void *const *outputs, char *error,

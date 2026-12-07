@@ -151,6 +151,79 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let shape = [2, 3, 2];
+    for (axis, dtype, cond_len) in [(Some(-2), DataType::Float32, 4), (None, DataType::Int64, 5)] {
+        let width = dtype.byte_size();
+        let bytes: Vec<_> = (0..12 * width).map(|i| (i * 113 + 5) as u8).collect();
+        let data = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let n = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selected"));
+        let output_shape = if axis.is_some() {
+            vec![
+                onnx_runtime_ir::Dim::Static(2),
+                n,
+                onnx_runtime_ir::Dim::Static(2),
+            ]
+        } else {
+            vec![n]
+        };
+        let x = graph.create_named_value("x", dtype, static_shape(shape));
+        let condition =
+            graph.create_named_value("condition", DataType::Bool, static_shape([cond_len]));
+        let y = graph.create_named_value("y", dtype, output_shape);
+        graph.add_input(x);
+        graph.add_input(condition);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "Compress",
+            vec![Some(x), Some(condition)],
+            vec![y],
+        );
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for mask in [[1, 0, 1, 1, 0], [0, 1, 1, 0, 1], [1, 0, 0, 0, 0], [0; 5]] {
+            let condition = Tensor::from_raw(DataType::Bool, vec![cond_len], &mask[..cond_len])?;
+            let result = session.run(&[("x", &data), ("condition", &condition)])?;
+            let (outer, rows, inner) = if axis.is_some() {
+                (2, 3, 2)
+            } else {
+                (1, 12, 1)
+            };
+            let selected: Vec<_> = mask[..cond_len.min(rows)]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &flag)| (flag != 0).then_some(index))
+                .collect();
+            let mut expected = Vec::new();
+            for prefix in 0..outer {
+                for &index in &selected {
+                    let start = (prefix * rows + index) * inner * width;
+                    expected.extend_from_slice(&bytes[start..start + inner * width]);
+                }
+            }
+            let expected_shape = if axis.is_some() {
+                vec![2, selected.len(), 2]
+            } else {
+                vec![selected.len()]
+            };
+            anyhow::ensure!(
+                result[0].shape == expected_shape
+                    && result[0].dtype == dtype
+                    && result[0].as_bytes() == expected,
+                "strict {dtype:?} Compress axis={axis:?}, mask={mask:?} returned the wrong shape or bytes"
+            );
+        }
+        println!("PASS: strict {dtype:?} Compress with runtime selection on axis={axis:?}");
+    }
+    Ok(())
+}
+
 fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (opset, dtype, mask) in [
         (13, DataType::Float16, true),
@@ -4460,6 +4533,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_eye_like(build)?;
     check_shape_metadata(build)?;
     check_dropout(build)?;
+    check_compress(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;

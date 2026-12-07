@@ -50,6 +50,9 @@ Shape and Size use the Session host metadata path for runtime dimensions
 and element counts, without reading or uploading tensor contents.
 Dropout uses a bit-preserving GPU copy in evaluation mode and in training
 with ratio zero. Its optional boolean mask is generated on the GPU.
+Compress supports whole-word data tensors (32-, 64-, and 128-bit values),
+a runtime Bool vector, an explicit or omitted axis, and empty selections.
+The host resolves output length and selected indices; the GPU copies the data.
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.

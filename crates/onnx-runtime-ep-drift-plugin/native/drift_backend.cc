@@ -4579,6 +4579,64 @@ MAIN_FUNCTION($0) {
   }
 }
 
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_compress(const int32_t geometry[4], char *error,
+                           size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("ML Drift Compress geometry is missing");
+    const int outer = geometry[0], rows = geometry[1];
+    const int inner = geometry[2], count = geometry[3];
+    Channels(geometry, 3);
+    if (count <= 0 || count > rows) {
+      throw std::invalid_argument("ML Drift Compress selected count must lie within the axis extent");
+    }
+    const BHWC data_shape(1, outer, rows, inner);
+    const BHWC index_shape(1, 1, count, 1);
+    const BHWC out_shape(1, outer, count, inner);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto input = builder.AddTensor(data_shape, DataType::kInt32);
+    const auto indices = builder.AddTensor(index_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(out_shape, DataType::kInt32);
+    auto op = std::make_unique<GPUOperation>();
+    op->AddSrcTensor("input", input.tensor_desc);
+    op->AddSrcTensor("indices", indices.tensor_desc);
+    op->AddDstTensor("output", output.tensor_desc);
+    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int outer = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || outer >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int selected = args.indices.Read(row, 0, 0).x;
+  int4 words = args.input.Read(selected, outer, slice);
+  args.output.Write(words, row, outer, slice);
+}
+)";
+    builder.AddGpuOperation({input, indices}, output, std::move(op), "onnx_compress");
+    graph->inputs = {input.id, indices.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{data_shape, DataType::kInt32},
+                          {index_shape, DataType::kInt32}};
+    graph->output_ports = {{out_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Compress",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
                               void *const *outputs, char *error,
                               size_t error_size) {

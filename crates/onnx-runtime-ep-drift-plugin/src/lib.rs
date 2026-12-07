@@ -17,6 +17,7 @@ mod arg_reduce;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod compress;
 mod dropout;
 mod eye_like;
 mod group_query_attention;
@@ -102,6 +103,7 @@ struct Backend {
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
     compile_dropout: dropout::Compile,
+    compile_compress: compress::Compile,
     compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
@@ -170,6 +172,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_reverse_sequence: *library
                     .get(b"nxrt_drift_compile_reverse_sequence")
+                    .map_err(symbol_error)?,
+                compile_compress: *library
+                    .get(b"nxrt_drift_compile_compress")
                     .map_err(symbol_error)?,
                 compile_dropout: *library
                     .get(b"nxrt_drift_compile_dropout")
@@ -987,6 +992,9 @@ impl ExecutionProvider for DriftProvider {
             if constant_fill(node, opset).is_some() {
                 return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
+            if let Some(compress) = compress::Compress::parse(node, opset, shapes) {
+                return compress.supports(dtypes);
+            }
             if let Some(dropout) = dropout::Dropout::parse(node, opset, shapes) {
                 return dropout.supports(dtypes);
             }
@@ -1214,6 +1222,9 @@ impl ExecutionProvider for DriftProvider {
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if let Some(compress) = compress::Compress::parse(node, opset, shapes) {
+            return Ok(compress.prepare(Arc::clone(&self.backend)));
         }
         if let Some(dropout) = dropout::Dropout::parse(node, opset, shapes) {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));
