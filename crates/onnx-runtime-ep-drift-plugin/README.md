@@ -77,6 +77,8 @@ FP32 CenterCropPad supports static nonempty inputs through rank four, with
 runtime target sizes and optional ordered axes.
 EyeLike generates rectangular numeric or boolean matrices on the GPU,
 including explicit output dtype and diagonals outside the matrix.
+Col2Im folds FP32 columns into N-dimensional images on the GPU, with
+runtime image and block shapes, per-axis strides and dilations, and asymmetric padding.
 AffineGrid generates 2-D and 3-D FP32 sampling grids on the GPU from
 affine matrices and a runtime INT64 size, with either corner alignment mode.
 MelWeightMatrix builds FP32 filterbanks on the GPU using runtime mel-bin

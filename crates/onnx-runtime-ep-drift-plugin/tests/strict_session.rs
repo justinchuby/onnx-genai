@@ -3868,6 +3868,85 @@ fn check_float_range(
     Ok(())
 }
 
+fn check_col2im(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (rank, input_shape, geometries) in [
+        (
+            2,
+            [2, 8, 4],
+            &[
+                (&[3, 3][..], &[2, 2][..]),
+                (&[2, 5][..], &[2, 2][..]),
+                (&[1, 7][..], &[1, 4][..]),
+                (&[3, 3][..], &[2, 2][..]),
+            ][..],
+        ),
+        (3, [1, 16, 18], &[(&[3, 4, 5][..], &[2, 2, 2][..])][..]),
+        (
+            2,
+            [1, 9, 0],
+            &[(&[2, 2][..], &[3, 3][..]), (&[0, 2][..], &[3, 3][..])][..],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let data = graph.create_named_value("data", DataType::Float32, static_shape(input_shape));
+        let image = graph.create_named_value("image", DataType::Int64, static_shape([rank]));
+        let block = graph.create_named_value("block", DataType::Int64, static_shape([rank]));
+        for value in [data, image, block] {
+            graph.add_input(value);
+        }
+        let output_shape = (0..rank + 2)
+            .map(|i| Dim::Symbolic(graph.intern_symbol(&format!("col2im_output_{i}"))))
+            .collect();
+        let output = graph.create_named_value("output", DataType::Float32, output_shape);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "Col2Im",
+            vec![Some(data), Some(image), Some(block)],
+            vec![output],
+        );
+        if rank == 3 {
+            for (name, attribute) in [
+                ("pads", vec![1, 0, 2, 0, 1, 0]),
+                ("strides", vec![2, 1, 2]),
+                ("dilations", vec![1, 2, 2]),
+            ] {
+                node.attributes
+                    .insert(name.into(), Attribute::Ints(attribute));
+            }
+        }
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        let data: Vec<_> = (0..input_shape.iter().product())
+            .map(|index| [1.0e8, 1.0, -1.0e8, 0.25, -7.0][index % 5])
+            .collect();
+        let data = Tensor::from_f32(&input_shape, &data)?;
+        for (image, block) in geometries {
+            let image = Tensor::from_i64(&[rank], image)?;
+            let block = Tensor::from_i64(&[rank], block)?;
+            let feeds = [("data", &data), ("image", &image), ("block", &block)];
+            let expected = cpu.run(&feeds)?;
+            let actual = session.run(&feeds)?;
+            assert_eq!(actual[0].shape, expected[0].shape);
+            assert_eq!(actual[0].to_vec_f32(), expected[0].to_vec_f32());
+        }
+        if rank == 3 {
+            let image = Tensor::from_i64(&[rank], &[5, 4, 5])?;
+            let block = Tensor::from_i64(&[rank], &[2, 2, 2])?;
+            let error = session
+                .run(&[("data", &data), ("image", &image), ("block", &block)])
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("27 columns"), "{error:#}");
+        }
+    }
+    println!(
+        "PASS: strict Col2Im runtime 2-D and 3-D geometry, overlap order, asymmetric padding, empty columns, invalid shape"
+    );
+    Ok(())
+}
+
 fn check_affine_grid(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -5745,6 +5824,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_float_range(build)?;
     check_one_hot(build)?;
     check_signal_windows(build)?;
+    check_col2im(build)?;
     check_affine_grid(build)?;
     check_mel_weight_matrix(build)?;
     check_trigonometry(build)?;

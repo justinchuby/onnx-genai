@@ -303,6 +303,10 @@ nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
 
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
+                         char *error, size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
                               int32_t height, int32_t width, int32_t align_corners,
                               char *error, size_t error_size);

@@ -4643,6 +4643,104 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
+                         char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (rank < 2 || rank >= INT32_MAX / 8) {
+      throw std::invalid_argument("ML Drift Col2Im spatial rank is outside GPU limits");
+    }
+    const BHWC input_shape(1, 1, 1, Channels(&inputs, 1));
+    const BHWC output_shape(1, 1, 1, Channels(&outputs, 1));
+    const BHWC metadata_shape(1, 1, 1, 4 + rank * 8);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto columns = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto geometry = builder.AddTensor(metadata_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    const int slices = (outputs + 3) / 4;
+    const int grid_x = std::min(slices, 1024);
+    const int rows = (slices + grid_x - 1) / grid_x;
+    const int grid_y = std::min(rows, 1024);
+    auto op = std::make_unique<FixedGridOperation>(
+        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+    op->AddSrcTensor("columns", columns.tensor_desc);
+    op->AddSrcTensor("geometry", geometry.tensor_desc);
+    op->AddDstTensor("dst", output.tensor_desc);
+    op->args_.AddInt("rank", rank);
+    op->args_.AddInt("grid_x", grid_x);
+    op->args_.AddInt("grid_y", grid_y);
+    // Each invocation owns one packed output and gathers its contributing
+    // blocks. Descending kernel offsets visit locations in ascending order.
+    op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.dst.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  int4 totals = args.geometry.Read(0, 0, 0);
+  if (totals.z > 0) {
+    for (int lane = 0; lane < 4; ++lane) {
+      int index = slice * 4 + lane;
+      if (index >= args.dst.Channels()) continue;
+      int image = index % totals.x;
+      int batch_channel = index / totals.x;
+      float sum = 0.0f;
+      for (int tap = totals.y - 1; tap >= 0; --tap) {
+        int image_remaining = image;
+        int kernel_remaining = tap;
+        int location = 0;
+        int location_stride = 1;
+        bool valid = true;
+        for (int axis = args.rank - 1; axis >= 0; --axis) {
+          int4 extents = args.geometry.Read(0, 0, 1 + axis * 2);
+          int4 positions = args.geometry.Read(0, 0, 2 + axis * 2);
+          int image_coordinate = image_remaining % extents.x;
+          int kernel_coordinate = kernel_remaining % extents.y;
+          int origin = image_coordinate + positions.x - kernel_coordinate * extents.z;
+          if (origin < 0 || origin % extents.w != 0 || origin / extents.w >= positions.y) {
+            valid = false;
+            break;
+          }
+          location += (origin / extents.w) * location_stride;
+          location_stride *= positions.y;
+          image_remaining /= extents.x;
+          kernel_remaining /= extents.y;
+        }
+        if (valid) {
+          int source = (batch_channel * totals.y + tap) * totals.z + location;
+          sum += args.columns.Read(0, 0, source / 4)[source % 4];
+        }
+      }
+      result[lane] = sum;
+    }
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({columns, geometry}, output, std::move(op), "onnx_col2im");
+    graph->inputs = {columns.id, geometry.id};
+    graph->input_ports = {{input_shape}, {metadata_shape, DataType::kInt32}};
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Col2Im",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
                               int32_t height, int32_t width, int32_t align_corners,
                               char *error, size_t error_size) {

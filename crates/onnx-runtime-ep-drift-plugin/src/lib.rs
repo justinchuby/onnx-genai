@@ -18,6 +18,7 @@ mod arg_reduce;
 mod attention;
 mod bit_cast;
 mod bitwise;
+mod col2im;
 mod compress;
 mod dropout;
 mod eye_like;
@@ -114,6 +115,7 @@ struct Backend {
     compile_one_hot: one_hot::Compile,
     compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
+    compile_col2im: col2im::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -199,6 +201,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_col2im: *library
+                    .get(b"nxrt_drift_compile_col2im")
                     .map_err(symbol_error)?,
                 compile_affine_grid: *library
                     .get(b"nxrt_drift_compile_affine_grid")
@@ -1069,6 +1074,9 @@ impl ExecutionProvider for DriftProvider {
             if range::matches(node, opset, shapes) {
                 return range::supports(dtypes);
             }
+            if col2im::Col2Im::parse(node, opset, shapes).is_some() {
+                return col2im::Col2Im::supports(dtypes);
+            }
             if affine_grid::AffineGrid::parse(node, opset, shapes).is_some() {
                 return affine_grid::AffineGrid::supports(dtypes);
             }
@@ -1312,6 +1320,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
+        }
+        if let Some(col2im) = col2im::Col2Im::parse(node, opset, shapes) {
+            return Ok(col2im.prepare(Arc::clone(&self.backend)));
         }
         if let Some(grid) = affine_grid::AffineGrid::parse(node, opset, shapes) {
             return Ok(grid.prepare(Arc::clone(&self.backend)));
