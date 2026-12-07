@@ -179,7 +179,7 @@ outputs, grouped heads, packed and explicit head layouts, and boolean or
 additive masks. It computes selected gradients on the GPU using dense score
 buffers. Model-local function bodies remain executable through their ordinary
 ONNX definitions unless the provider verifies the declared semantics.
-The loader recognizes exported opset-25 dQ, dK and dV bodies with explicit
+The loader recognizes exported opset 23–28 dQ, dK and dV bodies with explicit
 or shape-derived FP32 scale, rank-three packed or rank-four explicit heads,
 and saved or recomputed outputs. It supports causal attention and optional
 boolean or additive masks with runtime width. The dQ and dK kernels select

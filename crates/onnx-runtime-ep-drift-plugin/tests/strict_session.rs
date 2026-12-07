@@ -7183,6 +7183,102 @@ fn check_verified_onnax_masked_implicit(
     Ok(())
 }
 
+fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::ExecutionProvider as _;
+    use onnx_runtime_ir::{onnax::classify_verified_serialized_function, onnx};
+    use prost::Message as _;
+
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?
+        .without_cpu_fallback(),
+    );
+    // Genuine onnax 2795b70 exports at the first and last registered
+    // revisions. The last fixture has all gradients, a rank-four BOOL mask, and
+    // causal recompute over packed heads, near the verifier's byte limit.
+    let first = include_bytes!("fixtures/onnax-attention-export-op23.onnx");
+    let last = include_bytes!("fixtures/onnax-attention-export-op28.onnx");
+    for (bytes, packed, width) in [
+        (first.as_slice(), false, 8usize),
+        (last.as_slice(), true, 32),
+    ] {
+        let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+            bytes,
+            std::path::Path::new("."),
+            &|node, opset, dtypes, function, local_calls| {
+                provider.retains_model_function(node, opset, dtypes, function, local_calls)
+            },
+            &Default::default(),
+        )?;
+        assert!(loaded.nodes.values().any(|node| node.domain == "pkg.onnax"));
+        let mut session = InferenceSession::builder()
+            .model_bytes(bytes.to_vec())
+            .execution_provider(provider.clone())
+            .build()?;
+        let q_shape = if packed {
+            vec![1, 2, 2 * width]
+        } else {
+            vec![1, 2, 2, width]
+        };
+        let kv_shape = if packed {
+            vec![1, 3, width]
+        } else {
+            vec![1, 1, 3, width]
+        };
+        let q = Tensor::from_f32(&q_shape, &vec![0.0; 4 * width])?;
+        let k = Tensor::from_f32(&kv_shape, &vec![0.0; 3 * width])?;
+        let mut seeds = vec![0.0; 4 * width];
+        for seed in seeds.iter_mut().step_by(width) {
+            *seed = 1.0;
+        }
+        let g = Tensor::from_f32(&q_shape, &seeds)?;
+        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 3], &[1; 6])?;
+        let mut inputs = vec![("q", &q), ("k", &k), ("v", &k), ("g", &g)];
+        if packed {
+            inputs.push(("mask", &mask));
+        }
+        let result = session.run(&inputs)?;
+        assert_eq!(result.len(), if packed { 4 } else { 2 });
+        assert_eq!(result[1].shape, kv_shape);
+        let expected = if packed {
+            [3.0, 1.0, 0.0]
+        } else {
+            [4.0 / 3.0; 3]
+        };
+        for (i, value) in result[1].to_vec_f32().into_iter().enumerate() {
+            let want = if i % width == 0 {
+                expected[i / width]
+            } else {
+                0.0
+            };
+            anyhow::ensure!(
+                (value - want).abs() < 1e-6,
+                "onnax dV lane {i}: {value} != {want}"
+            );
+        }
+        for gradient in &result[2..] {
+            assert!(gradient.to_vec_f32().into_iter().all(|value| value == 0.0));
+        }
+    }
+
+    let mut proto = onnx::ModelProto::decode(last.as_slice())?;
+    let function = &mut proto.functions[0];
+    for version in [22, 29] {
+        function.opset_import[0].version = version;
+        assert_eq!(
+            classify_verified_serialized_function(&function.encode_to_vec()),
+            0
+        );
+    }
+    println!("PASS: verified opset 23 and 28 exporter attention bodies reach strict GPU Sessions");
+    Ok(())
+}
+
 fn check_block_fp4_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -16044,6 +16140,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_verified_onnax_causal_dv(&path, &device)?;
     check_verified_onnax_centered_pullback(&path, &device)?;
     check_verified_onnax_masked_implicit(&path, &device)?;
+    check_verified_onnax_opset_range(&path, &device)?;
     check_paged_latent_attention_binding(build)?;
     check_paged_attention_options(build)?;
     check_external_attention(build)?;

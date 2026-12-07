@@ -245,8 +245,8 @@ impl<'a> Matcher<'a> {
         self.plain("Unsqueeze", &[positions, axis])
     }
 
-    // Match the opset-25 FP32 body emitted by onnax 2795b70, with no local
-    // window or softcap and any requested Q/K/V cotangents.
+    // Match the FP32 body emitted by onnax 2795b70, with no local window
+    // or softcap and any requested Q/K/V cotangents.
     fn pullback(
         &mut self,
         q: &'a str,
@@ -369,6 +369,9 @@ impl<'a> Matcher<'a> {
 pub(crate) fn verified_attention_pullback(
     function: &FunctionProto,
 ) -> Option<(AttentionVjp, ExportedAttentionOptions)> {
+    // The exporter registers this derivative for opsets 23 through 28.
+    // Matching the full body excludes the new optional Attention ports and
+    // attributes, and the Range operands are exact INT64 constants and sizes.
     let config = AttentionVjp::parse(&function.name)?;
     if function.domain != "pkg.onnax"
         || !function.overload.is_empty()
@@ -376,7 +379,7 @@ pub(crate) fn verified_attention_pullback(
         || !function.attribute_proto.is_empty()
         || function.output.len() != config.outputs.len()
         || !matches!(function.opset_import.as_slice(), [opset]
-            if crate::normalize_domain(&opset.domain).is_empty() && opset.version == 25)
+            if crate::normalize_domain(&opset.domain).is_empty() && (23..=28).contains(&opset.version))
     {
         return None;
     }
