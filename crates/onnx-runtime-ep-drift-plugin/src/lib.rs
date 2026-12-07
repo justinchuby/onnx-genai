@@ -23,6 +23,7 @@ mod compress;
 mod det;
 mod dft;
 mod dropout;
+mod einsum;
 mod eye_like;
 mod fourier;
 mod grid_sample;
@@ -138,6 +139,7 @@ struct Backend {
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_det: det::Compile,
+    compile_einsum: einsum::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -226,6 +228,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
+                    .map_err(symbol_error)?,
+                compile_einsum: *library
+                    .get(b"nxrt_drift_compile_einsum")
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
@@ -1120,6 +1125,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if node.is_default_domain() && node.op_type == "Einsum" {
+            if let Err(error) = einsum::admit(node, shapes, dtypes, opset) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "Det" {
             if opset < 11
                 || !matches!(dtypes, [dtype] if det::Storage::from_dtype(*dtype).is_some())
@@ -1563,6 +1579,9 @@ impl ExecutionProvider for DriftProvider {
                     )
                 })?;
             return Ok(stft::prepare(mode, Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "Einsum" {
+            return einsum::prepare(node, shapes, opset, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
             return Ok(det::prepare(

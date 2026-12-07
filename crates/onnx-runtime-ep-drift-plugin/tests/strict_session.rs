@@ -4097,6 +4097,83 @@ fn det_graph(shape: &[usize], dtype: DataType) -> Graph {
     graph
 }
 
+fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (equation, input_shapes, output_shape) in [
+        ("ik,kj->ji", vec![vec![3, 5], vec![5, 7]], vec![7, 3]),
+        ("bii,bi->b", vec![vec![2, 3, 3], vec![2, 3]], vec![2]),
+        (
+            "...ij,...jk->...ik",
+            vec![vec![2, 3, 5], vec![1, 5, 7]],
+            vec![2, 3, 7],
+        ),
+        ("...i,...i->i", vec![vec![5, 3], vec![1, 3]], vec![3]),
+        (
+            "ij,jk,kl->il",
+            vec![vec![2, 3], vec![3, 4], vec![4, 5]],
+            vec![2, 5],
+        ),
+        ("ii->i", vec![vec![3, 3]], vec![3]),
+        ("ii->", vec![vec![3, 3]], vec![]),
+        ("i,i,i->", vec![vec![9]; 3], vec![]),
+        (",ij->ij", vec![vec![], vec![2, 3]], vec![2, 3]),
+        (",->", vec![vec![], vec![]], vec![]),
+        ("ik,kj->ij", vec![vec![3, 0], vec![0, 7]], vec![3, 7]),
+        ("ik,kj->ij", vec![vec![0, 5], vec![5, 7]], vec![0, 7]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let mut names = Vec::new();
+        let mut tensors = Vec::new();
+        let mut input_ids = Vec::new();
+        for (operand, shape) in input_shapes.iter().enumerate() {
+            let name = format!("operand_{operand}");
+            let input = graph.create_named_value(
+                &name,
+                DataType::Float32,
+                static_shape(shape.iter().copied()),
+            );
+            graph.add_input(input);
+            input_ids.push(Some(input));
+            names.push(name);
+            let elements: usize = shape.iter().product();
+            let data: Vec<_> = (0..elements)
+                .map(|i| ((i * 7 + operand * 3) as i32 % 17 - 8) as f32 * 0.25)
+                .collect();
+            tensors.push(Tensor::from_f32(shape, &data)?);
+        }
+        let output =
+            graph.create_named_value("result", DataType::Float32, static_shape(output_shape));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "Einsum", input_ids, vec![output]);
+        node.attributes.insert(
+            "equation".into(),
+            Attribute::String(equation.as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut drift = build(graph)?;
+        let feeds: Vec<_> = names.iter().map(String::as_str).zip(&tensors).collect();
+        let expected = cpu.run(&feeds)?;
+        let actual = drift.run(&feeds)?;
+        assert_eq!(actual[0].shape, expected[0].shape, "Einsum {equation}");
+        for (actual, expected) in actual[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(expected[0].to_vec_f32())
+        {
+            assert!(
+                (actual - expected).abs() <= 5e-6 * expected.abs().max(1.0),
+                "Einsum {equation} {input_shapes:?}: got {actual}, expected {expected}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict FP32 Einsum GEMM, ellipsis, diagonal, scalar, multi-operand and empty extents"
+    );
+    Ok(())
+}
+
 fn check_det(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, data) in [
         (
@@ -7148,6 +7225,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_dft(build)?;
     check_det(build)?;
     check_det_fp16(build)?;
+    check_einsum(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;

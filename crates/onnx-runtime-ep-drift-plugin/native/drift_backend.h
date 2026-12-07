@@ -309,6 +309,35 @@ nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                        const float *chirp, const float *spectrum,
                        char *error, size_t error_size);
 
+// Maps a dense target to the source using element strides, including stride
+// zero for broadcast and combined strides for repeated labels.
+typedef struct NxrtDriftEinsumMap {
+  const int32_t *dimensions;
+  const int32_t *strides;
+  size_t rank;
+} NxrtDriftEinsumMap;
+
+typedef struct NxrtDriftEinsumGemm {
+  int32_t batch, rows, inner, columns;
+  NxrtDriftEinsumMap left, right, output;
+} NxrtDriftEinsumGemm;
+
+typedef struct NxrtDriftEinsum {
+  const int32_t *elements;
+  size_t operand_count;
+  const int32_t *dimensions;
+  size_t rank;
+  size_t output_rank;
+  const int32_t *strides;
+  int32_t output_elements;
+  int32_t reduction_elements;
+  const NxrtDriftEinsumGemm *gemm;
+} NxrtDriftEinsum;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
+                         size_t error_size);
+
 // Packed row-major FP32 matrices, or one zero INT32 word for order zero.
 // Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
