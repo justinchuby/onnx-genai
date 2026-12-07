@@ -2765,6 +2765,125 @@ static std::string IntegerModCode(bool floor, int width, bool is_signed) {
   return code;
 }
 
+static std::string FloatModCode(bool floor) {
+  std::string code;
+  for (const char lane : {'x', 'y', 'z', 'w'}) {
+    code += std::string("  { uint lhs = ucl::Reinterpret<int, uint>(a.") + lane +
+        "); uint rhs = ucl::Reinterpret<int, uint>(c." + lane + ");\n";
+    code += R"(
+    uint x = lhs & 0x7fffffffu;
+    uint y = rhs & 0x7fffffffu;
+    uint sign_x = lhs & 0x80000000u;
+    uint sign_y = rhs & 0x80000000u;
+    uint bits = x;
+    if (x >= 0x7f800000u || y > 0x7f800000u || y == 0u) {
+      bits = 0x7fc00000u;
+    } else if (x >= y) {
+      // Reduce binary significands without forming a rounded FP32 quotient.
+      int exponent_x = ucl::Convert<int>(x >> 23u);
+      int exponent_y = ucl::Convert<int>(y >> 23u);
+      uint numerator = x & 0x007fffffu;
+      uint denominator = y & 0x007fffffu;
+      if (exponent_x == 0) {
+        exponent_x = 1;
+        while (numerator < 0x00800000u) {
+          numerator <<= 1u;
+          exponent_x -= 1;
+        }
+      } else {
+        numerator |= 0x00800000u;
+      }
+      if (exponent_y == 0) {
+        exponent_y = 1;
+        while (denominator < 0x00800000u) {
+          denominator <<= 1u;
+          exponent_y -= 1;
+        }
+      } else {
+        denominator |= 0x00800000u;
+      }
+      for (int step = exponent_x; step > exponent_y && numerator != 0u; --step) {
+        if (numerator >= denominator) { numerator -= denominator; }
+        numerator <<= 1u;
+      }
+      if (numerator >= denominator) { numerator -= denominator; }
+      bits = 0u;
+      if (numerator != 0u) {
+        while (numerator < 0x00800000u && exponent_y > 1) {
+          numerator <<= 1u;
+          exponent_y -= 1;
+        }
+        if (exponent_y < 1) {
+          bits = numerator >> ucl::Convert<uint>(1 - exponent_y);
+        } else if (numerator < 0x00800000u) {
+          bits = numerator;
+        } else {
+          bits = (ucl::Convert<uint>(exponent_y) << 23u) | (numerator & 0x007fffffu);
+        }
+      }
+    }
+)";
+    if (floor) {
+      code += R"(
+    if (bits == 0u) {
+      sign_x = sign_y;
+    } else if (bits < 0x7f800000u && sign_x != sign_y) {
+      // Subtract magnitudes before applying the divisor's sign.
+      // Subnormal and first-binade encodings share the same quantum.
+      if (y <= 0x00ffffffu) {
+        bits = y - bits;
+      } else if (y < 0x7f800000u) {
+        // Keep three low bits for round-to-nearest-even, including a sticky
+        // bit for digits lost when aligning the remainder to the divisor.
+        uint exponent = y >> 23u;
+        uint rem_exponent = bits >> 23u;
+        uint rem = bits & 0x007fffffu;
+        if (rem_exponent == 0u) {
+          rem_exponent = 1u;
+        } else {
+          rem |= 0x00800000u;
+        }
+        rem <<= 3u;
+        uint distance = exponent - rem_exponent;
+        if (distance >= 27u) {
+          rem = 1u;
+        } else if (distance != 0u) {
+          uint lost = rem & ((1u << distance) - 1u);
+          rem >>= distance;
+          if (lost != 0u) { rem |= 1u; }
+        }
+        uint diff = (((y & 0x007fffffu) | 0x00800000u) << 3u) - rem;
+        while (diff < 0x04000000u && exponent > 1u) {
+          diff <<= 1u;
+          exponent -= 1u;
+        }
+        uint significand = diff >> 3u;
+        uint rounding = diff & 7u;
+        if (rounding > 4u || (rounding == 4u && (significand & 1u) != 0u)) {
+          significand += 1u;
+        }
+        if (significand >= 0x01000000u) {
+          significand >>= 1u;
+          exponent += 1u;
+        }
+        if (significand < 0x00800000u) {
+          bits = significand;
+        } else {
+          bits = (exponent << 23u) | (significand & 0x007fffffu);
+        }
+      } else {
+        bits = y;
+      }
+      sign_x = sign_y;
+    }
+)";
+    }
+    code += std::string("    result.") + lane +
+        " = ucl::Reinterpret<uint, int>(bits | sign_x); }\n";
+  }
+  return code;
+}
+
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size) {
@@ -2777,9 +2896,10 @@ nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
     select &= 255u;
     const bool bitwise = select >= 15;
     const bool shift = select == 19 || select == 20;
-    const bool remainder = select >= 21;
+    const bool remainder = select == 21 || select == 22;
+    const bool float_remainder = select == 23 || select == 24;
     const bool typed_integer = shift || remainder;
-    if (select > 22 || metadata > 15 || (paired && !bitwise) ||
+    if (select > 24 || metadata > 15 || (float_remainder && paired) || (paired && !bitwise) ||
         (!typed_integer && (metadata & ~1u) != 0u) ||
         (typed_integer && paired != (shift_width == 64)) || !shapes || !output) {
       throw std::invalid_argument("ML Drift comparison or selection requires input and output shapes");
@@ -2853,6 +2973,8 @@ MAIN_FUNCTION($0) {
     } else if (remainder) {
       if (!paired && is_signed) op->args_.AddUint("bit_width", shift_width);
       op->code_ += IntegerModCode(select == 21, shift_width, is_signed);
+    } else if (float_remainder) {
+      op->code_ += FloatModCode(select == 23);
     } else if (bitwise) {
       const char *expressions[] = {"a & c", "a | c", "a ^ c", "~a"};
       op->code_ += std::string("  result = ") + expressions[select - 15] + ";\n";

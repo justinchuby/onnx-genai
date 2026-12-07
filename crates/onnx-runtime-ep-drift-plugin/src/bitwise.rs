@@ -98,11 +98,26 @@ impl Bitwise {
         dtypes.len() == self.inputs.len()
             && self.admits_version(first)
             && dtypes.iter().all(|&dtype| dtype == first)
-            && match byte_width(first) {
+            && match self.wire_width(first) {
                 Some(8) => self.words_fit(),
                 Some(_) => true,
                 None => false,
             }
+    }
+
+    fn wire_width(&self, dtype: DataType) -> Option<usize> {
+        if dtype == DataType::Float32 {
+            use onnx_runtime_ir::modulo::ModMode;
+            let mode = match self.code {
+                21 => ModMode::Floor,
+                22 => ModMode::Trunc,
+                _ => return None,
+            };
+            mode.validate_dtype(self.opset, dtype).ok()?;
+            Some(4)
+        } else {
+            byte_width(dtype)
+        }
     }
 
     fn admits_version(&self, dtype: DataType) -> bool {
@@ -145,7 +160,7 @@ impl Bitwise {
         // SAFETY: the descriptors represent validated, nonempty word shapes.
         let handle = unsafe {
             (backend.compile_select)(
-                self.code | encoding,
+                encoding,
                 inputs.as_ptr().cast(),
                 output.as_ptr(),
                 error.as_mut_ptr(),
@@ -170,13 +185,13 @@ impl Kernel for BitwiseKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let invalid = || {
             EpError::KernelFailed(
-            "ML Drift bitwise operation needs dense host integer tensors matching the compiled shapes and one output of the same dtype".into()
+            "ML Drift bitwise operation needs dense host tensors matching the compiled shapes and one output of the same dtype".into()
         )
         };
         let [output] = outputs else {
             return Err(invalid());
         };
-        let width = byte_width(output.dtype).ok_or_else(invalid)?;
+        let width = self.spec.wire_width(output.dtype).ok_or_else(invalid)?;
         if !self.spec.admits_version(output.dtype)
             || inputs.len() != self.spec.inputs.len()
             || inputs
@@ -200,8 +215,10 @@ impl Kernel for BitwiseKernel {
             return Err(invalid());
         }
         let paired = width == 8;
-        let mut encoding = u32::from(paired) << 8;
-        if self.spec.code >= 19 {
+        let mut encoding = self.spec.code | (u32::from(paired) << 8);
+        if output.dtype == DataType::Float32 {
+            encoding += 2;
+        } else if self.spec.code >= 19 {
             encoding |= u32::from(is_signed(output.dtype)) << 9;
             encoding |= width.ilog2() << 10;
         }

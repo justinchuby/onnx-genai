@@ -151,6 +151,77 @@ fn check_unary_math(
     Ok(())
 }
 
+fn check_float_mod(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let a = [
+        0.,
+        -0.,
+        7.,
+        -7.,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+        f32::from_bits(0x00ff_ffff),
+        -f32::from_bits(3),
+        f32::from_bits(0x476f_a948),
+    ];
+    let b = [
+        0.,
+        3.,
+        -3.,
+        0.1,
+        -0.1,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::from_bits(0x0100_0000),
+        f32::from_bits(7),
+        -f32::from_bits(1),
+    ];
+    let x = Tensor::from_f32(&[a.len(), 1], &a)?;
+    let y = Tensor::from_f32(&[1, b.len()], &b)?;
+    for (version, fmod) in [(10, 1), (28, 0)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), version);
+        let x_id = graph.create_named_value("x", DataType::Float32, static_shape([a.len(), 1]));
+        let y_id = graph.create_named_value("y", DataType::Float32, static_shape([1, b.len()]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([a.len(), b.len()]));
+        graph.add_input(x_id);
+        graph.add_input(y_id);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "Mod", vec![Some(x_id), Some(y_id)], vec![z]);
+        node.attributes.insert("fmod".into(), Attribute::Int(fmod));
+        graph.insert_node(node);
+        let actual = build(graph)?.run(&[("x", &x), ("y", &y)])?[0].to_vec_f32();
+        anyhow::ensure!(actual.len() == a.len() * b.len(), "FP32 Mod output size");
+        for ((lhs, rhs), observed) in a
+            .into_iter()
+            .flat_map(|lhs| b.map(|rhs| (lhs, rhs)))
+            .zip(actual)
+        {
+            let trunc = lhs % rhs;
+            let expected = if fmod != 0 || trunc.is_nan() {
+                trunc
+            } else if trunc == 0. {
+                0.0_f32.copysign(rhs)
+            } else if trunc.is_sign_negative() != rhs.is_sign_negative() {
+                trunc + rhs
+            } else {
+                trunc
+            };
+            anyhow::ensure!(
+                expected.to_bits() == observed.to_bits()
+                    || (expected.is_nan() && observed.is_nan()),
+                "FP32 Mod-{version} fmod={fmod} with {lhs:?}, {rhs:?} expected {expected:?}, got {observed:?}"
+            );
+        }
+        println!("PASS: strict FP32 Mod-{version} fmod={fmod} with exact edge cases");
+    }
+    Ok(())
+}
+
 fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let patterns = [
         0x1234_abcd_fedc_9876,
@@ -3637,6 +3708,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     check_predicates(build)?;
     check_bitwise(build)?;
+    check_float_mod(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
     check_variadic(build)?;
@@ -3807,14 +3879,16 @@ fn strict_session() -> anyhow::Result<()> {
     unsupported
         .node_mut(NodeId(1))
         .attributes
-        .insert("fmod".into(), Attribute::Int(1));
+        .insert("fmod".into(), Attribute::Int(0));
     match build(unsupported) {
-        Ok(_) => anyhow::bail!("strict ML Drift unexpectedly admitted an unsupported FP32 Mod"),
+        Ok(_) => {
+            anyhow::bail!("strict ML Drift unexpectedly admitted an pre-opset-28 FP32 floor Mod")
+        }
         Err(error) => anyhow::ensure!(
             error.to_string().contains("CPU fallback is disabled"),
-            "unsupported FP32 Mod produced an unexpected error: {error:#}"
+            "pre-opset-28 FP32 floor Mod produced an unexpected error: {error:#}"
         ),
     }
-    println!("PASS: unsupported FP32 Mod was rejected with CPU fallback disabled");
+    println!("PASS: pre-opset-28 FP32 floor Mod was rejected with CPU fallback disabled");
     Ok(())
 }
