@@ -33,9 +33,17 @@ list(JOIN nxrt_drift_quoted_exports "," nxrt_drift_exports_json)
 set(nxrt_drift_exports_file "${CMAKE_CURRENT_BINARY_DIR}/nxrt_drift_browser_exports.json")
 file(WRITE "${nxrt_drift_exports_file}" "[${nxrt_drift_exports_json}]\n")
 target_link_options(nxrt_drift_browser_backend PRIVATE
-  --no-entry -sSIDE_MODULE=2 -sASYNCIFY=1
+  --no-entry -sSIDE_MODULE=2
   "-sEXPORTED_FUNCTIONS=@${nxrt_drift_exports_file}"
 )
+
+if(NXRT_DRIFT_BROWSER_JSPI)
+  # Use JSPI at the Session boundary to suspend through Rust's Wasm exception
+  # handling. Skip binary post-optimization here, retaining Release C++ codegen.
+  target_link_options(nxrt_drift_browser_backend PRIVATE -O0 -sJSPI)
+else()
+  target_link_options(nxrt_drift_browser_backend PRIVATE -sASYNCIFY=1)
+endif()
 
 if(NXRT_DRIFT_BROWSER_TEST_DIR)
   add_executable(nxrt_drift_browser_smoke

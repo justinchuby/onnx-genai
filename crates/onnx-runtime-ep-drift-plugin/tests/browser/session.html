@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Strict nxrt Session WebGPU Add</title>
+<pre id="result">pending</pre>
+<script type="module">
+import { preloadDriftLibraries } from "./preload.mjs";
+
+const output = document.getElementById('result');
+const say = message => { output.textContent += message + '\n'; };
+(async () => {
+  output.textContent = '';
+  try {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw Error('WebGPU adapter unavailable');
+    if (typeof WebAssembly.promising !== 'function') throw Error('WebAssembly JSPI unavailable');
+    const {vendor, device, architecture, description, isFallbackAdapter} = adapter.info;
+    say('Adapter: ' + JSON.stringify({vendor, device, architecture, description, isFallbackAdapter}));
+    const optionalFeatures = ['shader-f16', 'subgroups'].filter(f => adapter.features.has(f));
+    const gpuDevice = await adapter.requestDevice({requiredFeatures: optionalFeatures});
+    let dispatches = 0;
+    let readbacks = 0;
+    const submit = GPUQueue.prototype.submit;
+    GPUQueue.prototype.submit = function (...args) {
+      if (this === gpuDevice.queue) ++dispatches;
+      return submit.apply(this, args);
+    };
+    const mapAsync = GPUBuffer.prototype.mapAsync;
+    GPUBuffer.prototype.mapAsync = function (...args) {
+      ++readbacks;
+      return mapAsync.apply(this, args);
+    };
+    const pluginNames = ['nxrt_drift_browser_backend.wasm', 'onnx_runtime_ep_drift_plugin.wasm'];
+    window.Module = {
+      nxrtWebGpuDevice: gpuDevice,
+      print: say,
+      printErr: message => say('ERROR: ' + message),
+      onAbort: message => say('ABORT: ' + message),
+      async onRuntimeInitialized() {
+        try {
+          await preloadDriftLibraries(Module, pluginNames.map(name => ({
+            url: new URL(name, import.meta.url),
+            path: '/plugins/' + name,
+          })));
+          const code = await Module.ccall('nxrt_browser_session_smoke', 'number', [], [], {async: true});
+          say('Queue submissions: ' + dispatches + ', GPU buffer mapAsync calls: ' + readbacks);
+          say('RESULT ' + (code === 0 && dispatches > 0 && readbacks > 0
+            ? 'PASS'
+            : 'FAIL code ' + code));
+        } catch (error) {
+          say('RESULT FAIL ' + String(error));
+        }
+      },
+    };
+    const script = document.createElement('script');
+    script.src = 'nxrt_browser_session.js';
+    script.onerror = () => say('RESULT FAIL could not load WebGPU provider module');
+    document.head.append(script);
+  } catch (error) {
+    say('RESULT FAIL ' + String(error));
+  }
+})();
+</script>

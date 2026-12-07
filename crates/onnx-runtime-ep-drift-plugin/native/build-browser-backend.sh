@@ -39,6 +39,7 @@ emcmake cmake -G Ninja -S "$build_dir/source/ml_drift" -B "$build_dir/build" \
   -DML_DRIFT_API=wgpu -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_FLAGS=-fwasm-exceptions \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0169=OLD \
+  "-DNXRT_DRIFT_BROWSER_JSPI=${NXRT_DRIFT_BROWSER_JSPI:-OFF}" \
   "-DNXRT_DRIFT_BROWSER_TEST_DIR=$test_dir" \
   "-DNXRT_DRIFT_BROWSER_TARGET_FILE=$native_dir/emscripten/backend.cmake"
 cmake --build "$build_dir/build" --target nxrt_drift_browser_backend

@@ -35,8 +35,9 @@ headers use C++20. For direct Bazel invocations against these headers, pass
 The browser backend builds separately with Emscripten, using an imported
 WebGPU device and asynchronous GPU readback. The [browser integration
 test](../tests/browser/README.md) documents how to build the deployable
-backend and verify the GPU ABI in Chrome. Loading it through a browser
-Session also requires Asyncify across the host and plugin modules.
+backend and verify a strict Session in Chrome. A browser host uses the
+Emscripten loader to preload both side modules before creating a Session,
+then uses JSPI to await GPU readback.
 
 ## Session integration
 
@@ -132,7 +133,7 @@ native CPU reference for prefill and two cached decode steps.
 | Android ARM64 | The Android NDK r27c cross-build and artifact upload passed on GitHub Actions for the nxrt plugin, both GPU backends, and the strict Session executable. Physical-device execution remains pending. |
 | Linux | The [Drift EP workflow](../../../.github/workflows/drift-ep.yml) built the native libraries and passed 293 strict Session checks on Mesa software OpenGL ES, including the four seeded random tensor generators. Physical GPU validation remains pending. |
 | Windows x86-64 | The Windows 2025 runner built the OpenCL backend and nxrt plugin, checked the DLL exports, and uploaded the artifacts. Physical GPU validation remains pending. |
-| Browser | A `wasm32-unknown-emscripten` nxrt Session built, linked and ran a CPU Add graph under Node and Chrome with Emscripten 3.1.68. The Emscripten 7.0.3 browser backend passed the native ABI Add integration test on Chrome with the Apple Metal GPU, two queue submissions and one asynchronous GPU readback. Full browser Session integration remains pending. |
+| Browser | Chrome on the Apple Metal GPU ran an FP32 Add through one Drift WebGPU Session partition with CPU fallback disabled. The Emscripten 7.0.3 JSPI host recorded two GPU queue submissions and one asynchronous GPU readback. |
 
 Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
