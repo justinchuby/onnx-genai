@@ -106,6 +106,10 @@ the GPU. Each node retains its own counter across invocations and changes to
 the Like input shape. An explicit seed reproduces the stream in a fresh Session.
 Plans with random operators require a portable stream-state ABI before snapshot
 and restore can include them.
+FP32 NegativeLogLikelihoodLoss and SoftmaxCrossEntropyLoss compute per-label
+losses and reductions on the GPU. They support class weights and ignored
+labels. SoftmaxCrossEntropyLoss also supports the optional log-probability
+output from the same graph.
 Unique shares ONNX grouping and optional index/count outputs with the CPU
 implementation and gathers the representative values or axis slices on the GPU.
 NonMaxSuppression computes packed overlap masks in GPU tiles, then selects

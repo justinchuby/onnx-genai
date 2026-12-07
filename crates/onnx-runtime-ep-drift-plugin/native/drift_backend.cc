@@ -6290,6 +6290,170 @@ nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_loss(const int32_t geometry[3], int32_t reduction,
+                       uint32_t flags, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry || geometry[0] < 0 || geometry[1] < 0 || geometry[2] < 0 ||
+        reduction < 0 || reduction > 2 || (flags & ~7u) != 0) {
+      throw std::invalid_argument("ML Drift classification loss has invalid geometry, reduction, or flags");
+    }
+    const int batch = geometry[0], classes = geometry[1], spatial = geometry[2];
+    const bool weighted = (flags & 1u) != 0;
+    const bool softmax = (flags & 2u) != 0;
+    const bool return_log_prob = (flags & 4u) != 0;
+    const bool mean = reduction == 2;
+    const int32_t target_dims[] = {batch, spatial};
+    const int elements = batch == 0 || spatial == 0 ? 0 : Channels(target_dims, 2);
+    const bool has_scores = elements != 0 && classes != 0;
+    const int loss_count = reduction == 0 ? elements : 1;
+    if (loss_count == 0 || (!has_scores && weighted) ||
+        (return_log_prob && (!softmax || !has_scores))) {
+      throw std::invalid_argument("ML Drift classification loss has inconsistent empty geometry or log_prob request");
+    }
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    auto input = [&](const BHWC &shape, DataType type) {
+      auto port = builder.AddTensor(shape, type);
+      graph->inputs.push_back(port.id);
+      graph->input_ports.push_back({shape, type});
+      return port;
+    };
+    auto publish = [&](const TensorHandle &tensor) {
+      graph->outputs.push_back(tensor.id);
+      graph->output_ports.push_back({tensor.tensor_desc.GetBHWCShape(),
+                                     tensor.tensor_desc.GetDataType()});
+    };
+
+    // The logical input can be empty or have zero classes with all labels
+    // ignored. GLES still requires a bound input buffer for the GPU fill.
+    const auto labels = input(BHWC(1, 1, 1, has_scores ? elements : 1), DataType::kInt32);
+    if (!has_scores) {
+      const auto result = builder.AddTensor(BHWC(1, 1, 1, loss_count), DataType::kInt32);
+      auto fill = FlatOutputProgram(result);
+      fill->AddSrcTensor("labels", labels.tensor_desc);
+      fill->args_.AddInt("fill_bits", mean ? 0x7fc00000 : 0);
+      fill->code_ += R"(
+  int bits = args.labels.Read(0, 0, 0).x | args.fill_bits;
+  args.dst.Write(ucl::Init<int4>(bits), 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({labels}, result, std::move(fill), "onnx_loss_empty");
+      publish(result);
+    } else {
+      Channels(geometry, 3);
+      // Map N,C,... to height, width, channels. Reducing width preserves the
+      // ONNX class axis, including every distinct spatial position.
+      const auto scores = input(BHWC(1, batch, classes, spatial), DataType::kFloat32);
+      const int32_t log_softmax[] = {2, 0, 0};
+      const auto log_probs = softmax ? LogSoftmax(builder, scores, log_softmax) : scores;
+      const BHWC per_item_shape(1, 1, 1, elements);
+      const auto per_item = builder.AddTensor(per_item_shape, DataType::kFloat32);
+      auto gather = FlatOutputProgram(per_item);
+      gather->AddSrcTensor("labels", labels.tensor_desc);
+      gather->AddSrcTensor("log_probs", log_probs.tensor_desc);
+      gather->args_.AddInt("spatial", spatial);
+      std::vector<TensorHandle> sources{labels, log_probs};
+      std::vector<TensorHandle> destinations{per_item};
+      if (weighted) {
+        const auto weights = input(BHWC(1, 1, 1, classes), DataType::kFloat32);
+        sources.push_back(weights);
+        gather->AddSrcTensor("weights", weights.tensor_desc);
+      }
+      if (mean) {
+        const auto per_item_scale = builder.AddTensor(per_item_shape, DataType::kFloat32);
+        destinations.push_back(per_item_scale);
+        gather->AddDstTensor("per_item_scale", per_item_scale.tensor_desc);
+        gather->code_ += "  float4 scales = ucl::Init<float4>(0.0f);\n";
+      }
+      gather->code_ += R"(
+  float4 values = ucl::Init<float4>(0.0f);
+  int4 ids = args.labels.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int item = slice * 4 + lane;
+    int class_id = ids[lane];
+    if (item >= args.dst.Channels() || class_id < 0 ||
+        class_id >= args.log_probs.Width()) continue;
+    int b = item / args.spatial;
+    int s = item % args.spatial;
+    float log_prob = args.log_probs.Read(class_id, b, s / 4)[s % 4];
+)";
+      if (weighted) {
+        gather->code_ += "    float scale = args.weights.Read(0, 0, class_id / 4)[class_id % 4];\n";
+        gather->code_ += "    values[lane] = -log_prob * scale;\n";
+      } else {
+        gather->code_ += "    values[lane] = -log_prob;\n";
+      }
+      if (mean) {
+        gather->code_ += weighted ? "    scales[lane] = scale;\n" : "    scales[lane] = 1.0f;\n";
+      }
+      gather->code_ += "  }\n  args.dst.Write(values, 0, 0, slice);\n";
+      if (mean) {
+        gather->code_ += "  args.per_item_scale.Write(scales, 0, 0, slice);\n";
+      }
+      gather->code_ += "}\n";
+      builder.AddGpuOperation(sources, destinations, std::move(gather), "onnx_loss_gather");
+      if (reduction == 0) {
+        publish(per_item);
+      } else {
+        const auto total = builder.Reduce(per_item, Reduce::Type::kSum, {Axis::kChannels});
+        if (!mean) {
+          publish(total);
+        } else {
+          const auto denominator = builder.Reduce(destinations[1], Reduce::Type::kSum, {Axis::kChannels});
+          const auto result = builder.AddTensor(BHWC(1, 1, 1, 1), DataType::kInt32);
+          auto divide = FlatOutputProgram(result);
+          divide->AddSrcTensor("numerator", total.tensor_desc);
+          divide->AddSrcTensor("denominator", denominator.tensor_desc);
+          divide->code_ += R"(
+  float numerator = args.numerator.Read(0, 0, 0).x;
+  float denominator = args.denominator.Read(0, 0, 0).x;
+  uint nbits = ucl::Reinterpret<float, uint>(numerator);
+  uint dbits = ucl::Reinterpret<float, uint>(denominator);
+  uint numerator_abs = nbits & 0x7fffffffu;
+  uint denominator_abs = dbits & 0x7fffffffu;
+  uint bits = 0u;
+  // Write raw FP32 payloads so WGSL need not evaluate 0/0 or inf/inf.
+  if (numerator_abs > 0x7f800000u || denominator_abs > 0x7f800000u ||
+      (numerator_abs == 0x7f800000u && denominator_abs == 0x7f800000u)) {
+    bits = 0x7fc00000u;
+  } else if (denominator_abs == 0u) {
+    if (numerator_abs == 0u) { bits = 0x7fc00000u; }
+    else { bits = ((nbits ^ dbits) & 0x80000000u) | 0x7f800000u; }
+  } else if (numerator_abs == 0x7f800000u) {
+    bits = ((nbits ^ dbits) & 0x80000000u) | 0x7f800000u;
+  } else if (denominator_abs == 0x7f800000u || numerator_abs == 0u) {
+    bits = (nbits ^ dbits) & 0x80000000u;
+  } else {
+    bits = ucl::Reinterpret<float, uint>(numerator / denominator);
+  }
+  args.dst.Write(ucl::Init<int4>(ucl::Reinterpret<uint, int>(bits)), 0, 0, slice);
+}
+)";
+          builder.AddGpuOperation({total, denominator}, result, std::move(divide), "onnx_loss_weighted_mean");
+          publish(result);
+        }
+      }
+      if (return_log_prob) {
+        publish(log_probs);
+      }
+    }
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift classification loss",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size) {
   try {

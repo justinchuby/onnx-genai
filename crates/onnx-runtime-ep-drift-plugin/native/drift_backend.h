@@ -366,6 +366,11 @@ nxrt_drift_compile_determinant(int32_t batch, int32_t order, int32_t storage,
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_random(int32_t count, int32_t mode, float offset,
                          float endpoint, char *error, size_t error_size);
+// Loss geometry is [batch, classes, flattened spatial length]. Reduction is
+// 0 = none, 1 = sum, 2 = mean. Flags enable weights, log-softmax, and log_prob.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_loss(const int32_t geometry[3], int32_t reduction,
+                       uint32_t flags, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,

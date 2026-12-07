@@ -5010,6 +5010,240 @@ fn check_rnn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     Ok(())
 }
 
+fn check_classification_losses(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::negative_log_likelihood_loss::{OP, SOFTMAX_CROSS_ENTROPY};
+
+    for (op, reduction, weighted, want_log_prob, label_type, shape) in [
+        (OP, "none", false, false, DataType::Int64, [2, 3, 2, 2]),
+        (OP, "sum", true, false, DataType::Int32, [2, 3, 2, 2]),
+        (OP, "mean", true, false, DataType::Int64, [2, 3, 2, 2]),
+        (OP, "mean", false, false, DataType::Int32, [2, 3, 2, 2]),
+        (
+            SOFTMAX_CROSS_ENTROPY,
+            "none",
+            true,
+            true,
+            DataType::Int32,
+            [2, 3, 2, 2],
+        ),
+        (
+            SOFTMAX_CROSS_ENTROPY,
+            "sum",
+            false,
+            true,
+            DataType::Int64,
+            [2, 3, 2, 2],
+        ),
+        (
+            SOFTMAX_CROSS_ENTROPY,
+            "mean",
+            true,
+            false,
+            DataType::Int64,
+            [2, 3, 2, 2],
+        ),
+        (OP, "sum", true, false, DataType::Int32, [0, 3, 2, 2]),
+        (
+            SOFTMAX_CROSS_ENTROPY,
+            "mean",
+            true,
+            true,
+            DataType::Int64,
+            [2, 3, 0, 2],
+        ),
+        (
+            SOFTMAX_CROSS_ENTROPY,
+            "none",
+            true,
+            true,
+            DataType::Int32,
+            [2, 0, 2, 2],
+        ),
+    ] {
+        let [batches, classes, height, width] = shape;
+        let target_shape = [batches, height, width];
+        let spatial = height * width;
+        let ignore = if label_type == DataType::Int64 {
+            i64::MIN + 7
+        } else {
+            -91
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let scores = graph.create_named_value("scores", DataType::Float32, static_shape(shape));
+        let labels = graph.create_named_value("labels", label_type, static_shape(target_shape));
+        graph.add_input(scores);
+        graph.add_input(labels);
+        let mut inputs = vec![Some(scores), Some(labels)];
+        if weighted {
+            let weight =
+                graph.create_named_value("weights", DataType::Float32, static_shape([classes]));
+            inputs.push(Some(weight));
+            graph.add_input(weight);
+        }
+        let loss_shape = if reduction == "none" {
+            target_shape.as_slice()
+        } else {
+            &[]
+        };
+        let loss = graph.create_named_value(
+            "loss",
+            DataType::Float32,
+            static_shape(loss_shape.iter().copied()),
+        );
+        graph.add_output(loss);
+        let prob = want_log_prob.then(|| {
+            let id = graph.create_named_value("log_prob", DataType::Float32, static_shape(shape));
+            graph.add_output(id);
+            id
+        });
+        let outputs = if op == SOFTMAX_CROSS_ENTROPY {
+            vec![Some(loss), prob]
+        } else {
+            vec![Some(loss)]
+        };
+        let mut node = Node::new_with_output_slots(NodeId(0), op, inputs, outputs);
+        node.attributes.extend([
+            (
+                "reduction".into(),
+                Attribute::String(reduction.as_bytes().to_vec()),
+            ),
+            ("ignore_index".into(), Attribute::Int(ignore)),
+        ]);
+        graph.insert_node(node);
+        let mut session = build(graph)
+            .map_err(|e| anyhow::anyhow!("build strict {op} / {reduction} / {shape:?}: {e:#}"))?;
+
+        let data: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|i| ((i * 11 % 31) as f32 - 15.0) * 17.125)
+            .collect();
+        let scores = Tensor::from_f32(&shape, &data)?;
+        let weights = &([0.5, 2.0, 0.0][..classes]);
+        let weights_tensor = Tensor::from_f32(&[classes], weights)?;
+        let make_labels = |data: &[i64]| {
+            if label_type == DataType::Int64 {
+                Tensor::from_i64(&target_shape, data)
+            } else {
+                let bytes: Vec<_> = data
+                    .iter()
+                    .flat_map(|&v| (v as i32).to_le_bytes())
+                    .collect();
+                Tensor::from_raw(label_type, target_shape.to_vec(), &bytes)
+            }
+        };
+        let mut log_probs: Vec<f64> = data.iter().map(|&x| f64::from(x)).collect();
+        if op == SOFTMAX_CROSS_ENTROPY && classes != 0 {
+            for b in 0..batches {
+                for s in 0..spatial {
+                    let offset = |c| (b * classes + c) * spatial + s;
+                    let max = (0..classes)
+                        .map(|c| log_probs[offset(c)])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let normalizer = (0..classes)
+                        .map(|c| (log_probs[offset(c)] - max).exp())
+                        .sum::<f64>()
+                        .ln();
+                    for c in 0..classes {
+                        let i = offset(c);
+                        log_probs[i] = log_probs[i] - max - normalizer;
+                    }
+                }
+            }
+        }
+        let check = |actual: &[f32], expected: &[f64]| {
+            assert_eq!(actual.len(), expected.len(), "{op} {reduction} {shape:?}");
+            for (i, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                if expected.is_nan() {
+                    assert!(
+                        actual.is_nan(),
+                        "{op} {reduction} {shape:?} item {i}: {actual}"
+                    );
+                } else {
+                    assert!(
+                        (f64::from(actual) - expected).abs() <= 3e-5 * expected.abs().max(1.0),
+                        "{op} {reduction} {shape:?} item {i}: {actual} != {expected}"
+                    );
+                }
+            }
+        };
+
+        for all_ignored in [false, true] {
+            let raw_labels: Vec<_> = (0..batches * spatial)
+                .map(|i| {
+                    if all_ignored || classes == 0 {
+                        ignore
+                    } else {
+                        [0, 2, ignore, 1, 2, 0, 1, ignore][i]
+                    }
+                })
+                .collect();
+            let labels = make_labels(&raw_labels)?;
+            let mut feeds = vec![("scores", &scores), ("labels", &labels)];
+            if weighted {
+                feeds.push(("weights", &weights_tensor));
+            }
+            let actual = session
+                .run(&feeds)
+                .map_err(|e| anyhow::anyhow!("run strict {op} / {reduction} / {shape:?}: {e:#}"))?;
+            let mut weight_sum = 0.0;
+            let per_item: Vec<_> = raw_labels
+                .iter()
+                .enumerate()
+                .map(|(i, &class)| {
+                    if class == ignore {
+                        return 0.0;
+                    }
+                    let class = class as usize;
+                    let weight = if weighted {
+                        f64::from(weights[class])
+                    } else {
+                        1.0
+                    };
+                    weight_sum += weight;
+                    -log_probs[(i / spatial * classes + class) * spatial + i % spatial] * weight
+                })
+                .collect();
+            let expected = match reduction {
+                "none" => per_item,
+                "sum" => vec![per_item.iter().sum()],
+                "mean" => vec![per_item.iter().sum::<f64>() / weight_sum],
+                _ => unreachable!(),
+            };
+            assert_eq!(actual.len(), 1 + usize::from(want_log_prob));
+            assert_eq!(actual[0].dtype, DataType::Float32);
+            assert_eq!(actual[0].shape, loss_shape);
+            check(&actual[0].to_vec_f32(), &expected);
+            if want_log_prob {
+                assert_eq!(actual[1].dtype, DataType::Float32);
+                assert_eq!(actual[1].shape, shape);
+                check(&actual[1].to_vec_f32(), &log_probs);
+            }
+        }
+
+        if reduction == "none" && classes != 0 {
+            let mut raw_labels = vec![ignore; batches * spatial];
+            raw_labels[0] = classes as i64;
+            let labels = make_labels(&raw_labels)?;
+            let mut feeds = vec![("scores", &scores), ("labels", &labels)];
+            if weighted {
+                feeds.push(("weights", &weights_tensor));
+            }
+            let error = session.run(&feeds).expect_err("invalid class label");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("target[0] is 3") && error.contains(op),
+                "{error}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict FP32 classification losses with weights, ignore labels, reductions, empty geometry and optional log probabilities"
+    );
+    Ok(())
+}
+
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
     use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
@@ -7910,6 +8144,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_det(build)?;
     check_det_fp16(build)?;
     check_einsum(build)?;
+    check_classification_losses(build)?;
     check_gated_recurrence(build)?;
     check_rnn(build)?;
     check_random_generation(build)?;

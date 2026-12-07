@@ -103,7 +103,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         match (op, opset) {
             ("RandomNormal" | "RandomNormalLike" | "RandomUniform" | "RandomUniformLike", 1..)
             | ("Det", 11..)
-            | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)
+            | ("NegativeLogLikelihoodLoss" | "SoftmaxCrossEntropyLoss", 12..)
             | ("RNN", 1)
             | ("RNN" | "GRU" | "LSTM", 7..)
             | ("GridSample", 16..)
@@ -353,6 +353,36 @@ mod tests {
         device: DeviceId,
     ) -> TensorView<'a> {
         TensorView::new(DevicePtr(data.cast()), dtype, shape, strides, device)
+    }
+
+    #[test]
+    fn classification_losses_route_new_ops_with_metadata_only() {
+        let scores = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        let labels = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Int64,
+            &[2],
+            &[1],
+            DeviceId::cpu(),
+        );
+        for op in ["NegativeLogLikelihoodLoss", "SoftmaxCrossEntropyLoss"] {
+            assert_eq!(native_shape_operands(&node_at(op, 2, Some(11))), None);
+            for opset in [12, 13, 22, 23] {
+                let node = node_at(op, 2, Some(opset));
+                let operands = native_shape_operands(&node).expect("metadata-only loss rule");
+                assert!(operands.is_empty());
+                assert_eq!(
+                    infer_native_node(&node, &[scores, labels], |index| operands.contains(&index)),
+                    SharedShapeResult::Resolved(vec![vec![]])
+                );
+            }
+        }
     }
 
     #[test]
