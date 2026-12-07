@@ -1270,6 +1270,97 @@ fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     Ok(())
 }
 
+fn check_attention(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let mut masked = Graph::new();
+    masked.opset_imports.insert(String::new(), 24);
+    let q = masked.create_named_value("q", DataType::Float32, static_shape([1, 2, 2, 3]));
+    let k = masked.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 3]));
+    let v = masked.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 2]));
+    let mask = masked.create_named_value("mask", DataType::Bool, static_shape([2, 3]));
+    let y = masked.create_named_value("y", DataType::Float32, static_shape([1, 2, 2, 2]));
+    for id in [q, k, v, mask] {
+        masked.add_input(id);
+    }
+    masked.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![y],
+    );
+    node.attributes
+        .insert("scale".into(), Attribute::Float(1.0));
+    masked.insert_node(node);
+    let q = Tensor::from_f32(
+        &[1, 2, 2, 3],
+        &[0., 0., 0., 1., 0., 0., 0., 0., 0., -1., 0., 0.],
+    )?;
+    let k = Tensor::from_f32(&[1, 1, 3, 3], &[0., 0., 0., 3_f32.ln(), 0., 0., 0., 0., 0.])?;
+    let v = Tensor::from_f32(&[1, 1, 3, 2], &[2., 4., 6., 8., 10., 12.])?;
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 3], &[0, 0, 0, 1, 1, 0])?;
+    let actual =
+        build(masked)?.run(&[("q", &q), ("k", &k), ("v", &v), ("mask", &mask)])?[0].to_vec_f32();
+    let expected = [0., 0., 5., 7., 0., 0., 3., 5.];
+    anyhow::ensure!(
+        actual.len() == expected.len()
+            && actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+        "strict Attention masked GQA: got {actual:?}, expected {expected:?}"
+    );
+    println!("PASS: strict Attention grouped heads, broadcast mask and fully masked rows");
+
+    let mut cached = Graph::new();
+    cached.opset_imports.insert(String::new(), 24);
+    let q = cached.create_named_value("q", DataType::Float32, static_shape([1, 1, 4]));
+    let k = cached.create_named_value("k", DataType::Float32, static_shape([1, 1, 2]));
+    let v = cached.create_named_value("v", DataType::Float32, static_shape([1, 1, 2]));
+    let pk = cached.create_named_value("pk", DataType::Float32, static_shape([1, 1, 2, 2]));
+    let pv = cached.create_named_value("pv", DataType::Float32, static_shape([1, 1, 2, 2]));
+    let y = cached.create_named_value("y", DataType::Float32, static_shape([1, 1, 4]));
+    let new_k = cached.create_named_value("new_k", DataType::Float32, static_shape([1, 1, 3, 2]));
+    let new_v = cached.create_named_value("new_v", DataType::Float32, static_shape([1, 1, 3, 2]));
+    for id in [q, k, v, pk, pv] {
+        cached.add_input(id);
+    }
+    for id in [y, new_k, new_v] {
+        cached.add_output(id);
+    }
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, new_k, new_v],
+    );
+    for (name, value) in [("q_num_heads", 2), ("kv_num_heads", 1), ("is_causal", 1)] {
+        node.attributes.insert(name.into(), Attribute::Int(value));
+    }
+    cached.insert_node(node);
+    let q = Tensor::from_f32(&[1, 1, 4], &[0.; 4])?;
+    let k = Tensor::from_f32(&[1, 1, 2], &[5., 6.])?;
+    let v = Tensor::from_f32(&[1, 1, 2], &[9., 12.])?;
+    let pk = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
+    let pv = Tensor::from_f32(&[1, 1, 2, 2], &[3., 6., 6., 9.])?;
+    let actual =
+        build(cached)?.run(&[("q", &q), ("k", &k), ("v", &v), ("pk", &pk), ("pv", &pv)])?;
+    let y = actual[0].to_vec_f32();
+    anyhow::ensure!(
+        y.iter()
+            .zip([6., 9., 6., 9.])
+            .all(|(a, b)| (a - b).abs() < 1e-5)
+            && actual[1].to_vec_f32() == [1., 2., 3., 4., 5., 6.]
+            && actual[2].to_vec_f32() == [3., 6., 6., 9., 9., 12.],
+        "strict cached Attention: got {y:?}, {:?}, {:?}",
+        actual[1].to_vec_f32(),
+        actual[2].to_vec_f32()
+    );
+    println!("PASS: strict causal Attention with cached decode and present key/value outputs");
+    Ok(())
+}
+
 fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (shape, size, explicit) in [
         (vec![2, 5], 4_usize, true),
@@ -2918,6 +3009,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_qlinear_matmul(build)?;
     check_matmul_nbits(build)?;
     check_rotary(build)?;
+    check_attention(build)?;
     check_global_pooling(build)?;
     check_channel_normalization(build)?;
     check_clip(build)?;

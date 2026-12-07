@@ -87,6 +87,9 @@ accuracy levels use FP32 arithmetic.
 FP32 RotaryEmbedding supports opset 23 and the com.microsoft form, including
 heads-first and flattened-head inputs, split-half or interleaved rotation,
 partial rotation and runtime position IDs.
+Standard FP32 Attention supports rank-three and rank-four Q/K/V, grouped
+heads, causal and broadcast boolean/additive masks, a past K/V pair, and
+optional present K/V outputs.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.
