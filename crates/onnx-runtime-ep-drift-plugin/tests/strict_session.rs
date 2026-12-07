@@ -4081,6 +4081,116 @@ fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     Ok(())
 }
 
+fn check_det(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    for (shape, data) in [
+        (
+            vec![1, 3, 3, 3],
+            vec![
+                0.0,
+                2.0,
+                4.0,
+                3.0,
+                1.0,
+                0.0,
+                1.0,
+                0.0,
+                2.0,
+                1.0,
+                2.0,
+                3.0,
+                1.0,
+                2.0,
+                3.0,
+                1.0,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                2.0,
+                0.0,
+                1.0,
+                f32::NAN,
+                0.0,
+                4.0,
+                3.0,
+            ],
+        ),
+        (
+            vec![4, 4],
+            vec![
+                1e20, 0.0, 0.0, 0.0, 0.0, 1e20, 0.0, 0.0, 0.0, 0.0, 1e-20, 0.0, 0.0, 0.0, 0.0,
+                1e-20,
+            ],
+        ),
+        (
+            vec![2, 2, 2],
+            vec![f32::INFINITY, 0.0, 0.0, 2.0, f32::INFINITY, 0.0, 0.0, 0.0],
+        ),
+        (
+            vec![2, 2, 2],
+            vec![
+                f32::MIN_POSITIVE,
+                0.0,
+                0.0,
+                0.5,
+                f32::from_bits(1),
+                0.0,
+                0.0,
+                2.0,
+            ],
+        ),
+        (vec![2, 1, 1], vec![-0.0, f32::from_bits(0x7fc0_1234)]),
+        (vec![2, 0, 0], vec![]),
+        (vec![0, 3, 3], vec![]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let input = graph.create_named_value(
+            "matrix",
+            DataType::Float32,
+            static_shape(shape.iter().copied()),
+        );
+        let output = graph.create_named_value(
+            "determinant",
+            DataType::Float32,
+            static_shape(shape[..shape.len() - 2].iter().copied()),
+        );
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), "Det", vec![Some(input)], vec![output]));
+
+        let mut cpu = InferenceSession::from_graph(graph.clone())?;
+        let mut drift = build(graph)?;
+        let tensor = Tensor::from_f32(&shape, &data)?;
+        let expected = cpu.run(&[("matrix", &tensor)])?;
+        let actual = drift.run(&[("matrix", &tensor)])?;
+        assert_eq!(actual[0].shape, expected[0].shape);
+        for (actual, expected) in actual[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(expected[0].to_vec_f32())
+        {
+            if *shape.last().unwrap() == 1
+                || !expected.is_finite() && !expected.is_nan()
+                || expected.abs() < f32::MIN_POSITIVE
+            {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "Det {shape:?}");
+            } else if expected.is_nan() {
+                assert!(actual.is_nan(), "Det {shape:?}: got {actual}, expected NaN");
+            } else {
+                assert!(
+                    (actual - expected).abs() <= 3e-6 * expected.abs().max(1.0),
+                    "Det {shape:?}: got {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+    println!(
+        "PASS: strict Det batched pivots, singular and non-finite inputs, scaled products and empty matrices"
+    );
+    Ok(())
+}
+
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
     use onnx_runtime_ep_cpu::kernels::unique::UniqueFactory;
@@ -6978,6 +7088,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_signal_windows(build)?;
     check_stft(build)?;
     check_dft(build)?;
+    check_det(build)?;
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;

@@ -20,6 +20,7 @@ mod bit_cast;
 mod bitwise;
 mod col2im;
 mod compress;
+mod det;
 mod dft;
 mod dropout;
 mod eye_like;
@@ -135,6 +136,7 @@ struct Backend {
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
+    compile_det: det::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
     compile_dropout: dropout::Compile,
@@ -220,6 +222,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_range: *library
                     .get(b"nxrt_drift_compile_range")
+                    .map_err(symbol_error)?,
+                compile_det: *library
+                    .get(b"nxrt_drift_compile_det")
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
@@ -1114,6 +1119,33 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if node.is_default_domain() && node.op_type == "Det" {
+            if opset < 11 || dtypes != [DataType::Float32] {
+                return KernelMatch::unsupported("ML Drift Det needs opset 11+ and FP32 input");
+            }
+            if let Some(reason) =
+                onnx_runtime_ep_api::det::unsupported_reason(node, opset, shapes, dtypes)
+            {
+                return KernelMatch::unsupported(reason);
+            }
+            let [input_shape] = shapes else {
+                return KernelMatch::unsupported(
+                    "ML Drift Det needs one input shape with rank at least two",
+                );
+            };
+            if let Some(shape) = as_static_shape(input_shape)
+                && let Err(reason) = onnx_runtime_ep_api::det::Geometry::from_shape(&shape)
+                    .and_then(det::checked_geometry)
+            {
+                return KernelMatch::unsupported(reason.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == "DFT" {
             if !dft::Dft::supports(node, dtypes)
                 || shapes
@@ -1526,6 +1558,12 @@ impl ExecutionProvider for DriftProvider {
                     )
                 })?;
             return Ok(stft::prepare(mode, Arc::clone(&self.backend)));
+        }
+        if node.is_default_domain() && node.op_type == "Det" && opset >= 11 {
+            return Ok(det::prepare(
+                Arc::clone(&self.backend),
+                node.version.unwrap_or(11),
+            ));
         }
         if node.is_default_domain() && node.op_type == "DFT" {
             let spec = dft::Dft::parse(node, opset, shapes.first().map_or(0, Vec::len))

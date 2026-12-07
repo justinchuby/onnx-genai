@@ -310,6 +310,10 @@ nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                        char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_det(int32_t batch, int32_t order, char *error,
+                       size_t error_size);
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size);
 

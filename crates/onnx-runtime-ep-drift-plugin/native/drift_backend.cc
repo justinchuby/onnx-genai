@@ -4948,6 +4948,253 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_det(int32_t batch, int32_t order, char *error,
+                      size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (order < 0) {
+      throw std::invalid_argument("ML Drift Det requires nonnegative matrix order");
+    }
+    const int32_t state_factors[] = {batch, 4};
+    const int32_t matrix_factors[] = {batch, order, order};
+    const int state_channels = Channels(state_factors, 2);
+    const int matrix_channels = order == 0 ? 0 : Channels(matrix_factors, 3);
+    const BHWC input_shape(1, 1, 1, matrix_channels);
+    const BHWC state_shape(1, 1, 1, state_channels);
+    const BHWC result_shape(1, 1, 1, batch);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+
+    auto program = [](const TensorHandle &dst) {
+      const int slices = (dst.tensor_desc.GetBHWCShape().c + 3) / 4;
+      const int grid_x = std::min(slices, 1024);
+      const int rows = (slices + grid_x - 1) / grid_x;
+      const int grid_y = std::min(rows, 1024);
+      auto op = std::make_unique<FixedGridOperation>(
+          int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+      op->AddDstTensor("dst", dst.tensor_desc);
+      op->args_.AddInt("grid_x", grid_x);
+      op->args_.AddInt("grid_y", grid_y);
+      op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.dst.Slices()) return;
+)";
+      return op;
+    };
+    TensorHandle remaining, state;
+    if (order != 0) {
+      remaining = builder.AddTensor(input_shape, DataType::kFloat32);
+      graph->inputs = {remaining.id};
+      graph->input_ports = {{input_shape}};
+    }
+
+    // Each step chooses the largest absolute pivot in the leading column,
+    // then writes the next trailing Schur complement into a separate tensor.
+    // State per matrix stores pivot row, signed normalized product bits,
+    // a base-two exponent, and the finite/zero/NaN/infinite status.
+    for (int span = order; order > 1 && span > 0; --span) {
+      const auto next = builder.AddTensor(state_shape, DataType::kInt32);
+      auto pivot = program(next);
+      pivot->AddSrcTensor("src", remaining.tensor_desc);
+      pivot->args_.AddInt("span", span);
+      std::vector<TensorHandle> pivot_inputs{remaining};
+      if (span == order) {
+        pivot->code_ += R"(
+  int4 saved = ucl::Init<int4>(0);
+  saved.y = 0x3f800000;
+  int base = slice * args.span * args.span;
+  // A NaN anywhere in the input makes the determinant NaN, even if the
+  // first column is identically zero or later elimination would skip it.
+  for (int i = 0; i < args.span * args.span; ++i) {
+    int offset = base + i;
+    uint bits = ucl::Reinterpret<float, uint>(args.src.Read(0, 0, offset / 4)[offset % 4]);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+      saved.w = 2;
+      break;
+    }
+  }
+)";
+      } else {
+        pivot->AddSrcTensor("previous", state.tensor_desc);
+        pivot_inputs.push_back(state);
+        pivot->code_ += R"(
+  int4 saved = args.previous.Read(0, 0, slice);
+  int base = slice * args.span * args.span;
+)";
+      }
+      pivot->code_ += R"(
+  if (saved.w == 1 || saved.w == 2) {
+    args.dst.Write(saved, 0, 0, slice);
+    return;
+  }
+  uint best = 0u;
+  uint selected = 0u;
+  int row = 0;
+  for (int candidate = 0; candidate < args.span; ++candidate) {
+    int offset = base + candidate * args.span;
+    uint bits = ucl::Reinterpret<float, uint>(args.src.Read(0, 0, offset / 4)[offset % 4]);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) {
+      saved.w = 2;
+      args.dst.Write(saved, 0, 0, slice);
+      return;
+    }
+    if (magnitude > best) {
+      best = magnitude;
+      selected = bits;
+      row = candidate;
+    }
+  }
+  saved.x = row;
+  if (best == 0u) {
+    if (saved.w == 3) { saved.w = 2; }
+    else { saved.w = 1; }
+  } else {
+    uint sign = (ucl::Reinterpret<int, uint>(saved.y) ^ selected) & 0x80000000u;
+    if (row != 0) { sign ^= 0x80000000u; }
+    if (saved.w == 3 || best == 0x7f800000u) {
+      saved.y = ucl::Reinterpret<uint, int>(sign | 0x7f800000u);
+      saved.w = 3;
+    } else {
+      int power = ucl::Convert<int>(best >> 23u) - 127;
+      if (best < 0x00800000u) {
+        power = -126;
+        while (best < 0x00800000u) {
+          best <<= 1u;
+          power -= 1;
+        }
+      }
+      float a = ucl::Reinterpret<uint, float>(
+          (ucl::Reinterpret<int, uint>(saved.y) & 0x007fffffu) | 0x3f800000u);
+      float b = ucl::Reinterpret<uint, float>((best & 0x007fffffu) | 0x3f800000u);
+      uint mantissa = ucl::Reinterpret<float, uint>(a * b);
+      saved.y = ucl::Reinterpret<uint, int>(sign | (mantissa & 0x007fffffu) | 0x3f800000u);
+      saved.z += power + ucl::Convert<int>(mantissa >> 23u) - 127;
+    }
+  }
+  args.dst.Write(saved, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation(pivot_inputs, next, std::move(pivot), "onnx_det_pivot");
+      state = next;
+      if (span == 1) break;
+      const BHWC reduced_shape(1, 1, 1, batch * (span - 1) * (span - 1));
+      const auto reduced = builder.AddTensor(reduced_shape, DataType::kFloat32);
+      auto eliminate = program(reduced);
+      eliminate->AddSrcTensor("src", remaining.tensor_desc);
+      eliminate->AddSrcTensor("state", state.tensor_desc);
+      eliminate->args_.AddInt("span", span);
+      eliminate->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  int width = args.span - 1;
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int matrix_index = i / (width * width);
+    int4 saved = args.state.Read(0, 0, matrix_index);
+    if (saved.w == 1 || saved.w == 2) continue;
+    int row = (i / width) % width + 1;
+    int column = i % width + 1;
+    if (row == saved.x) row = 0;
+    int base = matrix_index * args.span * args.span;
+    int row_start = base + row * args.span;
+    int pivot_start = base + saved.x * args.span;
+    int current_offset = row_start + column;
+    float current = args.src.Read(0, 0, current_offset / 4)[current_offset % 4];
+    float left = args.src.Read(0, 0, row_start / 4)[row_start % 4];
+    if (left != 0.0f) {
+      float diagonal = args.src.Read(0, 0, pivot_start / 4)[pivot_start % 4];
+      float factor = left / diagonal;
+      if (factor != 0.0f) {
+        int top_offset = pivot_start + column;
+        float top = args.src.Read(0, 0, top_offset / 4)[top_offset % 4];
+        current -= factor * top;
+      }
+    }
+    result[lane] = current;
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({remaining, state}, reduced, std::move(eliminate), "onnx_det_eliminate");
+      remaining = reduced;
+    }
+
+    // Use raw bits to round outputs at the subnormal boundary and to retain
+    // exact FP32 values in the order-one case.
+    const auto output = builder.AddTensor(result_shape, DataType::kInt32);
+    auto write = program(output);
+    std::vector<TensorHandle> write_inputs;
+    if (order == 0) {
+      write->code_ += R"(
+  args.dst.Write(ucl::Init<int4>(0x3f800000), 0, 0, slice);
+}
+)";
+    } else if (order == 1) {
+      write->AddSrcTensor("src", remaining.tensor_desc);
+      write_inputs = {remaining};
+      write->code_ += R"(
+  args.dst.Write(ucl::Reinterpret<float4, int4>(args.src.Read(0, 0, slice)), 0, 0, slice);
+}
+)";
+    } else {
+      write->AddSrcTensor("state", state.tensor_desc);
+      write_inputs = {state};
+      write->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.dst.Channels()) continue;
+    int4 saved = args.state.Read(0, 0, i);
+    uint bits = ucl::Reinterpret<int, uint>(saved.y);
+    uint sign = bits & 0x80000000u;
+    uint fraction = bits & 0x007fffffu;
+    uint encoded = sign;
+    if (saved.w == 2) { encoded = 0x7fc00000u; }
+    else if (saved.w == 1) { encoded = 0u; }
+    else if (saved.w == 3 || saved.z > 127) { encoded = sign | 0x7f800000u; }
+    else if (saved.z >= -126) {
+      encoded = sign | (ucl::Convert<uint>(saved.z + 127) << 23u) | fraction;
+    } else if (saved.z >= -150) {
+      uint shift = ucl::Convert<uint>(-126 - saved.z);
+      uint halfway = 1u << (shift - 1u);
+      uint significand = fraction | 0x00800000u;
+      uint truncated = significand >> shift;
+      uint remainder = significand & ((1u << shift) - 1u);
+      if (remainder > halfway || (remainder == halfway && (truncated & 1u) != 0u)) {
+        truncated += 1u;
+      }
+      encoded = sign | truncated;
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(encoded);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    }
+    builder.AddGpuOperation(write_inputs, output, std::move(write), "onnx_det_result");
+    graph->outputs = {output.id};
+    graph->output_ports = {{result_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift Det",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
                        size_t error_size) {
   try {
