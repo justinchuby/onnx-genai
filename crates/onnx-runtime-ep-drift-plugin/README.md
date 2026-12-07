@@ -349,6 +349,9 @@ axis for FLOAT, FLOAT16 and BFLOAT16. The scan keeps FP32 intermediates
 and rounds packed outputs after all stages. NaN takes precedence over
 positive infinity, and negative infinity contributes zero to each prefix.
 
+FusedMatMul uses the GPU batched matrix primitive for FP32, FP16 and BF16.
+It supports vector promotion, broadcast batches, last-axis and batch-axis
+transposes, and applies alpha to the FP32 accumulator before narrowing.
 Opset-29 Expm1 and Log1p support FLOAT, FLOAT16 and BFLOAT16. The GPU kernels
 preserve tiny inputs and signed zero and handle IEEE domain boundaries.
 Opset-29 Pack and Unpack implement the shared fixed-width and grouped-radix

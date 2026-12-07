@@ -2018,6 +2018,135 @@ fn check_reductions(
     Ok(())
 }
 
+fn check_fused_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let check = |dtype,
+                 shapes: [&[usize]; 3],
+                 lhs: &[f32],
+                 rhs: &[f32],
+                 alpha,
+                 flags: &[(&str, i64)],
+                 expected: &[f32]|
+     -> anyhow::Result<()> {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let [a, b, y] = ["a", "b", "y"]
+            .into_iter()
+            .zip(shapes)
+            .map(|(name, shape)| {
+                graph.create_named_value(name, dtype, static_shape(shape.iter().copied()))
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("three ports");
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+        node.domain = "com.microsoft".into();
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(alpha));
+        for &(name, flag) in flags {
+            node.attributes.insert(name.into(), Attribute::Int(flag));
+        }
+        graph.insert_node(node);
+        let mut session = build(graph).with_context(|| {
+            format!("build strict FusedMatMul for {dtype:?} {shapes:?}, {flags:?}")
+        })?;
+        let encode = |input: &[f32]| -> Vec<u8> {
+            match dtype {
+                DataType::Float16 => input
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => input
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                    .collect(),
+                _ => input.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            }
+        };
+        let left = Tensor::from_raw(dtype, shapes[0].to_vec(), &encode(lhs))?;
+        let right = Tensor::from_raw(dtype, shapes[1].to_vec(), &encode(rhs))?;
+        let actual = session
+            .run(&[("a", &left), ("b", &right)])
+            .with_context(|| {
+                format!("execute strict FusedMatMul for {dtype:?} {shapes:?}, {flags:?}")
+            })?;
+        anyhow::ensure!(actual[0].shape == shapes[2], "FusedMatMul output shape");
+        anyhow::ensure!(
+            actual[0].as_bytes() == encode(expected),
+            "FusedMatMul {dtype:?}, {shapes:?}: got {:?}, expected {:?}",
+            actual[0].as_bytes(),
+            encode(expected)
+        );
+        Ok(())
+    };
+    let lhs = [1., 2., 3., 2., 0., 1., 4., 5., 6., 3., 1., 2.];
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        check(
+            dtype,
+            [&[2, 2, 3], &[2, 2, 3], &[2, 2, 2]],
+            &lhs,
+            &[1., 0., 2., 0., 1., 1., 2., 1., 0., 1., 0., 1.],
+            0.5,
+            &[("transBatchA", 1), ("transB", 1)],
+            &[3.5, 2.5, 8., 5.5, 2., 1.5, 3.5, 2.5],
+        )?;
+        check(
+            dtype,
+            [&[2, 2, 3], &[1, 2, 3], &[2, 2, 2]],
+            &lhs,
+            &[1., 0., 2., 0., 1., 1.],
+            1.,
+            &[("transBatchA", 1), ("transB", 1)],
+            &[7., 5., 16., 11., 4., 1., 7., 3.],
+        )?;
+        check(
+            dtype,
+            [&[3], &[3], &[]],
+            &[1., 2., 3.],
+            &[4., 5., 6.],
+            2.,
+            &[("transA", 1), ("transB", 1)],
+            &[64.],
+        )?;
+        check(
+            dtype,
+            [&[2, 0], &[0, 3], &[2, 3]],
+            &[],
+            &[],
+            f32::NAN,
+            &[],
+            &[0.; 6],
+        )?;
+        check(
+            dtype,
+            [&[0, 2], &[2, 3], &[0, 3]],
+            &[],
+            &[1.; 6],
+            1.,
+            &[],
+            &[],
+        )?;
+    }
+    // The unscaled product would overflow FP16. The scale applies to the FP32 accumulator.
+    check(
+        DataType::Float16,
+        [&[1, 1], &[1, 1], &[1, 1]],
+        &[49984.],
+        &[2.],
+        0.5,
+        &[],
+        &[49984.],
+    )?;
+    println!(
+        "PASS: strict FusedMatMul batch relocation, broadcasting, narrow alpha and empty shapes"
+    );
+    Ok(())
+}
+
 fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let a = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
     let b = Tensor::from_f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.])?;
@@ -14092,6 +14221,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_tensor_scatter(build)?;
     check_reductions(build)?;
     check_gemm(build)?;
+    check_fused_matmul(build)?;
     check_variadic(build)?;
     check_normalization(build)?;
     check_skip_normalization(build)?;

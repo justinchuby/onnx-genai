@@ -1,5 +1,20 @@
 //! Concrete MatMul shape and rank-promotion rules shared by execution providers.
 
+/// ONNX Runtime FusedMatMul relocates the first batch axis into the
+/// trailing matrix pair before applying the matrix transpose.
+pub fn fused_operand_axes(rank: usize, transpose: bool, transpose_batch: bool) -> Vec<usize> {
+    let mut axes: Vec<_> = (0..rank).collect();
+    if rank >= 2 {
+        if transpose_batch {
+            axes[..rank - 1].rotate_left(1);
+        }
+        if transpose {
+            axes.swap(rank - 2, rank - 1);
+        }
+    }
+    axes
+}
+
 pub struct Geometry<'a> {
     pub left_batch: &'a [usize],
     pub right_batch: &'a [usize],

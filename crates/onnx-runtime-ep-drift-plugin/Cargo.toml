@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+half.workspace = true
 hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["std"] }
 image = { workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 libloading.workspace = true
@@ -23,7 +24,6 @@ onnx-runtime-session.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-half.workspace = true
 
 [lints]
 workspace = true

@@ -17,7 +17,7 @@ use super::{Backend, DeviceGraph, as_static_shape, diagnostic};
 const LIMIT: usize = (i32::MAX - 3) as usize;
 
 #[repr(C)]
-struct Map {
+pub(super) struct Map {
     dimensions: *const i32,
     strides: *const i32,
     rank: usize,
@@ -113,13 +113,13 @@ fn dense_strides(shape: &[usize]) -> Vec<i32> {
     result
 }
 
-struct Mapping {
-    dimensions: Vec<i32>,
-    strides: Vec<i32>,
+pub(super) struct Mapping {
+    pub(super) dimensions: Vec<i32>,
+    pub(super) strides: Vec<i32>,
 }
 
 impl Mapping {
-    fn descriptor(&self) -> Map {
+    pub(super) fn descriptor(&self) -> Map {
         Map {
             dimensions: self.dimensions.as_ptr(),
             strides: self.strides.as_ptr(),

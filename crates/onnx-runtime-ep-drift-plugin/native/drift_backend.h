@@ -469,6 +469,23 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
                          size_t error_size);
 
+typedef struct NxrtDriftFusedMatMul {
+  int32_t input_elements[2];
+  int32_t output_elements;
+  int32_t batch;
+  int32_t rows;
+  int32_t inner;
+  int32_t columns;
+  int32_t storage;
+  float alpha;
+  NxrtDriftEinsumMap left;
+  NxrtDriftEinsumMap right;
+} NxrtDriftFusedMatMul;
+
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_fused_matmul(const NxrtDriftFusedMatMul *plan, char *error,
+                              size_t error_size);
+
 // Stable unary storage: 0 = FP32, 1 = packed FP16, 2 = packed BF16.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,

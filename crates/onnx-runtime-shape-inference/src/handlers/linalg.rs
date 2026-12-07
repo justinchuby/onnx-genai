@@ -145,44 +145,11 @@ pub fn fused_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// Reorder a FusedMatMul operand's dims into the plain-MatMul `[batch…, row,
-/// col]` layout given its `trans` / `trans_batch` flags.
-///
-/// Mirrors ORT's `FusedMatMulShapeInference` (contrib_defs.cc): `trans` swaps
-/// the trailing row/col pair; `trans_batch` relocates the *leading* batch axis
-/// into the row slot (moving the remaining leading dims `1..rank-1` into the
-/// batch prefix). A rank-≤1 (vector) operand is returned unchanged — numpy
-/// transpose of a vector is a no-op, matching ORT which forces the flags off.
 fn apply_fused_trans(raw: &[DimExpr], trans: bool, trans_batch: bool) -> Vec<DimExpr> {
-    let rank = raw.len();
-    if rank < 2 {
-        return raw.to_vec();
-    }
-    let mut out = Vec::with_capacity(rank);
-    // Batch prefix: dims `1..rank-1` when relocating the leading batch axis,
-    // else the leading `0..rank-2`.
-    let (start, end) = if trans_batch {
-        (1, rank - 1)
-    } else {
-        (0, rank - 2)
-    };
-    out.extend_from_slice(&raw[start..end]);
-    // Row (M) then col (K) indices, per ORT's dim-selection expressions.
-    let row_idx = if trans {
-        rank - 1
-    } else if trans_batch {
-        0
-    } else {
-        rank - 2
-    };
-    let col_idx = if trans {
-        if trans_batch { 0 } else { rank - 2 }
-    } else {
-        rank - 1
-    };
-    out.push(raw[row_idx].clone());
-    out.push(raw[col_idx].clone());
-    out
+    onnx_runtime_ir::matmul::fused_operand_axes(raw.len(), trans, trans_batch)
+        .into_iter()
+        .map(|axis| raw[axis].clone())
+        .collect()
 }
 
 /// Compute the output shape of `A @ B` following `numpy.matmul`.

@@ -105,6 +105,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "MultiHeadAttention"
                 | "PackedMultiHeadAttention"
                 | "PagedAttention"
+                | "FusedMatMul"
                 | "MatMulBlockQuantizedFp4Weight"
                 | "MatMulBlockQuantizedFp8Weight"
                 | "MRotaryEmbedding"

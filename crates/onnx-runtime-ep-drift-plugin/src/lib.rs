@@ -33,6 +33,7 @@ mod elementary_contrib;
 mod eye_like;
 mod feature_vectorizer;
 mod fourier;
+mod fused_matmul;
 mod gather_block_quantized;
 mod grid_sample;
 mod group_query_attention;
@@ -200,6 +201,7 @@ struct Backend {
     compile_loss: loss::Compile,
     compile_sampler: sampler::Compile,
     compile_einsum: einsum::Compile,
+    compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_range: range::Compile,
@@ -388,6 +390,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_einsum: *library
                     .get(b"nxrt_drift_compile_einsum")
+                    .map_err(symbol_error)?,
+                compile_fused_matmul: *library
+                    .get(b"nxrt_drift_compile_fused_matmul")
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
@@ -1531,6 +1536,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if fused_matmul::matches(node, opset) {
+            if let Err(error) = fused_matmul::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if stable_unary::opcode(node, opset).is_some() {
             return if matches!(dtypes, [dtype] if stable_unary::supports(*dtype)) {
                 KernelMatch::Supported {
@@ -2150,6 +2166,9 @@ impl ExecutionProvider for DriftProvider {
                 shapes.first().map_or(0, Vec::len),
                 Arc::clone(&self.backend),
             );
+        }
+        if fused_matmul::matches(node, opset) {
+            return fused_matmul::prepare(node, Arc::clone(&self.backend));
         }
         if let Some(op) = stable_unary::opcode(node, opset) {
             return Ok(stable_unary::prepare(op, Arc::clone(&self.backend)));
