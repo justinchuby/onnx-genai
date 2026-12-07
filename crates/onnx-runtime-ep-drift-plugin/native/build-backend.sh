@@ -46,12 +46,16 @@ cd "$drift_dir"
 bazel_flags=(-c opt)
 platform=$(uname -s)
 if [[ $platform == Darwin ]]; then bazel_flags+=(--config=macos); fi
-if [[ $backend == webgpu ]]; then
-  case "$platform" in
-    MINGW*|MSYS*|CYGWIN*) bazel_flags+=(--cxxopt=/std:c++20) ;;
-    *) bazel_flags+=(--cxxopt=-std=c++20) ;;
-  esac
-fi
+# Keep the bridge and ML Drift dependencies in the same C++ dialect for all
+# devices, including Dawn, whose headers require C++20.
+case "$platform" in
+  MINGW*|MSYS*|CYGWIN*)
+    bazel_flags+=(--cxxopt=/std:c++20)
+    # Git Bash otherwise treats the MSVC option value as a POSIX path.
+    export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}--cxxopt=/"
+    ;;
+  *) bazel_flags+=(--cxxopt=-std=c++20) ;;
+esac
 bazel_flags+=("$@")
 package="//${package_dir##*/}"
 "${BAZEL:-bazel}" build "${bazel_flags[@]}" "$package:$library_target"

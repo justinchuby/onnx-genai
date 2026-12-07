@@ -1,0 +1,164 @@
+name: Drift EP
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/drift-ep.yml"
+      - "crates/onnx-runtime-ep-drift-plugin/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drift-ep-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BAZEL: bazelisk
+  DRIFT_CRATE: crates/onnx-runtime-ep-drift-plugin
+  DRIFT_CHECKOUT: .drift-build/upstream
+  DRIFT_REVISION: a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
+
+jobs:
+  desktop:
+    name: Drift desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            opencl: libnxrt_drift_opencl.so
+            plugin: libonnx_runtime_ep_drift_plugin.so
+          - os: windows-2025
+            opencl: nxrt_drift_opencl.dll
+            plugin: onnx_runtime_ep_drift_plugin.dll
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Install Linux EGL and bindgen dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev libegl-dev libgles-dev libgl1-mesa-dri
+      - name: Locate Windows libclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'libclang.dll')) {
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          }
+      - name: Build OpenCL backend and Rust plugin
+        shell: bash
+        env:
+          BACKEND_LIBRARY: ${{ matrix.opencl }}
+          PLUGIN_LIBRARY: ${{ matrix.plugin }}
+        run: |
+          mkdir -p drift-artifacts
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opencl \
+            "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
+          cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
+          cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
+      - name: Build Linux OpenGL ES backend
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opengl_es \
+            drift-artifacts/libnxrt_drift_opengl_es.so -- --jobs=4
+      - name: Run strict Session on Linux Mesa software OpenGL ES
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "true"
+          NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
+        run: |
+          export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libonnx_runtime_ep_drift_plugin.so"
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test strict_session -- strict_session --exact --ignored --nocapture \
+            | tee drift-artifacts/strict-session.log
+          grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+      - name: Check Windows DLL exports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $reader = Join-Path $env:ProgramFiles 'LLVM\bin\llvm-readobj.exe'
+          $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_drift_opencl.dll'
+          if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_backend_name$')) {
+            throw 'The Drift OpenCL DLL must export nxrt_drift_backend_name.'
+          }
+          $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
+          if ($LASTEXITCODE -ne 0 -or !($symbols -match 'Name: nxrt_drift_compiled_regions$')) {
+            throw 'The nxrt Drift plugin DLL must export nxrt_drift_compiled_regions.'
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-${{ matrix.os }}
+          path: drift-artifacts
+
+  android:
+    name: Drift Android ARM64 (cross-build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - name: Install Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev
+          sdkmanager "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+      - name: Build OpenCL and GLES backends for Android
+        shell: bash
+        run: |
+          mkdir -p drift-artifacts
+          for backend in opencl opengl_es; do
+            "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$backend" \
+              "drift-artifacts/libnxrt_drift_${backend}.so" -- --config=android_arm64 --jobs=4
+          done
+      - name: Build Android plugin and strict Session test executable
+        shell: bash
+        run: |
+          toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$toolchain/bin/aarch64-linux-android21-clang"
+          export CXX_aarch64_linux_android="$toolchain/bin/aarch64-linux-android21-clang++"
+          export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$toolchain/sysroot"
+          cargo build --locked --release --target aarch64-linux-android \
+            -p onnx-runtime-ep-drift-plugin --lib
+          cargo test --locked --release --target aarch64-linux-android \
+            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run
+          release=target/aarch64-linux-android/release
+          cp "$release/libonnx_runtime_ep_drift_plugin.so" drift-artifacts/
+          find "$release/deps" -type f -name 'strict_session-*' -executable \
+            -exec cp {} drift-artifacts/strict_session \;
+          for artifact in drift-artifacts/*; do
+            readelf -h "$artifact" | grep -E 'Machine: +AArch64$'
+          done
+          test -x drift-artifacts/strict_session
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-android-arm64
+          path: drift-artifacts
