@@ -1,0 +1,518 @@
+{
+  "status": "verified actual JAIS-2 evidence; publisher executed no runtime",
+  "actual_receipt_sha256": "b6c870e78b943709cd37b9b2bfc51ad11fb478f32f09ae3621a056d06e10025c",
+  "actual_outer_guard": {
+    "path": "/private/tmp/nxrt-jais2-native-r153-watchdog/receipt.json",
+    "sha256": "1912f85ebe7609088721a827bd19f6894d39c8b0aa158b3b2c70be68a7555ed5",
+    "status": "process exited zero; main receipt required for smoke acceptance",
+    "exit": 0,
+    "watchdog_reason": null,
+    "deadline_seconds": 7200,
+    "command": [
+      "/opt/homebrew/opt/python@3.15/bin/python3.15",
+      "/private/tmp/nxrt-jais2-targeted-gate-source-r1/gate.py",
+      "--execute",
+      "--out",
+      "/private/tmp/nxrt-jais2-native-r153"
+    ],
+    "scope": "coarse owned group RSS/pressure observations, mapped RSS is observational, not a private-memory cap"
+  },
+  "accepted_base": {
+    "head": "3113343c8edd4893446bd5aa9bd8f1b7581be12c",
+    "tree": "e8ae4a5c462a3cc328b567d435ef9fc09736a105"
+  },
+  "package_manifest_pins": {
+    "/private/tmp/nxrt-jais2-targeted-gate-source-r1": "0ef7129ba84b8e8b6e41ce22f1ffed81d593574c056b300627c4c706d1df0b61",
+    "/private/tmp/nxrt-jais2-source-r1": "c2846b17e7ccf7775965732b7433c59a3e3592554c0f4c9f8d43b005a56fb878",
+    "/private/tmp/nxrt-jais2-reference-source-r2": "8fd4104236742630623ac98154280c4debe8969e564a60fe2c75332d05abb5ad"
+  },
+  "source_fence": {
+    "count": 9778,
+    "canonical_sha256": "0e7e8a0c027a61244513efe6ce4ba6885696c13dc797b4cd225b2665cc9d445c"
+  },
+  "compiled_source_join": {
+    "count": 5,
+    "canonical_sha256": "c3e81ba19217f5c95e6d3abfb70b0f607cd04f53dfa555f9a8320691c347247f"
+  },
+  "actual_steps": [
+    {
+      "name": "metadata",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/metadata.log",
+      "sha256": "0272ced222de056a2872e364cf777453fe15bb90bab6511ad693208f3d29ebfa"
+    },
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "strict-mobius-engine-all-targets",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--no-deps",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "-p",
+        "onnx-genai-engine",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/strict-mobius-engine-all-targets.log",
+      "sha256": "a96af974333435177f00d5c8a9d257a220e62cb7c38dcd8cf4b7a7978af91273"
+    },
+    {
+      "name": "jais2-native-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--test",
+        "jais2_native",
+        "--test",
+        "arcee_native",
+        "--test",
+        "orion_native",
+        "--",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/jais2-native-discover.log",
+      "sha256": "fb571e0b12bd4a5a22232e0f0b0ea0bb90488e54d7ca365055d871b759689867"
+    },
+    {
+      "name": "jais2-native-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-mobius",
+        "--test",
+        "jais2_native",
+        "--test",
+        "arcee_native",
+        "--test",
+        "orion_native",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/jais2-native-execute.log",
+      "sha256": "11b9c005b7e4eef3340147e6384d166b06b6bc1c69ad86dfc7413516a110c32c"
+    },
+    {
+      "name": "reference-jais2-mha-separate-affine-defaults",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jais2-reference-source-r2/jais2_reference.py",
+        "/private/tmp/nxrt-jais2-native-r153/reference-jais2-mha-separate-affine-defaults",
+        "--gguf",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-mha-separate-affine-defaults.gguf",
+        "--native",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-mha-separate-affine-defaults-native.json",
+        "--cohort",
+        "jais2-mha-separate-affine-defaults"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/reference-jais2-mha-separate-affine-defaults.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-jais2-gqa-fused-affine-linear2",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jais2-reference-source-r2/jais2_reference.py",
+        "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-fused-affine-linear2",
+        "--gguf",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-gqa-fused-affine-linear2.gguf",
+        "--native",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-gqa-fused-affine-linear2-native.json",
+        "--cohort",
+        "jais2-gqa-fused-affine-linear2"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-fused-affine-linear2.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "reference-jais2-gqa-separate-tied-no-qkv-bias",
+      "command": [
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python",
+        "/private/tmp/nxrt-jais2-reference-source-r2/jais2_reference.py",
+        "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-separate-tied-no-qkv-bias",
+        "--gguf",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-gqa-separate-tied-no-qkv-bias.gguf",
+        "--native",
+        "/private/tmp/nxrt-jais2-native-r153/original-gguf/jais2-gqa-separate-tied-no-qkv-bias-native.json",
+        "--cohort",
+        "jais2-gqa-separate-tied-no-qkv-bias"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-separate-tied-no-qkv-bias.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "jais2-engine-discover",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--list"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/jais2-engine-discover.log",
+      "sha256": "5a24a3168a40a3b645ef7f0ea3ce9247d5897f1696827095f4cceb0182dab885"
+    },
+    {
+      "name": "jais2-engine-execute",
+      "command": [
+        "cargo",
+        "+1.98.0",
+        "--config",
+        "profile.test.package.onnx-genai-engine.opt-level=1",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "onnx-genai-engine",
+        "--lib",
+        "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry",
+        "--",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log": "/private/tmp/nxrt-jais2-native-r153/jais2-engine-execute.log",
+      "sha256": "c15cda7dbfc817434309104512803b9d24a9811d0409d4e3450512cc54dfd706"
+    }
+  ],
+  "output_pins": {
+    "/private/tmp/nxrt-jais2-native-r153/metadata.log": "0272ced222de056a2872e364cf777453fe15bb90bab6511ad693208f3d29ebfa",
+    "/private/tmp/nxrt-jais2-native-r153/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-jais2-native-r153/strict-mobius-engine-all-targets.log": "a96af974333435177f00d5c8a9d257a220e62cb7c38dcd8cf4b7a7978af91273",
+    "/private/tmp/nxrt-jais2-native-r153/jais2-native-discover.log": "fb571e0b12bd4a5a22232e0f0b0ea0bb90488e54d7ca365055d871b759689867",
+    "/private/tmp/nxrt-jais2-native-r153/jais2-native-execute.log": "11b9c005b7e4eef3340147e6384d166b06b6bc1c69ad86dfc7413516a110c32c",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-mha-separate-affine-defaults.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-fused-affine-linear2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-separate-tied-no-qkv-bias.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/private/tmp/nxrt-jais2-native-r153/jais2-engine-discover.log": "5a24a3168a40a3b645ef7f0ea3ce9247d5897f1696827095f4cceb0182dab885",
+    "/private/tmp/nxrt-jais2-native-r153/jais2-engine-execute.log": "c15cda7dbfc817434309104512803b9d24a9811d0409d4e3450512cc54dfd706",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-mha-separate-affine-defaults/receipt.json": "b20e6ae9c532015e4845c8400cc0e70f00e9f8502199d5f86d48933f16ebad16",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-fused-affine-linear2/receipt.json": "0bebeb04be03e4f00f16a1d17760ce5bf86ee2915225adba155fc2e1fd4f1e5e",
+    "/private/tmp/nxrt-jais2-native-r153/reference-jais2-gqa-separate-tied-no-qkv-bias/receipt.json": "d24f5a78ac19ef5b20fa50d0bd0800ee5cb7a5fb94c38a92c9b4efbc46f0a085",
+    "/private/tmp/nxrt-jais2-native-r153/engine-jais2-three/receipt.json": "b32e41ab46b79b31490600581eb6bc8779f9ab740dce36e4a4d810d5b8240fb0"
+  },
+  "actual_Native_targets": [
+    {
+      "target": "Running tests/arcee_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/arcee_native-401ea40779736bce)",
+      "names": [
+        "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+        "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/jais2_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/jais2_native-cdc53f9141a7cbd9)",
+      "names": [
+        "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry",
+        "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners"
+      ],
+      "count": 2
+    },
+    {
+      "target": "Running tests/orion_native.rs (/private/tmp/nxrt-capi-overlay-status-target/debug/deps/orion_native-3324e0f0dc6d9bfd)",
+      "names": [
+        "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+        "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries"
+      ],
+      "count": 2
+    }
+  ],
+  "actual_Native_count": 6,
+  "required_new_names": [
+    "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners",
+    "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry"
+  ],
+  "required_retained_names": [
+    "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+    "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry",
+    "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+    "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries"
+  ],
+  "actual_Native_names": [
+    "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+    "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry",
+    "jais2_original_affine_bias_roles_geometry_and_unknown_facts_refuse_then_mapped_retry",
+    "jais2_original_affine_relu_squared_full_arrays_cache_embeddings_and_owners",
+    "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+    "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries"
+  ],
+  "actual_Native_extras": [
+    "arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners",
+    "arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry",
+    "orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners",
+    "orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries"
+  ],
+  "native_numpy_arrays": 306,
+  "actual_HF_arrays": 0,
+  "HF_scope": "No verified strict same-source JAIS-2 custom HF implementation/state/cache compatibility; actual HF N/A0, no substitute model forward",
+  "fixed_native_numpy_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "max_abs": {
+    "native_numpy": 2.1569430828094482e-06
+  },
+  "cohorts": {
+    "jais2-mha-separate-affine-defaults": {
+      "source_sha256": "9db7801b7cb3b05be8a6c8f6bcb3671bde0d513402ee106a7065aa787162233a",
+      "source_bytes": 40128,
+      "native_sha256": "ec55b5ab3005b0829535aaa79c05b9d52e82f08d07338354f046533943b2379c",
+      "reference_sha256": "b20e6ae9c532015e4845c8400cc0e70f00e9f8502199d5f86d48933f16ebad16",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 1.7881393432617188e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "No verified strict same-source JAIS-2 custom HF implementation/state/cache compatibility; actual HF N/A0, no substitute model forward",
+      "wrong_controls": {
+        "relu_not_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.29085665941238403
+        },
+        "silu_not_relu_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.9103498458862305
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.26771771907806396
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.18069852888584137
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.18763530254364014
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "query_heads": 4,
+        "kv_heads": 4,
+        "head_width": 6,
+        "intermediate": 41,
+        "layers": 2,
+        "vocab": 7,
+        "frequency_scale": 1.0,
+        "canonical_fused_qkv": false,
+        "qkv_bias": true,
+        "tied_output": false
+      }
+    },
+    "jais2-gqa-fused-affine-linear2": {
+      "source_sha256": "3e5a6b09de6ca29d9178945601204c39030f3f34ea7011ec01e6d0d15a2fd13a",
+      "source_bytes": 53248,
+      "native_sha256": "fff7a7fe2db6a4d27c46321bc20194d71cd40efbc32d73606060b0a862bcfacf",
+      "reference_sha256": "0bebeb04be03e4f00f16a1d17760ce5bf86ee2915225adba155fc2e1fd4f1e5e",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 2.1569430828094482e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "No verified strict same-source JAIS-2 custom HF implementation/state/cache compatibility; actual HF N/A0, no substitute model forward",
+      "wrong_controls": {
+        "relu_not_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.0931391716003418
+        },
+        "silu_not_relu_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.3246569633483887
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 1.288527011871338
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.699915885925293
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.3177555203437805
+        }
+      },
+      "geometry": {
+        "hidden": 32,
+        "query_heads": 4,
+        "kv_heads": 2,
+        "head_width": 8,
+        "intermediate": 43,
+        "layers": 2,
+        "vocab": 7,
+        "frequency_scale": 2.0,
+        "canonical_fused_qkv": true,
+        "qkv_bias": true,
+        "tied_output": false
+      }
+    },
+    "jais2-gqa-separate-tied-no-qkv-bias": {
+      "source_sha256": "8d3d106d87efac1dfa8b860ec3d5db060296345169e207dd52b55c40b36238c1",
+      "source_bytes": 32544,
+      "native_sha256": "6a137292fe0552613520f3ef9f5fdd7984315dafe6fa2fac9ae2dacf4c0be5a0",
+      "reference_sha256": "d24f5a78ac19ef5b20fa50d0bd0800ee5cb7a5fb94c38a92c9b4efbc46f0a085",
+      "native_numpy_arrays": 102,
+      "native_numpy_max_abs": 1.5497207641601562e-06,
+      "actual_HF_arrays": 0,
+      "HF_NA_reason": "No verified strict same-source JAIS-2 custom HF implementation/state/cache compatibility; actual HF N/A0, no substitute model forward",
+      "wrong_controls": {
+        "relu_not_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.5608024597167969
+        },
+        "silu_not_relu_squared": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.39108192920684814
+        },
+        "wrong_adjacent": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.2942734956741333
+        },
+        "rms_not_layer": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.35569655895233154
+        },
+        "drop_norm_bias": {
+          "status": "finite-distinguished-at-fixed-Native-tolerance",
+          "max_abs": 0.1553248167037964
+        }
+      },
+      "geometry": {
+        "hidden": 24,
+        "query_heads": 4,
+        "kv_heads": 2,
+        "head_width": 6,
+        "intermediate": 37,
+        "layers": 2,
+        "vocab": 7,
+        "frequency_scale": 1.0,
+        "canonical_fused_qkv": false,
+        "qkv_bias": false,
+        "tied_output": true
+      }
+    }
+  },
+  "actual_Engine_names": [
+    "engine::prepared_import::tests::jais2_original_prepared_native_engine_three_sources_whole_cache_reset_cap_retry"
+  ],
+  "actual_Engine_cases": [
+    {
+      "label": "jais2-mha-separate-affine-defaults",
+      "prepared_identity": "2ec2b9ccbc9ac20551930b589a57a72f3f57dc564b9c13291b4c390693e72db2",
+      "original_sha256": "9db7801b7cb3b05be8a6c8f6bcb3671bde0d513402ee106a7065aa787162233a",
+      "wrapped_sha256": "0d2e35a90a3c13f0325969c56fe81e4481a3da5734cbd5ef91a4daccc589e407",
+      "original_bytes": 40128,
+      "wrapped_bytes": 40800,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "jais2-gqa-fused-affine-linear2",
+      "prepared_identity": "5a9b24757424b1d1b96dd86f35eeb48ccbf5755812039b7bc6a01244d9ec6a30",
+      "original_sha256": "3e5a6b09de6ca29d9178945601204c39030f3f34ea7011ec01e6d0d15a2fd13a",
+      "wrapped_sha256": "9452143eefe070b1c127bcff0603f9bd4af263c947eef1846aeb48392bc5e880",
+      "original_bytes": 53248,
+      "wrapped_bytes": 53920,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    },
+    {
+      "label": "jais2-gqa-separate-tied-no-qkv-bias",
+      "prepared_identity": "4be0d0aa32774d7011f944d0b53410de7db3561e00d6d092125b909812de1c9a",
+      "original_sha256": "8d3d106d87efac1dfa8b860ec3d5db060296345169e207dd52b55c40b36238c1",
+      "wrapped_sha256": "e06248d3527ad711240893e18f39005e1be9243a1b1bf89747eb9e80f784c2bc",
+      "original_bytes": 32544,
+      "wrapped_bytes": 33216,
+      "source_context": 19,
+      "effective_context": 6,
+      "vocab": 7,
+      "whole_cached_reset_logits_compared": 168,
+      "fixed_tolerance": 0.0001500000071246177,
+      "request_refusal_before_forward": true,
+      "healthy_retry_forwards": 1,
+      "scope": "authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"
+    }
+  ],
+  "actual_fresh_Engine_case_count": 3,
+  "inherited_accepted_parent": {
+    "actual_receipt_sha256": "2ed66217b85230d1323e60d228c7975c99cf9b5fceb10b75e151620f6e7a2a5d",
+    "outer_guard_sha256": "a65f4a19fb0ad3ec94db01bced74c7eaa68054e9e95ad9d40bfb639e378155f0",
+    "merge_proof_sha256": "683734facfa43aee034118e5c5b7d33b86279ec2eeb0766fa47681027672350c",
+    "scope": "Accepted merged scaling R152113Native/510NP/5Engine actual evidence is pinned as historical parent only; no116artifact replay or other historical log ancestry. Other architectures, historical reference arrays, PCM/server/Loader/LoRA and checkpoint/device acceptance are not rerun."
+  },
+  "scope": "Authored two-layer original F32 JAIS-2 centered affine LayerNorm, plain ReLU squared, full split-half rotary, MHA/GQA, original separate/fused QKV bias and tied head; fixed0.00015*(1+abs(expected)). ActualHF custom compatibility N/A0. No checkpoint/quantized-family/GPU/performance claim."
+}

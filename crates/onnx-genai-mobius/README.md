@@ -77,6 +77,20 @@ context-refusal/retry cases. The 56 freshly re-exported identity artifacts remai
 byte-identical; 60 other pinned artifacts are inherited evidence, not rerun.
 Actual HF is N/A (zero arrays); full checkpoints, GPU and performance are not claimed.
 
+Original JAIS-2 reuses the shared sequential Dense decoder with affine
+pre-attention/pre-FFN/final LayerNorm, plain affine up→ReLU²→affine down, full
+split-half RoPE and original MHA/GQA projections. Required norm, attention-output
+and FFN biases remain original mapped parameters; optional complete QKV biases
+and a genuinely tied token/output table are preserved without Q/K permutation.
+The initial profile admits conventional none/linear rotary scaling and refuses
+partial/unequal rotary extents, factors, experts, gated FFNs and unrepresented
+source facts. [Validation](../../docs/validation/2026-12-06-jais2/) records six
+actual Native definitions across JAIS2, Arcee and Orion, 306 complete independent
+Native/NumPy arrays (maximum absolute error `2.1569430828094482e-6`) and three
+Engine source-owner/whole/cache/reset/context-refusal/healthy-retry cases.
+Actual HF custom-source compatibility remains N/A (zero arrays); full-checkpoint,
+quantized-family, GPU and performance acceptance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
