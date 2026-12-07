@@ -301,8 +301,7 @@ mod tests {
                 },
                 None,
             )
-            .err()
-            .expect("allocation error must reach the caller");
+            .expect_err("allocation error must reach the caller");
         assert!(
             format!("{error:#}").contains("injected KV allocation error"),
             "{error:#}"
