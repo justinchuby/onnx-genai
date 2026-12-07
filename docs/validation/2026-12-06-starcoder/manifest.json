@@ -1,0 +1,101 @@
+{
+  "status": "verified existing actual evidence; no publisher runtime execution",
+  "records": [
+    {
+      "path": "sources/starcoder-mqa-learned-untied.gguf",
+      "bytes": 32864,
+      "sha256": "ecdd3ff6ae51571cf4a2175fa8ff36a6ee2efce3d57633bdeb707083d04e3181",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/starcoder-mqa-learned-untied-native.json",
+      "bytes": 112839,
+      "sha256": "67ec026a80179d2ec0f959d38cfb595de59f011eb764acd24746b1c9b7528b22",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/starcoder-mqa-learned-untied.json",
+      "bytes": 25344,
+      "sha256": "a3535fd5fbdfc951588a16a8404e4a0bb1504dad80468f222941bc6cd8609d1e",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/starcoder-mqa-learned-tied.gguf",
+      "bytes": 50336,
+      "sha256": "b2c4474b9ca819304a8a39ebabad173186aee01a1f276ebf74cd6bdc86af9a49",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/starcoder-mqa-learned-tied-native.json",
+      "bytes": 140685,
+      "sha256": "6444fc2af0089d1010dfc784e65b38a2a14046a48aa19bebb0ec24475a93c552",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/starcoder-mqa-learned-tied.json",
+      "bytes": 25321,
+      "sha256": "d6b0e297e183af52150465cc89134ddcbc5f4c823fdaa41001882f1432195767",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "sources/starcoder-mqa-learned-explicit.gguf",
+      "bytes": 35392,
+      "sha256": "e74bfb7a46b5809b7815274d839b8f4bc745f5cd321c4ddfac5c208d9144d9a2",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "native/starcoder-mqa-learned-explicit-native.json",
+      "bytes": 132459,
+      "sha256": "474325420cefc8d5956f2fb4b37502c8e65c19462397fcbd17868a63fddbc36d",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "references/starcoder-mqa-learned-explicit.json",
+      "bytes": 25323,
+      "sha256": "669d87ba024238e68e184ee28a01ae0a90873cf751fbaf7372f7db9327bffc8c",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/starcoder-three.json",
+      "bytes": 2814,
+      "sha256": "127d0e0afbbdd0b998338f8a59d96386c13a8c3d74b2e7af753bbddee98d59da",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "engine/dense-eight.json",
+      "bytes": 7212,
+      "sha256": "4c3ab5551600d3fd6a87270772be2c4371d0387cf502a173a601f54e9932054d",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/starcoder_reference.py",
+      "bytes": 15867,
+      "sha256": "de0d9c0604f56a6aa8ee410583fbd2101de3144c81c3a93c99af426b46631331",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/matrix.json",
+      "bytes": 1299,
+      "sha256": "c51e7dcb3dc6f7cf2cf937e2c149e9832d6d7a6aaa6e7a8b45b877e6f6ef203f",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "reference-code/sources.json",
+      "bytes": 3471,
+      "sha256": "7f50c4665eeb6ed55f22fdf11b9ab4b19f8e57c1fdf763df3b484c2af1d0c2a3",
+      "kind": "preserved original bytes"
+    },
+    {
+      "path": "acceptance.json",
+      "bytes": 33231,
+      "sha256": "de2b0888f528519d563bc077eef4a597893a57b5dceecf0ce97f64017567cee7",
+      "kind": "derived verified summary"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3312,
+      "sha256": "f2294bbfb4b647f3c6a32b965cd0b0d98a21a41507a189b4cde1b320584c9636",
+      "kind": "derived scope description"
+    }
+  ]
+}

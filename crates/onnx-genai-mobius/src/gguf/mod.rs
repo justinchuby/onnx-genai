@@ -29,6 +29,7 @@ mod olmo2;
 mod olmoe;
 mod projection;
 mod stablelm;
+mod starcoder;
 mod starcoder2;
 use crate::models::dense as model;
 use crate::{MobiusError, Result};
@@ -336,6 +337,9 @@ fn resolve_dense(
         Some(GgufMetadataValue::String("phi3")) => {
             model::DenseDecoder::new(phi3::resolve(index, options)?, options.max_inline_bytes)
         }
+        Some(GgufMetadataValue::String("starcoder")) => {
+            model::DenseDecoder::new(starcoder::resolve(index, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String("starcoder2")) => {
             model::DenseDecoder::new(starcoder2::resolve(index, options)?, options.max_inline_bytes)
         }
@@ -410,6 +414,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("gemma2_companion.rs"),
         ),
         ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
+        ("gguf/starcoder.rs", include_bytes!("starcoder.rs")),
         ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
         ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
         ("gguf/olmo2.rs", include_bytes!("olmo2.rs")),

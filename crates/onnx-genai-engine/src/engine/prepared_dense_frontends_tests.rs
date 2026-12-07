@@ -3,6 +3,10 @@
 mod dense_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/starcoder_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/deci_source.rs"
     ));
     include!(concat!(
@@ -1075,6 +1079,51 @@ fn deci_original_prepared_native_engine_three_schedules_sparse_cache_whole_reset
             path.join("receipt.json"),
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"three authored original DECI schedules and explicit test tokenizer; actual Native sparse state Engine boundary, not pretrained/HF proof","cases":records}),
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn starcoder_original_prepared_native_engine_three_sources_whole_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = vec![];
+    for source in dense_frontend_engine_source::StarcoderSource::cohorts() {
+        let original = source.bytes();
+        let wrapped = source.bytes_with_tokenizer();
+        let label = source.label;
+        let vocab = source.canonical.vocab;
+        records.push(check_prepared_native_frontend_source(
+            DenseFrontendEngineCase {
+                label,
+                original,
+                wrapped,
+                source_context: 19,
+                effective_context: 6,
+                inactive_sources: Vec::new(),
+                vocab,
+                destructive_recurrent: false,
+                tolerance: 0.00015,
+                expected_logits: move |ids: &[u32]| {
+                    source.expected(
+                        &ids.iter().map(|v| *v as usize).collect::<Vec<_>>(),
+                        &(0..ids.len()).map(|v| v as i64).collect::<Vec<_>>(),
+                        "",
+                    )["logits"]
+                        .clone()
+                },
+            },
+        )?);
+    }
+    assert_eq!(records.len(), 3);
+    if let Some(path) = std::env::var_os("NXRT_STARCODER_ENGINE_EXPORT_DIR") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("receipt.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"scope":"three authored original learned-position StarCoder sources and explicit test tokenizer; no pretrained/HF proof","cases":records}),
             )?,
         )?;
     }

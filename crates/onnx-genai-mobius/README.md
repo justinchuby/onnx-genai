@@ -112,6 +112,24 @@ comparisons remain unchanged. Actual HF/custom sparse-cache compatibility is N/A
 (zero arrays); full checkpoints, arbitrary DECI extensions, quantized-family, GPU
 and performance acceptance are not claimed.
 
+Original StarCoder uses the existing shared learned-position Dense builder with
+centered affine LayerNorm, plain tanh-GELU FFN and sequential residuals. Original
+whole fused QKV+bias rows are sliced directly into actual query and KV widths;
+learned absolute table indices remain distinct from chronological causal cache
+append. Required norm, QKV, attention-output and FFN biases, complete mapped parameter
+extents and genuine tied token/output tables remain active, including tied heads
+with InputsEmbeds. Unsupported source facts, unused roles and inconsistent
+geometry are refused. Shared Dense and existing GPT2 mathematics are unchanged;
+generic Linear errors now identify original parameter names, actual shapes and
+the required bias output extent.
+[Validation](../../docs/validation/2026-12-06-starcoder/) records 16 actual Native definitions across four selected binaries, 306 complete
+independent Native/NumPy arrays (maximum absolute error `1.0728836059570312e-06`), and two
+exact prepared Native Engine wrappers with three new StarCoder and eight retained
+dense source-owner/whole/cache/reset/context-refusal/healthy-retry cases.
+Only authored original F32 MQA sources are covered. Actual HF/custom compatibility
+is N/A (zero arrays); pretrained checkpoint/tokenizer, additional GQA cohort,
+quantized-family, GPU and performance acceptance are not claimed.
+
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`
 methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
