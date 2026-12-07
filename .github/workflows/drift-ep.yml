@@ -171,3 +171,66 @@ jobs:
         with:
           name: drift-android-arm64
           path: drift-artifacts
+
+  browser:
+    name: Drift browser WebGPU (package)
+    concurrency:
+      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-browser
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          repository: google-ai-edge/ml-drift
+          ref: ${{ env.DRIFT_REVISION }}
+          path: ${{ env.DRIFT_CHECKOUT }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: emscripten-core/emsdk
+          ref: 6f5f24bb9f054458008a460357f4c012f5808513
+          path: .drift-build/emsdk
+          persist-credentials: false
+      - name: Install browser build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev ninja-build
+          .drift-build/emsdk/emsdk install 7.0.3
+          .drift-build/emsdk/emsdk activate 7.0.3
+          rustup target add wasm32-unknown-emscripten
+      - name: Build the JSPI Session host and both Drift side modules
+        shell: bash
+        run: |
+          source .drift-build/emsdk/emsdk_env.sh
+          "$DRIFT_CRATE/tests/browser/build-session.sh" "$PWD/$DRIFT_CHECKOUT" "$PWD/drift-artifacts"
+          for artifact in nxrt_browser_session.js nxrt_browser_session.wasm preload.mjs session.html; do
+            test -s "drift-artifacts/$artifact"
+          done
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const wasmExports = name => new Set(WebAssembly.Module.exports(
+            new WebAssembly.Module(readFileSync(`drift-artifacts/${name}`)),
+          ).map(item => item.name));
+          const plugin = wasmExports('onnx_runtime_ep_drift_plugin.wasm');
+          const expected = JSON.parse(readFileSync(
+            `${process.env.DRIFT_CRATE}/native/emscripten/plugin.exports.json`, 'utf8',
+          ));
+          for (const symbol of expected) {
+            if (!plugin.has(symbol.slice(1))) throw Error(`Drift Wasm plugin is missing ${symbol}`);
+          }
+          if ([...plugin].some(symbol => symbol.includes('InferenceSession'))) {
+            throw Error('Drift Wasm plugin exports host Session symbols');
+          }
+          const backend = wasmExports('nxrt_drift_browser_backend.wasm');
+          for (const symbol of ['nxrt_drift_backend_name', 'nxrt_drift_compile_broadcast', 'nxrt_drift_run']) {
+            if (!backend.has(symbol)) throw Error(`Drift Wasm backend is missing ${symbol}`);
+          }
+          JS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drift-browser-webgpu
+          path: drift-artifacts
