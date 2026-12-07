@@ -1563,6 +1563,79 @@ fn strict_session() -> anyhow::Result<()> {
         println!("PASS: strict {op} axis {axis} keepdims={keepdims} last={last}");
     }
 
+    for (axis, largest) in [(-1, true), (0, false)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 14);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([3, 5]));
+        let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+        let mut size = static_shape([3, 5]);
+        size[if axis < 0 { 1 } else { 0 }] =
+            onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("k"));
+        let values = graph.create_named_value("values", DataType::Float32, size.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, size);
+        graph.add_input(input);
+        graph.add_input(k);
+        graph.add_output(values);
+        graph.add_output(indices);
+        let mut node = Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(input), Some(k)],
+            vec![values, indices],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        node.attributes
+            .insert("largest".into(), Attribute::Int(i64::from(largest)));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let input = Tensor::from_f32(
+            &[3, 5],
+            &[
+                5., -2., 5., -3., 5., 0., 8., 0., 8., -1., 2., 4., 1., 3., 6.,
+            ],
+        )?;
+        let cases = if largest {
+            [
+                (
+                    2_i64,
+                    vec![3, 2],
+                    vec![5., 5., 8., 8., 6., 4.],
+                    vec![0, 2, 1, 3, 4, 1],
+                ),
+                (1, vec![3, 1], vec![5., 8., 6.], vec![0, 1, 4]),
+            ]
+        } else {
+            [
+                (
+                    2_i64,
+                    vec![2, 5],
+                    vec![0., -2., 0., -3., -1., 2., 4., 1., 3., 5.],
+                    vec![1, 0, 1, 0, 1, 2, 2, 2, 2, 0],
+                ),
+                (
+                    1,
+                    vec![1, 5],
+                    vec![0., -2., 0., -3., -1.],
+                    vec![1, 0, 1, 0, 1],
+                ),
+            ]
+        };
+        for (count, shape, values, indices) in cases {
+            let k = Tensor::from_raw(DataType::Int64, vec![1], &count.to_le_bytes())?;
+            let actual = session.run(&[("x", &input), ("k", &k)])?;
+            anyhow::ensure!(
+                actual[0].shape == shape
+                    && actual[1].shape == shape
+                    && actual[0].to_vec_f32() == values
+                    && actual[1].to_vec_i64() == indices,
+                "incorrect ML Drift TopK axis {axis} K={count}: {:?}, {:?}",
+                actual[0].to_vec_f32(),
+                actual[1].to_vec_i64()
+            );
+        }
+        println!("PASS: strict FP32 TopK axis {axis} with runtime K and INT64 indices");
+    }
+
     let mut prelu = Graph::new();
     prelu.opset_imports.insert(String::new(), 14);
     let x = prelu.create_named_value("x", DataType::Float32, static_shape([2, 3]));

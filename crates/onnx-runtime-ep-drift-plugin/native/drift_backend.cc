@@ -8,6 +8,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -748,9 +749,9 @@ nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
   }
 }
 
-class ProductScanOperation final : public ml_drift::GPUOperation {
+class FixedGridOperation final : public ml_drift::GPUOperation {
  public:
-  explicit ProductScanOperation(ml_drift::int3 grid) : grid_(grid) {}
+  explicit FixedGridOperation(ml_drift::int3 grid) : grid_(grid) {}
 
   ml_drift::int3 GetGridSize() const override { return grid_; }
 
@@ -769,7 +770,7 @@ static ml_drift::TensorHandle ProductScan(
   const int width = axis == 2 ? 1 : shape.w;
   const int packed = axis == 3 ? 1 : slices;
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
-  auto op = std::make_unique<ProductScanOperation>(int3(width * batches, height, packed));
+  auto op = std::make_unique<FixedGridOperation>(int3(width * batches, height, packed));
   op->AddSrcTensor("src", source.tensor_desc);
   op->AddDstTensor("dst", output.tensor_desc);
   op->args_.AddInt("batches", batches);
@@ -820,6 +821,80 @@ MAIN_FUNCTION($0) {
   op->code_ += "  }\n}\n";
   builder.AddGpuOperation({source}, output, std::move(op), "onnx_cumprod");
   return output;
+}
+
+static std::array<ml_drift::TensorHandle, 2> SelectTopK(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &input,
+    int axis, int k, bool largest) {
+  using namespace ml_drift;
+  int perm[] = {0, 1, 2, 3};
+  std::swap(perm[axis], perm[3]);
+  const BHWC permutation(perm[0], perm[1], perm[2], perm[3]);
+  const auto source = axis == 3 ? input : builder.Transpose(input, permutation);
+  const auto shape = source.tensor_desc.GetBHWCShape();
+  const BHWC result_shape(shape.b, shape.h, shape.w, k);
+  const auto values = builder.AddTensor(result_shape, DataType::kFloat32);
+  const auto indices = builder.AddTensor(result_shape, DataType::kInt32);
+  // One invocation owns a complete row and writes each packed output once.
+  auto op = std::make_unique<FixedGridOperation>(int3(shape.w * shape.b, shape.h, 1));
+  op->AddSrcTensor("src", source.tensor_desc);
+  op->AddDstTensor("values", values.tensor_desc);
+  op->AddDstTensor("indices", indices.tensor_desc);
+  op->args_.AddInt("largest", largest);
+  op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int x = linear / args.src.Batch();
+  int b = linear % args.src.Batch();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.src.Width() || y >= args.src.Height()) return;
+  uint previous_key = 0u;
+  int previous_index = -1;
+  for (int out_slice = 0; out_slice < args.values.Slices(); ++out_slice) {
+    float4 values = ucl::Init<float4>(0.0f);
+    args.indices::type indices;
+    for (int lane = 0; lane < 4; ++lane) {
+      indices[lane] = 0;
+      if (out_slice * 4 + lane < args.values.Channels()) {
+        uint best_key = 0u;
+        int best_index = -1;
+        float best_value = 0.0f;
+        for (int in_slice = 0; in_slice < args.src.Slices(); ++in_slice) {
+          float4 packed = args.src.Read(x, y, in_slice, b);
+          for (int in_lane = 0; in_lane < 4; ++in_lane) {
+            int index = in_slice * 4 + in_lane;
+            if (index < args.src.Channels()) {
+              float candidate = packed[in_lane];
+              uint bits = ucl::Reinterpret<float, uint>(candidate);
+              uint key = bits ^ 0x80000000u;
+              if ((bits & 0x80000000u) != 0u) key = ~bits;
+              if (args.largest == 0) key = ~key;
+              bool after_previous = previous_index < 0 || key < previous_key ||
+                  (key == previous_key && index > previous_index);
+              if (after_previous && (best_index < 0 || key > best_key)) {
+                best_key = key;
+                best_index = index;
+                best_value = candidate;
+              }
+            }
+          }
+        }
+        previous_key = best_key;
+        previous_index = best_index;
+        values[lane] = best_value;
+        indices[lane] = best_index;
+      }
+    }
+    args.values.Write(values, x, y, out_slice, b);
+    args.indices.Write(indices, x, y, out_slice, b);
+  }
+}
+)";
+  builder.AddGpuOperation({source}, std::vector<TensorHandle>{values, indices},
+                          std::move(op), "onnx_top_k");
+  if (axis == 3) return {values, indices};
+  return {builder.Transpose(values, permutation),
+          builder.Transpose(indices, permutation)};
 }
 
 static ml_drift::TensorHandle SelectAxisIndex(
@@ -1684,6 +1759,7 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     const BHWC shape(input[0], input[1], input[2], input[3]);
     const auto value = builder.AddTensor(shape, DataType::kFloat32);
     auto result = value;
+    std::optional<TensorHandle> index_output;
     switch (op) {
       case NXRT_DRIFT_TRANSPOSE:
         result = builder.Transpose(value, BHWC(permutation[0], permutation[1],
@@ -1692,6 +1768,18 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_SOFTMAX_LAST:
         result = builder.Softmax(value);
         break;
+      case NXRT_DRIFT_TOP_K: {
+        if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
+            permutation[1] <= 0 || permutation[1] > input[permutation[0]] ||
+            (permutation[2] != 0 && permutation[2] != 1)) {
+          throw std::invalid_argument("ML Drift TopK requires a valid axis, K and largest flag");
+        }
+        const auto selected = SelectTopK(builder, value, permutation[0],
+                                         permutation[1], permutation[2] != 0);
+        result = selected[0];
+        index_output = selected[1];
+        break;
+      }
       case NXRT_DRIFT_ARG_REDUCTION:
         if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
             (permutation[1] != 0 && permutation[1] != 1) ||
@@ -1878,6 +1966,11 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
                             op == NXRT_DRIFT_ARG_REDUCTION ? DataType::kInt32
                                                          : DataType::kFloat32}};
+    if (index_output) {
+      graph->outputs.push_back(index_output->id);
+      graph->output_ports.push_back(
+          {index_output->tensor_desc.GetBHWCShape(), DataType::kInt32});
+    }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift layout graph",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));

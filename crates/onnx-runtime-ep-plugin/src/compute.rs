@@ -155,6 +155,8 @@ pub enum ShapeInference {
     WindowPool(onnx_runtime_ir::pooling::Window2d),
     /// Global pooling preserves N and C and reduces every spatial axis.
     GlobalPool,
+    /// TopK returns two tensors whose selected axis is the runtime K.
+    TopK { axis: i64 },
     /// Reduction ops with keepdims / axes.
     Reduction {
         keepdims: bool,
@@ -784,6 +786,9 @@ impl ShapeInference {
             "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => Self::GlobalPool,
 
             // ── Reductions ────────────────────────────────────────────────
+            "TopK" if opset >= 10 => Self::TopK {
+                axis: int_attr("axis").unwrap_or(-1),
+            },
             "ArgMax" | "ArgMin" => Self::Reduction {
                 keepdims: int_attr("keepdims").unwrap_or(1) != 0,
                 axes: Some(vec![int_attr("axis").unwrap_or(0)]),
@@ -2495,7 +2500,7 @@ fn host_operand_indices(strategy: &ShapeInference) -> &'static [usize] {
             &[1]
         }
         ShapeInference::SliceData => &[1, 2, 3, 4],
-        ShapeInference::ReductionFromInput { .. } => &[1],
+        ShapeInference::ReductionFromInput { .. } | ShapeInference::TopK { .. } => &[1],
         _ => &[],
     }
 }
@@ -6108,6 +6113,25 @@ fn infer_shapes(
             let mut output = input.shape.to_vec();
             output[2..].fill(1);
             Ok(vec![output])
+        }
+
+        ShapeInference::TopK { axis } => {
+            let [data, k] = inputs else {
+                return Err("TopK: expected data and K inputs".into());
+            };
+            let axis = normalize_axis(*axis, data.shape.len(), "TopK axis")?;
+            if k.dtype != DataType::Int64 || k.shape != [1] {
+                return Err("TopK: K must be a one-element INT64 vector".into());
+            }
+            let requested = read_scalar_i64(k, "TopK K")?;
+            let extent = data.shape[axis];
+            let k = usize::try_from(requested)
+                .ok()
+                .filter(|&k| (1..=extent).contains(&k))
+                .ok_or_else(|| format!("TopK: K must be in 1..={extent}, got {requested}"))?;
+            let mut shape = data.shape.to_vec();
+            shape[axis] = k;
+            Ok(vec![shape.clone(), shape])
         }
 
         ShapeInference::Reduction {

@@ -61,6 +61,9 @@ FP32 LogSoftmax supports both legacy flattened and modern axis semantics.
 FP32 PRelu accepts a runtime slope broadcastable to the input. FP32 Hardmax
 selects the first maximum along any valid axis from opset 13. FP32 ArgMax and
 ArgMin return INT64 indices and support both tie policies from opset 12.
+FP32 TopK (opset 10+) accepts runtime K on any axis, returns INT64 indices,
+and resolves ties by the smaller index. It returns results in order even
+when the caller permits unsorted output.
 
 Rebuild the native backend together with the Rust plugin after updating
 the internal backend ABI.

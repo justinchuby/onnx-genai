@@ -16,6 +16,7 @@ mod arg_reduce;
 mod reduction;
 mod region;
 mod slice;
+mod top_k;
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
@@ -838,6 +839,10 @@ impl ExecutionProvider for DriftProvider {
             if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
                 return reduction.supports(shapes, dtypes);
             }
+            if node.op_type == "TopK" {
+                return dtypes == [DataType::Float32, DataType::Int64]
+                    && top_k::TopK::parse(node, opset, shapes).is_some();
+            }
             if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
                 return float_inputs
                     && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
@@ -1060,6 +1065,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             return reduction.compile(Arc::clone(&self.backend), shapes);
+        }
+        if let Some(top_k) = top_k::TopK::parse(node, opset, shapes) {
+            return Ok(top_k.prepare(Arc::clone(&self.backend), &shapes[0]));
         }
         if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
             return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
