@@ -28,8 +28,8 @@ module. The Rust Drift provider can also be compiled as a side module using
 `CXXFLAGS_wasm32_unknown_emscripten=-fPIC` and the following command.
 
 ```sh
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo rustc --release --target wasm32-unknown-emscripten \
-  -p onnx-runtime-ep-drift-plugin --lib -- -C link-arg=-sSIDE_MODULE=1
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --locked --release --target wasm32-unknown-emscripten \
+  -p onnx-runtime-ep-drift-plugin --lib
 ```
 
 ## Strict Session integration
@@ -40,7 +40,7 @@ Install the Emscripten target for the pinned Rust toolchain, activate SDK 7.0.3,
 and use this fixture from the repository root.
 
 ```sh
-rustup target add wasm32-unknown-emscripten
+rustup +1.98.0 target add wasm32-unknown-emscripten
 crates/onnx-runtime-ep-drift-plugin/tests/browser/build-session.sh \
   /tmp/ml-drift-browser /tmp/nxrt-drift-browser-session
 python3 -m http.server 39753 --bind 127.0.0.1 --directory /tmp/nxrt-drift-browser-session
