@@ -68,7 +68,8 @@ times with immutable packed expert banks, changing router logits, and a
 signed-zero tie. It runs GroupedMatMul twice with different INT64 routes and
 checks the exact output order. It loads a serialized ONNX model with a
 canonical SumToShape function and verifies the retained GPU partition. It
-checks the value gradient of a real exported ONNX attention model, then
+checks value gradients of real exported ONNX attention models, including
+NaN propagation through the causal additive mask, then
 decodes PPM and CMYK JPEG 2000 through ImageDecoder and checks the runtime
 HWC shapes and exact RGB pixels. The GPU graphs submit hardware
 WebGPU work and map output buffers asynchronously.

@@ -182,12 +182,6 @@ fn run_grouped_matmul(
 fn run_onnax_attention_dv(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let model = include_bytes!("../fixtures/onnax-attention-dv-op25.onnx");
-    let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
-        .model_bytes(model.to_vec())
-        .execution_provider(provider)
-        .build()?;
     let q = Tensor::from_f32(&[1, 2, 2, 32], &[0.0; 128])?;
     let k = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
     let v = Tensor::from_f32(&[1, 1, 3, 32], &[0.0; 96])?;
@@ -196,21 +190,48 @@ fn run_onnax_attention_dv(
         gradient[lane] = 1.0;
     }
     let g = Tensor::from_f32(&[1, 2, 2, 32], &gradient)?;
-    let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
-    let dv = &outputs[1];
-    if dv.shape != [1, 1, 3, 32]
-        || dv
-            .to_vec_f32()
-            .into_iter()
-            .enumerate()
-            .any(|(index, value)| {
-                let expected = if index % 32 == 0 { 4.0 / 3.0 } else { 0.0 };
-                !value.is_finite() || (value - expected).abs() > 1e-6
-            })
-    {
-        return Err(
-            "incorrect browser output for the exported ONNX attention value gradient".into(),
-        );
+    let unmasked = include_bytes!("../fixtures/onnax-attention-dv-op25.onnx");
+    let causal = include_bytes!("../fixtures/onnax-attention-dv-causal-op25.onnx");
+    for (model, expected, is_causal) in [
+        (unmasked.as_slice(), [4.0 / 3.0; 3], false),
+        (causal.as_slice(), [3.0, 1.0, 0.0], true),
+    ] {
+        let mut session = InferenceSession::builder()
+            .option("optimization", "basic")
+            .model_bytes(model.to_vec())
+            .execution_provider(provider.clone())
+            .build()?;
+        let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+        let dv = &outputs[1];
+        if dv.shape != [1, 1, 3, 32]
+            || dv
+                .to_vec_f32()
+                .into_iter()
+                .enumerate()
+                .any(|(index, value)| {
+                    let expected = if index % 32 == 0 {
+                        expected[index / 32]
+                    } else {
+                        0.0
+                    };
+                    !value.is_finite() || (value - expected).abs() > 1e-6
+                })
+        {
+            return Err(format!(
+                "incorrect browser output for exported ONNX attention value gradient with expected first features {expected:?}"
+            ).into());
+        }
+        if is_causal {
+            // The causal export adds -Inf after the dot product. Unlike the
+            // standalone operator, a masked NaN must propagate.
+            let mut blocked_key = [0.0; 96];
+            blocked_key[64] = f32::NAN;
+            let k = Tensor::from_f32(&[1, 1, 3, 32], &blocked_key)?;
+            let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g)])?;
+            if !outputs[1].to_vec_f32().into_iter().all(f32::is_nan) {
+                return Err("browser causal attention value gradient lost masked NaNs".into());
+            }
+        }
     }
     println!("PASS strict browser Session for exported ONNX attention value gradients");
     Ok(())
