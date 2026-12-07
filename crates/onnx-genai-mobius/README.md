@@ -134,7 +134,7 @@ Original OLMo (`olmo`) uses typed non-affine LayerNorm for attention/FFN pre-nor
 and final hidden, original SiLU gated FFN roles, canonical adjacent-pair full
 rotary and complete or genuinely tied original output tables. Declared positive
 QKV clipping applies after the complete original affine and before Q/K
-normalization or RoPE. Generic Some(0) means actual clipping to zero; the cold
+normalization or optional rotary. Generic Some(0) means actual clipping to zero; the cold
 OLMo source contract instead enables clipping only for a positive F32-converted
 hparam, so source zero and underflow-to-zero disable it. No original normalization
 parameters are fabricated. [Typed stage details](../../docs/architecture/MOBIUS_DENSE_STAGES.md)
@@ -171,6 +171,32 @@ linear scaling and negative gain, and 64-layer paired-head GQA with a separately
 certified conditioned original Q/K bias source. Independent raw-payload
 certification and all-suite NumPy selfchecks preceded the new Native
 observations. Actual HF/custom compatibility is N/A (zero arrays).
+
+Original MPT (`mpt`) maps its whole original QKV, optional projection and
+LayerNorm biases, ungated tanh-GELU FFN, optional learned position table and full
+or genuinely tied output head through the shared Dense builder. Position-order
+causality uses actual Int32 coordinates; optional ALiBi uses their absolute
+distance after widening to Int64, with one conversion of the distance to F32.
+Source ALiBi and QKV clipping enable only for positive converted F32 metadata;
+source zero, finite negative values and underflow-to-zero disable them.
+
+One bounded Int32 position history is shared across layers and committed with
+K/V as complete state. Its length counts physical cached tokens, independently
+of coordinate values. Complete snapshots, forks, reset and cancellation preserve
+that state together; KV-only prefix reuse or partial rewind cannot reconstruct
+it and are refused. Native CPU uses bounded whole replacement, with no optimized
+inplace KV or GPU claim. Flattened affine Q/K norms and AWQ activation-scale
+extensions remain explicitly unsupported in this initial cold profile.
+Authored F32 sources do not establish pretrained checkpoint/tokenizer quality,
+quantized-family, GPU or performance acceptance.
+[Validation](../../docs/validation/2026-12-07-mpt/) records 94 Mobius definitions
+across seven test programs, 357 independent Native/NumPy comparisons (306 F32 and
+51 exact Int32 history arrays), 15 Engine definitions and one Session definition.
+The prepared Engine wrappers cover three MPT and eight retained Dense cases.
+Named-session cancellation restores complete state; an existing complete prefix
+may be retained together with its history. The archive distinguishes completed
+Native evidence from the disk-interrupted run and the separately completed
+Engine/Session checks.
 
 Modeling uses graph-owned `Value` handles with automatic intermediate names,
 graph-independent `Parameter` descriptors and composable Rust `Module::forward`

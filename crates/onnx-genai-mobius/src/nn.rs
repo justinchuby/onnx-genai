@@ -482,3 +482,8 @@ pub use learned_position::LearnedAbsolutePosition;
 
 mod head_layer_norm;
 pub use head_layer_norm::HeadLayerNorm;
+
+mod linear_distance_bias;
+pub use linear_distance_bias::{
+    LinearDistanceBias, PositionBiasInputs, PositionCausalMask, PositionMaskValue,
+};

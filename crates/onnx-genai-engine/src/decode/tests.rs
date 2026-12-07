@@ -27,7 +27,7 @@ fn metadata_free_multiaxis_positions_are_rejected() {
     assert!(
         error
             .to_string()
-            .contains("require pipeline.positions metadata"),
+            .contains("require an explicit internal coordinate program"),
         "{error}"
     );
 }

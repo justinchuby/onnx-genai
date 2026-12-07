@@ -1,0 +1,2214 @@
+{
+  "producer_contract_sha256": "6bb95ce95c51d4a6127d8e60eae2e846bd3fcfba631fe167d21cf6630a5a9f44",
+  "native_float_array_count": 0,
+  "native_exact_history_array_count": 0,
+  "status": "passed source-only independent MPT selfchecks; no Native acceptance",
+  "cohort": "mpt-gqa-learned-alibi-tied-zero-clip",
+  "source_sha256": "89b52da40f37fd8dda860a05fc409b353194bff99076f99f834f830c0877e0a1",
+  "source_bytes": 51584,
+  "native_sha256": null,
+  "helpers": {
+    "mpt_reference.py": "2cdb910cd9fa300e281b05c54770e2dd67b3d7369b8fa40ae97db076c8fc35a8",
+    "mpt_reference_core.py": "9ac14dac31d86ff7eb40fe270328ce4de1141bf26b74c622a94bf9f5d86c9b60",
+    "mpt_reference_io.py": "5765690b2c7001919c80b355b1d38d729b7a940544c7eb926c2ee3a6a1b1ad66",
+    "sources.json": "5b7316651bd651a8201d60e718eb113594ef9949d46032967103d42ed8d261dd",
+    "matrix.json": "c4affb8422b7c3633b19aa9514c9febbb137808d82f5c53ae8ee03d594fda708"
+  },
+  "source_self_comparisons": [
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 192,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 192,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 42,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 42,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 0,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 160,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 160,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 35,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 35,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 1,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 4.470348358154297e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "suite": 2,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 2,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 1,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 1,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 16,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.341104507446289e-07
+    },
+    {
+      "suite": 3,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 3,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 4,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 4,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 5.960464477539062e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 4,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.980232238769531e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 3,
+      "step": 5,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 2,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 0,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 4.172325134277344e-07
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 3,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 1,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 48,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 4.470348358154297e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 64,
+      "max_abs": 4.76837158203125e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 14,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 5,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 5.960464477539063e-08
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 2.086162567138672e-07
+    },
+    {
+      "suite": 4,
+      "step": 2,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 80,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "last_hidden_state",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 32,
+      "max_abs": 2.384185791015625e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "logits",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 7,
+      "max_abs": 3.5762786865234375e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_prefix",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present_position_history",
+      "reference": "whole_sequence",
+      "comparison": "exact Int32",
+      "values": 6,
+      "max_abs": 0.0
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.0.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 2.9802322387695312e-08
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.0.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.1920928955078125e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.1.key",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_prefix",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    },
+    {
+      "suite": 4,
+      "step": 3,
+      "name": "present.1.value",
+      "reference": "whole_sequence",
+      "comparison": "fixed Float32 tolerance",
+      "values": 96,
+      "max_abs": 1.7881393432617188e-07
+    }
+  ],
+  "native": [],
+  "native_array_count": 0,
+  "wrong_controls": {
+    "rms_not_layer": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 0.07941976189613342
+    },
+    "drop_projection_bias": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 0.20225048065185547
+    },
+    "drop_alibi": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 0.23978781700134277
+    },
+    "shared_slope": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 0.2051849365234375
+    },
+    "reverse_slopes": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 0.27478185296058655
+    },
+    "drop_learned_positions": {
+      "status": "finite-distinguished-at-fixed-tolerance",
+      "compared_outputs": [
+        "logits"
+      ],
+      "max_abs": 1.4350552558898926
+    }
+  },
+  "actual_HF_arrays": 0,
+  "fixed_float_tolerance": {
+    "atol": 0.00015,
+    "rtol": 0.00015
+  },
+  "position_history_comparison": "exact Int32 shape/values",
+  "scope": "Authored F32 CPU independent NumPy; no HF/checkpoint/quantization/GPU/performance claim."
+}

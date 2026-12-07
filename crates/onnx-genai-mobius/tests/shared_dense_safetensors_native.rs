@@ -113,7 +113,9 @@ fn definition(
                     },
                     output: projection(roles, &key("attn_output")),
                     query_key_norm: QueryKeyNorm::None,
-                    attention_window: None,
+                    mask: onnx_genai_mobius::models::dense::CausalMaskPolicy::AppendOrder {
+                        window: None,
+                    },
                     query_heads: fixture.hidden / width,
                     kv_heads: 1,
                     rotary_width: Some(width),

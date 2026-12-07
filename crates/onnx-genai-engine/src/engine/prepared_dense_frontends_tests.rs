@@ -3,6 +3,10 @@
 mod dense_frontend_engine_source {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/mpt_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/command_r_conditioning.rs"
     ));
     include!(concat!(
@@ -95,8 +99,15 @@ struct DenseFrontendEngineCase<F> {
     tolerance: f32,
     expected_logits: F,
 }
+type FrontendStateObserver<'a> = dyn FnMut(&mut Engine, &'static str) -> anyhow::Result<()> + 'a;
 fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
     case: DenseFrontendEngineCase<F>,
+) -> anyhow::Result<serde_json::Value> {
+    check_prepared_native_frontend_source_with_state(case, None)
+}
+fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
+    case: DenseFrontendEngineCase<F>,
+    mut observer: Option<&mut FrontendStateObserver<'_>>,
 ) -> anyhow::Result<serde_json::Value> {
     use sha2::{Digest, Sha256};
     use std::sync::{
@@ -351,14 +362,23 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
             assert_eq!(session.current_len(), end);
             compare(&actual, end, start);
             comparisons += (end - start) * case.vocab;
+            if let Some(observe) = observer.as_deref_mut() {
+                observe(&mut engine, "after_decode")?;
+            }
+        }
+        engine.native_decode_session_mut().unwrap().reset()?;
+        assert_eq!(engine.native_decode_session_mut().unwrap().current_len(), 0);
+        if let Some(observe) = observer.as_deref_mut() {
+            observe(&mut engine, "after_reset")?;
         }
         let session = engine.native_decode_session_mut().unwrap();
-        session.reset()?;
-        assert_eq!(session.current_len(), 0);
         let actual = session.decode(&ids, 0)?;
         assert_eq!(session.current_len(), 6);
         compare(&actual, 6, 0);
         comparisons += 6 * case.vocab;
+        if let Some(observe) = observer.as_deref_mut() {
+            observe(&mut engine, "after_reset_decode")?;
+        }
     }
     // Logical generation admission is separate from prepared identity and raw decode.
     let mut engine = Engine::from_prepared(prepared.clone(), policy)?;
@@ -404,6 +424,9 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
         engine.native_decode_session_mut().unwrap().current_len(),
         before
     );
+    if let Some(observe) = observer.as_deref_mut() {
+        observe(&mut engine, "after_cap_refusal")?;
+    }
     let retry = engine.generate_with_pipeline_request(request(vec![1, 3]))?;
     assert_eq!(retry.token_ids.len(), 1);
     assert!(
@@ -412,6 +435,9 @@ fn check_prepared_native_frontend_source<F: Fn(&[u32]) -> Vec<f32>>(
         case.label
     );
     assert!(engine.native_decode_session_mut().unwrap().current_len() >= 2);
+    if let Some(observe) = observer {
+        observe(&mut engine, "after_healthy_retry")?;
+    }
     drop(engine);
     drop(prepared);
     assert_eq!(std::fs::read(&path)?, case.wrapped);
@@ -1229,6 +1255,143 @@ fn command_r_original_prepared_native_engine_three_sources_whole_cache_reset_cap
             serde_json::to_vec_pretty(
                 &serde_json::json!({"scope":"three authored original command-r GGUF sources including real64layerQK-norm branch; explicit test tokenizer and actual Native boundary only, no pretrained/HF claim","cases":records}),
             )?,
+        )?;
+    }
+    Ok(())
+}
+
+fn observe_original_position_history(
+    engine: &mut Engine,
+    label: &str,
+    stage: &'static str,
+) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context;
+    let session = engine
+        .native_decode_session_mut()
+        .context("MPT history observer requires an actual Native session")?;
+    let len = session.current_len();
+    let snapshot = session
+        .snapshot_past()
+        .with_context(|| format!("{label} {stage}: capture complete actual Native state"))?;
+    let layout = snapshot.portable_layout(
+        crate::native_decode::NativeStateFileLimits {
+            max_bytes: 1024 * 1024,
+            max_manifest_bytes: 1024 * 1024,
+            max_tokens: 6,
+        },
+        engine.governor.memory(),
+    )?;
+    let description = serde_json::to_value(&layout)?;
+    assert_eq!(description["len"].as_u64(), Some(len as u64));
+    assert!(
+        description["cpu"].is_null(),
+        "position replacement state must disable pure-KV inplace state"
+    );
+    let mut payload = Vec::new();
+    let written = snapshot.write_portable_payload(&layout, &mut payload)?;
+    assert_eq!(written, payload.len() as u64);
+    let mut offset = 0usize;
+    let mut history = None;
+    for tensor in description["past"]
+        .as_array()
+        .context("actual Native portable layout has no past descriptors")?
+    {
+        let size = usize::try_from(
+            tensor["bytes"]
+                .as_u64()
+                .context("state descriptor has no byte extent")?,
+        )?;
+        let end = offset
+            .checked_add(size)
+            .context("state payload offset overflow")?;
+        let bytes = payload
+            .get(offset..end)
+            .context("actual state descriptor exceeds serialized owned payload")?;
+        if tensor["name"] == "past_position_history" {
+            assert!(history.is_none(), "one actual global history owner");
+            assert_eq!(tensor["dtype"].as_u64(), Some(6));
+            assert_eq!(tensor["shape"], serde_json::json!([1, len]));
+            assert_eq!(size, 4 * len);
+            let values = bytes
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            let expected = (0..len).map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                values, expected,
+                "{label} {stage}: actual I32 history follows physically executed generated coordinates"
+            );
+            history = Some(
+                serde_json::json!({"dtype":6,"shape":[1,len],"values":values,"bytes_le":bytes}),
+            );
+        }
+        offset = end;
+    }
+    assert!(
+        history.is_some() || len == 0,
+        "{label} {stage}: missing actual materialized history"
+    );
+    Ok(
+        serde_json::json!({"stage":stage,"materialized_tokens":len,"history":history,"scope":"actual complete Native snapshot/portable payload; reset may leave the declared empty state unmaterialized"}),
+    )
+}
+#[test]
+fn mpt_original_prepared_native_engine_three_sources_history_whole_cache_reset_cap_retry()
+-> anyhow::Result<()> {
+    let mut records = Vec::new();
+    for source in dense_frontend_engine_source::MptSource::cohorts() {
+        let label = source.label;
+        let original = source.bytes();
+        let wrapped = source.bytes_with_tokenizer();
+        let mut history = Vec::new();
+        let mut record = {
+            let mut observer = |engine: &mut Engine, stage: &'static str| -> anyhow::Result<()> {
+                history.push(observe_original_position_history(engine, label, stage)?);
+                Ok(())
+            };
+            check_prepared_native_frontend_source_with_state(
+                DenseFrontendEngineCase {
+                    label,
+                    original,
+                    wrapped,
+                    source_context: 19,
+                    effective_context: 6,
+                    inactive_sources: Vec::new(),
+                    vocab: 7,
+                    destructive_recurrent: true,
+                    tolerance: 0.00015,
+                    expected_logits: move |ids: &[u32]| {
+                        source
+                            .reference_positions(
+                                &ids.iter().map(|id| i64::from(*id)).collect::<Vec<_>>(),
+                                &(0..ids.len())
+                                    .map(|i| i32::try_from(i).unwrap())
+                                    .collect::<Vec<_>>(),
+                                None,
+                            )
+                            .floats["logits"]
+                            .clone()
+                    },
+                },
+                Some(&mut observer),
+            )?
+        };
+        assert_eq!(
+            history.len(),
+            11,
+            "whole/cache/reset plus caprefusal/retry actual history checkpoints"
+        );
+        record["position_history_checkpoints"] = serde_json::json!(history);
+        record["position_history_dtype"] = serde_json::json!(6);
+        assert_eq!(record["cache_source_ordinals"], serde_json::json!([0, 1]));
+        records.push(record);
+    }
+    if let Some(directory) = std::env::var_os("NXRT_MPT_ENGINE_EXPORT_DIR") {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(
+            directory.join("receipt.json"),
+            serde_json::to_vec_pretty(&records)?,
         )?;
     }
     Ok(())

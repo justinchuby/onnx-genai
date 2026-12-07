@@ -7294,3 +7294,136 @@ mod native_plugin_constant_fusion_tests;
 
 #[path = "tests/generic_producer_context.rs"]
 mod generic_producer_context;
+
+#[test]
+fn native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 11);
+    let ids = graph.create_named_value("tokens", DataType::Int64, static_shape([1, 1]));
+    let positions = graph.create_named_value("coordinates", DataType::Int32, static_shape([1, 1]));
+    let logits = graph.create_named_value("scores", DataType::Float32, static_shape([1, 1]));
+    graph.add_input(ids);
+    graph.add_input(positions);
+    let position_f32 =
+        graph.create_named_value("position_f32", DataType::Float32, static_shape([1, 1]));
+    let token_f32 = graph.create_named_value("token_f32", DataType::Float32, static_shape([1, 1]));
+    insert_op(
+        &mut graph,
+        "Cast",
+        vec![positions],
+        position_f32,
+        &[("to", Attribute::Int(1))],
+    );
+    insert_op(
+        &mut graph,
+        "Cast",
+        vec![ids],
+        token_f32,
+        &[("to", Attribute::Int(1))],
+    );
+    insert_op(
+        &mut graph,
+        "Add",
+        vec![position_f32, token_f32],
+        logits,
+        &[],
+    );
+    graph.add_output(logits);
+    let past_len = graph.intern_symbol("position_test_past");
+    let total_len = graph.intern_symbol("position_test_total");
+    let past = graph.create_named_value(
+        "owned_past",
+        DataType::Float32,
+        vec![1.into(), 1.into(), past_len.into(), 1.into()],
+    );
+    graph.add_input(past);
+    let current =
+        graph.create_named_value("position_kv", DataType::Float32, static_shape([1, 1, 1, 1]));
+    insert_op(
+        &mut graph,
+        "Unsqueeze",
+        vec![logits],
+        current,
+        &[("axes", Attribute::Ints(vec![1, 2]))],
+    );
+    let present = graph.create_named_value(
+        "owned_present",
+        DataType::Float32,
+        vec![1.into(), 1.into(), total_len.into(), 1.into()],
+    );
+    insert_op(
+        &mut graph,
+        "Concat",
+        vec![past, current],
+        present,
+        &[("axis", Attribute::Int(2))],
+    );
+    graph.add_output(present);
+    let io = DecoderAbi {
+        token_input: Some("tokens".into()),
+        position_ids_input: Some("coordinates".into()),
+        logits_output: Some("scores".into()),
+        kv_inputs: Some(vec!["owned_past".into()]),
+        kv_outputs: Some(vec!["owned_present".into()]),
+        ..Default::default()
+    };
+    let mut session = NativeDecodeSession::from_session_with_cuda_options_and_io(
+        session_from_graph(graph),
+        NativeDecodeCudaOptions::default(),
+        Some(&io),
+        None,
+    )
+    .unwrap();
+    let generated = session
+        .build_step_positions(i32::MAX as usize, i32::MAX as usize + 1)
+        .unwrap();
+    assert_eq!(generated.dtype, DataType::Int32);
+    assert_eq!(generated.as_bytes(), i32::MAX.to_le_bytes());
+    let error = session
+        .build_step_positions(i32::MAX as usize, i32::MAX as usize + 2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("coordinates") && error.contains("2147483648"),
+        "{error}"
+    );
+    let routed = Tensor::from_i64(&[1, 1], &[-7]).unwrap();
+    let result = session.build_routed_positions(&routed, 1).unwrap();
+    assert_eq!(result.dtype, DataType::Int32);
+    assert_eq!(result.as_bytes(), (-7i32).to_le_bytes());
+    let bad = Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX) + 1]).unwrap();
+    assert!(session.build_routed_positions(&bad, 1).is_err());
+    let mut malformed = Tensor::from_i64(&[1, 1], &[7]).unwrap();
+    malformed.shape = vec![1, 2];
+    let error = format!(
+        "{:#}",
+        session.build_routed_positions(&malformed, 2).unwrap_err()
+    );
+    assert!(
+        error.contains("coordinates")
+            && error.contains("Int64")
+            && error.contains("[1, 2]")
+            && error.contains("requires 16 logical bytes")
+            && error.contains("contains 8"),
+        "{error}"
+    );
+    let bad = Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX) + 1]).unwrap();
+    assert!(
+        session
+            .decode_with_step_inputs(&[0], 0, &[("coordinates".into(), bad)])
+            .is_err()
+    );
+    assert_eq!(session.current_len, 0);
+    let actual = session
+        .decode_with_step_inputs(
+            &[0],
+            0,
+            &[(
+                "coordinates".into(),
+                Tensor::from_i64(&[1, 1], &[-7]).unwrap(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(actual.last().unwrap(), [-7.0]);
+    assert_eq!(session.decode(&[0], 1).unwrap().last().unwrap(), [1.0]);
+}
