@@ -8117,19 +8117,30 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
         )?
         .without_cpu_fallback(),
     );
-    // Genuine onnax 2795b70 exports at the first and last registered
-    // revisions. The last fixture has all gradients, a rank-four BOOL mask, and
-    // causal recompute over packed heads, near the verifier's byte limit.
+    // Keep the exported body and reconstruct the legacy opset-23 import in
+    // memory. The last fixture exercises all gradients and masked causal
+    // recompute over packed heads, near the verifier's byte limit.
     let first = onnx_runtime_loader::proto::textproto_to_binary(
-        include_str!("fixtures/onnax-attention-export-op23.onnx.textproto"),
+        include_str!("fixtures/onnax-attention-export-op24.onnx.textproto"),
         &Default::default(),
     )?;
+    let mut legacy = onnx::ModelProto::decode(first.as_slice())?;
+    for opset in legacy
+        .opset_import
+        .iter_mut()
+        .chain(legacy.functions[0].opset_import.iter_mut())
+        .filter(|opset| opset.domain.is_empty())
+    {
+        opset.version = 23;
+    }
+    let legacy = legacy.encode_to_vec();
     let last = onnx_runtime_loader::proto::textproto_to_binary(
         include_str!("fixtures/onnax-attention-export-op28.onnx.textproto"),
         &Default::default(),
     )?;
     for (bytes, packed, width) in [
-        (first.as_slice(), false, 8usize),
+        (legacy.as_slice(), false, 8usize),
+        (first.as_slice(), false, 8),
         (last.as_slice(), true, 32),
     ] {
         let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
@@ -8200,7 +8211,9 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             0
         );
     }
-    println!("PASS: verified opset 23 and 28 exporter attention bodies reach strict GPU Sessions");
+    println!(
+        "PASS: verified opset 23, 24, and 28 exporter attention bodies reach strict GPU Sessions"
+    );
     Ok(())
 }
 

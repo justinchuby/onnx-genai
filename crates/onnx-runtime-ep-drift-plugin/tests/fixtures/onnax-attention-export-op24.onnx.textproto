@@ -1,4 +1,4 @@
-ir_version: 10
+ir_version: 11
 graph {
   node {
     input: "q"
@@ -179,7 +179,7 @@ graph {
   }
 }
 opset_import {
-  version: 23
+  version: 24
 }
 opset_import {
   domain: "pkg.onnax"
@@ -988,7 +988,7 @@ functions {
     }
   }
   opset_import {
-    version: 23
+    version: 24
   }
   domain: "pkg.onnax"
   value_info {
