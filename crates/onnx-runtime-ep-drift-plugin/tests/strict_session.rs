@@ -13700,6 +13700,116 @@ fn check_resize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     Ok(())
 }
 
+fn check_narrow_resize(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    if cfg!(target_endian = "big") {
+        return Ok(());
+    }
+    let sizes = Tensor::from_i64(&[1], &[9])?;
+    for (dtype, packed) in [
+        (
+            DataType::Float16,
+            [0x8000u16, 0x0001, 0x7c01, 0x3c00, 0x7e22],
+        ),
+        (
+            DataType::BFloat16,
+            [0x8000u16, 0x0001, 0x7f81, 0x3f80, 0x7fc2],
+        ),
+    ] {
+        for (mode, with_roi) in [("nearest", false), ("nearest", true), ("linear", false)] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 19);
+            let x = graph.create_named_value("x", dtype, static_shape([5]));
+            let shape = graph.create_named_value("sizes", DataType::Int64, static_shape([1]));
+            let output = graph.create_named_value("output", dtype, static_shape([9]));
+            graph.add_input(x);
+            graph.add_input(shape);
+            graph.add_output(output);
+            let roi = with_roi.then(|| {
+                let roi = graph.create_named_value("roi", DataType::Float32, static_shape([2]));
+                graph.add_input(roi);
+                roi
+            });
+            let mut node = Node::new(
+                NodeId(0),
+                "Resize",
+                vec![Some(x), roi, None, Some(shape)],
+                vec![output],
+            );
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            node.attributes.insert(
+                "coordinate_transformation_mode".into(),
+                Attribute::String(
+                    if with_roi {
+                        "tf_crop_and_resize"
+                    } else if mode == "nearest" {
+                        "asymmetric"
+                    } else {
+                        "align_corners"
+                    }
+                    .into(),
+                ),
+            );
+            if mode == "nearest" {
+                node.attributes
+                    .insert("nearest_mode".into(), Attribute::String("floor".into()));
+            }
+            if with_roi {
+                node.attributes
+                    .insert("extrapolation_value".into(), Attribute::Float(-2.0));
+            }
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            let encode = |value: f32| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(value).to_bits()
+                } else {
+                    half::bf16::from_f32(value).to_bits()
+                }
+            };
+            let (source, expected) = if with_roi {
+                let fill = encode(-2.0);
+                (
+                    packed,
+                    [
+                        fill, fill, packed[0], packed[1], packed[2], packed[3], packed[4], fill,
+                        fill,
+                    ],
+                )
+            } else if mode == "nearest" {
+                (packed, [0, 0, 1, 1, 2, 2, 3, 3, 4].map(|i| packed[i]))
+            } else {
+                (
+                    [-2.0f32, -1.0, 1.0, 0.0, 3.0].map(encode),
+                    [-2.0f32, -1.5, -1.0, 0.0, 1.0, 0.5, 0.0, 1.5, 3.0].map(encode),
+                )
+            };
+            let bytes: Vec<_> = source.into_iter().flat_map(u16::to_le_bytes).collect();
+            let x = Tensor::from_raw(dtype, vec![5], &bytes)?;
+            let crop = Tensor::from_f32(&[2], &[-0.5, 1.5])?;
+            let mut feeds = vec![("x", &x), ("sizes", &sizes)];
+            if with_roi {
+                feeds.push(("roi", &crop));
+            }
+            let actual = session.run(&feeds)?;
+            let expected: Vec<_> = expected.into_iter().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(actual[0].shape, [9]);
+            assert_eq!(actual[0].dtype, dtype);
+            assert_eq!(
+                actual[0].as_bytes(),
+                expected,
+                "Resize {dtype:?} {mode}, ROI={with_roi}"
+            );
+        }
+    }
+    println!(
+        "PASS: strict packed FP16/BF16 Resize preserves nearest payloads and rounds linear interpolation"
+    );
+    Ok(())
+}
+
 fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let input = Tensor::from_f32(&[1, 1, 2, 2], &[0.0, 2.0, 4.0, 6.0])?;
     for (opset, mode) in [(1, "bilinear"), (7, "linear"), (9, "nearest")] {
@@ -16216,6 +16326,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_max_roi_pool(build)?;
     check_roi_align(build)?;
     check_resize(build)?;
+    check_narrow_resize(build)?;
     check_grid_sample(build)?;
     check_deform_conv(build)?;
     check_deform_conv_packed16(build)?;

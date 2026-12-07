@@ -1,4 +1,4 @@
-//! Resolve ONNX sampling geometry on the host and interpolate dense FP32 tensors on GPU.
+//! Resolve ONNX sampling geometry on the host and sample dense float tensors on GPU.
 
 use std::{
     ffi::{c_char, c_void},
@@ -10,7 +10,7 @@ use onnx_runtime_ep_api::{DevicePtr, EpError, Kernel, Result, TensorMut, TensorV
 use onnx_runtime_ep_cpu::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
 
 pub(super) type Compile =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, f32, *mut c_char, usize) -> *mut c_void;
@@ -112,7 +112,8 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
 }
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
-    if dtypes.first() != Some(&DataType::Float32) || dtypes.len() != node.inputs.len() {
+    if dtypes.first().copied().and_then(storage_mode).is_none() || dtypes.len() != node.inputs.len()
+    {
         return false;
     }
     dtypes.iter().enumerate().skip(1).all(|(slot, &dtype)| {
@@ -124,6 +125,15 @@ pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
                     DataType::Float32
                 }
     })
+}
+
+fn storage_mode(dtype: DataType) -> Option<i32> {
+    match dtype {
+        DataType::Float32 => Some(0),
+        DataType::Float16 if cfg!(target_endian = "little") => Some(1),
+        DataType::BFloat16 if cfg!(target_endian = "little") => Some(2),
+        _ => None,
+    }
 }
 
 pub(super) fn prepare(plan: Sampling, backend: Arc<Backend>) -> Box<dyn Kernel> {
@@ -206,8 +216,9 @@ impl Kernel for DriftResize {
         let (Some(data), [output]) = (inputs.first(), outputs) else {
             return Err(failure("expected X, Resize geometry and one output"));
         };
-        if data.dtype != DataType::Float32
-            || output.dtype != DataType::Float32
+        let storage = storage_mode(data.dtype)
+            .ok_or_else(|| failure("X must be a supported FP32, FP16 or BF16 tensor"))?;
+        if output.dtype != data.dtype
             || data.is_absent()
             || output.is_absent()
             || inputs
@@ -218,7 +229,7 @@ impl Kernel for DriftResize {
             || !output.is_contiguous()
         {
             return Err(failure(
-                "expected dense host FP32 input/output and host shape controls",
+                "expected dense host input/output with matching dtype and host shape controls",
             ));
         }
         if !(1..=4).contains(&data.shape.len()) {
@@ -275,12 +286,21 @@ impl Kernel for DriftResize {
             return Ok(());
         }
         let words = pack_tables(&plan, data.shape, output.shape)?;
+        let extrapolation_bits = match data.dtype {
+            DataType::Float16 if plan.nearest => half::f16::from_f32(plan.extrapolation).to_bits(),
+            DataType::BFloat16 if plan.nearest => {
+                half::bf16::from_f32(plan.extrapolation).to_bits()
+            }
+            _ => 0,
+        };
+        let flags =
+            i32::from(plan.nearest) | (storage << 1) | (i32::from(extrapolation_bits) << 16);
         let key = [
             input_count,
             output_count,
             words.len() as i32,
             data.shape.len() as i32,
-            i32::from(plan.nearest),
+            flags,
         ];
         let mut error = [0; 1024];
         let mut compiled = self
@@ -315,26 +335,28 @@ impl Kernel for DriftResize {
                     .1
             }
         };
-        let source = data.data_ptr::<f32>();
-        let destination = output.data_ptr_mut::<f32>();
-        if !source.is_aligned() || !destination.is_aligned() {
-            return Err(failure(
-                "FP32 input/output buffers must be naturally aligned",
-            ));
-        }
-        // SAFETY: checked buffers span the compiled ports for the synchronous call.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), words.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+        // SAFETY: X has a validated nonempty dense host allocation. The output
+        // has a separate validated writable allocation for the synchronous call.
+        unsafe {
+            let source = std::slice::from_raw_parts(data.data_ptr::<u8>(), data.byte_size());
+            with_word_buffers(
+                source,
+                output.data_ptr_mut::<u8>(),
+                output.byte_size(),
+                |src, dst| {
+                    let status = (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        [src.cast(), words.as_ptr().cast()].as_ptr(),
+                        [dst.cast()].as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    );
+                    if status != 0 {
+                        return Err(diagnostic("execute Resize", &error));
+                    }
+                    Ok(())
+                },
             )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute Resize", &error));
         }
-        Ok(())
     }
 }

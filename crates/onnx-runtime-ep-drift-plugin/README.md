@@ -223,9 +223,11 @@ MaxRoiPool uses exact clipped integer bin boundaries and GPU maximum
 reduction for FP32 regions in batched feature maps.
 RoiAlign supports FP32 feature maps and ROI coordinates with INT64 batch
 indices, fixed or adaptive sampling, and average or maximum pooling.
-Resize supports rank 1–4 FP32 tensors, runtime scales or sizes, and nearest,
-linear, or cubic interpolation without antialiasing. The shared ONNX geometry
-planner supplies per-axis sampling tables for GPU interpolation.
+Resize supports rank 1–4 FP32, FP16 and BF16 tensors, runtime scales or sizes,
+and nearest, linear, or cubic interpolation without antialiasing. The shared
+ONNX geometry planner supplies per-axis sampling tables. Nearest resize
+copies packed 16-bit payloads exactly. Interpolation widens packed data to
+FP32 on the GPU and rounds results to the output dtype.
 Legacy FP32 Upsample uses the same GPU interpolation with asymmetric
 coordinates, including NCHW height and width attributes, per-axis scale
 attributes, and runtime scales through opset 9.

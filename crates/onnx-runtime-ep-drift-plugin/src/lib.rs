@@ -1868,7 +1868,7 @@ impl ExecutionProvider for DriftProvider {
                     .is_none()
             {
                 return KernelMatch::unsupported(
-                    "ML Drift Resize/Upsample needs rank 1–4 FP32 data, valid shape controls and antialias=0",
+                    "ML Drift Resize/Upsample needs rank 1–4 FP32, FP16 or BF16 data, valid shape controls and antialias=0",
                 );
             }
             return KernelMatch::Supported {

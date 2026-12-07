@@ -13464,44 +13464,87 @@ MAIN_FUNCTION($0) {
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
-                         int32_t rank, int32_t nearest, float extrapolation,
+                         int32_t rank, int32_t flags, float extrapolation,
                          char *error, size_t error_size) {
   try {
     using namespace ml_drift;
+    const uint32_t bits = static_cast<uint32_t>(flags);
+    const int nearest = bits & 1u;
+    const int storage = (bits >> 1u) & 3u;
     if (rank < 1 || rank > 4 || words < rank * 4 || words % 4 != 0 ||
-        (nearest != 0 && nearest != 1)) {
+        inputs <= 0 || outputs <= 0 || storage > 2 ||
+        (bits & 0xfff8u) != 0u ||
+        ((storage == 0 || nearest == 0) && (bits >> 16u) != 0u)) {
       throw std::invalid_argument("ML Drift Resize sampling table geometry is invalid");
     }
-    const BHWC input_shape(1, 1, 1, Channels(&inputs, 1));
-    const BHWC output_shape(1, 1, 1, Channels(&outputs, 1));
+    const int input_words = storage ? (inputs - 1) / 2 + 1 : inputs;
+    const int output_words = storage ? (outputs - 1) / 2 + 1 : outputs;
+    const BHWC input_shape(1, 1, 1, Channels(&input_words, 1));
+    const BHWC output_shape(1, 1, 1, Channels(&output_words, 1));
     const BHWC table_shape(1, 1, 1, Channels(&words, 1));
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto data = builder.AddTensor(input_shape, DataType::kFloat32);
+    const auto storage_dtype = storage ? DataType::kInt32 : DataType::kFloat32;
+    const auto input = builder.AddTensor(input_shape, storage_dtype);
     const auto table = builder.AddTensor(table_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
-    const int slices = (outputs + 3) / 4;
-    const int grid_x = std::min(slices, 1024);
-    const int rows = (slices + grid_x - 1) / grid_x;
-    const int grid_y = std::min(rows, 1024);
-    auto op = std::make_unique<FixedGridOperation>(
-        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
-    op->AddSrcTensor("data", data.tensor_desc);
-    op->AddSrcTensor("table", table.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->args_.AddInt("rank", rank);
-    op->args_.AddInt("nearest", nearest);
-    op->args_.AddInt("grid_x", grid_x);
-    op->args_.AddInt("grid_y", grid_y);
-    op->args_.AddFloat("extrapolation", extrapolation);
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int gx = ucl::GetGlobalId<0>();
-  int gy = ucl::GetGlobalId<1>();
-  if (gx >= args.grid_x || gy >= args.grid_y) return;
-  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
-  if (slice >= args.dst.Slices()) return;
+    TensorHandle output;
+    if (nearest && storage) {
+      output = builder.AddTensor(output_shape, storage_dtype);
+      auto op = FlatOutputProgram(output);
+      op->AddSrcTensor("data", input.tensor_desc);
+      op->AddSrcTensor("table", table.tensor_desc);
+      op->args_.AddInt("rank", rank);
+      op->args_.AddInt("elements", outputs);
+      op->args_.AddInt("extrapolation_bits", bits >> 16u);
+      op->code_ += R"(
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    uint result_word = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int remaining = (slice * 4 + lane) * 2 + part;
+      if (remaining >= args.elements) continue;
+      int source = 0;
+      bool outside = false;
+      for (int axis = args.rank - 1; axis >= 0; --axis) {
+        int4 header = args.table.Read(0, 0, axis);
+        int coordinate = remaining % header.x;
+        remaining /= header.x;
+        if (header.w != 0) {
+          source += coordinate * header.y;
+        } else {
+          int4 record = args.table.Read(0, 0, header.z + coordinate * 3);
+          if (record.x == 0) {
+            outside = true;
+            break;
+          }
+          source += record.y * header.y;
+        }
+      }
+      uint value_bits = ucl::Convert<uint>(args.extrapolation_bits);
+      if (!outside) {
+        int word = source / 2;
+        uint source_word = ucl::Reinterpret<int, uint>(args.data.Read(0, 0, word / 4)[word % 4]);
+        value_bits = (source_word >> ucl::Convert<uint>(16 * (source % 2))) & 65535u;
+      }
+      result_word |= value_bits << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(result_word);
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation({input, table}, output, std::move(op), "onnx_resize_nearest_words");
+    } else {
+      const auto data = storage ? UnpackFloat16Words(builder, input, inputs, storage == 2) : input;
+      const auto sampled = builder.AddTensor(BHWC(1, 1, 1, outputs), DataType::kFloat32);
+      auto op = FlatOutputProgram(sampled);
+      op->AddSrcTensor("data", data.tensor_desc);
+      op->AddSrcTensor("table", table.tensor_desc);
+      op->args_.AddInt("rank", rank);
+      op->args_.AddInt("nearest", nearest);
+      op->args_.AddFloat("extrapolation", extrapolation);
+      op->code_ += R"(
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {
     int index = slice * 4 + lane;
@@ -13568,11 +13611,13 @@ MAIN_FUNCTION($0) {
   args.dst.Write(result, 0, 0, slice);
 }
 )";
-    builder.AddGpuOperation({data, table}, output, std::move(op), "onnx_resize");
-    graph->inputs = {data.id, table.id};
-    graph->input_ports = {{input_shape}, {table_shape, DataType::kInt32}};
+      builder.AddGpuOperation({data, table}, sampled, std::move(op), "onnx_resize");
+      output = storage ? PackFloat16Words(builder, sampled, outputs, storage == 2) : sampled;
+    }
+    graph->inputs = {input.id, table.id};
+    graph->input_ports = {{input_shape, storage_dtype}, {table_shape, DataType::kInt32}};
     graph->outputs = {output.id};
-    graph->output_ports = {{output_shape}};
+    graph->output_ports = {{output_shape, storage_dtype}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Resize",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));

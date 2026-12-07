@@ -596,9 +596,11 @@ nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,
                              int32_t output_width, int32_t pool_kind,
                              int32_t output_elements, char *error, size_t error_size);
 
+// Resize flags use bit 0 for nearest sampling, bits 1–2 for FP32/FP16/BF16
+// storage (0/1/2), and bits 16–31 for the packed nearest extrapolation value.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_resize(int32_t inputs, int32_t outputs, int32_t words,
-                         int32_t rank, int32_t nearest, float extrapolation,
+                         int32_t rank, int32_t flags, float extrapolation,
                          char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
