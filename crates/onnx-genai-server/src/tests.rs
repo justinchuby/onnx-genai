@@ -12867,6 +12867,50 @@ mod native_compat {
         assert!(body["tokens_evaluated"].as_u64().unwrap() > 0, "{body}");
     }
     #[tokio::test]
+    async fn non_generation_chat_routes_reject_duplicate_typed_json_fields() {
+        let router = app(tiny_state());
+        for path in [
+            "/apply-template",
+            "/chat/completions/input_tokens",
+            "/v1/chat/completions/input_tokens",
+        ] {
+            for (body, field) in [
+                (
+                    r#"{"messages":[{"role":"user","content":"first"}],"messages":[{"role":"user","content":"second"}]}"#,
+                    "messages",
+                ),
+                (
+                    r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":1,"max_tokens":2}"#,
+                    "max_tokens",
+                ),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let error = json_body(response).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error}");
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("duplicate field `{field}`")),
+                    "{path}: {error}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn native_errors_and_token_count_are_actionable() {
         let router = app(tiny_state());
         for (body, field) in [

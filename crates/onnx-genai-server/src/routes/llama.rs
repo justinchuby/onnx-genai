@@ -291,9 +291,8 @@ pub(crate) async fn detokenize(
 
 pub(crate) async fn apply_template(
     State(state): State<AppState>,
-    ApiJson(request): ApiJson<WireChatCompletionRequest>,
+    ApiJson(request): ApiJson<ChatCompletionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let request = request.into_request();
     let handle = resolve_model(&state.registry, &request.model).await?;
     validate_extensions(&request)?;
     if let Some(preview) = super::completions::render_model_media_preview(
@@ -539,9 +538,8 @@ pub(crate) async fn model_events(State(state): State<AppState>) -> Result<Respon
 /// Count the exact prompt prepared for inference, including declared media, without spending a generation.
 pub(crate) async fn input_tokens(
     State(state): State<AppState>,
-    ApiJson(request): ApiJson<WireChatCompletionRequest>,
+    ApiJson(request): ApiJson<ChatCompletionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let request = request.into_request();
     Ok(Json(
         json!({"object":"response.input_tokens", "input_tokens": count_input_tokens(&state, &request).await?}),
     ))
