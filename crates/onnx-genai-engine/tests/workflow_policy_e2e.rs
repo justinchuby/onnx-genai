@@ -1056,8 +1056,7 @@ pipeline:
         .err()
         .expect("unknown inferred ONNX port must fail at load");
     assert!(
-        error
-            .to_string()
+        format!("{error:#}")
             .contains("invocation port 'typo' is not covered by its semantic contract ABI"),
         "{error:#}"
     );
@@ -3093,10 +3092,8 @@ pipeline:
         .err()
         .expect("branch-local session state must escape through a phi output");
     assert!(
-        error
-            .to_string()
-            .contains("updates session state 'world' to 'world'"),
-        "{error}"
+        format!("{error:#}").contains("updates session state 'world' to 'world'"),
+        "{error:#}"
     );
 
     let root = package(
@@ -3131,7 +3128,8 @@ pipeline:
     .with_input("increment", Value::from_slice_i64(&[1], &[])?)
     .with_input("limit", Value::from_slice_i64(&[3], &[])?);
     assert_eq!(engine.run_pipeline(first)?["state"].to_vec_i64()?, [3]);
-    let fork_plan = engine.prepare_session_fork(world_session, SessionPosition::new(1))?;
+    // This workflow commits feature state and effects without emitting tokens.
+    let fork_plan = engine.prepare_session_fork(world_session, SessionPosition::new(0))?;
     assert!(fork_plan.participants().iter().any(|participant| {
         participant.kind == SessionForkParticipantKind::GenericFeatureState
             && participant.name == "world"

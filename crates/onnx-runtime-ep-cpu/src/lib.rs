@@ -89,6 +89,7 @@ pub use weight_offload::{
     WeightOffloadLayerStats, WeightOffloadStats, weight_offload_stats,
 };
 
+#[cfg(feature = "ops-cnn")]
 pub use kernels::resize::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
 pub use kernels::selection::non_max_suppression;
 

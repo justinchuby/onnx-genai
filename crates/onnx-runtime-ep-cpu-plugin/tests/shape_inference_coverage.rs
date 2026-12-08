@@ -46,7 +46,7 @@ fn linear_attention_plugin_shape_admission_uses_resolved_schema_revision() {
             // not the graph's opset import.
             node.version = Some(revision);
             let strategy = ShapeInference::for_node(&node, &input_shapes, 2);
-            if matches!(revision, 27 | 28) {
+            if matches!(revision, 27..=29) {
                 assert!(
                     matches!(strategy, ShapeInference::NativeRegistry { shape_operands, .. }
                         if shape_operands.is_empty()),
@@ -129,16 +129,9 @@ const DECLINED: &[(&str, &str)] = &[
     //       What keeps the rest here is cost, not possibility: their extent can
     //       require the whole algorithm. `Unique` and `NonMaxSuppression` have
     //       moved to KernelSizedOutput so selection runs once at Compute time.
-    ("", "NonZero"),       // output length = count of non-zeros
-    ("", "OneHot"),        // depth comes from input[1]'s value
-    ("", "Pad"),           // pads come from input[1]'s values (opset 11+)
-    ("", "TopK"),          // K comes from input[1]'s value (opset 10+)
-    ("", "Split"),         // split sizes come from input[1] (opset 13+)
-    ("", "Unsqueeze"),     // axes come from input[1] (opset 13+)
-    ("", "Resize"),        // scales/sizes come from input[2]/input[3]
-    ("", "AffineGrid"),    // output size comes from input[1]'s values
-    ("", "Col2Im"),        // image_shape comes from input[1]'s values
-    ("", "CenterCropPad"), // target shape comes from input[1]'s values
+    ("", "NonZero"),   // output length = count of non-zeros
+    ("", "Pad"),       // pads come from input[1]'s values (opset 11+)
+    ("", "Unsqueeze"), // axes come from input[1] (opset 13+)
     // Several of these carry a *constant initializer* in practice, so a
     // future pass that resolves initializer values at capability time could
     // claim them. Until such a pass exists, declining is the honest answer.
@@ -161,28 +154,11 @@ const DECLINED: &[(&str, &str)] = &[
     //       `strides`, `pads`, `dilations` and `ceil_mode`, exactly as
     //       `build_conv` already does for `Conv`.
     ("", "AveragePool"),
-    ("", "ConvTranspose"),
-    ("", "GlobalAveragePool"),
-    ("", "GlobalLpPool"),
-    ("", "GlobalMaxPool"),
-    ("", "GridSample"),
     ("", "LpPool"),
     ("", "MaxPool"),
     ("", "SpaceToDepth"),
     //       Inferrable from attributes or a fixed rule.
-    ("", "ArgMax"), // reduce over `axis`, honouring `keepdims`
-    ("", "ArgMin"),
-    ("", "Constant"),              // shape of the `value` attribute's tensor
-    ("", "DynamicQuantizeLinear"), // y == input, scale/zero_point scalar
-    ("", "Flatten"),               // 2-D, split at `axis` (default 1)
-    ("", "GatherElements"),        // output shape == indices shape
-    ("", "Size"),                  // scalar
-    //       Contrib ops that need a real rule written.
-    //       Qwen3.5 / Qwen3-Next hybrid linear-attention primitives, read
-    //       from exported models rather than produced by our fusion passes.
-    //       ORT has no kernel for these at all, so handing them over does not
-    //       get a faster implementation — it gets a load failure.
-    ("com.microsoft", "LinearAttention"),
+    ("", "Constant"), // shape of the `value` attribute's tensor
 ];
 
 /// Ops registered only so a test can exercise the registry machinery. They are

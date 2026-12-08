@@ -2728,7 +2728,7 @@ impl Engine {
     /// allocator compatible with its plugin device. The request owns the decoder
     /// until completion, including when generation returns an error.
     #[cfg(feature = "native-backend")]
-    pub fn generate_with_external_kv<B: crate::NativeExternalKvBuffer>(
+    pub fn generate_with_external_kv<B: crate::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
         decoder: crate::NativeExternalKvDecoder<B>,
@@ -2743,7 +2743,7 @@ impl Engine {
     /// Requests share the admitted ONNX source and immutable weights, while each
     /// gets a fresh prefix and its own execution state.
     #[cfg(feature = "native-backend")]
-    pub fn configure_external_kv<B: crate::NativeExternalKvBuffer + 'static>(
+    pub fn configure_external_kv<B: crate::ExternalDeviceAllocation + 'static>(
         &mut self,
         decoder: crate::NativeExternalKvDecoder<B>,
         allocate: impl Fn(DataType, &[usize]) -> anyhow::Result<B> + Send + Sync + 'static,
@@ -2779,30 +2779,7 @@ impl Engine {
         axes: Vec<(String, usize, crate::NativeDecodeExtent)>,
         profile_cache: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<()> {
-        let crate::NativeDecodeDevice::Plugin {
-            library,
-            registration_name,
-            require_full_graph: true,
-            ..
-        } = &device
-        else {
-            anyhow::bail!(
-                "shared KV discovery requires a native plugin with require_full_graph=true"
-            );
-        };
         let model = self.external_kv_model_path()?;
-        // SAFETY: the caller selected this native library for execution. Discovery uses
-        // the same registration and plugin artifact as decoder compilation.
-        let allocator = unsafe {
-            onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
-                library,
-                registration_name.as_deref(),
-            )
-        }?
-        .with_context(|| format!(
-            "plugin '{}' has no shared tensor allocator for registration {:?}; select a backend advertising this capability",
-            library.display(), registration_name
-        ))?;
         let decoder = crate::NativeExternalKvDecoder::with_host_resources(
             model,
             device,
@@ -2810,6 +2787,7 @@ impl Engine {
             axes,
             self.governor.cpu_memory_resources(Default::default()),
         )?;
+        let allocator = decoder.shared_tensor_allocator()?;
         let decoder = match profile_cache {
             Some(capacity) => decoder.with_profile_cache(capacity),
             None => decoder,
@@ -2854,7 +2832,7 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
-    fn run_external_kv_request<B: crate::NativeExternalKvBuffer>(
+    fn run_external_kv_request<B: crate::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
         mut decoder: crate::NativeExternalKvDecoder<B>,
@@ -10169,12 +10147,13 @@ mod canonical_refusal_tests {
         };
         let message = format!("{error:#}");
         assert!(
-            message.contains("declares no pipeline.workflow"),
-            "the refusal must name what is missing: {message}"
+            message.contains("pipeline.workflow"),
+            "the refusal must name the required workflow: {message}"
         );
         assert!(
-            message.contains("migrate_model_io"),
-            "the refusal must name the offline conversion: {message}"
+            message.contains("inference_metadata.yaml")
+                && message.contains("inference_metadata.json"),
+            "the refusal must name the accepted metadata files: {message}"
         );
         std::fs::remove_dir_all(&staging)?;
         Ok(())

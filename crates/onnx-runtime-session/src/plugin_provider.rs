@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use onnx_runtime_ep_api::abi::{PluginLibrary, shared_tensor::PluginSharedTensorAllocator};
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
     KernelMatch, PluginCompiledKernel, PluginExecutionPlan, StructuralCaptureDecline,
@@ -35,8 +36,6 @@ const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
 /// A native execution provider that dispatches plugin-claimed fused subgraphs
 /// through ORT's plugin-EP ABI and delegates all unclaimed nodes to the CPU EP.
 pub struct PluginExecutionProvider {
-    library: PathBuf,
-    registration_name: Option<String>,
     provider_name: String,
     device_label: String,
     cpu: Arc<dyn ExecutionProvider>,
@@ -47,24 +46,17 @@ pub struct PluginExecutionProvider {
 
 struct PluginFunctionMatcher {
     callback: onnx_runtime_ep_api::abi::RetainModelFunction,
-    _library: libloading::Library,
+    _library: PluginLibrary,
 }
 
 impl PluginFunctionMatcher {
-    fn load(path: &std::path::Path) -> Option<Self> {
-        // SAFETY: this is the configured execution provider image. The symbol
-        // is optional and uses the ABI defined by onnx-runtime-ep-api.
-        let library = unsafe { libloading::Library::new(path) }.ok()?;
-        let callback = unsafe {
-            *library
-                .get::<onnx_runtime_ep_api::abi::RetainModelFunction>(
-                    onnx_runtime_ep_api::abi::RETAIN_MODEL_FUNCTION_SYMBOL,
-                )
-                .ok()?
-        };
+    fn load(library: &PluginLibrary) -> Option<Self> {
+        // SAFETY: this matcher retains the configured plugin image and calls
+        // the function only with a live encoded FunctionProto.
+        let callback = unsafe { library.retain_model_function()? };
         Some(Self {
             callback,
-            _library: library,
+            _library: library.clone(),
         })
     }
 
@@ -85,7 +77,28 @@ impl PluginFunctionMatcher {
     }
 }
 
-struct PluginIdentity;
+struct PluginIdentity {
+    path: PathBuf,
+    registration: Option<CString>,
+    image: OnceLock<PluginLibrary>,
+}
+
+impl PluginIdentity {
+    fn library(&self) -> onnx_runtime_ep_api::Result<&PluginLibrary> {
+        if let Some(library) = self.image.get() {
+            return Ok(library);
+        }
+        // SAFETY: only explicitly configured trusted plugin images reach a provider.
+        let library = unsafe { PluginLibrary::open(&self.path) }?;
+        // Concurrent callers use whichever loaded image this provider pins
+        // first, including when a package update replaces the path on disk.
+        Ok(self.image.get_or_init(|| library))
+    }
+
+    fn function_matcher(&self) -> Option<PluginFunctionMatcher> {
+        self.library().ok().and_then(PluginFunctionMatcher::load)
+    }
+}
 // A node retains only its actual kernel/runtime/image and a private identity,
 // never the enclosing provider. Separate graphs cannot overwrite this owner.
 struct PluginArtifact {
@@ -141,16 +154,35 @@ impl PluginExecutionProvider {
                 cpu.device_id()
             )));
         }
+        let registration = registration_name
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| EpError::EpLoadFailed {
+                path: library.clone(),
+                reason: "plugin registration name contains an interior NUL byte; provide a valid registration name".into(),
+            })?;
         Ok(Self {
-            library,
-            registration_name,
             provider_name: provider_name.into(),
             device_label: device_label.into(),
             cpu,
             allow_cpu_fallback: true,
-            identity: Arc::new(PluginIdentity),
+            identity: Arc::new(PluginIdentity {
+                path: library,
+                registration,
+                image: OnceLock::new(),
+            }),
             function_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Discover the optional shared allocator attached to this provider's
+    /// exact plugin image and registration.
+    pub fn shared_tensor_allocator(
+        &self,
+    ) -> onnx_runtime_ep_api::Result<Option<Arc<PluginSharedTensorAllocator>>> {
+        self.identity
+            .library()?
+            .shared_tensor_allocator(self.identity.registration.as_deref())
     }
 
     /// Require every executable node to be covered by the plugin. CPU memory
@@ -376,7 +408,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         (!has_local_calls
             && self
                 .function_matcher
-                .get_or_init(|| PluginFunctionMatcher::load(&self.library))
+                .get_or_init(|| self.identity.function_matcher())
                 .as_ref()
                 .is_some_and(|matcher| {
                     node.attributes.is_empty() && matcher.retains(function, opset)
@@ -444,22 +476,11 @@ impl ExecutionProvider for PluginExecutionProvider {
         request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
     ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
         let graph = request.isolate()?;
-        let registration = self
-            .registration_name
-            .as_deref()
-            .map(CString::new)
-            .transpose()
-            .map_err(|_| {
-                EpError::KernelFailed(
-                    "plugin registration name contains NUL; provide a valid registration name"
-                        .into(),
-                )
-            })?;
         let (claim, kernel) = PluginExecutionPlan::compile_tensor_body(
             &graph,
             request.initializer_resolver,
-            &self.library,
-            registration.as_deref(),
+            self.identity.library()?,
+            self.identity.registration.as_deref(),
             &self.device_label,
             self.cpu.clone(),
         )?;
@@ -605,13 +626,11 @@ impl ExecutionProvider for PluginExecutionProvider {
             Vec::new()
         };
         passes.push(Box::new(PluginFusionPass {
-            library: self.library.clone(),
-            registration_name: self.registration_name.clone(),
             device_label: self.device_label.clone(),
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
             allow_cpu_fallback: self.allow_cpu_fallback,
-            function_matcher: PluginFunctionMatcher::load(&self.library),
+            function_matcher: self.identity.function_matcher(),
         }));
         if self.allow_cpu_fallback {
             passes.extend(self.cpu.custom_passes());
@@ -623,8 +642,6 @@ impl ExecutionProvider for PluginExecutionProvider {
 struct PluginFusionPass {
     allow_cpu_fallback: bool,
     cpu: Arc<dyn ExecutionProvider>,
-    library: PathBuf,
-    registration_name: Option<String>,
     device_label: String,
     identity: Arc<PluginIdentity>,
     function_matcher: Option<PluginFunctionMatcher>,
@@ -860,17 +877,6 @@ impl OptimizationPass for PluginFusionPass {
             artifact_kernel(node, &self.identity)
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
-        let registration = self
-            .registration_name
-            .as_ref()
-            .map(|name| {
-                CString::new(name.as_str()).map_err(|_| {
-                    OptimizerError::Fusion(
-                        "plugin registration name contains an interior NUL byte".into(),
-                    )
-                })
-            })
-            .transpose()?;
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
         let requirement =
             if self.allow_cpu_fallback && crate::hetero::contains_model_function_calls(graph) {
@@ -894,8 +900,10 @@ impl OptimizationPass for PluginFusionPass {
         let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
             plugin_graph,
             ctx.initializer_resolver(),
-            &self.library,
-            registration.as_deref(),
+            self.identity
+                .library()
+                .map_err(|error| OptimizerError::Fusion(error.to_string()))?,
+            self.identity.registration.as_deref(),
             self.device_label.clone(),
             self.cpu.clone(),
             requirement,
@@ -993,7 +1001,7 @@ impl OptimizationPass for PluginFusionPass {
             }) {
                 return Err(OptimizerError::Fusion(format!(
                     "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
-                    self.library.display(),
+                    self.identity.path.display(),
                     id.0,
                     node.name,
                     node.op_type
@@ -1169,9 +1177,16 @@ mod domain_tests {
 
     #[test]
     fn model_attributes_and_foreign_provider_identity_cannot_authorize_a_kernel() {
-        let provider = Arc::new(PluginIdentity);
+        let create_identity = || {
+            Arc::new(PluginIdentity {
+                path: PathBuf::new(),
+                registration: None,
+                image: OnceLock::new(),
+            })
+        };
+        let provider = create_identity();
         let cloned_provider_identity = provider.clone();
-        let other_provider = Arc::new(PluginIdentity);
+        let other_provider = create_identity();
         assert!(require_provider_identity(&cloned_provider_identity, &provider).is_ok());
         assert!(require_provider_identity(&other_provider, &provider).is_err());
         let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![], vec![]);

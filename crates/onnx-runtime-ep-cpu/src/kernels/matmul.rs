@@ -11082,6 +11082,9 @@ mod weight_cache_accounting {
             "RNN" => {
                 NoWeightCache("W/R weights and any transformed staging remain execution-local")
             }
+            "CDist" | "Inverse" => {
+                NoWeightCache("distance and inversion scratch is local to each execution")
+            }
             "RoiAlign" => NoWeightCache(
                 "retains only parsed attributes; tensor copies and pooled output staging are per execution",
             ),

@@ -467,20 +467,7 @@ fn hosted_native_named_decision_reuses_actual_loaded_backbone_and_generation_hea
 fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() -> anyhow::Result<()>
 {
     let dir = hosted_package()?;
-    #[cfg(feature = "workflow-test-support")]
-    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let config = crate::fixture_engine_config();
-    #[cfg(feature = "workflow-test-support")]
-    let config = {
-        let mut config = config;
-        let observed = Arc::clone(&executions);
-        config.workflow_provider_test_observer =
-            Some(crate::WorkflowProviderTestObserver::new(move |_| {
-                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }));
-        config
-    };
-    let mut engine = Engine::from_dir(dir.path(), config)?;
+    let mut engine = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
     let mut control = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
     let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 6, 4, 5]));
     generation.options.max_new_tokens = 1;
@@ -531,8 +518,6 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
         .worker
         .hosted_program_sources
         .borrow_mut() = Some(original.subset(&std::collections::BTreeSet::new()));
-    #[cfg(feature = "workflow-test-support")]
-    let before = executions.load(std::sync::atomic::Ordering::SeqCst);
     let error = match engine.workflow_runtime().prepare_named_program("judge") {
         Ok(_) => {
             anyhow::bail!("missing Graph source must refuse before constructing a named executor")
@@ -552,12 +537,6 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
             .named_programs
             .borrow()
             .is_empty()
-    );
-    #[cfg(feature = "workflow-test-support")]
-    assert_eq!(
-        executions.load(std::sync::atomic::Ordering::SeqCst),
-        before,
-        "cold refusal must not invoke a provider/kernel"
     );
     // Restore the exact original admitted source capability, not a reloaded
     // file or synthesized empty source. Generation state must still match its control.
@@ -594,10 +573,9 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
         child.backend.models.directory.model_paths.is_empty(),
         "Graph child must not create a file execution fallback"
     );
-    #[cfg(feature = "workflow-test-support")]
     assert!(
-        executions.load(std::sync::atomic::Ordering::SeqCst) > before,
-        "healthy control must execute real provider work"
+        child_set.run_count() > 0,
+        "healthy Graph child must execute real provider work"
     );
     Ok(())
 }

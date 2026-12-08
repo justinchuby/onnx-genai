@@ -5,7 +5,7 @@
 # cache. A single decoder is not a special package shape — it is a workflow
 # with one ONNX component and one runtime-bound token policy.
 model:
-  max_sequence_length: 16
+  max_sequence_length: 32
 pipeline:
   workflow:
     manifest:
@@ -97,7 +97,7 @@ pipeline:
         source:
           kind: literal
         required: false
-        default: 16
+        default: 32
       package.state_seed:
         contract:
           dtype: float32

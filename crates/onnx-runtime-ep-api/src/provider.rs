@@ -1400,6 +1400,18 @@ pub struct RawDeviceAllocationSiteStats {
     pub pool_hit_bytes: u64,
 }
 
+/// An owned device allocation for one dense tensor.
+///
+/// # Safety
+/// The allocation must be exclusive, initialized or GPU-writable as appropriate,
+/// on the selected executor's device, and valid at the returned address for
+/// `byte_len` bytes for the entire lifetime of its owner. The address cannot
+/// change when the owner moves.
+pub unsafe trait ExternalDeviceAllocation {
+    fn address(&self) -> NonNull<c_void>;
+    fn byte_len(&self) -> usize;
+}
+
 /// Immutable, provider-owned device allocation prepared from graph-constant
 /// bytes before a kernel's first launch.
 ///

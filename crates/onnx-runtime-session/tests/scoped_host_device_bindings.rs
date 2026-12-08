@@ -72,6 +72,7 @@ fn graph() -> Graph {
 struct Harness {
     session: InferenceSession,
     governor: Arc<LedgerGovernor>,
+    buffer_memory: CpuBufferMemory,
     _manager: ProcessMemoryManager,
 }
 fn harness() -> Harness {
@@ -82,8 +83,9 @@ fn harness() -> Harness {
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
+    let buffer_memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
-        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone()).unwrap())
+        .with_buffer_memory(buffer_memory.clone())
         .unwrap();
     let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let session = InferenceSession::from_graph_with_provider(
@@ -97,6 +99,7 @@ fn harness() -> Harness {
     Harness {
         session,
         governor,
+        buffer_memory,
         _manager: manager,
     }
 }
@@ -177,8 +180,12 @@ fn scoped_host_device_binding_borrows_large_child_capture_and_rebinds_after_owne
     // backing. A child may retain neither the old payload nor its old address.
     let second = weights(&h.session, n, -2.);
     assert_ne!(second.as_bytes().as_ptr(), first_ptr);
+    // Completed CPU payloads can stay funded in the idle cache. Trim it
+    // before and after dropping each owner to measure only live backing.
+    h.buffer_memory.trim_idle(u64::MAX).unwrap();
     let before = h.governor.used(Tier::Host);
     drop(first);
+    h.buffer_memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(before - h.governor.used(Tier::Host), (n * 4) as u64);
     let available = h.governor.available(Tier::Host);
     assert!(available > 16 * 1024);
@@ -201,8 +208,10 @@ fn scoped_host_device_binding_borrows_large_child_capture_and_rebinds_after_owne
         .unwrap();
     assert_eq!(state_value(&mut state), -1.);
     drop(pressure);
+    h.buffer_memory.trim_idle(u64::MAX).unwrap();
     let before = h.governor.used(Tier::Host);
     drop(second);
+    h.buffer_memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(before - h.governor.used(Tier::Host), (n * 4) as u64);
 }
 

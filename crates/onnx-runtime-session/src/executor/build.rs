@@ -3551,17 +3551,8 @@ impl Executor {
                 "persistent device-binding allocation",
             ));
         }
-        let expose_logical_input_shape = self.input_index.get(&input_name).is_some_and(|&vid| {
-            if output_name.is_some() {
-                !self.binding_consumers_use_physical_capacity(vid)
-            } else {
-                !self.binding_consumers_use_padded_capacity(vid)
-            }
-        });
-        let decode_freeze_safe_mask = self
-            .input_index
-            .get(&input_name)
-            .is_some_and(|&vid| self.binding_mask_is_decode_freeze_safe(vid));
+        let (expose_logical_input_shape, decode_freeze_safe_mask) =
+            self.binding_input_shape_policy(&input_name, output_name.is_some());
         DeviceIoBinding::allocate(
             self.ep.clone(),
             DeviceBindingSpec {
@@ -3623,17 +3614,8 @@ impl Executor {
                 "persistent committed device-binding allocation",
             ));
         }
-        let expose_logical_input_shape = self.input_index.get(&input_name).is_some_and(|&vid| {
-            if output_name.is_some() {
-                !self.binding_consumers_use_physical_capacity(vid)
-            } else {
-                !self.binding_consumers_use_padded_capacity(vid)
-            }
-        });
-        let decode_freeze_safe_mask = self
-            .input_index
-            .get(&input_name)
-            .is_some_and(|&vid| self.binding_mask_is_decode_freeze_safe(vid));
+        let (expose_logical_input_shape, decode_freeze_safe_mask) =
+            self.binding_input_shape_policy(&input_name, output_name.is_some());
         DeviceIoBinding::allocate(
             self.ep.clone(),
             DeviceBindingSpec {
@@ -3678,25 +3660,11 @@ impl Executor {
             ptr,
             len_bytes,
         } = spec;
-        if !bind_input && output_name.is_none() {
-            return Err(SessionError::ExternalBuffer {
-                binding: input_name,
-                reason: "it binds neither an input nor an output, so nothing would ever \
-                         read or write it"
-                    .to_string(),
-            });
-        }
-        let expose_logical_input_shape = self.input_index.get(&input_name).is_some_and(|&vid| {
-            if output_name.is_some() {
-                !self.binding_consumers_use_physical_capacity(vid)
-            } else {
-                !self.binding_consumers_use_padded_capacity(vid)
-            }
-        });
-        let decode_freeze_safe_mask = self
-            .input_index
-            .get(&input_name)
-            .is_some_and(|&vid| self.binding_mask_is_decode_freeze_safe(vid));
+        let (expose_logical_input_shape, decode_freeze_safe_mask) = if bind_input {
+            self.binding_input_shape_policy(&input_name, output_name.is_some())
+        } else {
+            (false, false)
+        };
         // SAFETY: delegated to this function's contract.
         unsafe {
             DeviceIoBinding::from_external_memory(
@@ -3747,6 +3715,21 @@ impl Executor {
                 allocation_bytes: None,
                 committed_ranges: None,
             },
+        )
+    }
+
+    fn binding_input_shape_policy(&self, input_name: &str, binds_output: bool) -> (bool, bool) {
+        let Some(&input) = self.input_index.get(input_name) else {
+            return (false, false);
+        };
+        let exposes_logical_shape = if binds_output {
+            !self.binding_consumers_use_physical_capacity(input)
+        } else {
+            !self.binding_consumers_use_padded_capacity(input)
+        };
+        (
+            exposes_logical_shape,
+            self.binding_mask_is_decode_freeze_safe(input),
         )
     }
 

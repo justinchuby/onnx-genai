@@ -82,7 +82,7 @@ impl<'a> Attributes<'a> {
             .map(<[f32]>::len)
             .or_else(|| (classes > 2).then_some(classes));
         if let Some(scores) = scores
-            && (classes != scores.max(2) || coefficients.len() % scores != 0)
+            && (classes != scores.max(2) || !coefficients.len().is_multiple_of(scores))
         {
             return Err(format!(
                 "{scores} scored classes require {} labels and an evenly divided coefficient array",
