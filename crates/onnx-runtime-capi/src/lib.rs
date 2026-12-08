@@ -125,6 +125,7 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::ShapeMismatch { .. }
         | E::UnknownOption { .. }
         | E::InvalidOption { .. }
+        | E::InvalidDimensionOverrides(_)
         | E::DynamicShape { .. }
         | E::SymbolConflict { .. }
         | E::RankMismatch { .. }
@@ -161,7 +162,7 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         // typed distinction between request refusals and lowering defects.
         // Preserve their full message; do not blame the caller for an
         // internal lowering failure or classify by matching reason text.
-        E::ParameterOverlay(_) => OrtErrorCode::Fail,
+        E::ParameterOverlay(_) | E::ParameterBaseOwner { .. } => OrtErrorCode::Fail,
         E::ExecutionStateVisitor { .. }
         | E::NotInitialized
         | E::Internal(_)
@@ -1116,6 +1117,28 @@ mod tests {
             assert_eq!(message, expected_message);
             assert!(message.contains(context));
         }
+    }
+
+    #[test]
+    fn session_configuration_and_parameter_owner_errors_preserve_context() {
+        let (code, message) = session_err(SessionError::InvalidDimensionOverrides(
+            "input_ids axis 1 must be positive".into(),
+        ));
+        assert_eq!(code, OrtErrorCode::InvalidArgument);
+        assert!(message.contains("input_ids axis 1"), "{message}");
+
+        let (code, message) = session_err(SessionError::ParameterBaseOwner {
+            parameter: "decoder.weight".into(),
+            source: onnx_runtime_loader::LoaderError::Io {
+                path: "weights.bin".into(),
+                source: std::io::Error::other("source backing expired"),
+            },
+        });
+        assert_eq!(code, OrtErrorCode::Fail);
+        assert!(
+            message.contains("decoder.weight") && message.contains("source backing expired"),
+            "{message}"
+        );
     }
 
     #[test]

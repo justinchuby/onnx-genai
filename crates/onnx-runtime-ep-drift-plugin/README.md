@@ -85,7 +85,14 @@ The plugin library provides `shared_tensor::SharedBackend` for callers that
 bind Metal shared buffers to a Session. Each `SharedTensor` owns the native
 allocation and keeps the backend library loaded until release. Callers must
 retain the tensor through synchronous execution and exclusively borrow
-writable outputs. This API currently allocates dense FP32 tensors on Metal.
+writable outputs. This API currently allocates dense FP32 tensors on Metal. Drift shared tensors and
+plugin-provided allocations implement the nxrt EP API
+`ExternalDeviceAllocation` contract. For synchronous runs, use
+`ExternalTensorBinding::input` and `output` with
+`InferenceSession::run_with_external_tensor_bindings`. The descriptor borrows
+input memory immutably and output memory exclusively. The caller still
+verifies device affinity and synchronous completion. Use persistent Session
+bindings for capture and asynchronous use.
 The [decoder validation](native/decoder-validation.md) measures this path
 with real ONNX prefill and decode.
 

@@ -281,10 +281,8 @@ fn engine_interpreted_embedding_producer_requires_physical_context_lifecycle_bef
             ..Default::default()
         },
     )?;
-    assert!(
-        !engine.has_native_decode_session(),
-        "authored auxiliary producer routes through the real interpreted Engine frontend"
-    );
+    // The producer's extra request input selects the interpreted path even
+    // when the package also has a Native decoder for plain token requests.
     let forwards = Arc::new(AtomicUsize::new(0));
     for physical in [1, 16, 20] {
         let before = engine.native_component_run_count();

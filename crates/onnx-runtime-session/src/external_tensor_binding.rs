@@ -1,0 +1,110 @@
+//! Borrowed dense device tensor bindings for synchronous Session execution.
+
+use onnx_runtime_ep_api::ExternalDeviceAllocation;
+use onnx_runtime_ir::DataType;
+
+use crate::{DeviceBindingOutputs, DeviceBindingTransferStats};
+use crate::{ExternalMemorySpec, InferenceSession, Result, Tensor};
+
+enum Access<'a> {
+    Read(&'a dyn ExternalDeviceAllocation),
+    Write(&'a mut dyn ExternalDeviceAllocation),
+}
+
+/// Loan a caller-owned tensor to one synchronous execution.
+pub struct ExternalTensorBinding<'a> {
+    name: &'a str,
+    dtype: DataType,
+    shape: &'a [usize],
+    access: Access<'a>,
+}
+
+impl<'a> ExternalTensorBinding<'a> {
+    pub fn input(
+        name: &'a str,
+        dtype: DataType,
+        shape: &'a [usize],
+        allocation: &'a dyn ExternalDeviceAllocation,
+    ) -> Self {
+        Self {
+            name,
+            dtype,
+            shape,
+            access: Access::Read(allocation),
+        }
+    }
+
+    pub fn output(
+        name: &'a str,
+        dtype: DataType,
+        shape: &'a [usize],
+        allocation: &'a mut dyn ExternalDeviceAllocation,
+    ) -> Self {
+        Self {
+            name,
+            dtype,
+            shape,
+            access: Access::Write(allocation),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    pub fn dtype(&self) -> DataType {
+        self.dtype
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        self.shape
+    }
+
+    pub fn is_output(&self) -> bool {
+        matches!(self.access, Access::Write(_))
+    }
+
+    fn memory_spec(&mut self) -> ExternalMemorySpec {
+        match &mut self.access {
+            Access::Read(owner) => {
+                ExternalMemorySpec::dense_input(self.name, self.dtype, self.shape, *owner)
+            }
+            Access::Write(owner) => {
+                ExternalMemorySpec::dense_output(self.name, self.dtype, self.shape, *owner)
+            }
+        }
+    }
+}
+
+impl InferenceSession {
+    /// Execute one eager forward and return transfer statistics in binding order.
+    /// The temporary bindings cannot be extracted or retained by the caller.
+    ///
+    /// # Safety
+    /// Each allocation must belong to this Session's selected device and context,
+    /// meet its alignment requirements, and have the requested read/write access.
+    /// The provider must complete all accesses through these bindings before
+    /// returning, including on error or unwind. Use persistent bindings for
+    /// executions that can leave device work outstanding.
+    pub unsafe fn run_with_external_tensor_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        external: &mut [ExternalTensorBinding<'_>],
+    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        let mut bindings = Vec::with_capacity(external.len());
+        for binding in external {
+            // SAFETY: the owners remain borrowed and the caller guarantees device,
+            // alignment and synchronous completion for all of these allocations.
+            bindings
+                .push(unsafe { self.device_binding_from_external_memory(binding.memory_spec()) }?);
+        }
+        let outputs = self
+            .exec
+            .run_with_scoped_device_bindings(inputs, &mut bindings)?;
+        let stats = bindings
+            .iter()
+            .map(|binding| binding.transfer_stats())
+            .collect();
+        Ok((outputs, stats))
+    }
+}

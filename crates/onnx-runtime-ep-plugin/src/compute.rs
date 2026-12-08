@@ -480,13 +480,6 @@ impl ShapeInference {
                     ),
                 },
                 SharedNativeShapeRule::Expand => Self::Expand,
-                SharedNativeShapeRule::Stft => Self::Declined {
-                    op_type: "STFT".into(),
-                    domain: node.domain.clone(),
-                    reason: DeclineReason::NodeNotShapeable(
-                        "the shared native STFT rule did not resolve concrete extents",
-                    ),
-                },
                 SharedNativeShapeRule::Tile => Self::Tile,
             };
             return Self::SharedNative {
@@ -557,7 +550,6 @@ impl ShapeInference {
             | "Atanh"
             | "ThresholdedRelu"
             | "Swish"
-            | "SwiGLU"
             // `com.microsoft` shape-preserving activations, same mechanism.
             // `Silu` is listed even though ORT 1.28 does not register it:
             // this EP does, and an op the host cannot run is precisely one it

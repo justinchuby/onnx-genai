@@ -2,20 +2,19 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::c_void,
     num::NonZeroUsize,
     path::PathBuf,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, bail, ensure};
 use onnx_genai_metadata::DecoderAbi;
-use onnx_runtime_ep_api::ExecutionProvider;
+use onnx_runtime_ep_api::{ExecutionProvider, ExternalDeviceAllocation};
 use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
 use onnx_runtime_ir::{DataType, as_static_shape};
 use onnx_runtime_session::{
-    DeviceBindingTransferStats, ExternalMemorySpec, InferenceSession, PreparedSessionModel,
+    DeviceBindingTransferStats, ExternalTensorBinding, InferenceSession, PluginExecutionProvider,
+    PreparedSessionModel,
 };
 
 use super::{NativeDecodeDevice, NativeDecodeSession, TokenId};
@@ -39,31 +38,8 @@ impl NativeDecodeExtent {
     }
 }
 
-/// An owned device allocation for one dense KV tensor.
-///
-/// # Safety
-/// The allocation must be exclusive, initialized or GPU-writable as appropriate,
-/// on the selected executor's device, and valid at the returned address for
-/// `byte_len` bytes for the entire lifetime of its owner. The address cannot
-/// change when the owner moves.
-pub unsafe trait NativeExternalKvBuffer {
-    fn address(&self) -> NonNull<c_void>;
-    fn byte_len(&self) -> usize;
-}
-
-// SAFETY: the native allocator ABI returns unique owned dense storage that
-// remains valid at its binding address until this owner is released.
-unsafe impl NativeExternalKvBuffer for onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensor {
-    fn address(&self) -> NonNull<c_void> {
-        self.address()
-    }
-
-    fn byte_len(&self) -> usize {
-        self.byte_len()
-    }
-}
-
 struct KvTensor<B> {
+    output: String,
     dtype: DataType,
     shape: Vec<usize>,
     buffer: B,
@@ -135,7 +111,7 @@ impl<B> Drop for NativeExternalKvDecoder<B> {
 struct ExternalKvModel {
     model: PreparedSessionModel,
     model_path: PathBuf,
-    provider: Arc<dyn ExecutionProvider>,
+    provider: Arc<PluginExecutionProvider>,
     cpu: Arc<dyn ExecutionProvider>,
     host_arenas: Option<(PathBuf, crate::NativePluginHostArenaCapacities)>,
     base_dimensions: Vec<(String, usize, usize)>,
@@ -143,7 +119,7 @@ struct ExternalKvModel {
     shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
 }
 
-impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
+impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
     pub fn new(
         model: PathBuf,
         device: NativeDecodeDevice,
@@ -194,7 +170,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
                 .context("validate external KV decoder Host arenas before model admission")?;
         }
         let host_arenas = host_arenas.map(|capacities| (library.clone(), capacities));
-        let provider: Arc<dyn ExecutionProvider> = Arc::new(
+        let provider = Arc::new(
             crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,
@@ -209,7 +185,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .with_context(|| format!("resolve external KV ONNX model '{}'", model.display()))?;
         let mut builder = InferenceSession::builder()
             .model(&model)
-            .execution_provider(Arc::clone(&provider));
+            .execution_provider(provider.clone());
         for file in super::load::native_decoder_weight_files(&model)? {
             builder = builder.keyed_weight_file(file);
         }
@@ -237,6 +213,17 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             prefix_len: 0,
             binding_stats: Vec::new(),
         }
+    }
+
+    pub(crate) fn shared_tensor_allocator(
+        &self,
+    ) -> anyhow::Result<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>
+    {
+        self.source
+            .provider
+            .shared_tensor_allocator()
+            .context("discover the selected native plugin's shared tensor allocator")?
+            .context("the selected native plugin does not advertise shared tensor allocation")
     }
 
     /// Keep up to this many successfully used shape executors idle between requests.
@@ -334,21 +321,6 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
             .or(self.executor.as_mut())
             .context("external KV executor was not prepared")?;
         let mut next = BTreeMap::new();
-        let mut bindings = Vec::with_capacity(decoder.present_to_past.len() + self.past.len());
-        for (input, tensor) in &self.past {
-            // SAFETY: these buffers remain read-only throughout this synchronous step.
-            bindings.push(unsafe {
-                decoder.bind_external_kv(ExternalMemorySpec::input(
-                    input,
-                    None::<String>,
-                    tensor.dtype,
-                    tensor.shape.clone(),
-                    tensor.shape.clone(),
-                    tensor.buffer.address().as_ptr(),
-                    tensor.buffer.byte_len(),
-                ))
-            }?);
-        }
         for port in decoder.session.outputs() {
             let Some(input) = decoder.present_to_past.get(&port.name) else {
                 continue;
@@ -366,33 +338,39 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
                     port.name
                 )
             })?;
-            // SAFETY: the allocator's buffer owner guarantees a distinct, stable
-            // writable allocation. The map retains it until every binding drops.
-            bindings.push(unsafe {
-                decoder.bind_external_kv(ExternalMemorySpec::output(
-                    &port.name,
-                    port.dtype,
-                    shape.clone(),
-                    shape.clone(),
-                    buffer.address().as_ptr(),
-                    buffer.byte_len(),
-                ))
-            }?);
             next.insert(
                 input.clone(),
                 KvTensor {
+                    output: port.name.clone(),
                     dtype: port.dtype,
                     shape,
                     buffer,
                 },
             );
         }
-        let result = decoder.decode_with_external_kv(tokens, past, &mut bindings)?;
-        self.binding_stats = bindings
-            .iter()
-            .map(|binding| binding.transfer_stats())
-            .collect();
+        let mut bindings = Vec::with_capacity(self.past.len() + next.len());
+        for (input, tensor) in &self.past {
+            bindings.push(ExternalTensorBinding::input(
+                input,
+                tensor.dtype,
+                &tensor.shape,
+                &tensor.buffer,
+            ));
+        }
+        for tensor in next.values_mut() {
+            bindings.push(ExternalTensorBinding::output(
+                &tensor.output,
+                tensor.dtype,
+                &tensor.shape,
+                &mut tensor.buffer,
+            ));
+        }
+        // SAFETY: the selected plugin executes these shared dense bindings
+        // synchronously. The allocator contract requires memory for its device.
+        let (result, stats) =
+            unsafe { decoder.decode_with_external_kv(tokens, past, &mut bindings) }?;
         drop(bindings);
+        self.binding_stats = stats;
         if let Some(executor) = pending
             && let Some(previous) = self.executor.replace(executor)
             && let Some(cache) = &self.cache
@@ -413,7 +391,7 @@ impl<B: NativeExternalKvBuffer> NativeExternalKvDecoder<B> {
         let mut builder = InferenceSession::builder()
             .prepared_model(self.source.model.clone())
             .option("optimization", "basic")
-            .execution_provider(Arc::clone(&self.source.provider))
+            .execution_provider(self.source.provider.clone())
             .fallback_execution_provider(Arc::clone(&self.source.cpu));
         if let Some((library, capacities)) = &self.source.host_arenas
             && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
@@ -448,7 +426,7 @@ pub(crate) struct ExternalKvLoop<'a, B, F> {
 
 impl<B, F> crate::decode_loop::DecodeLoopBackend for ExternalKvLoop<'_, B, F>
 where
-    B: NativeExternalKvBuffer,
+    B: ExternalDeviceAllocation,
     F: FnMut(DataType, &[usize]) -> anyhow::Result<B>,
 {
     fn context_len(&self) -> usize {
@@ -476,6 +454,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::c_void, ptr::NonNull};
 
     #[test]
     fn explicit_host_arenas_require_funding_before_model_admission() {
@@ -483,7 +462,7 @@ mod tests {
 
         // SAFETY: this uninhabitable allocation is never constructed or bound.
         // Its methods cannot provide an address to the runtime.
-        unsafe impl NativeExternalKvBuffer for Unallocated {
+        unsafe impl ExternalDeviceAllocation for Unallocated {
             fn address(&self) -> NonNull<c_void> {
                 match *self {}
             }

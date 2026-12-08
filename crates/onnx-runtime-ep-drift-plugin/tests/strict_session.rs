@@ -4,6 +4,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context as _;
+use onnx_runtime_ep_api::ExternalDeviceAllocation as _;
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
@@ -39,7 +40,7 @@ fn check_metal_shared_tensor_handoff(
     backend_path: &std::path::Path,
 ) -> anyhow::Result<()> {
     use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
-    use onnx_runtime_session::ExternalMemorySpec;
+    use onnx_runtime_session::ExternalTensorBinding;
 
     // SAFETY: this is the same explicitly selected library used by the Session plugin.
     let backend = unsafe { SharedBackend::load(backend_path) }?;
@@ -50,60 +51,53 @@ fn check_metal_shared_tensor_handoff(
     let right = Tensor::from_f32(&shape, &[2., 2., 2., 2., 2.])?;
     let mut prefill = build(graph(5, "Mul"))?;
     {
-        // SAFETY: previous uniquely owns this writable allocation. The run is
-        // synchronous and the binding drops before the tensor is borrowed again.
-        let mut binding = unsafe {
-            prefill.device_binding_from_external_memory(ExternalMemorySpec::output(
-                "result",
-                DataType::Float32,
-                shape.clone(),
-                shape.clone(),
-                previous.as_mut_ptr().cast(),
-                previous.byte_len(),
-            ))
+        let mut bindings = [ExternalTensorBinding::output(
+            "result",
+            DataType::Float32,
+            &shape,
+            &mut previous,
+        )];
+        // SAFETY: the Metal backend belongs to the selected device and
+        // completes its writes before returning.
+        let (output, stats) = unsafe {
+            prefill.run_with_external_tensor_bindings(
+                &[("left", &left), ("right", &right)],
+                &mut bindings,
+            )
         }?;
-        let output = prefill.run_with_device_bindings(
-            &[("left", &left), ("right", &right)],
-            std::slice::from_mut(&mut binding),
-        )?;
         anyhow::ensure!(matches!(output.as_slice(), [None]));
-        anyhow::ensure!(binding.transfer_stats() == Default::default());
+        anyhow::ensure!(stats == [Default::default()]);
     }
     drop(prefill);
 
     let mut decode = build(graph(5, "Mul"))?;
     {
-        // SAFETY: previous and present are distinct owners, live through the
-        // synchronous call and the lifetimes of both bindings.
-        let input = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::input(
-                "left",
-                None::<String>,
-                DataType::Float32,
-                shape.clone(),
-                shape.clone(),
-                previous.as_ptr().cast(),
-                previous.byte_len(),
-            ))
+        let mut invalid = [ExternalTensorBinding::output(
+            "absent",
+            DataType::Float32,
+            &shape,
+            &mut present,
+        )];
+        // SAFETY: this still uses the selected synchronous Metal device.
+        let error = unsafe {
+            decode.run_with_external_tensor_bindings(
+                &[("left", &left), ("right", &right)],
+                &mut invalid,
+            )
+        };
+        anyhow::ensure!(error.is_err(), "unknown external output was accepted");
+    }
+    {
+        let mut bindings = [
+            ExternalTensorBinding::input("left", DataType::Float32, &shape, &previous),
+            ExternalTensorBinding::output("result", DataType::Float32, &shape, &mut present),
+        ];
+        // SAFETY: both allocations belong to the selected synchronous Metal device.
+        let (result, stats) = unsafe {
+            decode.run_with_external_tensor_bindings(&[("right", &right)], &mut bindings)
         }?;
-        let output = unsafe {
-            decode.device_binding_from_external_memory(ExternalMemorySpec::output(
-                "result",
-                DataType::Float32,
-                shape.clone(),
-                shape,
-                present.as_mut_ptr().cast(),
-                present.byte_len(),
-            ))
-        }?;
-        let mut bindings = [input, output];
-        let result = decode.run_with_device_bindings(&[("right", &right)], &mut bindings)?;
         anyhow::ensure!(matches!(result.as_slice(), [None]));
-        anyhow::ensure!(
-            bindings
-                .iter()
-                .all(|binding| binding.transfer_stats() == Default::default())
-        );
+        anyhow::ensure!(stats == [Default::default(); 2]);
     }
 
     anyhow::ensure!(
@@ -193,27 +187,22 @@ fn check_metal_shared_tensor_batch(
             // SAFETY: each input owns a separate initialized allocation, kept
             // alive through the synchronous call below.
             bindings.push(unsafe {
-                session.device_binding_from_external_memory(ExternalMemorySpec::input(
+                session.device_binding_from_external_memory(ExternalMemorySpec::dense_input(
                     name,
-                    None::<String>,
                     DataType::Float32,
-                    shape.clone(),
-                    shape.clone(),
-                    buffer.as_ptr().cast(),
-                    buffer.byte_len(),
+                    &shape,
+                    buffer,
                 ))
             }?);
         }
         for (name, buffer) in output_names.iter().zip(&mut output_buffers) {
             // SAFETY: each output uniquely owns its allocation until bindings drop.
             bindings.push(unsafe {
-                session.device_binding_from_external_memory(ExternalMemorySpec::output(
+                session.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
                     name,
                     DataType::Float32,
-                    shape.clone(),
-                    shape.clone(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.byte_len(),
+                    &shape,
+                    buffer,
                 ))
             }?);
         }
@@ -7512,8 +7501,14 @@ fn check_verified_onnax_attention_model_bytes(
     // Produced by FuseAttentionVJPPass at onnax 2795b70, using the ordinary
     // opset-25 exporter. The dV fixture has explicit scale 0.5, no mask or
     // causality, B=1, Hq=2, Hkv=1, Sq=2, Sk=3, and head width D=32.
-    let dv = include_bytes!("fixtures/onnax-attention-dv-op25.onnx");
-    let dqdk = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    let dv = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let dqdk = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let mut altered = onnx::ModelProto::decode(dqdk.as_slice())?;
     let scatter = altered.functions[0]
         .node
@@ -7527,9 +7522,18 @@ fn check_verified_onnax_attention_model_bytes(
         ..Default::default()
     });
     let altered = altered.encode_to_vec();
-    let rank3 = include_bytes!("fixtures/onnax-attention-dv-rank3-op25.onnx");
-    let recompute = include_bytes!("fixtures/onnax-attention-dv-recompute-op25.onnx");
-    let rank3_recompute = include_bytes!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx");
+    let rank3 = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let recompute = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let rank3_recompute = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     for (bytes, should_retain) in [
         (dv.as_slice(), true),
         (rank3.as_slice(), true),
@@ -7678,8 +7682,14 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
     );
     // Exact function bodies exported by onnax 2795b70. Only the graph name
     // and the output type information were filled in after export.
-    let saved = include_bytes!("fixtures/onnax-attention-dv-causal-op25.onnx");
-    let packed = include_bytes!("fixtures/onnax-attention-dv-rank3-causal-recompute-op25.onnx");
+    let saved = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-causal-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let packed = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-rank3-causal-recompute-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let build = |model: Vec<u8>| {
         InferenceSession::builder()
             .model_bytes(model)
@@ -7796,9 +7806,18 @@ fn check_verified_onnax_centered_pullback(
         )?
         .without_cpu_fallback(),
     );
-    let saved = include_bytes!("fixtures/onnax-attention-dqdk-explicit-op25.onnx");
-    let causal = include_bytes!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx");
-    let implicit = include_bytes!("fixtures/onnax-attention-dqdk-op25.onnx");
+    let saved = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-explicit-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let causal = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdkdv-causal-packed-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let implicit = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dqdk-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let build = |model: Vec<u8>| {
         InferenceSession::builder()
             .model_bytes(model)
@@ -7927,9 +7946,18 @@ fn check_verified_onnax_masked_implicit(
     };
     // onnax 2795b70, opset 25. The mask fixtures expose the pullback
     // with symbolic mask width, so each width reaches the same EP.
-    let boolean = include_bytes!("fixtures/onnax-attention-dv-bool-dynamic-op25.onnx");
-    let additive = include_bytes!("fixtures/onnax-attention-dv-bias-causal-op25.onnx");
-    let implicit = include_bytes!("fixtures/onnax-attention-dv-implicit96-op25.onnx");
+    let boolean = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-bool-dynamic-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let additive = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-bias-causal-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let implicit = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-dv-implicit96-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let qs = [1, 2, 2, 32];
     let ks = [1, 1, 3, 32];
     let q = Tensor::from_f32(&qs, &[0.0; 128])?;
@@ -7955,7 +7983,7 @@ fn check_verified_onnax_masked_implicit(
         }
         Ok(())
     };
-    let mut session = build(boolean)?;
+    let mut session = build(&boolean)?;
     for (mask_bits, expected) in [
         (&[][..], [0.0, 0.0, 0.0]),
         (&[1, 0][..], [2.0 / 3.0; 3]),
@@ -8007,7 +8035,7 @@ fn check_verified_onnax_masked_implicit(
     ])?;
     assert!(result[0].to_vec_f32().into_iter().all(f32::is_nan));
 
-    let mut session = build(additive)?;
+    let mut session = build(&additive)?;
     let bias = Tensor::from_f32(&[2, 3], &[0.0, 0.0, 0.0, 0.0, 3.0_f32.ln(), 0.0])?;
     let result = session.run(&[("q", &q), ("k", &k), ("v", &v), ("g", &g), ("mask", &bias)])?;
     checked(&result[0], [2.5, 1.5, 0.0])?;
@@ -8050,7 +8078,7 @@ fn check_verified_onnax_masked_implicit(
     // Reciprocal(Sqrt(Cast(width))) by one ULP. Both leading scores
     // overflow at the nominal scale, while the exported scale keeps them
     // finite and ranks the first key strictly ahead of the second.
-    let mut session = build(implicit)?;
+    let mut session = build(&implicit)?;
     let qs = [1, 2, 2, 96];
     let ks = [1, 1, 3, 96];
     let mut q = [0.0; 384];
@@ -8089,13 +8117,30 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
         )?
         .without_cpu_fallback(),
     );
-    // Genuine onnax 2795b70 exports at the first and last registered
-    // revisions. The last fixture has all gradients, a rank-four BOOL mask, and
-    // causal recompute over packed heads, near the verifier's byte limit.
-    let first = include_bytes!("fixtures/onnax-attention-export-op23.onnx");
-    let last = include_bytes!("fixtures/onnax-attention-export-op28.onnx");
+    // Keep the exported body and reconstruct the legacy opset-23 import in
+    // memory. The last fixture exercises all gradients and masked causal
+    // recompute over packed heads, near the verifier's byte limit.
+    let first = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-export-op24.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let mut legacy = onnx::ModelProto::decode(first.as_slice())?;
+    for opset in legacy
+        .opset_import
+        .iter_mut()
+        .chain(legacy.functions[0].opset_import.iter_mut())
+        .filter(|opset| opset.domain.is_empty())
+    {
+        opset.version = 23;
+    }
+    let legacy = legacy.encode_to_vec();
+    let last = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("fixtures/onnax-attention-export-op28.onnx.textproto"),
+        &Default::default(),
+    )?;
     for (bytes, packed, width) in [
-        (first.as_slice(), false, 8usize),
+        (legacy.as_slice(), false, 8usize),
+        (first.as_slice(), false, 8),
         (last.as_slice(), true, 32),
     ] {
         let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
@@ -8166,7 +8211,9 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             0
         );
     }
-    println!("PASS: verified opset 23 and 28 exporter attention bodies reach strict GPU Sessions");
+    println!(
+        "PASS: verified opset 23, 24, and 28 exporter attention bodies reach strict GPU Sessions"
+    );
     Ok(())
 }
 
@@ -16838,23 +16885,6 @@ fn strict_session() -> anyhow::Result<()> {
     let weights = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
     };
-    // SAFETY: the test supplies the built plugin image used by the Session below.
-    let allocator = unsafe {
-        onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator::load(
-            &path,
-            Some(&format!("ml_drift:{device}")),
-        )
-    }?;
-    assert_eq!(allocator.is_some(), is_metal);
-    if let Some(allocator) = allocator {
-        let tensor = allocator.allocate(DataType::Float32, &[3])?;
-        assert_eq!(tensor.byte_len(), 12);
-        assert!(tensor.address().as_ptr().cast::<f32>().is_aligned());
-        // The tensor pins the allocator and its library independently of this handle.
-        drop(allocator);
-        drop(tensor);
-    }
-    println!("PASS: shared tensor capability matches {device}");
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
@@ -16866,6 +16896,17 @@ fn strict_session() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
+    let allocator = provider.shared_tensor_allocator()?;
+    assert_eq!(allocator.is_some(), is_metal);
+    if let Some(allocator) = allocator {
+        let tensor = allocator.allocate(DataType::Float32, &[3])?;
+        assert_eq!(tensor.byte_len(), 12);
+        assert!(tensor.address().as_ptr().cast::<f32>().is_aligned());
+        // The tensor pins the allocator and its library independently of this handle.
+        drop(allocator);
+        drop(tensor);
+    }
+    println!("PASS: shared tensor capability matches {device}");
     let build = |graph| {
         InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))

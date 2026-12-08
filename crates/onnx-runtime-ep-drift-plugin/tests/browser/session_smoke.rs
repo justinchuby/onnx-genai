@@ -192,8 +192,14 @@ fn run_onnax_attention_dv(
         gradient[lane] = 1.0;
     }
     let g = Tensor::from_f32(&[1, 2, 2, 32], &gradient)?;
-    let unmasked = include_bytes!("../fixtures/onnax-attention-dv-op25.onnx");
-    let causal = include_bytes!("../fixtures/onnax-attention-dv-causal-op25.onnx");
+    let unmasked = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("../fixtures/onnax-attention-dv-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
+    let causal = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("../fixtures/onnax-attention-dv-causal-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     for (model, expected, is_causal) in [
         (unmasked.as_slice(), [4.0 / 3.0; 3], false),
         (causal.as_slice(), [3.0, 1.0, 0.0], true),
@@ -235,7 +241,10 @@ fn run_onnax_attention_dv(
             }
         }
     }
-    let masked = include_bytes!("../fixtures/onnax-attention-dv-bool-dynamic-op25.onnx");
+    let masked = onnx_runtime_loader::proto::textproto_to_binary(
+        include_str!("../fixtures/onnax-attention-dv-bool-dynamic-op25.onnx.textproto"),
+        &Default::default(),
+    )?;
     let mut session = InferenceSession::builder()
         .option("optimization", "basic")
         .model_bytes(masked.to_vec())
