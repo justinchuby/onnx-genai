@@ -7,6 +7,8 @@ use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use prost::Message as _;
 use std::{path::PathBuf, sync::Arc};
 
+mod decoder_smoke;
+
 fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -473,6 +475,9 @@ fn run_image_decoder(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if std::fs::exists("/run-decoder")? {
+        return decoder_smoke::run();
+    }
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
