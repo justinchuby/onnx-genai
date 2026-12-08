@@ -471,6 +471,64 @@ mod tests {
         assert_eq!(loaded.scheduler.running_count(), 0);
         drop(loaded);
 
+        for _ in 0..3 {
+            let admitted =
+                std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+            let results = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..2 {
+                    let (device, _, axes) = decoder_parts();
+                    let admitted = admitted.clone();
+                    let request = request.clone();
+                    let package = package.path();
+                    handles.push(scope.spawn(move || -> anyhow::Result<Vec<crate::TokenId>> {
+                        let mut engine = Engine::from_dir(
+                            package,
+                            EngineConfig {
+                                decode_backend: EngineDecodeBackend::Native,
+                                native_device: Some(device),
+                                native_shared_kv_axes: Some(axes),
+                                ..Default::default()
+                            },
+                        )?;
+                        let mut on_admission = || {
+                            let (lock, changed) = &*admitted;
+                            let mut count = lock.lock().unwrap();
+                            *count += 1;
+                            changed.notify_all();
+                            let (count, timeout) = changed
+                                .wait_timeout_while(
+                                    count,
+                                    std::time::Duration::from_secs(30),
+                                    |count| *count < 2,
+                                )
+                                .unwrap();
+                            assert!(!timeout.timed_out() && *count == 2);
+                        };
+                        let output = engine.generate_with_callbacks(
+                            request,
+                            Some(&mut on_admission),
+                            None,
+                        )?;
+                        assert_eq!(engine.scheduler.running_count(), 0);
+                        Ok(output.token_ids.to_vec())
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().map_err(|_| {
+                            anyhow::anyhow!("concurrent Drift Engine worker panicked")
+                        })?
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?;
+            assert_eq!(
+                results,
+                [result.token_ids.to_vec(), result.token_ids.to_vec()]
+            );
+        }
+
         let (device, abi, axes) = decoder_parts();
         engine.configure_plugin_shared_kv(device, abi, axes, None)?;
         // A configured Engine has already admitted the graph and its immutable weights.
