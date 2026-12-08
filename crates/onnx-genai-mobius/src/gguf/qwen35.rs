@@ -13,12 +13,12 @@ use crate::{
         sequential_hybrid::{
             self as model, AttentionDefinition, AttentionProjection, Definition, DeltaWeights,
             ExpertProjection, FfnDefinition, HeadNormalization, LayerDefinition, MixerDefinition,
-            RoutedDefinition, SequentialHybrid, SharedDefinition, SourcePair,
+            RoutedDefinition, SequentialHybrid, SourcePair,
         },
     },
     nn::{
-        Activation, GatedDeltaConfig, GatedDeltaMixerConfig, GatedDeltaOutputGate, RouterScore,
-        Routing, SelectedNormalization, ValueHeadLayout,
+        Activation, GatedDeltaConfig, GatedDeltaMixerConfig, GatedDeltaOutputGate, Routing,
+        SelectedNormalization, ValueHeadLayout,
     },
 };
 use onnx_runtime_ir::DataType;
@@ -546,6 +546,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 }
                 ordinary / selected
             };
+            let shared_gate = projection(&tensors, &format!("{stem}.ffn_gate_shexp"));
             let explicit_shared = if index
                 .metadata
                 .contains_key(key("expert_shared_feed_forward_length").as_str())
@@ -565,16 +566,20 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             } else {
                 ordinary
             };
-            if expected_shared == 0 {
+            if expected_shared == 0
+                || tensors
+                    .get(&shared_gate.weight)
+                    .is_none_or(|t| t.logical_shape.first() != Some(&expected_shared))
+            {
                 return Err(bad(
                     "expert_shared_feed_forward_length",
                     format!(
-                        "layer {i} shared width requires an explicit positive value or the actual feed_forward_length fallback; re-export complete shared FFN geometry"
+                        "layer {i} shared width must match its explicit positive value or the actual feed_forward_length fallback; re-export complete shared FFN geometry"
                     ),
                 ));
             }
             (
-                FfnDefinition::Routed {
+                FfnDefinition::RoutedShared {
                     routed: RoutedDefinition {
                         router: projection(&tensors, &format!("{stem}.ffn_gate_inp")),
                         gate_up: {
@@ -614,16 +619,11 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                             output_scale: number(index, &key("expert_weights_scale"), Some(1.))?
                                 as f32,
                         },
-                        score: RouterScore::Softmax,
-                        selection_bias: None,
                     },
-                    shared: Some(Box::new(SharedDefinition {
-                        gate: projection(&tensors, &format!("{stem}.ffn_gate_shexp")),
-                        up: projection(&tensors, &format!("{stem}.ffn_up_shexp")),
-                        down: projection(&tensors, &format!("{stem}.ffn_down_shexp")),
-                        scalar_gate: Some(format!("{stem}.ffn_gate_inp_shexp.weight")),
-                        declared_width: expected_shared,
-                    })),
+                    shared_gate,
+                    shared_up: projection(&tensors, &format!("{stem}.ffn_up_shexp")),
+                    shared_down: projection(&tensors, &format!("{stem}.ffn_down_shexp")),
+                    gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
                 },
                 Some(declared),
             )

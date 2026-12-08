@@ -212,9 +212,9 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         let q = projection_width(heads)?;
         let k = projection_width(kv_heads)?;
         let mixer = MixerDefinition::Attention(AttentionDefinition {
-            projection: AttentionProjection::Qkv {
+            projection: AttentionProjection::GatedQkv {
                 weights: super::projection::qkv(&tensors, &stem, [q, k, k])?,
-                output_gate: Some(weight(&format!("{stem}.attn_gate"))),
+                output_gate: weight(&format!("{stem}.attn_gate")),
             },
             head_norm: HeadNormalization::None,
             output: weight(&format!("{stem}.attn_output")),
@@ -254,7 +254,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                     up: weight(&format!("{stem}.ffn_up_shexp")),
                     down: weight(&format!("{stem}.ffn_down_shexp")),
                     scalar_gate: None,
-                    declared_width,
+                    declared_width: Some(declared_width),
                 }))
             };
             (
@@ -272,9 +272,9 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                             normalization,
                             output_scale,
                         },
-                        score,
-                        selection_bias: Some(format!("{stem}.exp_probs_b.bias")),
                     },
+                    score,
+                    selection_bias: Some(format!("{stem}.exp_probs_b.bias")),
                     shared,
                 },
                 width,
