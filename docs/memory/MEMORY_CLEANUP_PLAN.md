@@ -4930,3 +4930,21 @@ and eviction-before-compile remain. No per-expert reservation or new cache state
 is introduced. Capacity fallback still requires a reliable backend error class
 and settled execution proof; opaque plugin errors continue to propagate.
 Validation: `docs/validation/cold-expert-publication-20261208.md`.
+
+
+### Preserve plugin Compute status as structured evidence
+
+`EpError::PluginExecutionFailed` retains the plugin path, fused-subgraph index,
+raw ORT status code and owned backend message at the host Compute boundary.
+Consumers no longer need to parse the displayed error to inspect that status.
+Unknown numeric codes remain intact; even messages saying “out of memory” do not
+become `OutOfMemory` or authorize replay. The current ORT error vocabulary does
+not itself identify a settled capacity refusal. Native scratch cleanup still
+runs before returning; combined execution/cleanup failures retain the existing
+terminal diagnostic behavior. No new success-path accounting is introduced.
+
+Validation: EP API library 238 passed, 3 environment-dependent tests ignored;
+the new callback test covers success, argument error, engine error and unknown
+code with identical capacity-like text. It checks exact owned fields and an
+actionable displayed error. This is error evidence preservation, not automatic
+fallback, selective paging, completion proof or a performance result.
