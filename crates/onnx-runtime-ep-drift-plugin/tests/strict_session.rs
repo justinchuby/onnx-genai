@@ -16222,18 +16222,22 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
             anyhow::ensure!(error.to_string().contains("index -4 is outside"), "{error}");
         }
     }
-    for (dtype, columns) in [
-        (DataType::Float16, 2),
-        (DataType::BFloat16, 2),
-        (DataType::Uint8, 4),
-        (DataType::Int8, 4),
+    for (dtype, columns, outer, selected) in [
+        (DataType::Float16, 2, 2, 4),
+        (DataType::BFloat16, 2, 2, 4),
+        (DataType::Uint8, 4, 2, 4),
+        (DataType::Int8, 4, 2, 4),
+        (DataType::Float16, 3, 1, 3),
+        (DataType::BFloat16, 3, 1, 3),
+        (DataType::Uint8, 3, 1, 3),
+        (DataType::Int8, 3, 1, 3),
     ] {
-        let shape = [2, 3, columns];
-        let output_shape = [2, 4, columns];
+        let shape = [outer, 3, columns];
+        let output_shape = [outer, selected, columns];
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 13);
         let data = graph.create_named_value("data", dtype, static_shape(shape));
-        let ids = graph.create_named_value("indices", DataType::Int64, static_shape([4]));
+        let ids = graph.create_named_value("indices", DataType::Int64, static_shape([selected]));
         let output = graph.create_named_value("output", dtype, static_shape(output_shape));
         graph.add_input(data);
         graph.add_input(ids);
@@ -16247,13 +16251,22 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         node.attributes.insert("axis".into(), Attribute::Int(1));
         graph.insert_node(node);
 
-        let bytes: Vec<_> = (0..24).map(|i| (i * 37 + 129) as u8).collect();
+        let row_bytes = columns * dtype.byte_size();
+        let bytes: Vec<_> = (0..outer * 3 * row_bytes)
+            .map(|i| (i * 37 + 129) as u8)
+            .collect();
         let data = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
-        let indices = Tensor::from_i64(&[4], &[-1, 0, 1, -1])?;
+        let index_values = &[-1, 0, 1, -1][..selected];
+        let indices = Tensor::from_i64(&[selected], index_values)?;
         let result = build(graph)?.run(&[("data", &data), ("indices", &indices)])?;
-        let expected: Vec<_> = (0..2)
-            .flat_map(|batch| [2, 0, 1, 2].map(move |row| batch * 12 + row * 4))
-            .flat_map(|start| bytes[start..start + 4].iter().copied())
+        let expected: Vec<_> = (0..outer)
+            .flat_map(|batch| {
+                [2, 0, 1, 2]
+                    .into_iter()
+                    .take(selected)
+                    .map(move |row| (batch * 3 + row) * row_bytes)
+            })
+            .flat_map(|start| bytes[start..start + row_bytes].iter().copied())
             .collect();
         anyhow::ensure!(
             result[0].dtype == dtype
@@ -16261,7 +16274,9 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
                 && result[0].as_bytes() == expected,
             "strict {dtype:?} Gather changed packed element bits or axis order"
         );
-        println!("PASS: strict {dtype:?} Gather preserves narrow elements and negative indices");
+        println!(
+            "PASS: strict {dtype:?} Gather preserves {columns}-element rows and negative indices"
+        );
     }
     Ok(())
 }

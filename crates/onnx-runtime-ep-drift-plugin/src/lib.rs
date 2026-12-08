@@ -1202,12 +1202,7 @@ impl GatherShape {
     }
 
     fn geometry(&self, dtype: DataType) -> Option<[i32; 4]> {
-        // Narrow elements can share a word only when every selected row ends on a word boundary.
-        let columns = match dtype.bit_size() {
-            8 if self.columns % 4 == 0 => self.columns / 4,
-            16 if self.columns % 2 == 0 => self.columns / 2,
-            _ => self.columns.checked_mul(words_per_element(dtype)?)?,
-        };
+        let columns = self.columns.checked_mul(words_per_element(dtype)?)?;
         let outer_columns = i64::from(self.outer) * i64::from(columns);
         let rows = i64::from(self.rows.max(self.indices));
         (outer_columns <= i64::from(i32::MAX - 3) / rows.max(1)).then_some([
@@ -1219,7 +1214,8 @@ impl GatherShape {
     }
 
     fn supports(&self, dtypes: &[DataType]) -> bool {
-        matches!(dtypes, [dtype, DataType::Int32 | DataType::Int64] if self.geometry(*dtype).is_some())
+        matches!(dtypes, [dtype, DataType::Int32 | DataType::Int64]
+            if matches!(dtype.byte_size(), 1 | 2) || self.geometry(*dtype).is_some())
     }
 }
 
@@ -2680,6 +2676,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(GatherKernel {
                 backend: Arc::clone(&self.backend),
                 compiled: Mutex::new(None),
+                narrow: word_gather::WordGather::new(Arc::clone(&self.backend)),
                 shape,
                 input_shapes: shapes.to_vec(),
                 immutable_table: false,
@@ -4439,6 +4436,7 @@ fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
 struct GatherKernel {
     backend: Arc<Backend>,
     compiled: Mutex<Option<((bool, i32), DeviceGraph)>>,
+    narrow: word_gather::WordGather,
     shape: GatherShape,
     input_shapes: Vec<Vec<usize>>,
     immutable_table: bool,
@@ -4494,6 +4492,26 @@ impl Kernel for GatherKernel {
         };
         if self.shape.output.contains(&0) {
             return Ok(());
+        }
+        if matches!(table.dtype.byte_size(), 1 | 2) {
+            // SAFETY: the validated, nonempty dense host buffers remain live
+            // and disjoint through the synchronous word gather.
+            let source =
+                unsafe { std::slice::from_raw_parts(table.data_ptr::<u8>(), table.byte_size()) };
+            let output_len = output.byte_size();
+            let destination =
+                unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), output_len) };
+            return self.narrow.run(
+                source,
+                destination,
+                [
+                    self.shape.outer as usize,
+                    self.shape.rows as usize,
+                    self.shape.columns as usize,
+                ],
+                &normalized,
+                table.dtype.byte_size(),
+            );
         }
         let geometry = self.shape.geometry(table.dtype).ok_or_else(|| {
             EpError::KernelFailed("ML Drift Gather exceeds GPU word capacity".into())
@@ -4791,7 +4809,7 @@ mod tests {
     }
 
     #[test]
-    fn gather_claims_narrow_elements_only_for_complete_words() {
+    fn gather_claims_narrow_elements_for_partial_rows() {
         let mut shape = GatherShape {
             outer: 2,
             rows: 3,
@@ -4800,13 +4818,13 @@ mod tests {
             output: vec![2, 2, 4],
             embedding: false,
         };
-        assert_eq!(shape.geometry(DataType::Float16), Some([2, 3, 2, 2]));
-        assert_eq!(shape.geometry(DataType::BFloat16), Some([2, 3, 2, 2]));
-        assert_eq!(shape.geometry(DataType::Uint8), Some([2, 3, 1, 2]));
+        assert!(shape.supports(&[DataType::Float16, DataType::Int64]));
+        assert!(shape.supports(&[DataType::BFloat16, DataType::Int64]));
+        assert!(shape.supports(&[DataType::Uint8, DataType::Int64]));
         assert_eq!(shape.geometry(DataType::Float32), Some([2, 3, 4, 2]));
         shape.columns = 3;
-        assert!(!shape.supports(&[DataType::Float16, DataType::Int64]));
-        assert!(!shape.supports(&[DataType::Uint8, DataType::Int64]));
+        assert!(shape.supports(&[DataType::Float16, DataType::Int64]));
+        assert!(shape.supports(&[DataType::Uint8, DataType::Int64]));
         assert!(!shape.supports(&[DataType::Float4E2M1, DataType::Int64]));
     }
 
@@ -4822,6 +4840,76 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("4-byte-aligned") && error.contains("supply aligned host buffers"));
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift GPU backend library"]
+    fn gather_stages_unaligned_narrow_buffers()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+
+        let backend_path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .ok_or("set NXRT_ML_DRIFT_BACKEND_LIBRARY to a built Drift GPU backend")?;
+        let backend = Arc::new(Backend::load(Path::new(&backend_path))?);
+        let kernel = GatherKernel {
+            backend: Arc::clone(&backend),
+            compiled: Mutex::new(None),
+            narrow: word_gather::WordGather::new(backend),
+            shape: GatherShape {
+                outer: 1,
+                rows: 3,
+                columns: 3,
+                indices: 3,
+                output: vec![1, 3, 3],
+                embedding: false,
+            },
+            input_shapes: vec![vec![1, 3, 3], vec![3]],
+            immutable_table: false,
+        };
+        let mut source = [0_u32; 3];
+        let mut destination = [0_u32; 3];
+        // SAFETY: both slices cover their live, exclusively borrowed u32 arrays.
+        let source =
+            unsafe { std::slice::from_raw_parts_mut(source.as_mut_ptr().cast::<u8>(), 12) };
+        let destination =
+            unsafe { std::slice::from_raw_parts_mut(destination.as_mut_ptr().cast::<u8>(), 12) };
+        source[1..10].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        destination.fill(0xa5);
+        assert!(!source[1..].as_ptr().cast::<u32>().is_aligned());
+        assert!(!destination[1..].as_ptr().cast::<u32>().is_aligned());
+        let indices = [-1_i64, 0, 1];
+        let shape = [1, 3, 3];
+        let strides = [9, 3, 1];
+        let indices_shape = [3];
+        let indices_strides = [1];
+        let inputs = [
+            TensorView::new(
+                DevicePtr(source[1..].as_ptr().cast()),
+                DataType::Uint8,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(indices.as_ptr().cast()),
+                DataType::Int64,
+                &indices_shape,
+                &indices_strides,
+                DeviceId::cpu(),
+            ),
+        ];
+        let mut output = [TensorMut::new(
+            DevicePtrMut(destination[1..].as_mut_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        kernel.execute(&inputs, &mut output)?;
+        assert_eq!(&destination[1..10], &[6, 7, 8, 0, 1, 2, 3, 4, 5]);
+        assert_eq!(destination[0], 0xa5);
+        assert_eq!(&destination[10..], &[0xa5; 2]);
+        Ok(())
     }
 
     #[test]
