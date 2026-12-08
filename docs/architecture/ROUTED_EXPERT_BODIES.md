@@ -217,6 +217,17 @@ MoE operator or provider names. The target must honor the
 Executor currently supports `KernelOwned` only and rejects this requirement
 before creating an execution plan.
 
+Each immutable expert operand carries canonical contiguous body strides proved
+when its source program is exported. The same constructor checks addressable
+storage and an exact expert-byte partition of the original source. Complete
+MoE bodies and independent projections borrow that layout; uncached projection
+tiles do not reconstruct stride vectors or allocate operand-view containers for
+the supported signatures. Cached complete bodies bind only activations rather
+than constructing and immediately discarding original source views. Live source
+offsets/backing, retained owners and target scratch checks remain in their
+existing execution boundary. This removes redundant metadata work, not a
+measured whole-inference latency result or a new resource-accounting guarantee.
+
 One admitted Host workspace contains the operator's immutable routing decisions,
 explicit activity mask, grouping metadata, output staging and bounded token-tile
 buffers. The tile preference budgets 256 KiB for gathered activations, target
