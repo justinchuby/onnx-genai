@@ -224,7 +224,7 @@ pub struct ChatCompletionRequest {
     /// from requests aimed at reasoning models. See [`Self::output_budget`].
     #[serde(default, deserialize_with = "deserialize_token_budget")]
     pub max_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_prediction_budget")]
     n_predict: Option<PredictionBudget>,
     /// The budget covering reasoning *and* answer tokens, which is the only
     /// output limit OpenAI accepts for a reasoning model.
@@ -396,14 +396,22 @@ enum PredictionBudget {
     Tokens(usize),
 }
 
-impl<'de> Deserialize<'de> for PredictionBudget {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match i64::deserialize(d)? {
-            -1 => Ok(Self::ServerLimit),
-            value => usize::try_from(value).map(Self::Tokens).map_err(|_| {
-                D::Error::custom("n_predict must be -1 (server limit) or a non-negative integer")
-            }),
-        }
+fn deserialize_prediction_budget<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PredictionBudget>, D::Error> {
+    const MAX: i64 = i32::MAX as i64;
+    let value = serde_json::Value::deserialize(d)?;
+    let invalid = || {
+        D::Error::custom(format_args!(
+            "n_predict must be numeric and truncate toward zero to an integer from -1 through {MAX}; use -1 for the server limit or send a non-negative token count"
+        ))
+    };
+    match parse_llama_integer(&value, "n_predict", MAX).map_err(|_| invalid())? {
+        None => Ok(None),
+        Some(-1) => Ok(Some(PredictionBudget::ServerLimit)),
+        Some(value) => usize::try_from(value)
+            .map(|count| Some(PredictionBudget::Tokens(count)))
+            .map_err(|_| invalid()),
     }
 }
 

@@ -135,6 +135,8 @@ explicit nxrt settings.
   a non-null `n_predict` takes precedence over `max_tokens`. `-1` leaves the
   limit to the server and remaining context, even when `max_tokens` is also
   present. `max_tokens: -1` also leaves the limit to the server.
+  Numeric `n_predict` values truncate toward zero before validation against
+  the range `-1` through `2147483647` and the configured server cap.
   Unlike llama.cpp, nxrt retains precedence for a non-null
   `max_completion_tokens`. A zero budget requests prefill only on the native
   routes, without `max_completion_tokens`; the OpenAI routes require a

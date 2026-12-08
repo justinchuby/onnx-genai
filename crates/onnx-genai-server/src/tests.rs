@@ -12767,7 +12767,7 @@ mod native_compat {
         let router = app(tiny_state());
         for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
             let mut body = json!({
-                "n_predict": 1, "max_tokens": 2, "temperature": 0,
+                "n_predict": 1.0, "max_tokens": 2, "temperature": 0,
                 "ignore_eos": true, "logit_bias": {"5": 100}
             });
             if path == "/v1/chat/completions" {
@@ -12785,6 +12785,7 @@ mod native_compat {
                 assert_eq!(result["usage"]["completion_tokens"], 1, "{result}");
                 assert_eq!(result["choices"][0]["finish_reason"], "length", "{result}");
                 let mut streamed = body.clone();
+                streamed["n_predict"] = json!(1.9);
                 streamed["stream"] = json!(true);
                 streamed["stream_options"] = json!({"include_usage":true});
                 let response = request(router.clone(), path, streamed).await;
@@ -12795,18 +12796,23 @@ mod native_compat {
                 assert!(bytes.ends_with(b"data: [DONE]\n\n"), "{path}");
             }
 
-            body["n_predict"] = json!(100_000);
-            let response = request(router.clone(), path, body).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
-            let error = json_body(response).await;
-            assert_eq!(error["error"]["type"], "invalid_request_error");
-            assert!(
-                error["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("n_predict"),
-                "{path}: {error}"
-            );
+            for (value, reason) in [
+                (json!(100_000), "server cap"),
+                (json!(2_147_483_648.0), "2147483647"),
+                (json!(-2.0), "2147483647"),
+                (json!("1"), "must be numeric"),
+            ] {
+                body["n_predict"] = value;
+                let response = request(router.clone(), path, body.clone()).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+                let error = json_body(response).await;
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("n_predict") && message.contains(reason),
+                    "{path}: {error}"
+                );
+            }
         }
     }
     #[tokio::test]

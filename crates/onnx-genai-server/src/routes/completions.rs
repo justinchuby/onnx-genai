@@ -4980,7 +4980,7 @@ mod output_budget_tests {
 
     #[test]
     fn llama_prediction_budget_handles_sentinel_and_modern_field_precedence() {
-        let unlimited = request(json!({"n_predict": -1, "max_tokens": 16}));
+        let unlimited = request(json!({"n_predict": -1.9, "max_tokens": 16}));
         assert_eq!(unlimited.requested_output_budget(), None);
         assert_eq!(unlimited.output_budget(128), 128);
         let modern = request(json!({"n_predict": 1, "max_completion_tokens": 2}));
