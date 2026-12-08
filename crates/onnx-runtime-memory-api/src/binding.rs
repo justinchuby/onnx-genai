@@ -337,7 +337,7 @@ impl IdentitySource {
 
 fn next_nonzero(counter: &AtomicU64) -> Result<NonZeroU64, BindingError> {
     let value = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map_err(|_| BindingError::IdentityExhausted)?;

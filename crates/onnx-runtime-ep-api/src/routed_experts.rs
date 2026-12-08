@@ -328,7 +328,7 @@ impl<'a> ExpertGroup<'a> {
     /// Stable buckets are ordered by original slot, so two binary searches
     /// find the exact intersection. An empty tile publishes no expert group.
     pub fn for_rows(&self, rows: std::ops::Range<usize>) -> Result<Option<ExpertGroup<'a>>> {
-        let row_count = self.decisions.len() / self.fanout.get();
+        let row_count = self.decisions.len() / self.fanout;
         if rows.start > rows.end || rows.end > row_count {
             return Err(error(format!(
                 "expert {} row tile {:?} is outside 0..{row_count}; supply an ordered half-open range within the prepared snapshot",
@@ -337,10 +337,10 @@ impl<'a> ExpertGroup<'a> {
         }
         let start = self
             .order
-            .partition_point(|&slot| slot / self.fanout.get() < rows.start);
+            .partition_point(|&slot| slot / self.fanout < rows.start);
         let end = self
             .order
-            .partition_point(|&slot| slot / self.fanout.get() < rows.end);
+            .partition_point(|&slot| slot / self.fanout < rows.end);
         Ok((start != end).then_some(ExpertGroup {
             order: &self.order[start..end],
             ..*self
@@ -354,7 +354,7 @@ impl<'a> ExpertGroup<'a> {
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = RoutedTask> + Clone + '_ {
         self.order.iter().map(move |&slot| RoutedTask {
-            row: slot / self.fanout.get(),
+            row: slot / self.fanout,
             slot,
             weight: self.decisions[slot].weight,
         })

@@ -39,7 +39,7 @@ impl PacketBudget {
         self.0.live.load(Ordering::Acquire)
     }
     pub(crate) fn reserve(&self, bytes: usize) -> Result<Permit> {
-        self.0.live.fetch_update(Ordering::AcqRel,Ordering::Acquire,|live|live.checked_add(bytes).filter(|n|*n<=self.0.limit))
+        self.0.live.try_update(Ordering::AcqRel,Ordering::Acquire,|live|live.checked_add(bytes).filter(|n|*n<=self.0.limit))
             .map_err(|live|crate::opus::invalid(format!("MP4 encoded packet staging requires {bytes} bytes with {live} already live, exceeding packet_staging_bytes={}; raise the independent encoded-packet quota or shorten/repacketize this source (allocation has not started)",self.0.limit)))?;
         Ok(Permit {
             quota: self.clone(),
