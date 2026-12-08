@@ -1242,7 +1242,7 @@ impl GraphKernelClaims {
 
 /// Artifact authority available to a graph compiler. Foreign ORT callbacks
 /// are unscoped; native execution supplies its existing private namespace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphKernelScope {
     Unscoped,
     Executor {

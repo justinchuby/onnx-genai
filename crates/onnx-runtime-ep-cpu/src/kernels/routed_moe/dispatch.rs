@@ -614,6 +614,14 @@ impl Dispatched {
     }
 }
 impl Kernel for Dispatched {
+    fn check_input_shape_rebind(
+        &self,
+        previous: &[Vec<usize>],
+        next: &[Vec<usize>],
+    ) -> std::result::Result<(), &'static str> {
+        crate::kernels::expert_shapes::selected_routed(previous, next)
+    }
+
     fn resolve_output_shapes(
         &self,
         inputs: &[TensorMetadata<'_>],
