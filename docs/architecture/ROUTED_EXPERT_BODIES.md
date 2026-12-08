@@ -77,7 +77,7 @@ Dynamic M and S may use independent symbolic names: the original runtime
 protocol still derives and validates [M,K], [M,S] and [M,S,N] before body
 execution. The same cold boundary validator checks all three projection kinds,
 rejecting conflicting known static extents and invalid route/output ranks. Live source dtype, exact shape, Host span and contiguity are
-checked before any target call. A graph-produced strided bank is explicitly
+checked before any target call. A remaining graph-produced strided bank is explicitly
 refused rather than silently copying the entire bank through Session's view
 materializer. Strided activations and routes retain their ordinary row/snapshot
 support. Bind a contiguous bank or omit expert placement for such source views.
@@ -536,3 +536,30 @@ plugin partition (node IDs, edges, boundaries and packed metadata, without weigh
 payloads). This permits a pre-forward audit that packed decoders and their
 consumers share a claim, and that a decoded bank has not become an external
 partition output. `--plan-only` exports this evidence without executing decode.
+
+
+## Normalize matrix transposes before grouped preparation
+
+The shared `GroupedMatMulTransposeFusion` folds standard rank-three bank
+`Transpose(perm=[0,2,1])` chains into GroupedMatMul-29 by binding the original
+bank and toggling `transB` for each transpose. Routes, bias, outputs and scalar
+arithmetic remain unchanged. CPU provider preparation runs this before
+quantized grouped fusion and Softmax-first region matching, including when
+frontend optimization is disabled. Dense placement can therefore slice the
+original physical bank; affine, packed and mixed projections can still enter
+the existing decoder and routed-MoE fusions.
+
+Removing a transpose requires matching dtypes and exact declared permuted
+rank-three dimensions, including symbolic identity. Unknown or independently
+named dimensions decline this rewrite: removing an operation must not remove
+an unproved validation boundary. Standard explicit Transpose versions 1–29
+and the canonical zero/nonzero integer `transB` semantics are supported.
+Only bypassed transposes that lose every positional, graph-output and lexical
+capture use are pruned. Shared or observed transposes remain live; unrelated
+dead nodes are untouched. Expert-axis permutations remain subject to the
+original contiguous-bank placement rejection.
+
+This is a cold graph rewrite with no bank copy, resource grant or execution
+API. It establishes neither a latency gain nor device residency, selective
+paging or asynchronous overlap. See
+[validation](../validation/grouped-bank-transpose-20261208.md).

@@ -4849,3 +4849,16 @@ bank axes retain their original behavior without casting or compatibility APIs.
 This is additional source-pattern coverage, not a whole-model GPU residency
 budget, persistent device-payload guarantee, selective paging or async overlap.
 Capacity still counts original operands per compiled exporting specialization.
+
+
+### Fold grouped bank matrix transposes
+
+Shared optimizer preparation now binds the original bank for proved last-two-axis
+transpose chains and derives GroupedMatMul orientation from chain parity before
+quantized/Softmax-first fusion. It preserves positional, output and lexical uses
+of the source transpose. This avoids requiring compaction merely to export a
+matrix-transposed dense bank and restores affine/packed/mixed fusion coverage.
+Exact geometry guards and non-foldable strided-bank rejection remain; no
+per-expert accounting or compatibility API was added. CPU/oracle and real MLX
+coverage is recorded in `docs/validation/grouped-bank-transpose-20261208.md`.
+Whole-model residency, selective paging and async overlap remain separate work.

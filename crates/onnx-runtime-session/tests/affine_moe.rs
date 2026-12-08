@@ -2398,3 +2398,88 @@ fn routed_moe_does_not_guess_symbolic_products_from_leading_axes() {
         );
     }
 }
+
+#[test]
+fn transposed_source_banks_still_fuse_affine_packed_and_mixed_moe() {
+    for formats in [
+        [None, None],
+        [Some(Format::Q4_0), None],
+        [None, Some(Format::Q8_0)],
+        [Some(Format::Q4_0), Some(Format::Q8_0)],
+    ] {
+        for rows in [1, 4] {
+            let Fixture {
+                mut graph, banks, ..
+            } = fixture_banks(rows, 32, 32, formats);
+            let mut reference =
+                InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+            let grouped: Vec<_> = graph
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.op_type == "GroupedMatMul")
+                .map(|(id, node)| (id, node.inputs[1].unwrap()))
+                .collect();
+            assert_eq!(grouped.len(), 2);
+            for (id, bank) in grouped {
+                let shape = graph.value(bank).shape.clone();
+                let view = graph.create_named_value(
+                    format!("grouped_bank_view_{}", id.0),
+                    D::Float32,
+                    vec![shape[0], shape[2], shape[1]],
+                );
+                let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(bank)], vec![view]);
+                transpose
+                    .attributes
+                    .insert("perm".into(), A::Ints(vec![0, 2, 1]));
+                graph.insert_node(transpose);
+                graph.replace_input(id, 1, Some(view));
+                graph
+                    .node_mut(id)
+                    .attributes
+                    .insert("transB".into(), A::Int(0));
+            }
+            let mut session = InferenceSession::from_graph(graph).unwrap();
+            assert!(
+                session
+                    .graph()
+                    .nodes
+                    .values()
+                    .any(|node| node.op_type == OP),
+                "{formats:?}"
+            );
+            assert!(
+                !session
+                    .graph()
+                    .nodes
+                    .values()
+                    .any(|node| node.op_type == "Transpose")
+            );
+            let tensors = encoded_inputs(rows, 32, 32, formats);
+            let args: Vec<_> = tensors
+                .iter()
+                .map(|(name, tensor)| (name.as_str(), tensor))
+                .collect();
+            let expected = reference.run(&args).unwrap()[0].to_vec_f32();
+            let actual = session.run(&args).unwrap()[0].to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                expected
+                    .iter()
+                    .any(|value| value.is_finite() && value.abs() > 1e-6)
+            );
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(
+                    if expected.is_nan() {
+                        actual.is_nan()
+                    } else if expected.is_infinite() {
+                        *actual == expected
+                    } else {
+                        actual.is_finite()
+                            && (*actual - expected).abs() <= 0.0002 * (1. + expected.abs())
+                    },
+                    "{formats:?}, rows={rows}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
