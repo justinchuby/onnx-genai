@@ -6101,8 +6101,8 @@ MAIN_FUNCTION($0) {
 MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (slice >= args.output.Slices()) return;
-  int4 input = args.input.Read(0, 0, slice);
-  int4 output = args.output::zero_value;
+  int4 in_words = args.input.Read(0, 0, slice);
+  int4 out_words = args.output::zero_value;
   int k = args.diagonal.Read(0, 0, 0).x;
   for (int lane = 0; lane < 4; ++lane) {
     int word = slice * 4 + lane;
@@ -6125,10 +6125,10 @@ MAIN_FUNCTION($0) {
         }
       }
     }
-    uint bits = ucl::Reinterpret<int, uint>(input[lane]);
-    output[lane] = ucl::Reinterpret<uint, int>(bits & mask);
+    uint bits = ucl::Reinterpret<int, uint>(in_words[lane]);
+    out_words[lane] = ucl::Reinterpret<uint, int>(bits & mask);
   }
-  args.output.Write(output, 0, 0, slice);
+  args.output.Write(out_words, 0, 0, slice);
 }
 )";
     }
