@@ -33,6 +33,8 @@ pub enum ResidualLayout {
 )]
 pub enum QkLayerNorm {
     PerHead,
+    QueryOnly,
+    KeyOnly,
     Flattened,
     SharedHeadScale,
 }
@@ -363,6 +365,12 @@ impl Fixture {
                     .filter(|_| !self.skip_normalization_control)
                 {
                     for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
+                        if matches!(
+                            (layout, kind),
+                            (QkLayerNorm::QueryOnly, "k") | (QkLayerNorm::KeyOnly, "q")
+                        ) {
+                            continue;
+                        }
                         let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
                         assert_eq!(scales.len(), values.len());
                         let width = match layout {

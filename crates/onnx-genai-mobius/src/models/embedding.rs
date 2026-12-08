@@ -34,12 +34,7 @@ impl Module for TokenEmbedding {
     fn forward(&self, op: &mut OpBuilder<'_>, ids: Value) -> Result<Value> {
         op.type_info(&ids)?;
 
-        let table = nn::read_parameter(op, &self.table, DataType::Float32)?;
-        op.onnx(
-            "Gather",
-            &[Input::Value(&table), Input::Value(&ids)],
-            &[("axis", Attribute::Int(0))],
-        )
+        nn::read_parameter_rows(op, &self.table, &ids, DataType::Float32)
     }
 }
 pub struct FeatureSpan {
