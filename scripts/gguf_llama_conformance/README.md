@@ -52,6 +52,13 @@ Choose tolerances before running; quantized kernels may need a different rule
 from F32, and matching argmax alone is not numerical parity. Raw rows, receipts,
 and subprocess logs are retained, including on numerical failure.
 
+The unmodified GPT-2 checkpoint in the example (SHA-256
+`73b8c6f1c90c8cfe21bc381febf21f1db6f48e6e3bdd3c9586d8a7d41701619a`) completed
+both forwards on macOS arm64 but failed the declared tolerances: maximum
+absolute errors were 3.905 at prefill and 6.455 at cached decode, despite both
+engines predicting ID `262` at both positions. This is a detected difference,
+not an acceptance result.
+
 Add `--require-packed-plan` for a quantized checkpoint expected to stay packed.
 It inspects an actual compiled Native plan before forward and re-checks the
 forward's own plan. It rejects explicit full `DequantizePacked` nodes and
