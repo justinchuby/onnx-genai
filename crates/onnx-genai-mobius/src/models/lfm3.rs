@@ -1,0 +1,284 @@
+//! Dense, contiguous causal LFM3 text: gated short convolution and gated
+//! full/local attention. Local KV remains append-only; the mask limits reads.
+use super::{
+    decoder::{BuiltModel, TaskOptions, head_major_decoder_abi},
+    dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
+    embedding::TokenEmbedding,
+    state_ports::{PortMode, group, port},
+};
+use crate::{
+    Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    component::TensorBinding,
+    nn::{
+        CausalDepthwiseConv, GatedMlp, Linear, Projection3, RmsNorm, ShortConvInputs,
+        SlidingWindowMask, split_last,
+    },
+};
+use onnx_genai_metadata::{LoopStatePair, SequenceInputKind, StatePortRole};
+use onnx_runtime_ir::DataType;
+use std::collections::BTreeSet;
+
+pub(crate) struct Attention {
+    pub(crate) qkv: Projection3,
+    pub(crate) q_norm: RmsNorm,
+    pub(crate) k_norm: RmsNorm,
+    pub(crate) rotary: Rotary,
+    pub(crate) gate: Linear,
+    pub(crate) out: Linear,
+    pub(crate) heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_width: usize,
+    pub(crate) window: Option<SlidingWindowMask>,
+}
+
+impl Attention {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        positions: &Value,
+        cache: KvValues,
+    ) -> Result<(Value, KvValues)> {
+        let p = self.qkv.forward(op, x.clone())?;
+        let mut normalize = |v: Value, heads: usize, norm: &RmsNorm| {
+            let v = op.reshape_to(&v, &[0, 0, heads as i64, self.head_width as i64])?;
+            let v = norm.forward(op, v)?;
+            op.reshape_to(&v, &[0, 0, -1])
+        };
+        let q = normalize(p.query, self.heads, &self.q_norm)?;
+        let k = normalize(p.key, self.kv_heads, &self.k_norm)?;
+        let (cos, sin) = self.rotary.phases(op, positions)?;
+        let q = self.rotary.rotate(op, &q, &cos, &sin, self.heads)?;
+        let k = self.rotary.rotate(op, &k, &cos, &sin, self.kv_heads)?;
+        let (context, cache) = dense::causal_attention(
+            op,
+            q,
+            k,
+            p.value,
+            cache,
+            CausalAttentionOptions {
+                query_heads: self.heads,
+                kv_heads: self.kv_heads,
+                cache_dtype: DataType::Float32,
+                scale: None,
+                softcap: None,
+                mask: CausalAttentionMask::AppendOrder {
+                    window: self.window.as_ref(),
+                },
+            },
+        )?;
+        let gate = self.gate.forward(op, x)?;
+        let gate = op.unary("Sigmoid", &gate)?;
+        let gate = op.onnx("Unsqueeze", &[(&gate).into(), Input::Ints(&[-1])], &[])?;
+        let context =
+            op.reshape_to(&context, &[0, 0, self.heads as i64, self.head_width as i64])?;
+        let gated = op.mul(&context, &gate)?;
+        let gated = op.reshape_to(&gated, &[0, 0, -1])?;
+        Ok((self.out.forward(op, gated)?, cache))
+    }
+}
+
+pub(crate) struct ShortConv {
+    pub(crate) input: Linear,
+    pub(crate) conv: CausalDepthwiseConv,
+    pub(crate) out: Linear,
+}
+
+impl ShortConv {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        past: Value,
+        hidden: usize,
+    ) -> Result<(Value, Value)> {
+        let bcx = self.input.forward(op, x)?;
+        let pieces = split_last(op, &bcx, &[hidden; 3])?;
+        let bx = op.mul(&pieces[0], &pieces[2])?;
+        let bx = op.transpose(&bx, &[0, 2, 1])?;
+        let y = self.conv.forward(
+            op,
+            ShortConvInputs {
+                input: bx,
+                past: Some(past),
+            },
+        )?;
+        let conv = op.transpose(&y.output, &[0, 2, 1])?;
+        let gated = op.mul(&pieces[1], &conv)?;
+        Ok((self.out.forward(op, gated)?, y.present))
+    }
+}
+
+pub(crate) enum Mixer {
+    Attention(Box<Attention>),
+    ShortConv(ShortConv),
+}
+
+pub(crate) struct Layer {
+    pub(crate) pre_mixer: RmsNorm,
+    pub(crate) pre_ffn: RmsNorm,
+    pub(crate) sandwich: Option<(RmsNorm, RmsNorm)>,
+    pub(crate) mixer: Mixer,
+    pub(crate) ffn: GatedMlp,
+}
+
+pub(crate) struct Lfm3 {
+    pub(crate) hidden: usize,
+    pub(crate) context: usize,
+    pub(crate) vocab: usize,
+    pub(crate) embedding: Parameter,
+    pub(crate) output: Linear,
+    pub(crate) final_norm: RmsNorm,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) rotary_factors: TensorBinding,
+    pub(crate) sources: Vec<TensorBinding>,
+}
+
+enum BoundMixer<'a> {
+    Attention(&'a Attention, KvValues),
+    ShortConv(&'a ShortConv, Value),
+}
+
+impl Lfm3 {
+    pub(crate) fn build(&self, task: TaskOptions, limits: Limits) -> Result<BuiltModel> {
+        let context = task.effective_context(self.context);
+        let mut graph = GraphBuilder::new(limits);
+        let tokens = graph.symbol("tokens")?;
+        let input = match task.sequence_source {
+            SequenceInputKind::TokenIds => {
+                graph.input("input_ids", DataType::Int64, vec![1.into(), tokens])?
+            }
+            SequenceInputKind::InputsEmbeds => graph.input(
+                "inputs_embeds",
+                DataType::Float32,
+                vec![1.into(), tokens, self.hidden.into()],
+            )?,
+        };
+        let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let mut groups = Vec::new();
+        let mut mixers = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (mixer, state_group) = match &layer.mixer {
+                Mixer::Attention(m) => {
+                    let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
+                    let (key, k) = port(
+                        &mut graph,
+                        i,
+                        "key",
+                        &shape,
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Key,
+                        },
+                    )?;
+                    let (value, v) = port(
+                        &mut graph,
+                        i,
+                        "value",
+                        &shape,
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Value,
+                        },
+                    )?;
+                    // Local attention masks the append-only cache; it does not evict state.
+                    (
+                        BoundMixer::Attention(m, KvValues { key, value }),
+                        group(format!("lfm3.{i}.kv"), vec![k, v], true),
+                    )
+                }
+                Mixer::ShortConv(m) => {
+                    let (past, p) = port(
+                        &mut graph,
+                        i,
+                        "shortconv",
+                        &[1, self.hidden as i64, m.conv.history_width() as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    (
+                        BoundMixer::ShortConv(m, past),
+                        group(format!("lfm3.{i}.shortconv"), vec![p], false),
+                    )
+                }
+            };
+            groups.push(state_group);
+            mixers.push(mixer);
+        }
+        let mut op = graph.ops();
+        let mut hidden = match task.sequence_source {
+            SequenceInputKind::TokenIds => {
+                TokenEmbedding::new(self.embedding.clone())?.forward(&mut op, input)?
+            }
+            SequenceInputKind::InputsEmbeds => input,
+        };
+        let mut presents = Vec::new();
+        for ((layer, mixer), state_group) in self.layers.iter().zip(mixers).zip(&groups) {
+            let x = layer.pre_mixer.forward(&mut op, hidden.clone())?;
+            let (mut y, states) = match mixer {
+                BoundMixer::Attention(m, past) => {
+                    let (y, cache) = m.forward(&mut op, x, &positions, past)?;
+                    (y, vec![cache.key, cache.value])
+                }
+                BoundMixer::ShortConv(m, past) => {
+                    let (y, history) = m.forward(&mut op, x, past, self.hidden)?;
+                    (y, vec![history])
+                }
+            };
+            presents.extend(state_group.ports.iter().zip(states));
+            if let Some((post, _)) = &layer.sandwich {
+                y = post.forward(&mut op, y)?;
+            }
+            hidden = op.add(&hidden, &y)?;
+            let x = layer.pre_ffn.forward(&mut op, hidden.clone())?;
+            let mut y = layer.ffn.forward(&mut op, x)?;
+            if let Some((_, post)) = &layer.sandwich {
+                y = post.forward(&mut op, y)?;
+            }
+            hidden = op.add(&hidden, &y)?;
+        }
+        let hidden = self.final_norm.forward(&mut op, hidden)?;
+        let logits = self.output.forward(&mut op, hidden.clone())?;
+        graph.output("logits", &logits)?;
+        graph.output("last_hidden_state", &hidden)?;
+        for (p, present) in presents {
+            graph.output(&p.output, &present)?;
+        }
+        let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
+        for group in &mut groups {
+            group.capabilities.cascade = names
+                .iter()
+                .filter(|n| **n != group.name)
+                .cloned()
+                .collect();
+        }
+        let (kv, recurrent): (Vec<_>, Vec<_>) = groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .cloned()
+            .partition(|p| p.role.is_some());
+        let mut decoder = head_major_decoder_abi(task.sequence_source, &kv);
+        decoder.state_groups = groups;
+        decoder.state_pairs = Some(
+            recurrent
+                .into_iter()
+                .map(|p| LoopStatePair {
+                    input: p.input,
+                    output: p.output,
+                })
+                .collect(),
+        );
+        Ok(BuiltModel {
+            graph: graph.finish()?,
+            decoder,
+            source_bindings: self.sources.clone(),
+            input_embedding: self.embedding.binding().clone(),
+            input_vocab: self.vocab,
+            output_vocab: self.vocab,
+            max_sequence_length: context,
+        })
+    }
+}
