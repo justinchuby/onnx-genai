@@ -77,11 +77,49 @@ any cache read: after stream scaling its two rows differed by 0.0716 and
 0.0506. An independent dot product over the original weight blocks matched
 Native within `1.19e-4` using F32 activations and matched llama.cpp within
 0.00150 using Q8_0 activations. This identifies a precision-policy difference,
-not an incorrect Native unpack or a reason to lower its default activation
-precision. Replacing only this projection's output in llama.cpp with the
-independent F32-activation result lowered the full-logit RMSE against Native
-to 0.165 and 0.157. The intervention changed the final logits but did not
-close the gap; no subsequent divergence has been isolated.
+not an incorrect Native unpack. Replacing only this projection's output in
+llama.cpp with the independent F32-activation result lowered the full-logit
+RMSE against Native to 0.165 and 0.157. The intervention changed the final
+logits but did not close the gap.
+
+For direct Native CPU execution of bare GGUF, dense packed Q8_0 projections
+now default to GGML-style Q8_0 activations: per-block reciprocal
+quantization, nearest-even integer codes, FP16 scales and scaled integer
+dot products over the original weight bytes. This does not change regular
+ONNX `DequantizePacked`/`MatMul` semantics, expert-bank arithmetic, other
+devices, or the existing F32 base contract for imported parameter overlays.
+The block reduction order can differ from llama.cpp's ISA-specific kernels;
+this mode does not promise bitwise equality.
+
+With the same macOS aarch64 checkpoint and four-worker F32-KV setup, all
+303 dense Q8_0 projections selected this arithmetic. The plan retained
+120 packed expert projections, two packed gathers and no full
+`DequantizePacked`. Across all 248,320 logits per row, prefill RMSE against
+llama.cpp fell from 0.1723 to 0.1169 and cached decode from 0.1849 to
+0.1449. Maximum absolute error fell from 1.149 to 0.604 in prefill but
+increased from 1.021 to 1.058 in cached decode. Both greedy IDs remained
+77 and 220. The run held the shared host lock; load averages at its
+boundaries were 3.33/3.90/3.45 and 5.56/4.81/3.86. This is a numerical
+comparison, not a throughput measurement or evidence of full parity.
+
+The first projection's post-scale maxima fell to `3.81e-6` and `0.001244`
+in the two prefill rows. Feeding each runtime's captured normalization
+output through the same pinned GGML quantizer changed zero packed bytes in
+the first row and one byte in the second. The latter alone reproduced
+`0.001243` of maximum post-scale error; running the same-input GGML dot
+agreed with Native within `1.53e-5`. The larger residual after this
+projection is therefore explained by upstream normalization rounding
+crossing a quantization boundary, not by the weight unpack.
+
+Same-input layer-zero controls found two more arithmetic differences.
+For `ssm_beta_alpha`, using captured activations and original BF16 weights,
+F32 activations differed from the llama.cpp output by up to `0.00532`;
+its BF16 activation dot matched all 128 captured values exactly. Holding
+reference activations and expert IDs fixed, 512 sampled outputs per routed
+projection differed by up to `0.01280` (Q2_K gate), `0.01091` (Q2_K up)
+and `0.02482` (Q4_K down) with F32 activations. The pinned Q8_K activation
+dots matched all sampled outputs exactly. These controls isolate additional
+differences, but do not establish their individual full-logit contributions.
 
 GGML tensor type 43 (`F8_E4M3`) is scalar OCP E4M3, mapped to
 `Float8E4M3FN` one byte per element. Mobius gathers token or n-gram rows

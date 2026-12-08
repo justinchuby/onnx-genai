@@ -46,6 +46,7 @@ pub struct CpuExecutionProvider {
     context: std::sync::Arc<CpuExecutionContext>,
     graph_compiler: Option<std::sync::Arc<dyn onnx_runtime_ep_api::GraphKernelCompiler>>,
     expert_target: Option<std::sync::Arc<ExpertBodyTarget>>,
+    gguf_activation_arithmetic: bool,
 }
 
 struct ExpertBodyTarget {
@@ -221,7 +222,15 @@ impl CpuExecutionProvider {
             }),
             graph_compiler: None,
             expert_target: None,
+            gguf_activation_arithmetic: false,
         }
+    }
+
+    /// Select GGML projection arithmetic for a graph built from an admitted
+    /// GGUF checkpoint. Do not use for ONNX graphs with standard MatMul semantics.
+    pub fn with_gguf_activation_arithmetic(mut self) -> Self {
+        self.gguf_activation_arithmetic = true;
+        self
     }
 
     /// Take ordinary tensor buffers from `memory` instead of the system allocator.
@@ -314,6 +323,7 @@ impl CpuExecutionProvider {
                 eligible_experts,
                 placement,
             })),
+            gguf_activation_arithmetic: self.gguf_activation_arithmetic,
         }))
     }
 
@@ -365,6 +375,7 @@ impl CpuExecutionProvider {
             context: std::sync::Arc::clone(&self.context),
             graph_compiler: None,
             expert_target: self.expert_target.clone(),
+            gguf_activation_arithmetic: self.gguf_activation_arithmetic,
         }))
     }
 
@@ -719,6 +730,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                     context: std::sync::Arc::clone(&self.context),
                     graph_compiler: None,
                     expert_target: self.expert_target.clone(),
+                    gguf_activation_arithmetic: self.gguf_activation_arithmetic,
                 };
                 compiler.claim_graph(graph, &leaf)
             }
@@ -1243,7 +1255,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         } else {
             self.expert_boundary_passes()
         };
-        passes.extend(cpu_compute_optimization_passes());
+        passes.extend(cpu_compute_optimization_passes(
+            self.standalone && self.gguf_activation_arithmetic,
+        ));
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,

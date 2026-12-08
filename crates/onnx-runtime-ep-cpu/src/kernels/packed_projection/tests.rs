@@ -85,6 +85,48 @@ fn assert_reference(actual: &[f32], expected: &[(f64, f64)], blocks: usize) {
 }
 
 #[test]
+fn ggml_q8_projection_rounds_halfway_codes_to_even() {
+    let mut x = [0.; 32];
+    x[..5].copy_from_slice(&[127., 0.5, -0.5, 1.5, -1.5]);
+    let mut weight = [0u8; 34];
+    weight[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    weight[3..7].copy_from_slice(&[2, 0, 2, 1]);
+    for (mode, expected) in [
+        (ActivationArithmetic::GgmlQ8_0, 2.),
+        (ActivationArithmetic::Q8_0, 4.),
+        (ActivationArithmetic::Float32, 2.5),
+    ] {
+        let plan = PackedProjectionPlan::for_current_pool(mode);
+        let mut storage = vec![0.; plan.layout(1, 32, 1).unwrap().bytes().div_ceil(4)];
+        let mut scratch = ProjectionScratch::test_binding(&mut storage);
+        let mut output = [f32::NAN];
+        plan.project(
+            BlockFormat::Q8_0,
+            &weight,
+            &x,
+            1,
+            32,
+            1,
+            None,
+            &mut scratch,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, [expected], "{mode:?}");
+    }
+}
+
+#[test]
+fn ggml_q8_projection_keeps_zero_for_underflowed_activation_scale() {
+    let mut x = [0.; 32];
+    x[0] = 1e-8;
+    let mut bytes = [0xff; 34];
+    let activations = prepare_activations(true, &x, 1, 32, &mut bytes).unwrap();
+    assert!(activations.iter().all(|&byte| byte == 0));
+    assert!(prepare_activations(false, &x, 1, 32, &mut bytes).is_err());
+}
+
+#[test]
 fn q8_and_q4_grouped_dots_use_caller_lanes_and_an_independent_oracle() {
     for format in [BlockFormat::Q8_0, BlockFormat::Onnx(Format::Q4_0)] {
         for (m, k, n) in [

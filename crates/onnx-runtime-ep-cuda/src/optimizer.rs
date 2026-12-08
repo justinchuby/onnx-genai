@@ -301,6 +301,9 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(CudaDropIdentityCast),
         Box::new(
             onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
+                packed_activation: |_| {
+                    onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32
+                },
                 single_row_only: true,
                 max_columns: device
                     .filter(|caps| {

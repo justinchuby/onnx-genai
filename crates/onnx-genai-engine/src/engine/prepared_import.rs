@@ -95,7 +95,7 @@ impl PreparedModel {
     #[cfg(feature = "native-backend")]
     pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
-            Some(imported) => crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
+            Some(imported) => crate::native_model_source::NativeModelSource::GgufGraph(Box::new(
                 imported.graph.clone(),
             )),
             None => crate::native_model_source::NativeModelSource::File(

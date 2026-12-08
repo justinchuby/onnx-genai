@@ -300,3 +300,45 @@ fn original_q8_0_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached
 fn original_q4_k_gguf_lora_compiles_streamed_base_and_matches_full_scalar_cached_scores() {
     packed_base_gate(true)
 }
+
+#[test]
+fn bare_q8_0_gguf_defaults_to_ggml_arithmetic_on_native_cpu() {
+    use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+
+    let root = tempfile::tempdir().unwrap();
+    let fixture = packed_lora_fixture(false);
+    let mut facts = fixture.bare_facts(128);
+    facts.push((
+        "general.quantization_version".into(),
+        4,
+        2u32.to_le_bytes().to_vec(),
+    ));
+    let base = root.path().join("base.gguf");
+    std::fs::write(&base, bare_lora_wire::container(&facts, &fixture.wire)).unwrap();
+
+    let mut engine = Engine::from_dir(&base, config()).unwrap();
+    let graph = engine.native_decode_session_mut().unwrap().compiled_graph();
+    let packed = graph
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.op_type == "BlockQuantizedMatMul").then_some(node))
+        .expect("the original Q8_0 projection must stay packed");
+    assert_eq!(
+        ActivationArithmetic::from_node(packed).unwrap(),
+        ActivationArithmetic::GgmlQ8_0
+    );
+    assert!(
+        !graph
+            .nodes
+            .iter()
+            .any(|(_, node)| node.op_type == "DequantizePacked")
+    );
+
+    let mut request = gguf_lora_request(None);
+    request.options.adapter_selection = None;
+    let result = engine.generate(request).unwrap();
+    assert_eq!(result.token_ids.len(), 2);
+    assert!(result.logprobs.unwrap().iter().all(|row| {
+        row.top().len() == 7 && row.top().iter().all(|(_, score)| score.is_finite())
+    }));
+}

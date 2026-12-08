@@ -14,18 +14,20 @@ fn error(message: impl Into<String>) -> EpError {
 pub(super) enum PackedProjectionPlan {
     Float32(DecodedProjectionPlan),
     Q8_0,
+    GgmlQ8_0,
 }
 impl PackedProjectionPlan {
     pub(super) fn for_current_pool(arithmetic: ActivationArithmetic) -> Self {
         match arithmetic {
             ActivationArithmetic::Float32 => Self::Float32(projection_plan()),
             ActivationArithmetic::Q8_0 => Self::Q8_0,
+            ActivationArithmetic::GgmlQ8_0 => Self::GgmlQ8_0,
         }
     }
     pub(super) fn layout(self, rows: usize, k: usize, n: usize) -> Result<WorkspaceLayout<2>> {
         match self {
             Self::Float32(plan) => plan.layout(rows, k, n),
-            Self::Q8_0 => {
+            Self::Q8_0 | Self::GgmlQ8_0 => {
                 let (columns, bytes) = q8_geometry(rows, k, n)?;
                 let invalid = || {
                     error(format!(
@@ -46,7 +48,7 @@ impl PackedProjectionPlan {
     ) -> Result<std::alloc::Layout> {
         match self {
             Self::Float32(plan) => plan.maximum_layout(rows, projections),
-            Self::Q8_0 => {
+            Self::Q8_0 | Self::GgmlQ8_0 => {
                 let mut bytes = 0;
                 let mut alignment = 1;
                 for (k, n) in projections {
@@ -75,7 +77,18 @@ impl PackedProjectionPlan {
             Self::Float32(plan) => linear_packed_prepared(
                 format, packed, input, rows, k, n, bias, plan, scratch, output,
             ),
-            Self::Q8_0 => project_q8(format, packed, input, rows, k, n, bias, scratch, output),
+            Self::Q8_0 | Self::GgmlQ8_0 => project_q8(
+                matches!(self, Self::GgmlQ8_0),
+                format,
+                packed,
+                input,
+                rows,
+                k,
+                n,
+                bias,
+                scratch,
+                output,
+            ),
         }
     }
 }
@@ -121,8 +134,22 @@ impl DotFormat {
     }
 }
 pub(super) fn validate_format(arithmetic: ActivationArithmetic, format: BlockFormat) -> Result<()> {
-    if arithmetic == ActivationArithmetic::Q8_0 {
-        DotFormat::from_format(format)?;
+    match arithmetic {
+        ActivationArithmetic::Float32 => {}
+        ActivationArithmetic::Q8_0 => {
+            DotFormat::from_format(format)?;
+        }
+        ActivationArithmetic::GgmlQ8_0 => {
+            if !matches!(
+                format,
+                BlockFormat::Q8_0
+                    | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
+            ) {
+                return Err(error(format!(
+                    "activation_arithmetic='ggml_q8_0' requires gguf:q8_0 weights, got {format:?}; use the GGUF layout or select 'float32' with block_layout_version=1"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -150,6 +177,7 @@ fn q8_geometry(rows: usize, k: usize, n: usize) -> Result<(usize, usize)> {
 /// Publishes a packed view only after every activation block was overwritten,
 /// including partial-K padding. Failures leave scratch private to this call.
 fn prepare_activations<'a>(
+    ggml: bool,
     input: &[f32],
     rows: usize,
     k: usize,
@@ -171,7 +199,7 @@ fn prepare_activations<'a>(
             }
             let scale = maximum / 127.;
             let stored = half::f16::from_f32(scale);
-            if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
+            if !stored.is_finite() || (!ggml && maximum != 0. && stored == half::f16::ZERO) {
                 return Err(error(format!(
                     "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
                 )));
@@ -180,7 +208,17 @@ fn prepare_activations<'a>(
                 ..(row * blocks + block + 1) * ACTIVATION_BYTES];
             target[..2].copy_from_slice(&stored.to_le_bytes());
             target[2..].fill(0);
-            if maximum != 0. {
+            if stored != half::f16::ZERO && ggml {
+                // GGML AVX forms the reciprocal directly, while NEON uses 1/d.
+                let inverse = if cfg!(target_arch = "x86_64") {
+                    127. / maximum
+                } else {
+                    1. / scale
+                };
+                for (target, &value) in target[2..].iter_mut().zip(values) {
+                    *target = ((value * inverse).round_ties_even().clamp(-127., 127.) as i8) as u8;
+                }
+            } else if !ggml && maximum != 0. {
                 for (target, &value) in target[2..].iter_mut().zip(values) {
                     *target = ((value / scale).round().clamp(-127., 127.) as i8) as u8;
                 }
@@ -194,6 +232,7 @@ fn prepare_activations<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn project_q8(
+    ggml: bool,
     format: BlockFormat,
     packed: &[u8],
     input: &[f32],
@@ -224,7 +263,7 @@ fn project_q8(
     if output.is_empty() {
         return Ok(());
     }
-    let activations = prepare_activations(input, rows, k, activation_storage)?;
+    let activations = prepare_activations(ggml, input, rows, k, activation_storage)?;
     let transpose = rows > 1 && n > 1;
     let columns = if transpose {
         &mut *column_major

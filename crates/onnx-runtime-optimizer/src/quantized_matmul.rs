@@ -1,5 +1,6 @@
 //! Provider-selected lowering of immutable standard affine RHS operands.
 
+use onnx_runtime_ir::packed_arithmetic::{self, ActivationArithmetic};
 use onnx_runtime_ir::packed_matmul::PackedMatMul;
 use onnx_runtime_ir::quantized_matmul::{AffineMatMul, Codes};
 use onnx_runtime_ir::{
@@ -16,6 +17,8 @@ pub struct AffineMatMulFusion {
     pub single_row_only: bool,
     pub max_columns: usize,
     pub gguf_layout: fn(&str) -> Option<(usize, usize)>,
+    /// Explicit source/provider policy; ONNX MatMul retains Float32 arithmetic.
+    pub packed_activation: fn(&str) -> ActivationArithmetic,
 }
 
 impl OptimizationPass for AffineMatMulFusion {
@@ -42,7 +45,8 @@ impl OptimizationPass for AffineMatMulFusion {
                     PackedMatMul::recognize(graph, graph.node(id), &captured, self.gguf_layout)
                     && self.accepts(packed.k, packed.n, packed.single_row)
                 {
-                    lower_gguf(graph, id, packed, ctx, &captured);
+                    let arithmetic = (self.packed_activation)(&packed.format);
+                    lower_gguf(graph, id, packed, arithmetic, ctx, &captured);
                 }
                 continue;
             };
@@ -113,6 +117,7 @@ fn lower_gguf(
     graph: &mut Graph,
     id: NodeId,
     p: PackedMatMul,
+    arithmetic: ActivationArithmetic,
     ctx: &PassContext,
     captured: &std::collections::HashSet<ValueId>,
 ) {
@@ -166,6 +171,16 @@ fn lower_gguf(
     fused
         .attributes
         .insert(STREAM_DECODED_ROWS.into(), Attribute::Int(1));
+    if arithmetic != ActivationArithmetic::Float32 {
+        fused.attributes.insert(
+            packed_arithmetic::ATTRIBUTE.into(),
+            Attribute::String(arithmetic.name().as_bytes().to_vec()),
+        );
+        fused.attributes.insert(
+            "block_layout_version".into(),
+            Attribute::Int(arithmetic.layout_version()),
+        );
+    }
     graph.opset_imports.entry(fused.domain.clone()).or_insert(1);
     graph.replace_node(id, fused);
     graph.remove_nodes(&p.removed);
@@ -392,6 +407,7 @@ mod ownership_tests {
             gguf_layout: |name| {
                 onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
             },
+            packed_activation: |_| ActivationArithmetic::Float32,
         }
         .run(&mut graph, &PassContext::new())
         .unwrap();
@@ -399,6 +415,10 @@ mod ownership_tests {
             graph.node(node).op_type,
             "BlockQuantizedMatMul",
             "the real recognizer must select the packed rewrite"
+        );
+        assert_eq!(
+            ActivationArithmetic::from_node(graph.node(node)).unwrap(),
+            ActivationArithmetic::Float32,
         );
         let rewritten = graph.node(node).inputs[1].unwrap();
         let WeightRef::Inline(changed) = graph.initializers.get(&rewritten).unwrap() else {

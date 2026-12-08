@@ -12,6 +12,9 @@ pub enum ActivationArithmetic {
     /// Per-32 activation amax/127, nearest integer (ties away from zero),
     /// f16 stored scale, and scaled i32 block dots. This can change outputs.
     Q8_0,
+    /// GGML SIMD-style Q8_0 quantization: reciprocal multiplication,
+    /// nearest-even codes, f16 stored scale and scaled integer block dots.
+    GgmlQ8_0,
 }
 impl ActivationArithmetic {
     pub fn from_node(node: &Node) -> Result<Self, String> {
@@ -20,9 +23,10 @@ impl ActivationArithmetic {
             Some(value) => match value.as_str() {
                 Some("float32") => Self::Float32,
                 Some("q8_0") => Self::Q8_0,
+                Some("ggml_q8_0") => Self::GgmlQ8_0,
                 _ => {
                     return Err(format!(
-                        "{}: {ATTRIBUTE} must be the UTF-8 string 'float32' or 'q8_0', got {value:?}; select supported arithmetic independently of weight format",
+                        "{}: {ATTRIBUTE} must be the UTF-8 string 'float32', 'q8_0', or 'ggml_q8_0', got {value:?}; select supported arithmetic independently of weight format",
                         node.op_type
                     ));
                 }
@@ -34,7 +38,7 @@ impl ActivationArithmetic {
             Some(crate::Attribute::Int(version)) if *version == required => {}
             value => {
                 return Err(format!(
-                    "{}: block_layout_version must be integer {required} for activation_arithmetic='{}', got {value:?}; export that explicit ABI tag (q8_0 requires version 2 so older runtimes refuse instead of ignoring the new arithmetic)",
+                    "{}: block_layout_version must be integer {required} for activation_arithmetic='{}', got {value:?}; export that exact ABI tag so older runtimes reject arithmetic they do not implement",
                     node.op_type,
                     arithmetic.name()
                 ));
@@ -49,6 +53,7 @@ impl ActivationArithmetic {
         match self {
             Self::Float32 => 1,
             Self::Q8_0 => 2,
+            Self::GgmlQ8_0 => 3,
         }
     }
 
@@ -56,6 +61,7 @@ impl ActivationArithmetic {
         match self {
             Self::Float32 => "float32",
             Self::Q8_0 => "q8_0",
+            Self::GgmlQ8_0 => "ggml_q8_0",
         }
     }
 }
@@ -76,6 +82,7 @@ mod tests {
         for (name, expected) in [
             ("float32", ActivationArithmetic::Float32),
             ("q8_0", ActivationArithmetic::Q8_0),
+            ("ggml_q8_0", ActivationArithmetic::GgmlQ8_0),
         ] {
             node.attributes.insert(
                 ATTRIBUTE.into(),

@@ -71,7 +71,11 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
             let a = Repacked::new(&a, mode);
             let b = Repacked::new(&b, mode);
             let bias = Repacked::new(&bias, mode);
-            for arithmetic in [ActivationArithmetic::Float32, ActivationArithmetic::Q8_0] {
+            for arithmetic in [
+                ActivationArithmetic::Float32,
+                ActivationArithmetic::Q8_0,
+                ActivationArithmetic::GgmlQ8_0,
+            ] {
                 let kernel = BlockQuantizedMatMulKernel {
                     backend: crate::backend::CpuBackend::from_env().unwrap(),
                     arithmetic,
@@ -102,7 +106,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                         ActivationArithmetic::Float32 => {
                             assert_eq!(values, [2f32.powi(-10), 2f32.powi(-11)])
                         }
-                        ActivationArithmetic::Q8_0 => {
+                        ActivationArithmetic::Q8_0 | ActivationArithmetic::GgmlQ8_0 => {
                             assert_eq!(values[0], 0.);
                             assert!(values[1] > 0.);
                             assert_eq!(kernel.node_state.cache.activity(), (0, 0));
