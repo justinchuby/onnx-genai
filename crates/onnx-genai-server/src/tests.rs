@@ -12835,6 +12835,21 @@ mod native_compat {
                 assert_eq!(result["usage"]["completion_tokens"], 1, "{result}");
             }
         }
+        let response = request(
+            router,
+            "/v1/chat/completions",
+            json!({"messages":[{"role":true,"content":"hello"}],"n_predict":1}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json_body(response).await;
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("messages[0].role"),
+            "{error}"
+        );
     }
     #[tokio::test]
     async fn native_prediction_budget_zero_overrides_max_tokens_for_prefill() {

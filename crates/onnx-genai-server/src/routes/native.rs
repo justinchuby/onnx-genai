@@ -212,14 +212,15 @@ fn parse(
             Some(_) => return Err(ApiError::invalid_request("return_tokens must be a boolean")),
         };
         body.insert("messages".into(), json!([{"role":"user","content":""}]));
-        let mut sampling: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(
-            body,
-        ))
+        let mut sampling = serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(
+            Value::Object(body),
+        )
         .map_err(|err| {
             ApiError::invalid_request(format!(
                 "invalid native generation parameters: {err}; use the fields advertised by /props"
             ))
-        })?;
+        })?
+        .into_request();
         sampling.startup_constraint = selected_default.clone();
         let prefill_only = sampling
             .requested_output_budget()

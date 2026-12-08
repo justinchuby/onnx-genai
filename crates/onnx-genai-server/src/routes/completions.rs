@@ -732,8 +732,9 @@ pub(super) async fn chat_completions_single(
         .output_constraint
         .as_ref()
         .and_then(|default| default.apply_chat(&mut body));
-    let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(serde_json::Value::Object(body))
-        .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?;
+    let mut request = serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(serde_json::Value::Object(body))
+        .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?
+        .into_request();
     request.startup_constraint = selected_default;
     chat_completions_prepared(state, headers, request, handle).await
 }
@@ -4953,7 +4954,9 @@ mod output_budget_tests {
         for (field, value) in budget.as_object().expect("budget fields") {
             body[field] = value.clone();
         }
-        serde_json::from_value(body).expect("request")
+        serde_json::from_value::<WireChatCompletionRequest>(body)
+            .expect("request")
+            .into_request()
     }
 
     // A reasoning model spends the same budget on thinking as on its answer, so
