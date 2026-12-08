@@ -4829,3 +4829,23 @@ have distinct grouping snapshots/caches, not a shared layer-wide loan. Authored
 private SoftmaxFirstRoutedMoE nodes still use their native CPU capability;
 standard source preservation does not implement a complete private expert-body
 exporter, selective paging, persistent device residency or asynchronous overlap.
+
+
+### Dense standard grouped expert placement
+
+Standard FLOAT GroupedMatMul-29 now exports original physical expert slices as
+complete MatMul programs, with explicit Transpose when needed and a separate
+post-MatMul bias Add. The same cache, route snapshot, bounded projection loan
+and strict target compiler handle dense, affine and packed projections. The IR
+uses one [M,K]/[M,S]/[M,S,N] boundary check across all three exporters; packed
+sources now also refuse invalid route/output ranks and conflicting known static
+extents. Independent dynamic symbols remain legal, with actual dimensions
+validated by the original source protocol before any body executes.
+Live exported banks are checked for exact shape/dtype and contiguity before any
+body call, avoiding implicit full-bank materialization. CPU misses share the
+existing Native scalar contraction order. Other native floating types and empty
+bank axes retain their original behavior without casting or compatibility APIs.
+
+This is additional source-pattern coverage, not a whole-model GPU residency
+budget, persistent device-payload guarantee, selective paging or async overlap.
+Capacity still counts original operands per compiled exporting specialization.

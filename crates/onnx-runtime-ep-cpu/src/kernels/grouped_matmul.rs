@@ -13,6 +13,40 @@ use packed::Packed;
 pub(super) struct Factory;
 
 impl KernelFactory for Factory {
+    fn expert_program(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExpertProgramBuilder>>> {
+        if !matches!(Op::from_node(node), Ok(Op::GroupedMatMul { .. })) {
+            return Ok(None);
+        }
+        // This driver's tensor boundary is FLOAT. Preserve other native
+        // floating-point capabilities without casting their arithmetic.
+        if node
+            .inputs
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|id| graph.try_value(id))
+            .is_some_and(|value| value.dtype != DataType::Float32)
+        {
+            return Ok(None);
+        }
+        if node
+            .inputs
+            .get(1)
+            .copied()
+            .flatten()
+            .and_then(|id| graph.try_value(id))
+            .and_then(|value| value.tensor_shape())
+            .is_some_and(|shape| shape.iter().any(|dim| dim.as_static() == Some(0)))
+        {
+            return Ok(None);
+        }
+        dispatch::builder(graph, node).map(Some)
+    }
+
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         if Op::from_node(node).is_err() {
             return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
@@ -351,5 +385,66 @@ mod hybrid_empty_projection_tests {
             .execute_prepared(&[x.view(), w.view(), indices.view()], &mut [y.view_mut()])
             .unwrap();
         assert_eq!(y.to_f32(), [0., 0.]);
+    }
+}
+
+#[cfg(test)]
+mod dense_placement_capability_tests {
+    use super::*;
+    use crate::kernels::testutil::{Owned, PreparedTestKernel};
+    use onnx_runtime_ir::{Graph, NodeId, static_shape};
+
+    fn graph(dtype: DataType, bank: [usize; 3]) -> (Graph, Node) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_value(dtype, static_shape([1, bank[1]]));
+        let w = graph.create_value(dtype, static_shape(bank));
+        let ids = graph.create_value(DataType::Int64, static_shape([1, 1]));
+        let y = graph.create_value(dtype, static_shape([1, 1, bank[2]]));
+        let node = Node::new(
+            NodeId(0),
+            "GroupedMatMul",
+            vec![Some(x), Some(w), Some(ids)],
+            vec![y],
+        );
+        (graph, node)
+    }
+    #[test]
+    fn dense_placement_preserves_other_native_float_capabilities_without_casting() {
+        for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float64] {
+            let (graph, node) = graph(dtype, [3, 2, 4]);
+            assert!(
+                Factory.expert_program(&graph, &node).unwrap().is_none(),
+                "{dtype:?}"
+            );
+            assert!(Factory.create(&node, &[]).is_ok());
+        }
+    }
+    #[test]
+    fn dense_placement_empty_banks_keep_zero_k_and_invalid_route_native_behavior() {
+        for bank in [[0, 2, 4], [3, 0, 4], [3, 2, 0]] {
+            let (graph, node) = graph(DataType::Float32, bank);
+            assert!(Factory.expert_program(&graph, &node).unwrap().is_none());
+        }
+        let (_, node) = graph(DataType::Float32, [3, 0, 4]);
+        let kernel = Factory.create(&node, &[]).unwrap();
+        let x = Owned::f32(&[1, 0], &[]);
+        let w = Owned::f32(&[3, 0, 4], &[]);
+        let valid = Owned::i64(&[1, 1], &[2]);
+        let mut y = Owned::f32(&[1, 1, 4], &[42.; 4]);
+        kernel
+            .as_ref()
+            .execute_prepared(&[x.view(), w.view(), valid.view()], &mut [y.view_mut()])
+            .unwrap();
+        assert_eq!(y.to_f32(), [0.; 4]);
+        let invalid = Owned::i64(&[1, 1], &[9]);
+        let mut y = Owned::f32(&[1, 1, 4], &[42.; 4]);
+        let error = kernel
+            .as_ref()
+            .execute_prepared(&[x.view(), w.view(), invalid.view()], &mut [y.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("group_indices"), "{error}");
+        assert_eq!(y.to_f32(), [42.; 4]);
     }
 }

@@ -1,4 +1,4 @@
-//! Independently placed encoded projections over the source's original route IDs.
+//! Independently placed expert projections over the source's original route IDs.
 //! Gate, activation and down-projection ordering stays in the enclosing graph.
 use super::RouteSource;
 use crate::kernels::{
@@ -20,7 +20,7 @@ use onnx_runtime_ir::{
     packed_routed::Op, routed_moe::expert_body::ExpertTensorProgram,
 };
 use std::{alloc::Layout, cell::RefCell, mem::MaybeUninit, num::NonZeroUsize, sync::Arc};
-const OP: &str = "encoded grouped expert projection";
+const OP: &str = "grouped expert projection";
 fn error(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{OP}: {detail}"))
 }
@@ -28,12 +28,17 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 enum Projection {
     Packed(Metadata),
     Affine(onnx_runtime_ep_api::packed_routed::AffineGrouped),
+    Dense(Op),
 }
 impl Projection {
     fn layout(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<GroupLayout> {
         match self {
             Self::Packed(metadata) => packed_group_layout(metadata, inputs, outputs),
             Self::Affine(config) => config.layout(inputs, outputs),
+            Self::Dense(op) => {
+                onnx_runtime_ep_api::packed_routed::validate(*op, inputs, outputs)?;
+                onnx_runtime_ep_api::packed_routed::group_layout(*op, inputs, &outputs[0])
+            }
         }
     }
     fn metadata_layout(
@@ -44,6 +49,9 @@ impl Projection {
         match self {
             Self::Packed(metadata) => packed_group_metadata_layout(metadata, inputs, outputs),
             Self::Affine(config) => config.metadata_layout(inputs, outputs),
+            Self::Dense(op) => {
+                onnx_runtime_ep_api::packed_routed::group_metadata_layout(*op, inputs, outputs)
+            }
         }
     }
     fn prepare<'a>(
@@ -68,22 +76,26 @@ impl Projection {
                 config.zero,
             )
             .map(PreparedBank::Affine),
+            Self::Dense(_) => DenseBank::new(inputs, l).map(PreparedBank::Dense),
         }
     }
 }
 enum PreparedBank<'a> {
     Packed(crate::kernels::packed_bank::Prepared<'a>),
     Affine(crate::kernels::affine_bank::PreparedAffineBank<'a>),
+    Dense(DenseBank<'a>),
 }
 enum Bank<'a> {
     Packed(crate::kernels::packed_bank::Bank<'a>),
     Affine(crate::kernels::affine_bank::AffineBank<'a>),
+    Dense(DenseBank<'a>),
 }
 impl<'a> PreparedBank<'a> {
     fn read(self) -> Result<Bank<'a>> {
         match self {
             Self::Packed(bank) => Ok(Bank::Packed(bank.read())),
             Self::Affine(bank) => bank.validate().map(Bank::Affine),
+            Self::Dense(bank) => Ok(Bank::Dense(bank)),
         }
     }
 }
@@ -91,11 +103,61 @@ impl Bank<'_> {
     fn project(&self, first: usize, input: &[f32], output: &mut [f32]) {
         match self {
             Self::Packed(bank) => bank.project(first, input, output),
+            Self::Dense(bank) => bank.project(first / bank.layout.n, input, output),
             Self::Affine(bank) => {
                 for (column, value) in output.iter_mut().enumerate() {
                     *value = bank.dot(first + column, input);
                 }
             }
+        }
+    }
+}
+
+/// Read-only original dense bank; construction proves Host spans and the
+/// enclosing dispatcher proves contiguous exact source operands before reads.
+struct DenseBank<'a> {
+    weights: &'a TensorView<'a>,
+    bias: Option<&'a TensorView<'a>>,
+    layout: GroupLayout,
+}
+impl<'a> DenseBank<'a> {
+    fn new(inputs: &'a [TensorView<'a>], layout: GroupLayout) -> Result<Self> {
+        crate::strided::validate_host_storage::<f32>(OP, "dense weights input 1", &inputs[1])?;
+        let bias = layout.bias.then(|| &inputs[3]);
+        if let Some(bias) = bias {
+            crate::strided::validate_host_storage::<f32>(OP, "dense bias input 3", bias)?;
+        }
+        Ok(Self {
+            weights: &inputs[1],
+            bias,
+            layout,
+        })
+    }
+    fn project(&self, expert: usize, input: &[f32], output: &mut [f32]) {
+        let l = self.layout;
+        for (column, value) in output.iter_mut().enumerate() {
+            let sum = super::native::ordered_dot(input, |k| {
+                let index = expert * l.k * l.n
+                    + if l.transposed {
+                        column * l.k + k
+                    } else {
+                        k * l.n + column
+                    };
+                // SAFETY: complete Host span/contiguous source proof and the
+                // validated route/column/depth bounds cover every scalar.
+                unsafe { self.weights.data_ptr::<f32>().add(index).read_unaligned() }
+            });
+            *value = if let Some(bias) = self.bias {
+                // SAFETY: exact [experts,N] source geometry and the same Host
+                // span proof cover this post-MatMul scalar. No Y is yet written.
+                sum + unsafe {
+                    bias.data_ptr::<f32>()
+                        .add(expert * l.n + column)
+                        .read_unaligned()
+                }
+            } else {
+                sum
+            };
         }
     }
 }
@@ -106,10 +168,15 @@ pub(crate) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgra
             ExpertTensorProgram::from_packed_projection(graph, node).map_err(error)?,
             Projection::Packed(Metadata::from_node(node).map_err(error)?),
         )
-    } else {
+    } else if node.op_type == onnx_runtime_ir::quantized_grouped::OP {
         (
             ExpertTensorProgram::from_affine_projection(graph, node).map_err(error)?,
             Projection::Affine(onnx_runtime_ep_api::packed_routed::AffineGrouped::from_node(node)?),
+        )
+    } else {
+        (
+            ExpertTensorProgram::from_dense_projection(graph, node).map_err(error)?,
+            Projection::Dense(Op::from_node(node).map_err(error)?),
         )
     };
     let cold = source
@@ -152,7 +219,7 @@ impl ExpertProgramBuilder for Builder {
     ) -> Result<Box<dyn Kernel>> {
         let ExpertPlacementPolicy::Cached(policy) = placement else {
             return Err(error(
-                "independent encoded projection placement currently requires Cached policy; select Cached or leave expert placement disabled",
+                "independent grouped projection placement currently requires Cached policy; select Cached or leave expert placement disabled",
             ));
         };
         if ids.is_empty()
@@ -271,7 +338,32 @@ impl Dispatched {
                 Projection::Affine(config) => {
                     super::affine::Affine(*config).execute_in_context(inputs, outputs, context)
                 }
+                Projection::Dense(op) => {
+                    super::native::Native(*op).execute_in_context(inputs, outputs, context)
+                }
             };
+        }
+        // The exported body slices the original physical expert-major bank.
+        // Reject unsupported views rather than asking Session to compact an
+        // entire bank or treating its first byte as a contiguous expert slice.
+        for operand in self.source.operands() {
+            let input = &inputs[operand.source().get()];
+            if input.dtype != operand.dtype() || input.shape != operand.source_shape() {
+                return Err(error(format!(
+                    "source input {} has {:?} {:?}, expected {:?} {:?}; recompile placement for the actual complete bank geometry",
+                    operand.source().get(),
+                    input.dtype,
+                    input.shape,
+                    operand.dtype(),
+                    operand.source_shape()
+                )));
+            }
+            if !input.is_contiguous() {
+                return Err(error(format!(
+                    "source input {} must be contiguous original expert-major storage; bind a contiguous bank or disable expert placement instead of materializing the entire strided bank",
+                    operand.source().get()
+                )));
+            }
         }
         let plan = self.plan(l)?;
         let bank = self.projection.prepare(inputs, l)?;
@@ -520,11 +612,13 @@ impl Kernel for Dispatched {
         ]]))
     }
     fn supports_strided_input(&self, index: usize) -> bool {
-        matches!(index, 0 | 2)
+        // Inspect exported banks directly so the executor cannot silently
+        // materialize a whole strided bank on our behalf.
+        index < 5
     }
     fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
         onnx_runtime_ep_api::CaptureSupport::unsupported(
-            "hybrid cached encoded projections may compile/evict or execute CPU misses; select eager execution",
+            "hybrid cached expert projections may compile/evict or execute CPU misses; select eager execution",
         )
     }
     fn workspace_requirement(
@@ -540,6 +634,9 @@ impl Kernel for Dispatched {
                 }
                 Projection::Affine(config) => {
                     super::affine::Affine(*config).workspace_requirement(inputs, outputs)
+                }
+                Projection::Dense(op) => {
+                    super::native::Native(*op).workspace_requirement(inputs, outputs)
                 }
             };
         }
