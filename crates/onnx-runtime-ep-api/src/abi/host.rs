@@ -1648,15 +1648,12 @@ pub(super) fn check_compute_status(
     }
     // SAFETY: Plugin statuses in this bridge are created by our CreateStatus callback.
     let boxed = unsafe { Box::from_raw(status.cast::<HostStatus>()) };
-    Err(EpError::KernelFailed(format!(
-        "the execution provider plugin at {} failed to run fused subgraph {fusion_index} with \
-         ORT error code {}: {}. The plugin loaded and accepted this subgraph, so this is a \
-         failure of the call rather than of loading; fix by checking the inputs the model feeds \
-         this subgraph, or set ONNX_GENAI_BACKEND=ort to run without the plugin",
-        path.display(),
-        boxed.code,
-        boxed.msg.to_string_lossy(),
-    )))
+    Err(EpError::PluginExecutionFailed {
+        path: path.to_path_buf(),
+        fusion_index,
+        code: boxed.code,
+        message: boxed.msg.to_string_lossy().into_owned(),
+    })
 }
 
 pub(super) fn check_status(path: &Path, action: &str, status: *mut ort::OrtStatus) -> Result<()> {
@@ -3156,6 +3153,39 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
+
+    #[test]
+    fn compute_status_preserves_raw_failure_without_classifying_capacity() {
+        let path = Path::new("/test/provider.dylib");
+        assert!(check_compute_status(path, 7, ptr::null_mut()).is_ok());
+        for code in [ort::ORT_INVALID_ARGUMENT, ort::ORT_ENGINE_ERROR, 12345] {
+            let message =
+                CString::new("out of memory: backend detail, not a replay guarantee").unwrap();
+            // SAFETY: callback borrows a live NUL-terminated message and returns
+            // a host-owned status consumed exactly once below.
+            let status = unsafe { host_create_status(code, message.as_ptr()) };
+            let error = check_compute_status(path, 7, status).unwrap_err();
+            let rendered = error.to_string();
+            match error {
+                EpError::PluginExecutionFailed {
+                    path: actual_path,
+                    fusion_index,
+                    code: actual_code,
+                    message: actual_message,
+                } => {
+                    assert_eq!(actual_path, path);
+                    assert_eq!(fusion_index, 7);
+                    assert_eq!(actual_code, code);
+                    assert_eq!(actual_message, message.to_str().unwrap());
+                }
+                other => panic!("raw plugin execution status lost: {other}"),
+            }
+            assert!(rendered.contains("/test/provider.dylib"));
+            assert!(rendered.contains("subgraph 7"));
+            assert!(rendered.contains(&format!("ORT error code {code}")));
+            assert!(rendered.contains("backend device diagnostics"));
+        }
+    }
 
     // The same C callbacks must describe a CPU tensor in either host. Each
     // handle stays within the API table that created it.

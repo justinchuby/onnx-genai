@@ -149,6 +149,17 @@ mod error {
         #[error("kernel execution failed: {0}")]
         KernelFailed(String),
 
+        /// Raw plugin Compute status, without inferring capacity or replay safety.
+        #[error(
+            "plugin {path} failed to run fused subgraph {fusion_index} with ORT error code {code}: {message}; check the subgraph inputs and backend device diagnostics, then correct the reported cause before retrying"
+        )]
+        PluginExecutionFailed {
+            path: PathBuf,
+            fusion_index: usize,
+            code: onnx_genai_ort_sys::OrtErrorCode,
+            message: String,
+        },
+
         #[error("backend operation {operation} failed: {source}")]
         Backend {
             operation: &'static str,
