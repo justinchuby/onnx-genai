@@ -114,7 +114,8 @@ type Compile = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
-type CompileTrilu = unsafe extern "C" fn(i32, i32, i32, u32, *mut c_char, usize) -> *mut c_void;
+type CompileTrilu =
+    unsafe extern "C" fn(i32, i32, i32, u32, u32, *mut c_char, usize) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 type CompileBroadcast =
@@ -510,7 +511,7 @@ impl Backend {
                     .get(b"nxrt_drift_compile_concat")
                     .map_err(symbol_error)?,
                 compile_trilu: *library
-                    .get(b"nxrt_drift_compile_trilu")
+                    .get(b"nxrt_drift_compile_trilu_v2")
                     .map_err(symbol_error)?,
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather_rows")
@@ -2074,7 +2075,10 @@ impl ExecutionProvider for DriftProvider {
                 return dtypes == select.inputs() && select_shape(shapes).is_some();
             }
             if let Some(trilu) = Trilu::for_node(node, opset) {
-                return trilu.accepts_dtypes(dtypes) && trilu.geometry(shapes).is_some();
+                return trilu.accepts_dtypes(dtypes)
+                    && trilu.geometry(shapes).zip(dtypes.first()).is_some_and(
+                        |(geometry, dtype)| trilu.storage_bytes(geometry, *dtype).is_some(),
+                    );
             }
             if slice::is_slice(node, opset) {
                 return slice::supports(node, shapes, dtypes);
@@ -2537,29 +2541,37 @@ impl ExecutionProvider for DriftProvider {
         if let Some(trilu) = Trilu::for_node(node, opset) {
             let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
-                    "ML Drift Trilu needs a static nonempty matrix and optional scalar k, got {shapes:?}"
+                    "ML Drift Trilu needs a static matrix and optional scalar k within backend limits, got {shapes:?}"
                 ))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: dimensions are positive and within the backend's index range.
-            let handle = unsafe {
-                (self.backend.compile_trilu)(
-                    matrices,
-                    rows,
-                    columns,
-                    u32::from(trilu.upper),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            return Ok(Box::new(TriluKernel {
-                graph: DeviceGraph {
+            let graph = if matrices == 0 {
+                None
+            } else {
+                let mut error = [0; 1024];
+                // SAFETY: dimensions are positive and within the backend's index range.
+                let handle = unsafe {
+                    (self.backend.compile_trilu)(
+                        matrices,
+                        rows,
+                        columns,
+                        4,
+                        u32::from(trilu.upper),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                Some(DeviceGraph {
                     handle: NonNull::new(handle)
                         .ok_or_else(|| diagnostic("compile Trilu", &error))?,
                     backend: Arc::clone(&self.backend),
-                },
+                })
+            };
+            return Ok(Box::new(TriluKernel {
+                graph,
+                packed_graph: Mutex::new(None),
                 spec: trilu,
                 shape: shapes[0].clone(),
+                matrices,
                 rows,
                 columns,
             }));
@@ -3469,12 +3481,30 @@ impl Trilu {
     }
 
     fn accepts_dtypes(self, dtypes: &[DataType]) -> bool {
-        if self.has_diagonal {
-            dtypes == [DataType::Float32, DataType::Int64]
-        } else {
-            // An omitted trailing input may be carried as an undefined slot.
-            matches!(dtypes, [DataType::Float32] | [DataType::Float32, _])
+        match (self.has_diagonal, dtypes) {
+            (true, [_, DataType::Int64]) | (false, [_] | [_, _]) => true,
+            _ => false,
         }
+    }
+
+    fn storage_bytes(self, [matrices, rows, columns]: [i32; 3], dtype: DataType) -> Option<usize> {
+        let width = dtype.byte_size();
+        // E8M0 has no zero encoding for masked elements.
+        if matrices < 0
+            || rows < 0
+            || columns < 0
+            || !matches!(width, 1 | 2 | 4 | 8 | 16)
+            || dtype == DataType::Float8E8M0
+            || (width != 4 && !cfg!(target_endian = "little"))
+        {
+            return None;
+        }
+        let bytes = (matrices as usize)
+            .checked_mul(rows as usize)?
+            .checked_mul(columns as usize)?
+            .checked_mul(width)?;
+        let words = bytes.checked_add(3)? / 4;
+        (bytes <= isize::MAX as usize && words <= (i32::MAX - 3) as usize).then_some(bytes)
     }
 
     fn geometry(self, shapes: &[Vec<usize>]) -> Option<[i32; 3]> {
@@ -3484,6 +3514,12 @@ impl Trilu {
             (false, [matrix, absent]) if absent.is_empty() => matrix,
             _ => return None,
         };
+        if shape.len() < 2 {
+            return None;
+        }
+        if shape.contains(&0) {
+            return Some([0, 0, 0]);
+        }
         let dimensions = checked_dims(shape)?;
         let [leading @ .., rows, columns] = dimensions.as_slice() else {
             return None;
@@ -3526,49 +3562,27 @@ impl Trilu {
 }
 
 struct TriluKernel {
-    graph: DeviceGraph,
+    graph: Option<DeviceGraph>,
+    packed_graph: Mutex<Option<(usize, DeviceGraph)>>,
     spec: Trilu,
     shape: Vec<usize>,
+    matrices: i32,
     rows: i32,
     columns: i32,
 }
 
-impl Kernel for TriluKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let (Some(input), [output]) = (inputs.first(), outputs) else {
-            return Err(EpError::KernelFailed(
-                "ML Drift Trilu requires one matrix input and output".into(),
-            ));
-        };
-        let source = input.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
-        if input.dtype != DataType::Float32
-            || output.dtype != DataType::Float32
-            || input.shape != self.shape
-            || output.shape != self.shape
-            || !input.device.device_type.is_host_accessible()
-            || !output.device.device_type.is_host_accessible()
-            || !input.is_contiguous()
-            || !output.is_contiguous()
-            || input.is_absent()
-            || output.is_absent()
-            || source.is_null()
-            || destination.is_null()
-            || !source.is_aligned()
-            || !destination.is_aligned()
-        {
-            return Err(EpError::KernelFailed(format!(
-                "ML Drift Trilu requires aligned dense host FP32 input and output of shape {:?}",
-                self.shape,
-            )));
-        }
-        let diagonal = self.spec.diagonal(inputs, self.rows, self.columns)?;
+impl TriluKernel {
+    unsafe fn dispatch(
+        graph: &DeviceGraph,
+        source: *const u32,
+        destination: *mut u32,
+        diagonal: i32,
+    ) -> Result<()> {
         let mut error = [0; 1024];
-        // SAFETY: matrix views span the compiled shape, and the scalar and
-        // views remain live until this synchronous run returns.
+        // SAFETY: the caller supplies live word-aligned buffers covering the graph's ports.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
                 [
                     source.cast::<c_void>(),
                     (&raw const diagonal).cast::<c_void>(),
@@ -3583,6 +3597,108 @@ impl Kernel for TriluKernel {
             return Err(diagnostic("execute Trilu", &error));
         }
         Ok(())
+    }
+}
+
+impl Kernel for TriluKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let (Some(input), [output]) = (inputs.first(), outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Trilu requires one matrix input and output".into(),
+            ));
+        };
+        let bytes = self
+            .spec
+            .storage_bytes([self.matrices, self.rows, self.columns], input.dtype)
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift Trilu cannot represent {:?} input with shape {:?}; use a supported fixed-width dtype and smaller tensor",
+                    input.dtype, self.shape
+                ))
+            })?;
+        if output.dtype != input.dtype
+            || input.shape != self.shape
+            || output.shape != self.shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Trilu requires dense host input and output of the same dtype and shape {:?}; got {:?} and {:?}",
+                self.shape, input.dtype, output.dtype,
+            )));
+        }
+        input.validate()?;
+        output.validate()?;
+        let diagonal = self.spec.diagonal(inputs, self.rows, self.columns)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let base_graph = self.graph.as_ref().ok_or_else(|| {
+            EpError::KernelFailed(
+                "ML Drift Trilu has no graph for a nonempty tensor; rebuild the Session and retry"
+                    .into(),
+            )
+        })?;
+        let source = input.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
+        let width = input.dtype.byte_size();
+        if width == 4 && source.cast::<u32>().is_aligned() && destination.cast::<u32>().is_aligned()
+        {
+            // SAFETY: validated four-byte tensors cover the existing graph's ports.
+            return unsafe {
+                Self::dispatch(base_graph, source.cast(), destination.cast(), diagonal)
+            };
+        }
+        validate_disjoint_buffers("Trilu", source, bytes, destination, bytes)?;
+        let mut packed = self.packed_graph.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift Trilu graph cache is poisoned; rebuild the Session and retry".into(),
+            )
+        })?;
+        let graph = if width == 4 {
+            base_graph
+        } else {
+            match packed.as_ref() {
+                Some((cached_width, graph)) if *cached_width == width => graph,
+                _ => {
+                    let mut error = [0; 1024];
+                    // SAFETY: geometry, width and the error buffer were validated.
+                    let handle = unsafe {
+                        (base_graph.backend.compile_trilu)(
+                            self.matrices,
+                            self.rows,
+                            self.columns,
+                            width as u32,
+                            u32::from(self.spec.upper),
+                            error.as_mut_ptr(),
+                            error.len(),
+                        )
+                    };
+                    &packed
+                        .insert((
+                            width,
+                            DeviceGraph {
+                                handle: NonNull::new(handle)
+                                    .ok_or_else(|| diagnostic("compile packed Trilu", &error))?,
+                                backend: Arc::clone(&base_graph.backend),
+                            },
+                        ))
+                        .1
+                }
+            }
+        };
+        // SAFETY: validated host views cover the logical bytes and are disjoint;
+        // staging pads partial words and the backend finishes synchronously.
+        unsafe {
+            let source = std::slice::from_raw_parts(source, bytes);
+            word_buffer::with_word_buffers(source, destination, bytes, |source, destination| {
+                Self::dispatch(graph, source, destination, diagonal)
+            })
+        }
     }
 }
 
@@ -3782,7 +3898,8 @@ struct NumericCastKernel {
     target: DataType,
 }
 
-fn validate_cast_buffers(
+fn validate_disjoint_buffers(
+    op: &str,
     source: *const u8,
     source_bytes: usize,
     destination: *mut u8,
@@ -3801,10 +3918,9 @@ fn validate_cast_buffers(
         {
             Ok(())
         }
-        _ => Err(EpError::KernelFailed(
-            "ML Drift Cast input and output buffers overlap or overflow; use separate valid buffers"
-                .into(),
-        )),
+        _ => Err(EpError::KernelFailed(format!(
+            "ML Drift {op} input and output buffers overlap or overflow; use separate valid buffers"
+        ))),
     }
 }
 
@@ -3859,7 +3975,7 @@ impl Kernel for NumericCastKernel {
         let source_bytes = input.byte_size();
         let output_bytes = output.byte_size();
         let output_ptr = output.data_ptr_mut::<u8>();
-        validate_cast_buffers(source_ptr, source_bytes, output_ptr, output_bytes)?;
+        validate_disjoint_buffers("Cast", source_ptr, source_bytes, output_ptr, output_bytes)?;
         // SAFETY: the enclosing Cast validated the nonempty dense host input.
         let source = unsafe { std::slice::from_raw_parts(source_ptr, source_bytes) };
         let mut error = [0; 1024];
@@ -5082,16 +5198,51 @@ mod tests {
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
 
     #[test]
+    fn trilu_admission_checks_dtypes_and_word_capacity() {
+        let trilu = Trilu {
+            upper: true,
+            has_diagonal: true,
+        };
+        assert!(trilu.accepts_dtypes(&[DataType::Float16, DataType::Int64]));
+        assert!(!trilu.accepts_dtypes(&[DataType::Float16, DataType::Float32]));
+        assert_eq!(
+            trilu.storage_bytes([2, 3, 5], DataType::Int64),
+            cfg!(target_endian = "little").then_some(240)
+        );
+        assert!(trilu.storage_bytes([1, 3, 3], DataType::String).is_none());
+        assert!(trilu.storage_bytes([1, 3, 3], DataType::Int4).is_none());
+        assert!(
+            trilu
+                .storage_bytes([1, 3, 3], DataType::Float8E8M0)
+                .is_none()
+        );
+        assert_eq!(trilu.storage_bytes([1, 0, 3], DataType::Float32), Some(0));
+        assert_eq!(trilu.geometry(&[vec![0, 5], vec![]]), Some([0, 0, 0]));
+        assert!(trilu.geometry(&[vec![0], vec![]]).is_none());
+        let mut bytes = [0_u8; 8];
+        let pointer = bytes.as_mut_ptr();
+        let error = validate_disjoint_buffers("Trilu", pointer, 8, pointer, 8)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Trilu") && error.contains("separate valid buffers"));
+        assert!(
+            trilu
+                .storage_bytes([1, i32::MAX - 3, 1], DataType::Int64)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn numeric_cast_rejects_overlapping_or_overflowing_buffers() {
         let mut bytes = [0_u8; 16];
         let start = bytes.as_mut_ptr();
-        assert!(validate_cast_buffers(start, 8, start.wrapping_add(8), 8).is_ok());
-        let error = validate_cast_buffers(start, 8, start.wrapping_add(6), 4)
+        assert!(validate_disjoint_buffers("Cast", start, 8, start.wrapping_add(8), 8).is_ok());
+        let error = validate_disjoint_buffers("Cast", start, 8, start.wrapping_add(6), 4)
             .unwrap_err()
             .to_string();
         assert!(error.contains("buffers overlap") && error.contains("separate valid buffers"));
         assert!(
-            validate_cast_buffers(usize::MAX as *const u8, 2, start, 1)
+            validate_disjoint_buffers("Cast", usize::MAX as *const u8, 2, start, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("overflow")
