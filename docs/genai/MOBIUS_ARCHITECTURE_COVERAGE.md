@@ -36,6 +36,24 @@ execution nor establishes an all-weights-packed execution path. The
 header-only rewrite has no payload bytes, so it cannot establish which
 additional fusions occur with mapped weights.
 
+On macOS aarch64, one Native CPU run of that checkpoint used token IDs
+`[1000, 1007]`, then teacher-forced `1007`, with context limit 32. The
+compiled graph had 303 Q8_0 block matmuls, 80 Q2_K and 40 Q4_K grouped
+matmuls, two packed gathers and no full `DequantizePacked`. The process
+completed both forwards and reported 29,900,587,008 bytes maximum RSS
+(`/usr/bin/time -l`; includes file-backed residency). This is one run,
+not a performance benchmark.
+
+The same histories evaluated by llama.cpp CPU build 12970 (`2d4f84836`,
+four threads) produced the same greedy IDs, `77` and `220`. Comparing
+llama.cpp's pre-sampling top-20 log probabilities with the softmax of the
+Native complete logits gives maximum absolute differences of 0.451 and
+0.547, with 18 of 20 top IDs shared at each position. A second llama.cpp
+run reused the two-token prefix (`cache_n=2`) and produced the same
+differences for cached decode. These observations do **not** establish
+numerical parity; the differences remain undiagnosed. Load averages at
+Native startup were approximately 3.59/4.54/5.83.
+
 At that upstream revision GGML additionally declares F8_E4M3 tensor type 43,
 which the GGUF loader does not admit. The existing GGUF packed format
 declarations cover Q4_0/Q4_1, Q5_0/Q5_1, Q8_0/Q8_1, Q2_K through Q8_K,
