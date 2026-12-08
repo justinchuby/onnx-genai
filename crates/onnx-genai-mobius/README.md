@@ -255,6 +255,11 @@ measure weight storage independently of the KV dtype tests. They check original
 storage bytes and mappings as well as full logits, hidden states and cached K/V.
 This is small-fixture CPU evidence, not arbitrary real-weight/device parity.
 
+GGUF `F8_E4M3` (type 43) is supported for selected-row embedding lookups.
+The table stays in its original one-byte-per-element storage; only selected
+rows are converted to the compute dtype. FP8 projection weights, including
+a tied FP8 output head, are not supported.
+
 Gemma has independent full-output scalar/Q4 controls, a same-original-GGUF
 Python/NumPy golden and public Engine owner/cancellation/no-Disk tests. The
 [provenance](tests/fixtures/GEMMA_PROVENANCE.md) scopes the actual Python fixture
@@ -335,7 +340,7 @@ Qwen3Next adds original per-key grouped QKVZ and beta/alpha rows alongside the a
 
 GPT-NeoX imports original contiguous fused QKV coefficients with explicit dual-norm parallel or sequential residuals, original biases and partial/full rotary width. It uses the shared dense decoder; coefficients are not permuted again. [Validation](../../docs/validation/2026-12-05-gptneox/) records 118 Native definitions and three authored F32 MHA profiles with complete Native/NumPy and direct HF arrays. The reference explicitly uses tanh GELU (`gelu_new`), matching GGUF; default HF/Python ERF, Japanese NeoX and real checkpoints are not validated. GQA and half KV are separately scoped Native/scalar tests.
 
-StableLM imports original sequential or shared-norm parallel residuals, separate/fused QKV and optional original per-head centered LayerNorm scales. A shared HeadLayerNorm preserves [heads,width] coefficients and emits bounded scalar/shape literals. [Validation](../../docs/validation/2026-12-06-stablelm/) records 122 Native definitions, eight authored F32 same-source NumPy/HF cohorts and a separately scoped missing-FFN-bias Native/scalar cohort. This is not full-checkpoint, quantized-StableLM, tokenizer/generated-text, Engine/server or GPU validation.
+StableLM imports original sequential or shared-norm parallel residuals, separate/fused QKV and independent optional original per-head centered LayerNorm scales for query and key. The import resolves single-sided scales internally; the public `QueryKeyNorm::PerHeadLayer` retains both original tensor names. A shared HeadLayerNorm preserves [heads,width] coefficients and emits bounded scalar/shape literals. [Validation](../../docs/validation/2026-12-06-stablelm/) records 122 Native definitions, eight authored F32 same-source NumPy/HF cohorts and a separately scoped missing-FFN-bias Native/scalar cohort; `stablelm_native` also tests query-only and key-only scales against the scalar oracle. This is not full-checkpoint, quantized-StableLM, tokenizer/generated-text, Engine/server or GPU validation.
 
 Qwen2MoE reuses shared causal attention and routed/shared FFN modules, preserving unnormalized selected routing weights, absent Q/K normalization and the original scalar sigmoid shared-expert gate. Separate/fused original QKV and expert banks remain source-backed activation views. [Validation](../../docs/validation/2026-12-06-qwen2moe/) covers 126 Native definitions and four authored F32 sources with complete Native/NumPy and actual HF arrays; prior Qwen3.5/Next/NeoX/StableLM source and Native observations remain byte-identical. This does not validate full checkpoints, quantized Qwen2MoE, production tokenizers/generated text, Engine/server or GPU.
 

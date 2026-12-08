@@ -10,7 +10,7 @@ use crate::{
         HeadwiseGateProjection, IndexedSparseAttention, IndexedSparseAttentionConfig,
         IndexedSparseAttentionInputs, Linear, PooledKeyIndexer, PooledKeyIndexerConfig,
         PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
-        StreamGeometry, StreamMixer, read_parameter,
+        StreamGeometry, StreamMixer, read_parameter_rows,
     },
 };
 use onnx_runtime_ir::{Attribute, DataType};
@@ -636,12 +636,8 @@ impl Module for HybridBackbone {
     type Outputs = HybridOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: HybridInputs) -> Result<HybridOutputs> {
         self.validate(op, &input)?;
-        let embedding = read_parameter(op, &self.embedding, DataType::Float32)?;
-        let embedding = op.onnx(
-            "Gather",
-            &[(&embedding).into(), (&input.token_ids).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
+        let embedding =
+            read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)?;
         let mut hyper = op.onnx(
             "Tile",
             &[

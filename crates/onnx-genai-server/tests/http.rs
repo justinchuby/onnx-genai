@@ -18,6 +18,34 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm")
 }
 
+#[test]
+fn rust_chat_request_budget_fields_remain_public_and_drive_generation() {
+    let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+        "messages": [{"role":"user","content":"hello"}],
+        "max_tokens": 2,
+        "max_completion_tokens": 3
+    }))
+    .unwrap();
+    assert_eq!(request.max_tokens, Some(2_usize));
+    assert_eq!(request.max_completion_tokens, Some(3_usize));
+    request.max_tokens = Some(4);
+    assert_eq!(
+        build_generate_request(&request, &fixture_tokenizer())
+            .unwrap()
+            .options
+            .max_new_tokens,
+        3
+    );
+    request.max_completion_tokens = None;
+    assert_eq!(
+        build_generate_request(&request, &fixture_tokenizer())
+            .unwrap()
+            .options
+            .max_new_tokens,
+        4
+    );
+}
+
 async fn test_app() -> axum::Router {
     let state = AppState::load_with_config(
         &fixture_dir(),

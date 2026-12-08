@@ -30,6 +30,12 @@ pub fn read_parameter(
     compute_dtype(dtype)?;
     parameter.validate_geometry()?;
     let binding = parameter.binding();
+    if binding.storage_dtype == DataType::Float8E4M3FN && binding.packed_format.is_none() {
+        return Err(invalid(format!(
+            "parameter {:?} uses Float8E4M3FN, supported only for selected-row lookup; use a supported projection or normalization storage type rather than widening the entire parameter",
+            binding.name
+        )));
+    }
     let raw = op.parameter(parameter)?;
     if let Some(format) = &binding.packed_format {
         let dimensions = binding
@@ -57,6 +63,34 @@ pub fn read_parameter(
         op.cast(&raw, dtype)
     } else {
         Ok(raw)
+    }
+}
+
+pub(crate) fn read_parameter_rows(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    indices: &Value,
+    dtype: DataType,
+) -> Result<Value> {
+    compute_dtype(dtype)?;
+    parameter.validate_geometry()?;
+    let binding = parameter.binding();
+    // Packed blocks need DequantizePacked -> Gather for selected-row fusion.
+    // Plain fixed-width elements can be gathered before arithmetic conversion.
+    let table = if binding.packed_format.is_some() {
+        read_parameter(op, parameter, dtype)?
+    } else {
+        op.parameter(parameter)?
+    };
+    let rows = op.onnx(
+        "Gather",
+        &[(&table).into(), indices.into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    if binding.packed_format.is_none() && binding.storage_dtype != dtype {
+        op.cast(&rows, dtype)
+    } else {
+        Ok(rows)
     }
 }
 

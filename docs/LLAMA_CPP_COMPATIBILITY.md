@@ -130,7 +130,18 @@ explicit nxrt settings.
   UTF-8 token fragments. Byte-level/fallback pieces preserve raw bytes, including
   `0xff`, and omit the grammar adapter's internal special-token framing.
 - `model` can be omitted for the default chat model.
-- `max_tokens: -1` uses the configured server output cap; context limits still apply.
+- Native, legacy OpenAI and chat completions accept llama.cpp's `n_predict`.
+  As in the [upstream generation schema](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tools/server/server-schema.cpp#L46-L50),
+  a non-null `n_predict` takes precedence over `max_tokens`. `-1` leaves the
+  limit to the server and remaining context, even when `max_tokens` is also
+  present. `max_tokens: -1` also leaves the limit to the server.
+  Numeric `n_predict` values truncate toward zero before validation against
+  the range `-1` through `2147483647` and the configured server cap.
+  Unlike llama.cpp, nxrt retains precedence for a non-null
+  `max_completion_tokens`. Only the highest-priority non-null field is validated;
+  overridden spellings are ignored. An effective zero `n_predict` or
+  `max_tokens` requests prefill only on native routes. `max_completion_tokens`
+  and the OpenAI routes require a positive explicit generation budget.
 - `seed: -1` selects an unseeded request; unsigned 64-bit seeds remain accepted.
 - `repeat_penalty` and `typ_p` map to the existing repetition/typical controls.
   `repetition_penalty` is an alternate spelling of `repeat_penalty`. A non-null
@@ -1033,6 +1044,23 @@ including actual native image preprocessing and model-owned token usage. See
 This is a functional Llama Chat integration, not a claim of complete llama-server
 parity. These upstream capabilities remain incomplete:
 
+- **Errors and discovery:** The installed llama.cpp router (b12970, `2d4f84836`)
+  returned 200 on `/health`, `/v1/models`, and `/props`, 400 for an unknown
+  model, and 404 for an unsupported method. nxrt distinguishes unknown
+  models (404) from wrong methods on registered routes (405). The nxrt router
+  reports its own capabilities on `/props`; it does not mirror upstream
+  process-router fields such as `max_instances` or `models_autoload`.
+- **Completion and sampling:** OpenAI-shaped usage, including the optional
+  final SSE usage event, does not include llama.cpp's
+  `prompt_tokens_details.cached_tokens`. `n_keep`/context shifting are not
+  implemented; nxrt enforces context bounds rather than discarding request
+  tokens. `reasoning_format: "none"` is not supported.
+- **Media and tools:** Chat supports images by data URI, raw base64 or
+  HTTP(S), but not llama.cpp's opt-in `file://` loading or `input_video`.
+  OpenAI embeddings admit text and token IDs, not llama.cpp's multimodal part
+  objects. Chat media and tool output remain gated on model declarations;
+  declaring a tool or streaming a tool call does not enable server-side tool
+  execution.
 - Broader realtime pressure/overlap and device-backed wire acceptance;
   declared turn-based/duplex tagged-json forcing and canonical named-parameter
   XML forcing are implemented; see [realtime](REALTIME.md) for the implemented
