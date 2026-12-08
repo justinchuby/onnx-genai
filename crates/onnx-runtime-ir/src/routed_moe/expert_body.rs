@@ -45,6 +45,140 @@ impl ExpertOperand {
     }
 }
 
+struct AffineProjection {
+    experts: usize,
+    width: usize,
+    depth: usize,
+    block: usize,
+    zero: usize,
+    slots: [usize; 3],
+}
+
+fn append_affine_projection(
+    source: &Graph,
+    node: &Node,
+    graph: &mut Graph,
+    operands: &mut Vec<ExpertOperand>,
+    input: ValueId,
+    geometry: AffineProjection,
+) -> Result<ValueId, String> {
+    let AffineProjection {
+        experts,
+        width,
+        depth,
+        block,
+        zero,
+        slots,
+    } = geometry;
+    let fail = |detail: &str| {
+        format!(
+            "{} node {:?} '{}': {detail}",
+            node.op_type, node.id, node.name
+        )
+    };
+    let rows = graph
+        .value(input)
+        .tensor_shape()
+        .expect("created expert activation")[0];
+    if block < 16 || !block.is_power_of_two() || !depth.is_multiple_of(block) {
+        return Err(fail(
+            "MatMulNBits conversion requires a power-of-two block >=16 dividing the full depth",
+        ));
+    }
+    let blocks = depth / block;
+    let has_zero = node.inputs.get(slots[2]).copied().flatten().is_some();
+    if !has_zero && zero != 8 {
+        return Err(fail(
+            "omitted source zero points must equal MatMulNBits default 8; preserve explicit packed zero points for other defaults",
+        ));
+    }
+    let mut inputs = vec![Some(input)];
+    for (slot, dtype, source_dims, body_dims) in [
+        (
+            slots[0],
+            DataType::Uint8,
+            vec![experts, width, depth / 2],
+            vec![width, blocks, block / 2],
+        ),
+        (
+            slots[1],
+            DataType::Float32,
+            vec![experts, width, blocks],
+            vec![width, blocks],
+        ),
+        (
+            slots[2],
+            DataType::Uint8,
+            vec![experts, width, blocks.div_ceil(2)],
+            vec![width, blocks.div_ceil(2)],
+        ),
+    ] {
+        let Some(id) = node.inputs.get(slot).copied().flatten() else {
+            inputs.push(None);
+            continue;
+        };
+        if source.value(id).dtype != dtype
+            || source
+                .value(id)
+                .tensor_shape()
+                .and_then(|shape| as_static_shape(shape))
+                .ok_or_else(|| fail("source bank requires a concrete physical extent"))?
+                != source_dims
+        {
+            return Err(fail(
+                "source codes/scales/zero geometry is incompatible with the exact row/block/nibble layout",
+            ));
+        }
+        let elements = body_dims
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .ok_or_else(|| fail("expert extent overflow"))?;
+        let bytes = dtype
+            .checked_storage_bytes(elements)
+            .filter(|&v| v <= isize::MAX as usize)
+            .ok_or_else(|| fail("expert storage is unaddressable"))?;
+        bytes
+            .checked_mul(experts)
+            .filter(|&v| v <= isize::MAX as usize)
+            .ok_or_else(|| fail("bank storage is unaddressable"))?;
+        let value = graph.create_named_value(
+            format!("source_input_{slot}"),
+            dtype,
+            static_shape(body_dims.iter().copied()),
+        );
+        graph.add_input(value);
+        operands.push(ExpertOperand {
+            source: SourceInputSlot(slot),
+            value,
+            source_shape: source_dims,
+            body_shape: body_dims,
+            bytes,
+            dtype,
+        });
+        inputs.push(Some(value));
+    }
+    let output = graph.create_value(DataType::Float32, vec![rows, Dim::Static(width)]);
+    let mut projection = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
+    projection.domain = "com.microsoft".into();
+    projection.version = Some(1);
+    for (name, value) in [
+        ("K", depth),
+        ("N", width),
+        ("bits", 4),
+        ("block_size", block),
+        ("accuracy_level", 0),
+    ] {
+        projection.attributes.insert(
+            name.into(),
+            Attribute::Int(
+                i64::try_from(value).map_err(|_| fail("projection attribute exceeds INT64"))?,
+            ),
+        );
+    }
+    graph.insert_node(projection);
+    Ok(output)
+}
+
 /// Complete per-expert tensor program without routing or final reduction.
 /// Operands identify exact original expert-major byte slices; providers decide
 /// whether the standard decoding graph is supported on their target.
@@ -66,6 +200,137 @@ impl ExpertTensorProgram {
     }
     pub fn experts(&self) -> usize {
         self.experts
+    }
+
+    /// Export one original affine projection without routing or reduction.
+    /// Codes, scales and optional zero points remain exact expert-major slices.
+    pub fn from_affine_projection(source: &Graph, node: &Node) -> Result<Self, String> {
+        let fail = |detail: &str| {
+            format!(
+                "{} node {:?} '{}': {detail}",
+                node.op_type, node.id, node.name
+            )
+        };
+        if node.op_type != crate::quantized_grouped::OP
+            || node.domain != crate::RUNTIME_DOMAIN
+            || !node.overload.is_empty()
+            || source.effective_opset(node) != Some(1)
+            || node
+                .attributes
+                .keys()
+                .any(|k| !matches!(k.as_str(), "depth" | "block_size" | "zero"))
+        {
+            return Err(fail(
+                "expected AffineQuantizedGroupedMatMul-1 with only depth/block_size/zero attributes",
+            ));
+        }
+        if !(4..=5).contains(&node.inputs.len()) || node.inputs[..4].iter().any(Option::is_none) {
+            return Err(fail(
+                "expected activation, codes, routes, scales and optional packed zero points",
+            ));
+        }
+        let [Some(y)] = node.outputs.as_slice() else {
+            return Err(fail("expected exactly one projection output"));
+        };
+        for id in node.inputs.iter().flatten().chain(std::iter::once(y)) {
+            if source.try_value(*id).is_none() {
+                return Err(fail("source operand is not live"));
+            }
+        }
+        let integer = |name: &str| {
+            node.attr(name)
+                .and_then(Attribute::as_int)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| fail(&format!("{name} must be a nonnegative INT")))
+        };
+        let depth = integer("depth")?;
+        let block = integer("block_size")?;
+        let zero = integer("zero")?;
+        if zero > 15 {
+            return Err(fail("zero must be a four-bit value"));
+        }
+        let x = node.inputs[0].unwrap();
+        let routes = node.inputs[2].unwrap();
+        let bank = source
+            .value(node.inputs[1].unwrap())
+            .tensor_shape()
+            .and_then(|shape| as_static_shape(shape))
+            .ok_or_else(|| fail("codes require concrete [experts,N,packed K] geometry"))?;
+        let [experts, width, _] = bank.as_slice() else {
+            return Err(fail("codes require rank three"));
+        };
+        if *experts == 0 || *width == 0 || depth == 0 {
+            return Err(fail("expert count, N and K must be positive"));
+        }
+        let xs = source
+            .value(x)
+            .tensor_shape()
+            .ok_or_else(|| fail("activation rank must be declared"))?;
+        let rs = source
+            .value(routes)
+            .tensor_shape()
+            .ok_or_else(|| fail("route rank must be declared"))?;
+        let ys = source
+            .value(*y)
+            .tensor_shape()
+            .ok_or_else(|| fail("output rank must be declared"))?;
+        if source.value(x).dtype != DataType::Float32
+            || source.value(*y).dtype != DataType::Float32
+            || !matches!(
+                source.value(routes).dtype,
+                DataType::Int32 | DataType::Int64
+            )
+            || xs.len() != 2
+            || xs[1].as_static() != Some(depth)
+            || rs.len() != 2
+            || ys.len() != 3
+            || xs[0] != rs[0]
+            || ys[0] != rs[0]
+            || ys[1] != rs[1]
+            || ys[2].as_static() != Some(*width)
+        {
+            return Err(fail(
+                "preserve FLOAT [M,K] activation, integer [M,L] routes and FLOAT [M,L,N] output",
+            ));
+        }
+        let mut graph = Graph::new();
+        graph.ir_version = source.ir_version;
+        graph.model_metadata_props = source.model_metadata_props.clone();
+        graph.opset_imports.insert(String::new(), 29);
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        let rows = graph.intern_symbol("expert_rows");
+        let activation = graph.create_named_value(
+            "expert_input",
+            DataType::Float32,
+            vec![Dim::Symbolic(rows), Dim::Static(depth)],
+        );
+        graph.add_input(activation);
+        let mut operands = Vec::new();
+        let output = append_affine_projection(
+            source,
+            node,
+            &mut graph,
+            &mut operands,
+            activation,
+            AffineProjection {
+                experts: *experts,
+                width: *width,
+                depth,
+                block,
+                zero,
+                slots: [1, 3, 4],
+            },
+        )?;
+        graph.add_output(output);
+        graph
+            .validate()
+            .map_err(|e| fail(&format!("expert projection graph is invalid: {e:?}")))?;
+        Ok(Self {
+            graph,
+            activation,
+            operands,
+            experts: *experts,
+        })
     }
 
     /// Export the exact decoded projection of one original packed expert.
@@ -487,100 +752,21 @@ impl SelectedExpertBody {
             let BankEncoding::Affine { block, zero } = encoding else {
                 unreachable!("every selected source encoding was handled above")
             };
-            if *block < 16 || !block.is_power_of_two() || !depth.is_multiple_of(*block) {
-                return Err(fail(
-                    "MatMulNBits conversion requires a power-of-two block >=16 dividing the full depth",
-                ));
-            }
-            let blocks = depth / block;
-            let has_zero = node.inputs[start + 2].is_some();
-            if !has_zero && *zero != 8 {
-                return Err(fail(
-                    "omitted source zero points must equal MatMulNBits default 8; preserve explicit packed zero points for other defaults",
-                ));
-            }
-            let mut inputs = vec![Some(input)];
-            for (slot, dtype, source_dims, body_dims) in [
-                (
-                    start,
-                    DataType::Uint8,
-                    vec![*experts, width, depth / 2],
-                    vec![width, blocks, block / 2],
-                ),
-                (
-                    start + 1,
-                    DataType::Float32,
-                    vec![*experts, width, blocks],
-                    vec![width, blocks],
-                ),
-                (
-                    start + 2,
-                    DataType::Uint8,
-                    vec![*experts, width, blocks.div_ceil(2)],
-                    vec![width, blocks.div_ceil(2)],
-                ),
-            ] {
-                let Some(id) = node.inputs[slot] else {
-                    inputs.push(None);
-                    continue;
-                };
-                if source.value(id).dtype != dtype || shape(slot)? != source_dims {
-                    return Err(fail(
-                        "source codes/scales/zero geometry is incompatible with the exact row/block/nibble layout",
-                    ));
-                }
-                let elements = body_dims
-                    .iter()
-                    .try_fold(1usize, |n, &d| n.checked_mul(d))
-                    .ok_or_else(|| fail("expert extent overflow"))?;
-                let bytes = dtype
-                    .checked_storage_bytes(elements)
-                    .filter(|&v| v <= isize::MAX as usize)
-                    .ok_or_else(|| fail("expert storage is unaddressable"))?;
-                bytes
-                    .checked_mul(*experts)
-                    .filter(|&v| v <= isize::MAX as usize)
-                    .ok_or_else(|| fail("bank storage is unaddressable"))?;
-                let value = graph.create_named_value(
-                    format!("source_input_{slot}"),
-                    dtype,
-                    static_shape(body_dims.iter().copied()),
-                );
-                graph.add_input(value);
-                operands.push(ExpertOperand {
-                    source: SourceInputSlot(slot),
-                    value,
-                    source_shape: source_dims,
-                    body_shape: body_dims,
-                    bytes,
-                    dtype,
-                });
-                inputs.push(Some(value));
-            }
-            let output = graph.create_value(
-                DataType::Float32,
-                vec![Dim::Symbolic(rows), Dim::Static(width)],
-            );
-            let mut projection = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-            projection.domain = "com.microsoft".into();
-            projection.version = Some(1);
-            for (name, value) in [
-                ("K", depth),
-                ("N", width),
-                ("bits", 4),
-                ("block_size", *block),
-                ("accuracy_level", 0),
-            ] {
-                projection.attributes.insert(
-                    name.into(),
-                    Attribute::Int(
-                        i64::try_from(value)
-                            .map_err(|_| fail("projection attribute exceeds INT64"))?,
-                    ),
-                );
-            }
-            graph.insert_node(projection);
-            Ok(output)
+            append_affine_projection(
+                source,
+                node,
+                graph,
+                &mut operands,
+                input,
+                AffineProjection {
+                    experts: *experts,
+                    width,
+                    depth,
+                    block: *block,
+                    zero: usize::from(*zero),
+                    slots: [start, start + 1, start + 2],
+                },
+            )
         };
         let first = projection(
             &mut graph,
@@ -696,6 +882,154 @@ impl SelectedExpertBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn affine_projection(explicit_zero: bool) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        let mut inputs = Vec::new();
+        for (dtype, dims) in [
+            (DataType::Float32, vec![2, 48]),
+            (DataType::Uint8, vec![3, 5, 24]),
+            (DataType::Int64, vec![2, 2]),
+            (DataType::Float32, vec![3, 5, 3]),
+            (DataType::Uint8, vec![3, 5, 2]),
+        ]
+        .into_iter()
+        .take(if explicit_zero { 5 } else { 4 })
+        {
+            let v = graph.create_value(dtype, static_shape(dims));
+            graph.add_input(v);
+            inputs.push(Some(v));
+        }
+        let y = graph.create_value(DataType::Float32, static_shape([2, 2, 5]));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), crate::quantized_grouped::OP, inputs, vec![y]);
+        node.domain = crate::RUNTIME_DOMAIN.into();
+        for (name, value) in [("depth", 48), ("block_size", 16), ("zero", 8)] {
+            node.attributes.insert(name.into(), Attribute::Int(value));
+        }
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn affine_projection_keeps_original_operand_slots_and_odd_block_zero_padding() {
+        for explicit_zero in [false, true] {
+            let (graph, id) = affine_projection(explicit_zero);
+            let program =
+                ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).unwrap();
+            assert_eq!(program.experts(), 3);
+            let expected = if explicit_zero {
+                vec![(1, 120), (3, 60), (4, 10)]
+            } else {
+                vec![(1, 120), (3, 60)]
+            };
+            assert_eq!(
+                program
+                    .operands()
+                    .iter()
+                    .map(|v| (v.source().get(), v.expert_bytes()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(program.operands()[0].body_shape(), &[5, 3, 8]);
+            assert_eq!(program.operands()[1].body_shape(), &[5, 3]);
+            if explicit_zero {
+                assert_eq!(program.operands()[2].body_shape(), &[5, 2]);
+            }
+            let order = program.graph().topological_order().unwrap();
+            assert_eq!(order.len(), 1);
+            let mm = program.graph().node(order[0]);
+            assert_eq!(mm.op_type, "MatMulNBits");
+            assert_eq!(mm.domain, "com.microsoft");
+            assert_eq!(mm.attr("K").and_then(Attribute::as_int), Some(48));
+            assert_eq!(mm.attr("N").and_then(Attribute::as_int), Some(5));
+            assert_eq!(mm.inputs[3].is_some(), explicit_zero);
+        }
+    }
+
+    #[test]
+    fn affine_projection_expert_slices_preserve_nibble_scale_and_zero_math() {
+        let (graph, id) = affine_projection(true);
+        let program = ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).unwrap();
+        // Three odd-block banks: unused high zero nibbles deliberately differ.
+        let codes: Vec<u8> = (0..360).map(|i| ((i * 13 + 5) % 256) as u8).collect();
+        let scales: Vec<f32> = (0..45).map(|i| (i + 1) as f32 / 128.0).collect();
+        let zeros: Vec<u8> = (0..30).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+        for expert in 0..3 {
+            let code_stride = program.operands()[0].expert_bytes();
+            let scale_stride = program.operands()[1].expert_bytes() / 4;
+            let zero_stride = program.operands()[2].expert_bytes();
+            let body_codes = &codes[expert * code_stride..(expert + 1) * code_stride];
+            let body_scales = &scales[expert * scale_stride..(expert + 1) * scale_stride];
+            let body_zeros = &zeros[expert * zero_stride..(expert + 1) * zero_stride];
+            for rows in [1, 2, 5] {
+                for row in 0..rows {
+                    for column in 0..5 {
+                        let mut source_sum = 0.0f32;
+                        let mut body_sum = 0.0f32;
+                        // Source grouped projection: absolute expert-major addressing.
+                        for k in 0..48 {
+                            let byte = codes[(expert * 5 + column) * 24 + k / 2];
+                            let q = (byte >> ((k % 2) * 4)) & 15;
+                            let block = k / 16;
+                            let zp = zeros[(expert * 5 + column) * 2 + block / 2];
+                            let z = (zp >> ((block % 2) * 4)) & 15;
+                            let x = ((row * 19 + k * 3) % 23) as f32 / 11.0 - 1.0;
+                            source_sum += x
+                                * (f32::from(q) - f32::from(z))
+                                * scales[(expert * 5 + column) * 3 + block];
+                        }
+                        // MatMulNBits operand layout: N,block,packed-within-block.
+                        for block in 0..3 {
+                            let zp = (body_zeros[column * 2 + block / 2] >> ((block % 2) * 4)) & 15;
+                            for within in 0..16 {
+                                let byte = body_codes[(column * 3 + block) * 8 + within / 2];
+                                let q = (byte >> ((within % 2) * 4)) & 15;
+                                let k = block * 16 + within;
+                                let x = ((row * 19 + k * 3) % 23) as f32 / 11.0 - 1.0;
+                                body_sum += x
+                                    * (f32::from(q) - f32::from(zp))
+                                    * body_scales[column * 3 + block];
+                            }
+                        }
+                        assert_eq!(source_sum, body_sum);
+                        assert!(source_sum.is_finite());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn affine_projection_rejects_changed_contract_then_accepts_healthy_source() {
+        let (mut graph, id) = affine_projection(false);
+        let original = graph.node(id).clone();
+        for (name, value) in [
+            ("zero", 7),
+            ("block_size", 32),
+            ("depth", 64),
+            ("unknown", 1),
+        ] {
+            graph
+                .node_mut(id)
+                .attributes
+                .insert(name.into(), Attribute::Int(value));
+            assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_err());
+            *graph.node_mut(id) = original.clone();
+        }
+        let scales = original.inputs[3].unwrap();
+        graph.value_mut(scales).dtype = DataType::Uint8;
+        assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_err());
+        graph.value_mut(scales).dtype = DataType::Float32;
+        assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_ok());
+        let (mut graph, id) = affine_projection(true);
+        graph
+            .node_mut(id)
+            .attributes
+            .insert("zero".into(), Attribute::Int(3));
+        assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_ok());
+    }
+
     fn packed_projection(
         format: crate::dequantize_packed::Format,
         selected_input: bool,

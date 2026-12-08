@@ -1,6 +1,6 @@
-//! Independently placed packed projections over the source's original route IDs.
+//! Independently placed encoded projections over the source's original route IDs.
 //! Gate, activation and down-projection ordering stays in the enclosing graph.
-use super::{Packed, RouteSource, error};
+use super::RouteSource;
 use crate::kernels::{
     host_rows::Rows,
     routed_moe::{cache::ExpertCache, dispatch::ScratchPlans},
@@ -20,10 +20,98 @@ use onnx_runtime_ir::{
     packed_routed::Op, routed_moe::expert_body::ExpertTensorProgram,
 };
 use std::{alloc::Layout, cell::RefCell, mem::MaybeUninit, num::NonZeroUsize, sync::Arc};
-const OP: &str = "PackedGroupedMatMul";
+const OP: &str = "encoded grouped expert projection";
+fn error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("{OP}: {detail}"))
+}
+
+enum Projection {
+    Packed(Metadata),
+    Affine(onnx_runtime_ep_api::packed_routed::AffineGrouped),
+}
+impl Projection {
+    fn layout(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<GroupLayout> {
+        match self {
+            Self::Packed(metadata) => packed_group_layout(metadata, inputs, outputs),
+            Self::Affine(config) => config.layout(inputs, outputs),
+        }
+    }
+    fn metadata_layout(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+    ) -> Result<GroupLayout> {
+        match self {
+            Self::Packed(metadata) => packed_group_metadata_layout(metadata, inputs, outputs),
+            Self::Affine(config) => config.metadata_layout(inputs, outputs),
+        }
+    }
+    fn prepare<'a>(
+        &'a self,
+        inputs: &'a [TensorView<'a>],
+        l: GroupLayout,
+    ) -> Result<PreparedBank<'a>> {
+        match self {
+            Self::Packed(metadata) => crate::kernels::packed_bank::Prepared::new(
+                OP,
+                "packed weights",
+                &inputs[1],
+                metadata,
+            )
+            .map(PreparedBank::Packed),
+            Self::Affine(config) => crate::kernels::affine_bank::AffineBank::prepare(
+                &inputs[1],
+                &inputs[3],
+                inputs.get(4),
+                [l.groups, l.n, l.k],
+                config.block,
+                config.zero,
+            )
+            .map(PreparedBank::Affine),
+        }
+    }
+}
+enum PreparedBank<'a> {
+    Packed(crate::kernels::packed_bank::Prepared<'a>),
+    Affine(crate::kernels::affine_bank::PreparedAffineBank<'a>),
+}
+enum Bank<'a> {
+    Packed(crate::kernels::packed_bank::Bank<'a>),
+    Affine(crate::kernels::affine_bank::AffineBank<'a>),
+}
+impl<'a> PreparedBank<'a> {
+    fn read(self) -> Result<Bank<'a>> {
+        match self {
+            Self::Packed(bank) => Ok(Bank::Packed(bank.read())),
+            Self::Affine(bank) => bank.validate().map(Bank::Affine),
+        }
+    }
+}
+impl Bank<'_> {
+    fn project(&self, first: usize, input: &[f32], output: &mut [f32]) {
+        match self {
+            Self::Packed(bank) => bank.project(first, input, output),
+            Self::Affine(bank) => {
+                for (column, value) in output.iter_mut().enumerate() {
+                    *value = bank.dot(first + column, input);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgramBuilder>> {
-    let source = ExpertTensorProgram::from_packed_projection(graph, node).map_err(error)?;
+    let (source, projection) = if node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP {
+        (
+            ExpertTensorProgram::from_packed_projection(graph, node).map_err(error)?,
+            Projection::Packed(Metadata::from_node(node).map_err(error)?),
+        )
+    } else {
+        (
+            ExpertTensorProgram::from_affine_projection(graph, node).map_err(error)?,
+            Projection::Affine(onnx_runtime_ep_api::packed_routed::AffineGrouped::from_node(node)?),
+        )
+    };
     let cold = source
         .operands()
         .iter()
@@ -39,13 +127,13 @@ pub(crate) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgra
     Ok(Box::new(Builder {
         source,
         cold,
-        metadata: Metadata::from_node(node).map_err(error)?,
+        projection,
     }))
 }
 struct Builder {
     source: ExpertTensorProgram,
     cold: Vec<Option<TensorBytes>>,
-    metadata: Metadata,
+    projection: Projection,
 }
 impl ExpertProgramBuilder for Builder {
     fn graph(&self) -> &Graph {
@@ -64,7 +152,7 @@ impl ExpertProgramBuilder for Builder {
     ) -> Result<Box<dyn Kernel>> {
         let ExpertPlacementPolicy::Cached(policy) = placement else {
             return Err(error(
-                "independent packed projection placement currently requires Cached policy; select Cached or leave expert placement disabled",
+                "independent encoded projection placement currently requires Cached policy; select Cached or leave expert placement disabled",
             ));
         };
         if ids.is_empty()
@@ -82,9 +170,7 @@ impl ExpertProgramBuilder for Builder {
         let cache = ExpertCache::new(policy, &self.source, self.cold)?;
         Ok(Box::new(Dispatched {
             source: self.source,
-            native: Packed {
-                metadata: self.metadata,
-            },
+            projection: self.projection,
             body,
             workspace_context: target.workspace_preparation_context(),
             target,
@@ -97,7 +183,7 @@ impl ExpertProgramBuilder for Builder {
 }
 struct Dispatched {
     source: ExpertTensorProgram,
-    native: Packed,
+    projection: Projection,
     body: Box<dyn Kernel>,
     target: Arc<dyn ExecutionProvider>,
     eligible: Vec<bool>,
@@ -178,17 +264,17 @@ impl Dispatched {
         outputs: &mut [TensorMut],
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
-        let l = packed_group_layout(&self.native.metadata, inputs, outputs)?;
+        let l = self.projection.layout(inputs, outputs)?;
         if l.lanes == 0 {
-            return Ok(());
+            return match &self.projection {
+                Projection::Packed(_) => Ok(()),
+                Projection::Affine(config) => {
+                    super::affine::Affine(*config).execute_in_context(inputs, outputs, context)
+                }
+            };
         }
         let plan = self.plan(l)?;
-        let bank = crate::kernels::packed_bank::Prepared::new(
-            OP,
-            "packed weights",
-            &inputs[1],
-            &self.native.metadata,
-        )?;
+        let bank = self.projection.prepare(inputs, l)?;
         let rows = Rows::new(OP, "X", &inputs[0])?;
         let route_source = RouteSource::new(Op::GroupedMatMul { transposed: true }, &inputs[2])?;
         let [
@@ -254,7 +340,7 @@ impl Dispatched {
             } else {
                 selected.copy_from_slice(&self.eligible);
             }
-            let bank = bank.read();
+            let bank = bank.read()?;
             #[cfg(feature = "tracing")]
             if let Some(trace) = crate::trace::expert_calibration_context() {
                 let target_groups = routes.groups().filter(|g| selected[g.expert()]).count();
@@ -434,8 +520,7 @@ impl Kernel for Dispatched {
         &self,
         inputs: &[TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
-        let layout = packed_group_metadata_layout(
-            &self.native.metadata,
+        let layout = self.projection.metadata_layout(
             inputs,
             &[OutputMetadata::Unresolved {
                 dtype: DataType::Float32,
@@ -454,7 +539,7 @@ impl Kernel for Dispatched {
     }
     fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
         onnx_runtime_ep_api::CaptureSupport::unsupported(
-            "hybrid cached packed projections may compile/evict or execute CPU misses; select eager execution",
+            "hybrid cached encoded projections may compile/evict or execute CPU misses; select eager execution",
         )
     }
     fn workspace_requirement(
@@ -462,9 +547,16 @@ impl Kernel for Dispatched {
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        let l = packed_group_metadata_layout(&self.native.metadata, inputs, outputs)?;
+        let l = self.projection.metadata_layout(inputs, outputs)?;
         if l.lanes == 0 {
-            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+            return match &self.projection {
+                Projection::Packed(_) => {
+                    Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE))
+                }
+                Projection::Affine(config) => {
+                    super::affine::Affine(*config).workspace_requirement(inputs, outputs)
+                }
+            };
         }
         let plan = self.plan(l)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
@@ -482,7 +574,7 @@ impl Kernel for Dispatched {
         _: Option<WorkspacePreparation>,
     ) -> Result<WorkspaceExecutionPreparation> {
         if !outputs.is_empty() {
-            packed_group_layout(&self.native.metadata, inputs, outputs)?;
+            self.projection.layout(inputs, outputs)?;
         }
         Ok(WorkspaceExecutionPreparation::Ready(
             self.workspace_requirement(metadata, facts)?

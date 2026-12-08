@@ -670,3 +670,6 @@ impl Drop for CacheModelFiles {
 
 #[path = "cache_selection/packed_projection.rs"]
 mod packed_projection;
+
+#[path = "cache_selection/affine_projection.rs"]
+mod affine_projection;

@@ -1,4 +1,5 @@
 mod affine;
+mod dispatch;
 mod native;
 mod packed;
 use affine::Affine;
@@ -108,6 +109,26 @@ fn route_indices(op: Op, idx: &TensorView, groups: usize) -> Result<Vec<usize>> 
 pub(super) struct AffineFactory;
 
 impl KernelFactory for AffineFactory {
+    fn expert_program(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExpertProgramBuilder>>> {
+        // Empty expert banks retain the native validation/read-free contract.
+        if node
+            .inputs
+            .get(1)
+            .copied()
+            .flatten()
+            .and_then(|id| graph.try_value(id))
+            .and_then(|value| value.tensor_shape())
+            .is_some_and(|shape| shape.iter().any(|dim| dim.as_static() == Some(0)))
+        {
+            return Ok(None);
+        }
+        dispatch::builder(graph, node).map(Some)
+    }
+
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         if onnx_runtime_ep_api::packed_routed::AffineGrouped::from_node(node).is_err() {
             return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
@@ -143,7 +164,7 @@ impl KernelFactory for PackedFactory {
         if metadata.shape().contains(&0) {
             return Ok(None);
         }
-        packed::dispatch::builder(graph, node).map(Some)
+        dispatch::builder(graph, node).map(Some)
     }
 
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
