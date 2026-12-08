@@ -153,14 +153,23 @@ impl CpuExecutionProvider {
         ) {
             // Source arithmetic must be recognized before CPU SiLU/identity
             // rewrites; this remains immediately after grouped normalization.
-            passes.insert(
-                1,
-                Box::new(
-                    onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
-                        crate::kernels::routed_moe::softmax_first::admits,
-                    ),
-                ),
+            let fusion = onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
+                crate::kernels::routed_moe::softmax_first::admits,
             );
+            // Independent projection placement already owns bounded encoded
+            // caches. Keep source routing and the complete activation barrier
+            // when both projection programs can use that configured driver.
+            let fusion = if self.expert_target.as_ref().is_some_and(|target| {
+                matches!(
+                    target.placement,
+                    onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(_)
+                )
+            }) {
+                fusion.preserve_placeable_projections()
+            } else {
+                fusion
+            };
+            passes.insert(1, Box::new(fusion));
         }
         passes
     }
