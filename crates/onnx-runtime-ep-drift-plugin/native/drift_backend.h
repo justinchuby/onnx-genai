@@ -404,11 +404,12 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
                           int32_t axis, char *error, size_t error_size);
 
-// FP32 Trilu preserves selected 32-bit words. The second input is an INT32
+// Trilu preserves fixed-width element bits. The second input is an INT32
 // scalar diagonal normalized to [-rows, columns] before submission.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
-                         uint32_t upper, char *error, size_t error_size);
+nxrt_drift_compile_trilu_v2(int32_t matrices, int32_t rows, int32_t columns,
+                            uint32_t element_bytes, uint32_t upper, char *error,
+                            size_t error_size);
 
 // Compile a bit-preserving GPU copy of contiguous 32-bit words.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
