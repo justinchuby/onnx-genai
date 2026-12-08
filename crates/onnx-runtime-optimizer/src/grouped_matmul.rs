@@ -199,7 +199,7 @@ mod tests {
         } else {
             vec![3, 4, 5]
         };
-        if chain % 2 == 0 {
+        if chain.is_multiple_of(2) {
             dims.swap(1, 2);
         }
         let original = graph.create_value(DataType::Float32, static_shape(dims.clone()));

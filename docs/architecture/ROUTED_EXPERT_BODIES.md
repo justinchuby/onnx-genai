@@ -436,9 +436,22 @@ Session liveness, so this path is not a claim of lower peak memory or faster
 inference. Cache limits remain per compiled projection specialization. It adds
 no per-expert quota API, asynchronous overlap or selective paging.
 
-This path preserves standard source graphs; it does not expand authored private
-SoftmaxFirstRoutedMoE nodes or add a complete SoftmaxFirst expert-body exporter.
+With Cached placement, shared preparation also expands a proved authored private
+SoftmaxFirstRoutedMoE into this occurrence-preserving topology. Its router input
+already contains probabilities, so expansion adds one TopK and no Softmax. Both
+original encoded banks are reused by private grouped projections; no whole-bank
+decode is introduced. The complete Exp boundary and slot-ordered weighted
+reduction remain outside the independently placed projection programs.
+
+Expansion requires both projection exporters to prove their source geometry.
+Unsupported metadata retains the original Native private kernel. Original
+output identity is preserved, including downstream and lexical uses. Generated
+nodes carry explicit operator versions without changing unrelated graph imports.
+The source standard-domain import must already be opset 29, preserving ONNX
+serialization consistency without upgrading unrelated operations.
 StaticEligible and EstimatedCosts retain their existing native fusion behavior.
+This does not add a complete per-expert SoftmaxFirst body exporter: such a body
+would move activation across the source occurrence boundary.
 
 ## Engine hybrid expert placement
 

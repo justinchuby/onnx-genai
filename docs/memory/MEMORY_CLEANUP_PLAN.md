@@ -4862,3 +4862,18 @@ Exact geometry guards and non-foldable strided-bank rejection remain; no
 per-expert accounting or compatibility API was added. CPU/oracle and real MLX
 coverage is recorded in `docs/validation/grouped-bank-transpose-20261208.md`.
 Whole-model residency, selective paging and async overlap remain separate work.
+
+
+### Authored Softmax-first uses existing projection placement
+
+Cached expert preparation now expands a proved private SoftmaxFirstRoutedMoE
+into occurrence-preserving standard arithmetic around the two original encoded
+projections. One TopK consumes the existing probability tensor. The complete
+[T,k,I] Exp and slot-ordered weighted reduction remain outside expert bodies;
+zero/NaN weights remain tasks. Both projection exporters must prove geometry
+before any source mutation, and unsupported source metadata retains Native.
+The original output/root identity and lexical uses survive. No new resource
+currency or per-expert admission API is introduced. Standard intermediate
+lifetimes and independent projection caches still apply; this is not a
+whole-layer loan, device residency, selective paging or overlap implementation.
+Validation: `docs/validation/authored-softmax-first-placement-20261208.md`.
