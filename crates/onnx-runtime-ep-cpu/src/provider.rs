@@ -145,7 +145,19 @@ impl CpuExecutionProvider {
     fn expert_boundary_passes(
         &self,
     ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes = cpu_routed_preparation_passes();
+        let cached_experts = self.expert_target.as_ref().is_some_and(|target| {
+            matches!(
+                target.placement,
+                onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(_)
+            )
+        });
+        let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        if cached_experts {
+            passes.push(Box::new(
+                onnx_runtime_optimizer::routed_moe::softmax_first_expand::Expand,
+            ));
+        }
+        passes.extend(cpu_routed_preparation_passes());
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::softmax_first::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
@@ -159,12 +171,7 @@ impl CpuExecutionProvider {
             // Independent projection placement already owns bounded encoded
             // caches. Keep source routing and the complete activation barrier
             // when both projection programs can use that configured driver.
-            let fusion = if self.expert_target.as_ref().is_some_and(|target| {
-                matches!(
-                    target.placement,
-                    onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(_)
-                )
-            }) {
+            let fusion = if cached_experts {
                 fusion.preserve_placeable_projections()
             } else {
                 fusion
@@ -2615,6 +2622,21 @@ mod tests {
                 assert!(grouped < softmax && softmax < silu);
             }
         }
+        let expansion = combined
+            .iter()
+            .position(|name| name == "SoftmaxFirstMoeExpansion")
+            .unwrap();
+        let grouped = combined
+            .iter()
+            .position(|name| name == "QuantizedGroupedFusion")
+            .unwrap();
+        assert!(expansion < grouped);
+        assert!(
+            !ordinary
+                .iter()
+                .any(|name| name == "SoftmaxFirstMoeExpansion")
+        );
+        combined.remove(expansion);
         combined.sort();
         ordinary.sort();
         assert_eq!(
