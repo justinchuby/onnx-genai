@@ -93,9 +93,12 @@ struct PluginArtifact {
     provider: Arc<PluginIdentity>,
     shape_graph: Arc<Graph>,
 }
-/// Shape replay is runtime metadata bound to the same actual compiled kernel,
-/// never a model-supplied executable Graph attribute.
-pub(crate) fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
+/// Read-only source graph retained by an actual compiled plugin partition.
+///
+/// Used for metadata replay and partition diagnostics. This is bound to the
+/// native runtime artifact, never a model-supplied executable Graph attribute.
+/// Returns `None` for ordinary nodes and uncompiled model-authored nodes.
+pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
     Some(
         node.runtime_artifact::<PluginArtifact>()?
             .shape_graph

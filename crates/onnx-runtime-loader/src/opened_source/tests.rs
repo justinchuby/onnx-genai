@@ -815,3 +815,55 @@ fn admitted_gguf_tensor_view_scalar_bytes_follow_public_range_refusal_and_health
         .collect::<Vec<_>>();
     assert_eq!(actual, [1., 2., 3.5]);
 }
+
+#[test]
+fn opened_source_digest_matches_independent_padding_and_chunk_boundary_vectors() {
+    let directory = Directory::new();
+    // Fixed answers generated independently with Python hashlib, not the Rust
+    // backend selected by this build. Cover SHA padding and source read chunks.
+    let vectors = [
+        (
+            55usize,
+            "0c43a30970ee9525a6603d5656803c325bded148fa65bbd363df54cb3ac3dee5",
+        ),
+        (
+            56usize,
+            "f4dcdc09c846d1b3621701516b300055c1e7875e216ba019dd4423f5a420f2d0",
+        ),
+        (
+            63usize,
+            "ba3bb62c4369fe74e7b94392d0f04ed284a7b5d7295bfa48fabdb25c01d85ab7",
+        ),
+        (
+            64usize,
+            "cb6862268ca7c02e7b6af558f0e3d236ce9ec7ff41cc746b2848c04c582da94e",
+        ),
+        (
+            65usize,
+            "b68af55df9ce8ee60870e45d10e36b2e8363c9896f6e62478dcb6f593a4d7133",
+        ),
+        (
+            65535usize,
+            "bbd612f3115d5867b8c6a32d12161ca09c9825f0c85a2f1809bf33fa31b08398",
+        ),
+        (
+            65536usize,
+            "0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef",
+        ),
+        (
+            65537usize,
+            "3de64cc9b10cf0ea75ae16e504038ad9fccc779afbf5e5dad18324b5511e12db",
+        ),
+    ];
+    for (length, expected) in vectors {
+        let bytes: Vec<_> = (0..length)
+            .map(|i| (i.wrapping_mul(73) + 19) as u8)
+            .collect();
+        std::fs::write(directory.0.join("source"), &bytes).unwrap();
+        let opened =
+            OpenedWeightSource::open_confined(&directory.0, "source", "vectors.bin").unwrap();
+        let source = opened.admit_and_map(policy(length), || Ok(())).unwrap();
+        let digest: String = source.digest().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest, expected, "source length {length}");
+    }
+}

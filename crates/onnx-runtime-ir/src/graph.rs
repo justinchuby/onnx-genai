@@ -41,21 +41,14 @@ pub struct Graph {
     pub sparse_initializers: HashMap<ValueId, crate::onnx::SparseTensorProto>,
     /// Constraints on symbolic dimensions.
     pub symbol_constraints: HashMap<SymbolId, SymbolConstraints>,
-    /// Symbol pairs that shape inference unified while broadcasting two distinct
-    /// symbolic dimensions onto a single representative (the `(loser, winner)`
-    /// substitution in
-    /// `onnx-runtime-shape-inference`'s `InferenceContext::broadcast_dim`).
+    /// Proven symbol equalities as `(loser, winner)` substitutions, such as
+    /// `InferenceContext::equal_dim` for Concat's non-concatenated axes.
+    /// Broadcasting distinct unknown dimensions does not prove equality: one
+    /// side may be 1, so that case records a derived dependency instead.
     ///
-    /// This is the *authoritative, complete-by-construction* record of every
-    /// symbol equivalence inference introduced — elementwise broadcast, `MatMul`
-    /// batch dims, `Einsum` ellipsis, `Concat` non-concat axes, `Expand`, and any
-    /// future handler — because all of them funnel through the single
-    /// `broadcast_dim` chokepoint that appends here. It is populated by
-    /// [`crate::shape`]-driven inference (`infer_graph`) and left empty otherwise;
-    /// it never affects an inferred dimension. Consumers that must reason about a
-    /// symbol's full equivalence class (e.g. the CUDA-graph capture-eligibility
-    /// classifier, which closes its growing-symbol set over these pairs) read it
-    /// instead of re-deriving a partial copy of inference's unification per op.
+    /// Inference populates this record for consumers that need the full
+    /// equivalence class (including capture eligibility); consumers must not
+    /// reconstruct equivalences from coincidentally equal runtime extents.
     pub symbol_unifications: Vec<(SymbolId, SymbolId)>,
     /// Directed symbol provenance edges `(derived, source)` recorded when shape
     /// inference interns a *derived* dimension expression (e.g. `seq_kv * 8` from
@@ -66,8 +59,7 @@ pub struct Graph {
     /// Together with [`symbol_unifications`](Self::symbol_unifications) this is
     /// the *complete-by-construction* symbol-lineage record: every path by which
     /// an inference-minted symbol acquires a dependency on a graph symbol funnels
-    /// through either the `broadcast_dim` chokepoint (unification) or the `lower`
-    /// chokepoint (derivation). Consumers that must reason about a symbol's full
+    /// through either proven equality or expression/broadcast derivation. Consumers that must reason about a symbol's full
     /// dependency set — e.g. the CUDA-graph capture-eligibility classifier, which
     /// closes its growing/pinned set over these edges — read it instead of
     /// re-deriving inference's lineage per op. It never affects an inferred dim.

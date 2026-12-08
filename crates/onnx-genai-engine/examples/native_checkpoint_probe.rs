@@ -39,7 +39,40 @@ fn main() -> anyhow::Result<()> {
                 offload_graph = true;
                 args.remove(0);
             }
+            Some("--plugin") => {
+                ensure!(
+                    matches!(device, NativeDecodeDevice::Cpu) && !offload_graph,
+                    "--plugin cannot be combined with --hybrid-experts or --hybrid-graph; select one explicit placement"
+                );
+                ensure!(
+                    args.len() >= 6,
+                    "--plugin requires LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
+                );
+                device = NativeDecodeDevice::Plugin {
+                    library: args[1].clone().into(),
+                    registration_name: None,
+                    provider_name: args[2].clone(),
+                    require_full_graph: false,
+                    dimension_overrides: vec![],
+                    host_arenas: Some(NativePluginHostArenaCapacities {
+                        weights: args[3]
+                            .parse()
+                            .context("parse plugin Host weights arena bytes")?,
+                        session_workspace: args[4]
+                            .parse()
+                            .context("parse plugin Host session arena bytes")?,
+                        step_workspace: args[5]
+                            .parse()
+                            .context("parse plugin Host step arena bytes")?,
+                    }),
+                };
+                args.drain(..6);
+            }
             Some("--hybrid-experts") => {
+                ensure!(
+                    matches!(device, NativeDecodeDevice::Cpu),
+                    "--hybrid-experts cannot be combined with --plugin or repeated; select one explicit placement"
+                );
                 ensure!(
                     args.len() >= 10,
                     "--hybrid-experts requires LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
@@ -78,13 +111,17 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-graph] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
         "--plan-only and --benchmark are mutually exclusive"
     );
     if offload_graph {
+        ensure!(
+            !matches!(device, NativeDecodeDevice::Plugin { .. }),
+            "--hybrid-graph cannot be combined with --plugin; select whole-graph plugin placement or cached expert placement"
+        );
         let NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut device else {
             anyhow::bail!(
                 "--hybrid-graph requires --hybrid-experts with an explicit plugin and arenas"
@@ -184,6 +221,25 @@ fn main() -> anyhow::Result<()> {
             }));
         }
     }
+    // Retain actual claim boundaries, not inferred device labels. A consumer
+    // can audit packed source/consumer co-location before permitting forward.
+    let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
+        let source = onnx_runtime_session::plugin_shape_graph(node)?;
+        let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
+            let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
+                Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(
+                    |error| serde_json::json!({"error":error}),
+                    |m| serde_json::json!({"shape":m.shape(),"format":format!("{:?}",m.format()),"encoded_bytes":m.packed_bytes()}),
+                ))
+            } else { None };
+            serde_json::json!({"id":id.0,"domain":node.domain,"op":node.op_type,
+                "inputs":node.inputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),
+                "outputs":node.outputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),"packed":packed})
+        }).collect();
+        Some(serde_json::json!({"node":id.0,"name":node.name,
+            "inputs":source.inputs.iter().map(|v| v.0).collect::<Vec<_>>(),
+            "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
+    }).collect();
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)
@@ -195,7 +251,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(

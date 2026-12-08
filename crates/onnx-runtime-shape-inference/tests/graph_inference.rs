@@ -2464,19 +2464,17 @@ fn sole_symbol(dim: &Dim) -> onnx_runtime_ir::SymbolId {
 
 // Path-B completeness: the authoritative symbol-lineage records are populated at
 // the single `broadcast_dim` chokepoint, so they capture symbol substitutions
-// from EVERY broadcasting handler — not just elementwise. These exercise the two
-// non-elementwise handlers the prior executor closure missed (`MatMul` batch
-// dims via `linalg.rs`, `Concat` non-concat axes via `movement/concat_slice.rs`);
-// `Einsum`/`Expand` funnel through the same chokepoint and are covered by
-// construction.
+// from every broadcasting handler — not just elementwise. MatMul batch dims,
+// Einsum ellipsis and Expand use broadcast dependence; Concat non-concat axes
+// use their stronger equality contract instead.
 //
 // Which record gets written depends on whether collapsing the two dims onto one
 // representative is *sound*, which these two pairs of tests pin:
 //
-//   * anonymous vs named  -> `symbol_unifications`, output keeps the named symbol
-//   * named vs named      -> `symbol_derivations`, output is a fresh unknown
+//   * different broadcast dims -> `symbol_derivations`, output is a fresh unknown
+//   * actual equality (Concat non-concat axes) -> `symbol_unifications`
 #[test]
-fn broadcast_unifies_anonymous_symbol_into_named_for_matmul_batch_dims() {
+fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
     let a = graph.intern_symbol("a");
@@ -2505,17 +2503,15 @@ fn broadcast_unifies_anonymous_symbol_into_named_for_matmul_batch_dims() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer MatMul with an anonymous batch dim");
 
-    // The anonymous side carries no independent meaning, so it adopts the named
-    // symbol — this is what lets a data-dependent extent re-bind to a real dim.
-    assert_eq!(
-        graph.value(out).shape,
-        vec![Dim::Symbolic(a), Dim::Static(8), Dim::Static(32)],
-        "an anonymous batch dim must re-bind to the named graph symbol"
-    );
+    let shape = &graph.value(out).shape;
+    assert_eq!(shape[1..], [Dim::Static(8), Dim::Static(32)]);
+    let fresh = sole_symbol(&shape[0]);
+    assert_ne!(fresh, a);
+    assert_ne!(fresh, anon);
+    assert!(!unifies(&graph, a, anon));
     assert!(
-        unifies(&graph, a, anon),
-        "the MatMul batch-dim broadcast must be recorded as an authoritative unification, got {:?}",
-        graph.symbol_unifications
+        derives(&graph, fresh, a) && derives(&graph, fresh, anon),
+        "independent cardinalities must remain separate but retain both dependencies"
     );
 }
 
@@ -2571,12 +2567,12 @@ fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
 }
 
 #[test]
-fn broadcast_records_symbol_unification_for_concat_non_concat_axes() {
+fn equality_records_symbol_unification_for_concat_non_concat_axes() {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
     let a = graph.intern_symbol("a");
     let anon = onnx_runtime_ir::SymbolId(ANON_FLOOR + 7);
-    // Concatenate along axis 1; the non-concat axis 0 broadcasts a and anon.
+    // Concatenate along axis 1; the non-concat axis 0 requires a == anon.
     let in0 = graph.create_named_value(
         "in0",
         DataType::Float32,
@@ -2609,7 +2605,7 @@ fn broadcast_records_symbol_unification_for_concat_non_concat_axes() {
     );
     assert!(
         unifies(&graph, a, anon),
-        "the Concat non-concat-axis broadcast must be recorded as an authoritative unification, \
+        "the Concat non-concat-axis equality must be recorded as an authoritative unification, \
          got {:?}",
         graph.symbol_unifications
     );

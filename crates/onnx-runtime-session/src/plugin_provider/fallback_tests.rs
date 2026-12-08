@@ -322,3 +322,20 @@ fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
     assert!(error.to_string().contains("CPU fallback is disabled"));
     assert!(cpu.observed.lock().unwrap().is_none());
 }
+
+#[test]
+fn partition_diagnostics_require_an_actual_compiled_runtime_artifact() {
+    let (mut graph, id) = graph();
+    assert!(crate::plugin_shape_graph(graph.node(id)).is_none());
+    let node = graph.node_mut(id);
+    node.op_type = PLUGIN_FUSED_OP.into();
+    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.attributes.insert(
+        "shape_graph".into(),
+        onnx_runtime_ir::Attribute::String(b"model-authored".to_vec()),
+    );
+    // Neither model attributes nor an arbitrary retained Graph can impersonate
+    // the private artifact installed by actual plugin compilation.
+    node.set_runtime_artifact(Arc::new(Graph::new()));
+    assert!(crate::plugin_shape_graph(node).is_none());
+}

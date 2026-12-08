@@ -30,7 +30,9 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout}
 
 use crate::CpuMemoryResources;
 use crate::kernels::build_cpu_registry_with_resources;
-use crate::optimizer::{cpu_compute_optimization_passes, cpu_partition_preparation_passes};
+use crate::optimizer::{
+    cpu_compute_optimization_passes, cpu_routed_preparation_passes, cpu_sparse_preparation_passes,
+};
 
 /// CPU execution provider. Always available; the fallback EP for any op.
 ///
@@ -143,7 +145,7 @@ impl CpuExecutionProvider {
     fn expert_boundary_passes(
         &self,
     ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes = cpu_partition_preparation_passes();
+        let mut passes = cpu_routed_preparation_passes();
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::softmax_first::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
@@ -1223,11 +1225,16 @@ impl ExecutionProvider for CpuExecutionProvider {
     fn partition_preparation_passes(
         &self,
     ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        if self.expert_target.is_some() {
+        let mut passes = if self.expert_target.is_some() {
             self.expert_boundary_passes()
         } else {
             Vec::new()
-        }
+        };
+        // A sparse Gather's exclusive decoded producer cannot simultaneously
+        // be the directly decoded bank of a GroupedMatMul. Shared/escaping
+        // decoded values are deliberately not fused by either recognizer.
+        passes.extend(cpu_sparse_preparation_passes());
+        passes
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
@@ -2539,8 +2546,13 @@ mod tests {
                 .map(|pass| pass.name().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert!(cpu.partition_preparation_passes().is_empty());
-        let ordinary = names(cpu.custom_passes());
+        let sparse = names(cpu.partition_preparation_passes());
+        assert_eq!(
+            sparse,
+            ["AffineGatherFusion", "DequantizePackedGatherFusion"]
+        );
+        let mut ordinary = sparse;
+        ordinary.extend(names(cpu.custom_passes()));
         let target = std::sync::Arc::new(CpuExecutionProvider::with_resources_and_backend(
             CpuMemoryResources::default(),
             crate::CpuBackend::Generic,
@@ -2568,9 +2580,30 @@ mod tests {
         assert!(!compute.iter().any(|name| preparation.contains(name)));
         let mut combined = preparation;
         combined.extend(compute);
+        // Sparse roots and directly decoded grouped banks do not compete;
+        // only the relative phase of the routed boundary changes.
+        for passes in [&combined, &ordinary] {
+            let grouped = passes
+                .iter()
+                .position(|name| name == "QuantizedGroupedFusion")
+                .unwrap();
+            let silu = passes
+                .iter()
+                .position(|name| name == "CpuSiluFusion")
+                .unwrap();
+            assert!(grouped < silu);
+            if let Some(softmax) = passes
+                .iter()
+                .position(|name| name == "SoftmaxFirstMoeFusion")
+            {
+                assert!(grouped < softmax && softmax < silu);
+            }
+        }
+        combined.sort();
+        ordinary.sort();
         assert_eq!(
             combined, ordinary,
-            "direct CPU arithmetic/pass order must be unchanged"
+            "each normalization must run exactly once"
         );
     }
 
@@ -3949,3 +3982,7 @@ mod graph_execution_context_tests {
         assert!(error.contains("probe compiler deliberately"), "{error}");
     }
 }
+
+#[cfg(test)]
+#[path = "provider/partition_tests.rs"]
+mod partition_tests;

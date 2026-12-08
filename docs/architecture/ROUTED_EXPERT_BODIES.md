@@ -420,3 +420,19 @@ actual target trace before interpreting performance: capability and partition
 cost determine which partitions the plugin accepts. Unsupported target expert
 programs remain errors; ordinary unclaimed graph nodes use the declared CPU
 fallback. This is synchronous execution and does not imply overlap.
+
+On a target with suitable memory sharing and packed grouped kernels, the probe
+also accepts `--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES
+STEP_ARENA_BYTES`. This selects ordinary plugin graph partitioning without the
+per-expert CPU cache wrapper. Bare GGUF import requires explicit Host arenas;
+unscoped plugin and CUDA selections still fail before source admission. Sparse
+gather preparation protects indirect table lookups, while standard grouped
+projections remain available to the plugin's capability matcher. Unclaimed
+operations retain explicit CPU fallback; inspect the actual compiled partitions
+and trace rather than assuming the whole graph executed on the target.
+
+Probe plan output also includes the source topology of each actual retained
+plugin partition (node IDs, edges, boundaries and packed metadata, without weight
+payloads). This permits a pre-forward audit that packed decoders and their
+consumers share a claim, and that a decoded bank has not become an external
+partition output. `--plan-only` exports this evidence without executing decode.
