@@ -87,8 +87,8 @@ successful handles until the host module is destroyed.
 
 ## Real decoder regression
 
-The optional decoder test uses the FP32 SmolLM2-135M-Instruct ONNX decoder
-export with `input_ids`, `attention_mask`, `position_ids`, and
+The packaged Session host includes an optional test using the FP32
+SmolLM2-135M-Instruct ONNX export with `input_ids`, `attention_mask`, `position_ids`, and
 `past_key_values.*` / `present.*` ports. Externalize its initializer data
 without changing the graph or weights using Python's `onnx` package. Run
 the shared decoder preparation script first to add inferred intermediate
