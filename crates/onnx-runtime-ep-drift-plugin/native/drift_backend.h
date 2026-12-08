@@ -490,6 +490,11 @@ nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps
                                    size_t rank, int32_t elements, int32_t element_bytes,
                                    char *error, size_t error_size);
 
+// Broadcast 1-, 2-, 4-, 8-, or 16-byte elements using positive BHWC shapes.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_word_expand(const int32_t *input, const int32_t *output,
+                              int32_t element_bytes, char *error, size_t error_size);
+
 // Range mode: 0 = FP32, 1 = INT32, 2 = INT64.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,

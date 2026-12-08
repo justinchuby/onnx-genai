@@ -208,6 +208,16 @@ jobs:
             grep -Fx "test $test ... ok" "$log"
             grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
           done
+          for test in word_expand_preserves_fp16_dynamic_broadcasts \
+              word_expand_preserves_fixed_width_patterns \
+              word_expand_handles_scalar_shape_and_empty_output word_expand_preserves_fp32_path \
+              word_expand_rejects_invalid_descriptors; do
+            log="drift-artifacts/$test.log"
+            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+              --test word_expand_dtypes -- "$test" --exact --ignored --nocapture | tee "$log"
+            grep -Fx "test $test ... ok" "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+          done
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib

@@ -688,6 +688,58 @@ fn run_word_fill(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn run_word_expand(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cases: &[(DataType, &[u8])] = &[
+        (DataType::Float16, &[0x00, 0x80, 0x01, 0x7d]),
+        (
+            DataType::Complex128,
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24, 25, 26, 27, 28, 29, 30, 31, 0xa0,
+            ],
+        ),
+    ];
+    for &(dtype, bytes) in cases {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let input = graph.create_named_value("input", dtype, static_shape([1, 2]));
+        let target = graph.create_named_value("target", DataType::Int64, static_shape([2]));
+        let output = graph.create_named_value("output", dtype, static_shape([3, 2]));
+        graph.add_input(input);
+        graph.add_input(target);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(input), Some(target)],
+            vec![output],
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()?;
+        if session.graph().nodes.len() != 1
+            || !session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused")
+        {
+            return Err(format!("expected one strict browser {dtype:?} Expand partition").into());
+        }
+        let input = Tensor::from_raw(dtype, vec![1, 2], bytes)?;
+        let target = Tensor::from_i64(&[2], &[3, 2])?;
+        let output = &session.run(&[("input", &input), ("target", &target)])?[0];
+        if output.dtype != dtype || output.shape != [3, 2] || output.as_bytes() != bytes.repeat(3) {
+            return Err(format!("strict browser {dtype:?} Expand changed element bits").into());
+        }
+    }
+    println!("PASS strict browser fixed-width Expand preserves element bits");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -889,6 +941,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_mean(provider.clone())?;
     run_packed_sqrt(provider.clone())?;
     run_word_fill(provider.clone())?;
+    run_word_expand(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)

@@ -7585,44 +7585,75 @@ nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
-                                   size_t rank, int32_t elements, int32_t element_bytes,
-                                   char *error, size_t error_size) {
+static NxrtDriftGraph *
+CompileWordIndexing(const int32_t *extents, const int32_t *steps, size_t rank,
+                    int32_t input_elements, int32_t elements, int32_t element_bytes,
+                    bool permutation, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     Channels(&elements, 1);
+    Channels(&input_elements, 1);
     if (rank > 30 || (rank != 0 && (!extents || !steps)) ||
-        (element_bytes != 1 && element_bytes != 2 &&
-         element_bytes != 4 && element_bytes != 8)) {
-      throw std::invalid_argument("ML Drift word permutation has invalid axes or element storage width");
+        (element_bytes != 1 && element_bytes != 2 && element_bytes != 4 &&
+         element_bytes != 8 && (permutation || element_bytes != 16))) {
+      throw std::invalid_argument(
+          permutation
+              ? "ML Drift word permutation has invalid axes or element storage width"
+              : "ML Drift word Expand has invalid shape axes or element width; provide a supported descriptor");
     }
-    std::vector<std::pair<int32_t, int32_t>> layout;
-    for (size_t axis = 0; axis < rank; ++axis) {
-      layout.emplace_back(steps[axis], extents[axis]);
-    }
-    std::sort(layout.begin(), layout.end());
-    int64_t span = 1;
-    for (const auto &[step, extent] : layout) {
-      if (step != span || extent <= 1 || span * extent > elements) {
-        throw std::invalid_argument("ML Drift word permutation axes must describe a dense permutation");
+    if (permutation) {
+      std::vector<std::pair<int32_t, int32_t>> layout;
+      for (size_t axis = 0; axis < rank; ++axis) {
+        layout.emplace_back(steps[axis], extents[axis]);
       }
-      span *= extent;
+      std::sort(layout.begin(), layout.end());
+      int64_t span = 1;
+      for (const auto &[step, extent] : layout) {
+        if (step != span || extent <= 1 || span * extent > elements) {
+          throw std::invalid_argument("ML Drift word permutation axes must describe a dense permutation");
+        }
+        span *= extent;
+      }
+      if (span != elements) {
+        throw std::invalid_argument("ML Drift word permutation axes disagree with the element count");
+      }
+    } else {
+      int64_t count = 1;
+      int64_t largest_source_index = 0;
+      for (size_t axis = 0; axis < rank; ++axis) {
+        const int64_t extent = extents[axis];
+        const int64_t step = steps[axis];
+        if (extent <= 1 || step < 0 || count > elements / extent) {
+          throw std::invalid_argument("ML Drift word Expand has invalid shape axes; use a representable broadcast");
+        }
+        count *= extent;
+        const int64_t contribution = (extent - 1) * step;
+        if (contribution >= input_elements ||
+            largest_source_index >= input_elements - contribution) {
+          throw std::invalid_argument("ML Drift word Expand shape indexes outside its input; use compatible shapes");
+        }
+        largest_source_index += contribution;
+      }
+      if (count != elements) {
+        throw std::invalid_argument("ML Drift word Expand axes disagree with the output shape; use compatible shapes");
+      }
     }
-    if (span != elements) {
-      throw std::invalid_argument("ML Drift word permutation axes disagree with the element count");
+    const int64_t source_words = (int64_t{input_elements} * element_bytes + 3) / 4;
+    const int64_t output_words = (int64_t{elements} * element_bytes + 3) / 4;
+    if (source_words > INT32_MAX - 3 || output_words > INT32_MAX - 3) {
+      throw std::invalid_argument(
+          permutation
+              ? "ML Drift word permutation exceeds GPU word index capacity"
+              : "ML Drift word Expand shape exceeds GPU word index capacity; reduce the shape");
     }
-    const int64_t word_count = (int64_t{elements} * element_bytes + 3) / 4;
-    if (word_count > INT32_MAX - 3) {
-      throw std::invalid_argument("ML Drift word permutation exceeds GPU word index capacity");
-    }
-    const BHWC shape(1, 1, 1, static_cast<int32_t>(word_count));
+    const BHWC source_shape(1, 1, 1, static_cast<int32_t>(source_words));
+    const BHWC output_shape(1, 1, 1, static_cast<int32_t>(output_words));
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(shape, DataType::kInt32);
-    const auto output = builder.AddTensor(shape, DataType::kInt32);
-    const int slices = (shape.c + 3) / 4;
+    const auto source = builder.AddTensor(source_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    const int slices = (output_shape.c + 3) / 4;
     const int grid_x = std::min(slices, 1024);
     const int rows = (slices + grid_x - 1) / grid_x;
     const int grid_y = std::min(rows, 1024);
@@ -7683,19 +7714,77 @@ MAIN_FUNCTION($0) {
   args.dst.Write(words, 0, 0, slice);
 }
 )";
-    builder.AddGpuOperation({source}, output, std::move(op), "onnx_word_permutation");
+    builder.AddGpuOperation({source}, output, std::move(op),
+                            permutation ? "onnx_word_permutation" : "onnx_word_expand");
     graph->inputs = {source.id};
     graph->outputs = {output.id};
-    graph->input_ports = {{shape, DataType::kInt32}};
-    graph->output_ports = {{shape, DataType::kInt32}};
+    graph->input_ports = {{source_shape, DataType::kInt32}};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
     GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift word permutation",
+    nxrt_drift::Check(permutation ? "Finalize ML Drift word permutation"
+                                  : "Finalize ML Drift word Expand",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
     graph->backend->Compile(options, model);
     return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
+                                   size_t rank, int32_t elements, int32_t element_bytes,
+                                   char *error, size_t error_size) {
+  return CompileWordIndexing(extents, steps, rank, elements, elements,
+                             element_bytes, true, error, error_size);
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_word_expand(const int32_t *input, const int32_t *output,
+                              int32_t element_bytes, char *error, size_t error_size) {
+  try {
+    if (!input || !output ||
+        (element_bytes != 1 && element_bytes != 2 &&
+         element_bytes != 4 && element_bytes != 8 && element_bytes != 16)) {
+      throw std::invalid_argument("ML Drift word Expand requires input/output shape descriptors and 1-, 2-, 4-, 8- or 16-byte elements; provide valid shapes and width");
+    }
+    int input_elements = 1;
+    int output_elements = 1;
+    for (int axis = 0; axis < 4; ++axis) {
+      if (input[axis] <= 0 || output[axis] <= 0 ||
+          (input[axis] != 1 && input[axis] != output[axis]) ||
+          input_elements > (INT32_MAX - 3) / input[axis] ||
+          output_elements > (INT32_MAX - 3) / output[axis]) {
+        throw std::invalid_argument("ML Drift word Expand needs positive, compatible shapes within GPU indexing limits; reduce or correct the shape");
+      }
+      input_elements *= input[axis];
+      output_elements *= output[axis];
+    }
+    if ((int64_t{input_elements} * element_bytes + 3) / 4 > INT32_MAX - 3 ||
+        (int64_t{output_elements} * element_bytes + 3) / 4 > INT32_MAX - 3) {
+      throw std::invalid_argument("ML Drift word Expand shape exceeds GPU word indexing limits; reduce the shape");
+    }
+    std::array<int32_t, 4> input_steps;
+    int stride = 1;
+    for (int axis = 3; axis >= 0; --axis) {
+      input_steps[axis] = stride;
+      stride *= input[axis];
+    }
+    std::vector<int32_t> extents;
+    std::vector<int32_t> steps;
+    for (int axis = 0; axis < 4; ++axis) {
+      if (output[axis] > 1) {
+        extents.push_back(output[axis]);
+        steps.push_back(input[axis] == 1 ? 0 : input_steps[axis]);
+      }
+    }
+    return CompileWordIndexing(extents.data(), steps.data(), extents.size(),
+                               input_elements, output_elements, element_bytes,
+                               false, error, error_size);
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
     return nullptr;

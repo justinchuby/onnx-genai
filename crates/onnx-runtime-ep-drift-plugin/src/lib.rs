@@ -242,6 +242,8 @@ struct Backend {
     compile_packed_mean: reduction::CompilePackedMean,
     compile_packed_unary: packed_unary::Compile,
     compile_word_fill: unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void,
+    compile_word_expand:
+        unsafe extern "C" fn(*const i32, *const i32, i32, *mut c_char, usize) -> *mut c_void,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
@@ -539,6 +541,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_word_fill: *library
                     .get(b"nxrt_drift_compile_word_fill")
+                    .map_err(symbol_error)?,
+                compile_word_expand: *library
+                    .get(b"nxrt_drift_compile_word_expand")
                     .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")
@@ -2130,7 +2135,14 @@ impl ExecutionProvider for DriftProvider {
                 return slice::supports(node, shapes, dtypes);
             }
             if is_expand(node, opset) || is_tile(node, opset) {
-                return dtypes == [DataType::Float32, DataType::Int64]
+                let dtype_supported = match dtypes {
+                    [DataType::Float32, DataType::Int64] => true,
+                    [data, DataType::Int64] if is_expand(node, opset) => {
+                        word_expand_width(*data).is_some()
+                    }
+                    _ => false,
+                };
+                return dtype_supported
                     && expand_input_shape(shapes).is_some()
                     && (!is_tile(node, opset) || shapes[1] == [shapes[0].len()]);
             }
@@ -2666,6 +2678,7 @@ impl ExecutionProvider for DriftProvider {
                 input_dims,
                 rank: shapes[1][0],
                 compiled: Mutex::new(None),
+                word_compiled: Mutex::new(None),
             }));
         }
         if is_cast_like(node, opset) {
@@ -3545,6 +3558,14 @@ fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
     }
 }
 
+fn word_expand_width(dtype: DataType) -> Option<usize> {
+    let width = dtype.byte_size();
+    (cfg!(target_endian = "little")
+        && dtype != DataType::Float32
+        && matches!(width, 1 | 2 | 4 | 8 | 16))
+    .then_some(width)
+}
+
 struct RepeatKernel {
     tile: bool,
     backend: Arc<Backend>,
@@ -3552,12 +3573,132 @@ struct RepeatKernel {
     input_dims: [i32; 4],
     rank: usize,
     compiled: Mutex<Option<DriftKernel>>,
+    word_compiled: Mutex<Option<(Vec<usize>, usize, DeviceGraph)>>,
+}
+
+impl RepeatKernel {
+    fn execute_word_expand(
+        &self,
+        input: &TensorView,
+        target: &TensorView,
+        outputs: &mut [TensorMut],
+        output_shape: &[usize],
+    ) -> Result<()> {
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift word Expand requires one output; provide a matching output tensor".into(),
+            ));
+        };
+        let width = word_expand_width(input.dtype).filter(|_| !self.tile).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift word Expand cannot use {:?}; choose a supported byte-aligned fixed-width dtype",
+                input.dtype
+            ))
+        })?;
+        if input.is_absent()
+            || output.is_absent()
+            || input.shape != self.input_shape
+            || output.shape != output_shape
+            || output.dtype != input.dtype
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || !input.device.is_host_accessible()
+            || !output.device.is_host_accessible()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift word Expand needs dense host-accessible {:?} tensors with shapes {:?} and {output_shape:?}; provide matching input and output buffers",
+                input.dtype, self.input_shape
+            )));
+        }
+        input.validate()?;
+        output.validate()?;
+        if output_shape.contains(&0) {
+            return Ok(());
+        }
+        let output_dims = expand_bhwc(output_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift word Expand cannot represent output shape {output_shape:?}; use at most four dimensions or a leading singleton for rank five"
+            ))
+        })?;
+        let input_bytes = input.byte_size();
+        let output_bytes = output.byte_size();
+        if input_bytes.div_ceil(4) > (i32::MAX - 3) as usize
+            || output_bytes.div_ceil(4) > (i32::MAX - 3) as usize
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift word Expand exceeds GPU word indexing limits; use smaller shapes".into(),
+            ));
+        }
+        let source = input.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
+        validate_disjoint_buffers("Expand", source, input_bytes, destination, output_bytes)?;
+        validate_disjoint_buffers(
+            "Expand shape",
+            target.data_ptr::<u8>(),
+            target.byte_size(),
+            destination,
+            output_bytes,
+        )?;
+        let mut cache = self.word_compiled.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift word Expand graph lock was poisoned; recreate the Session".into(),
+            )
+        })?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((shape, cached_width, graph))
+                if shape == output_shape && *cached_width == width =>
+            {
+                graph
+            }
+            _ => {
+                // SAFETY: both descriptors contain four checked dimensions and width is supported.
+                let handle = unsafe {
+                    (self.backend.compile_word_expand)(
+                        self.input_dims.as_ptr(),
+                        output_dims.as_ptr(),
+                        width as i32,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                &cache
+                    .insert((
+                        output_shape.to_vec(),
+                        width,
+                        DeviceGraph {
+                            handle: NonNull::new(handle)
+                                .ok_or_else(|| diagnostic("compile word Expand", &error))?,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .2
+            }
+        };
+        // SAFETY: the validated dense input and output are disjoint and live through the run.
+        unsafe {
+            let source = std::slice::from_raw_parts(source, input_bytes);
+            word_buffer::with_word_buffers(source, destination, output_bytes, |src, dst| {
+                let status = (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    [src.cast()].as_ptr(),
+                    [dst.cast()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                );
+                if status != 0 {
+                    return Err(diagnostic("execute word Expand", &error));
+                }
+                Ok(())
+            })
+        }
+    }
 }
 
 impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let operator = if self.tile { "Tile" } else { "Expand" };
-        let [_, target] = inputs else {
+        let [input, target] = inputs else {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift {operator} requires data and an INT64 shape parameter"
             )));
@@ -3573,6 +3714,9 @@ impl Kernel for RepeatKernel {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift {operator} requires a dense rank-one INT64 parameter"
             )));
+        }
+        if input.dtype != DataType::Float32 {
+            target.validate()?;
         }
         let values = if self.rank == 0 {
             &[]
@@ -3605,6 +3749,9 @@ impl Kernel for RepeatKernel {
             onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
                 .map_err(|error| EpError::KernelFailed(error.to_string()))?
         };
+        if input.dtype != DataType::Float32 {
+            return self.execute_word_expand(input, target, outputs, &output_shape);
+        }
         let output_dims = expand_bhwc(&output_shape).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift {operator} needs positive dimensions and a leading singleton for rank five: {output_shape:?}"
@@ -5529,6 +5676,110 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("overlap") && error.contains("separate valid buffers"));
+        Ok(())
+    }
+
+    #[test]
+    fn word_expand_admission_requires_byte_aligned_storage() {
+        for dtype in [
+            DataType::Int4,
+            DataType::Float4E2M1,
+            DataType::String,
+            DataType::Undefined,
+        ] {
+            assert!(word_expand_width(dtype).is_none(), "{dtype:?}");
+        }
+        for dtype in [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Complex64,
+            DataType::Complex128,
+        ] {
+            assert_eq!(
+                word_expand_width(dtype),
+                cfg!(target_endian = "little").then_some(dtype.byte_size()),
+                "{dtype:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift GPU backend library"]
+    fn word_expand_rejects_overlapping_views() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+
+        let backend_path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .ok_or("set NXRT_ML_DRIFT_BACKEND_LIBRARY to a built Drift GPU backend")?;
+        let kernel = RepeatKernel {
+            tile: false,
+            backend: Arc::new(Backend::load(Path::new(&backend_path))?),
+            input_shape: vec![1],
+            input_dims: [1; 4],
+            rank: 1,
+            compiled: Mutex::new(None),
+            word_compiled: Mutex::new(None),
+        };
+        let one = [1];
+        let three = [3];
+        let strides = [1];
+        let target_values = [3_i64];
+        let target = TensorView::new(
+            DevicePtr(target_values.as_ptr().cast()),
+            DataType::Int64,
+            &one,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut storage = [0x7d01_u16, 0, 0];
+        let input = TensorView::new(
+            DevicePtr(storage.as_ptr().cast()),
+            DataType::Float16,
+            &one,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut output = [TensorMut::new(
+            DevicePtrMut(storage.as_mut_ptr().cast()),
+            DataType::Float16,
+            &three,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        let error = kernel
+            .execute(&[input, target], &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlap") && error.contains("separate valid buffers"));
+
+        let input_values = [0x7d01_u16];
+        let input = TensorView::new(
+            DevicePtr(input_values.as_ptr().cast()),
+            DataType::Float16,
+            &one,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut shared_target = [3_i64];
+        let target = TensorView::new(
+            DevicePtr(shared_target.as_ptr().cast()),
+            DataType::Int64,
+            &one,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut output = [TensorMut::new(
+            DevicePtrMut(shared_target.as_mut_ptr().cast()),
+            DataType::Float16,
+            &three,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        let error = kernel
+            .execute(&[input, target], &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Expand shape") && error.contains("overlap"));
         Ok(())
     }
 

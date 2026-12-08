@@ -137,6 +137,9 @@ For byte-aligned numeric and Boolean values other than FP32, ConstantOfShape
 repeats the value bits, including FP16 and BF16, for runtime shapes through
 rank four on little-endian hosts. FP32 retains its existing expand path;
 complex, sub-byte and variable-width fill values are not claimed.
+Expand broadcasts byte-aligned fixed-width values other than FP32 without
+changing their bits, including FP16, BF16 and complex values, through rank
+four or rank five with a leading singleton. FP32 retains its existing path.
 CastLike preserves FP32 and INT64 values when their type already matches
 the template, and converts INT64 or BOOL to FP32. The output shape follows
 the data input.
