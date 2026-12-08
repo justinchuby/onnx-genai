@@ -66,6 +66,7 @@ mod packed_decode_inventory;
 mod packed_gather;
 mod packed_matmul;
 mod packed_ssm;
+mod packed_unary;
 mod paged_attention;
 mod qmoe;
 mod quantized_conv;
@@ -239,6 +240,7 @@ struct Backend {
     compile_broadcast: CompileBroadcast,
     compile_packed_binary: packed_binary::Compile,
     compile_packed_mean: reduction::CompilePackedMean,
+    compile_packed_unary: packed_unary::Compile,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
@@ -531,6 +533,9 @@ impl Backend {
                 compile_packed_mean: *library
                     .get(b"nxrt_drift_compile_packed_mean")
                     .map_err(symbol_error)?,
+                compile_packed_unary: *library
+                    .get(b"nxrt_drift_compile_packed_unary")
+                    .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")
                     .map_err(symbol_error)?,
@@ -604,6 +609,7 @@ const ADD_CODE: u32 = 0;
 const MUL_CODE: u32 = 1;
 const DIV_CODE: u32 = 2;
 const POW_CODE: u32 = 3;
+const SQRT_CODE: u32 = 8;
 const SUB_CODE: u32 = 29;
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
@@ -640,7 +646,13 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         "Sin" => (Lowering::Elementwise { code: 5, inputs: 1 }, 7),
         "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
         "Sigmoid" => (Lowering::Elementwise { code: 7, inputs: 1 }, 6),
-        "Sqrt" => (Lowering::Elementwise { code: 8, inputs: 1 }, 6),
+        "Sqrt" => (
+            Lowering::Elementwise {
+                code: SQRT_CODE,
+                inputs: 1,
+            },
+            6,
+        ),
         "Abs" => (
             Lowering::Elementwise {
                 code: 20,
@@ -2290,11 +2302,24 @@ impl ExecutionProvider for DriftProvider {
                         && (drift_shape(shapes).is_some()
                             || (inputs == 2 && broadcast_shape(shapes).is_some())))
                         || (inputs == 2 && packed_binary::supports(code, shapes, dtypes))
+                        || (inputs == 1 && packed_unary::supports(code, shapes, dtypes))
                 }
                 None => false,
             }
         });
         if !supported {
+            if matches!(
+                opcode(node, opset),
+                Some(Lowering::Elementwise {
+                    code: SQRT_CODE,
+                    inputs: 1
+                })
+            ) && dtypes == [DataType::BFloat16]
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift BF16 Sqrt cannot yet preserve subnormals on all GPUs; use FP16/FP32 or permit CPU fallback",
+                );
+            }
             if matches!(
                 opcode(node, opset),
                 Some(Lowering::Elementwise {
@@ -2974,7 +2999,12 @@ impl ExecutionProvider for DriftProvider {
                 kernel,
             ))
         } else {
-            Ok(kernel)
+            Ok(packed_unary::prepare(
+                code,
+                shapes,
+                Arc::clone(&self.backend),
+                kernel,
+            ))
         }
     }
 

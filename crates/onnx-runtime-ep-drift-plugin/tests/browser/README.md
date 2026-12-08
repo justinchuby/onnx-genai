@@ -75,7 +75,8 @@ fixed-width Trilu bits for odd shapes and dynamic diagonals, and checks a
 subnormal FP16 LogSoftmax output and NaN propagation. It checks FP16 and BF16
 binary arithmetic with odd-sized outputs, scalar broadcasting and subnormal
 rounding. It also checks FP16 ReduceMean with odd-sized tensors and bit-exact
-no-op behavior, and FP16 RMSNormalization with a BF16 scale and BF16 output.
+no-op behavior, FP16 Sqrt special values, and FP16 RMSNormalization with a BF16
+scale and BF16 output.
 It decodes PPM and CMYK JPEG 2000 and checks the runtime HWC shapes and exact
 RGB pixels. The GPU graphs submit hardware WebGPU work and map output buffers
 asynchronously.

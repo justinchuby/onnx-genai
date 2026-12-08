@@ -8240,6 +8240,42 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 } // namespace
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_unary(uint32_t op, int32_t elements, char *error,
+                                size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (op != NXRT_DRIFT_SQRT || elements <= 0 ||
+        elements > (std::numeric_limits<int>::max() - 3) / 4) {
+      throw std::invalid_argument(
+          "ML Drift FP16 unary operation requires a supported opcode and representable nonempty element count");
+    }
+    const BHWC shape(1, 1, 1, (elements + 1) / 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(shape, DataType::kInt32);
+    const auto values = UnpackFloat16Words(builder, source, elements, false);
+    const auto result = builder.Elementwise(values, UnaryOperation(op));
+    const auto output = PackFloat16Words(builder, result, elements, false);
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{shape, DataType::kInt32}};
+    graph->output_ports = {{shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift FP16 unary operation",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_packed_mean(const int32_t input[4], const int32_t geometry[4],
                                char *error, size_t error_size) {
   try {

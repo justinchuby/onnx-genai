@@ -305,6 +305,8 @@ inputs of rank up to four, alongside existing FP32 support. The FP16 path widens
 on the GPU, reduces in FP32, then rounds the result to FP16. A no-op reduction
 preserves the input bits. BF16 mean reductions are declined; use FP16/FP32 or
 permit CPU fallback.
+Sqrt also supports dense FP16 inputs on little-endian hosts. BF16 Sqrt is
+declined; use FP16/FP32 or permit CPU fallback.
 BitwiseAnd, BitwiseOr, BitwiseXor and BitwiseNot preserve signed and unsigned
 8-, 16-, 32- and 64-bit integer values. Binary forms support multidirectional
 broadcasting on static shapes up to rank four.

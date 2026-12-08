@@ -233,6 +233,11 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_packed_mean(const int32_t input[4], const int32_t geometry[4],
                                char *error, size_t error_size);
 
+// FP16 unary operations use packed 16-bit input/output words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_unary(uint32_t op, int32_t elements, char *error,
+                                size_t error_size);
+
 // Dense FP32 matrices use row-major [batch, rows, columns] storage.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,

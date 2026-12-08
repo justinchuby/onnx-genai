@@ -591,6 +591,55 @@ fn run_packed_mean(
     Ok(())
 }
 
+fn run_packed_sqrt(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bits = [0x0000_u16, 0x8000, 0x0001, 0x3c00, 0x4400, 0x7c00, 0xbc00];
+    let expected = [0x0000_u16, 0x8000, 0x0c00, 0x3c00, 0x4000, 0x7c00];
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let x = graph.create_named_value("x", DataType::Float16, static_shape([bits.len()]));
+    let y = graph.create_named_value("y", DataType::Float16, static_shape([bits.len()]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(x)], vec![y]));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    if session.graph().nodes.len() != 1
+        || !session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused")
+    {
+        return Err("expected one strict browser FP16 Sqrt partition".into());
+    }
+    let bytes = bits
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
+    let input = Tensor::from_raw(DataType::Float16, vec![bits.len()], &bytes)?;
+    let result = &session.run(&[("x", &input)])?[0];
+    let actual = result
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    if result.dtype != DataType::Float16
+        || result.shape != [bits.len()]
+        || actual.len() != bits.len()
+        || actual[..expected.len()] != expected
+        || actual[6] & 0x7c00 != 0x7c00
+        || actual[6] & 0x03ff == 0
+    {
+        return Err("strict browser FP16 Sqrt returned incorrect values".into());
+    }
+    println!("PASS strict browser FP16 Sqrt and special values");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -790,6 +839,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_trilu(provider.clone())?;
     run_packed_binary(provider.clone())?;
     run_packed_mean(provider.clone())?;
+    run_packed_sqrt(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)
