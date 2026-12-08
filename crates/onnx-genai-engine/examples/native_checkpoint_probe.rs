@@ -15,7 +15,9 @@ struct StaticOutputEstimate {
     host_intermediate_bytes_by_dtype: BTreeMap<String, u64>,
     plugin_packed_decode_bytes: u64,
     plugin_packed_decode_bytes_by_dtype: BTreeMap<String, u64>,
+    compiled_plugin_packed_decode_count: u64,
     unresolved_plugin_packed_decode_count: usize,
+    unverified_plugin_partition_count: usize,
     host_packed_weight_decode_count: usize,
     host_unclassified_packed_decode_count: usize,
     host_packed_decode_bytes: u64,
@@ -145,6 +147,10 @@ fn merge_partition_decode_estimate(
     use onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory;
     let (by_dtype, unresolved) = match actual {
         Some(PackedDecodeInventory::Known(inventory)) => {
+            estimate.compiled_plugin_packed_decode_count = estimate
+                .compiled_plugin_packed_decode_count
+                .checked_add(inventory.full_decode_count)
+                .context("compiled packed-decode count overflows; reduce the graph's node count")?;
             let by_dtype = [
                 (DataType::Float32, inventory.float32_bytes),
                 (DataType::Float16, inventory.float16_bytes),
@@ -175,6 +181,14 @@ fn merge_partition_decode_estimate(
             )
         }
     };
+    if !matches!(actual, Some(PackedDecodeInventory::Known(_))) {
+        estimate.unverified_plugin_partition_count = estimate
+            .unverified_plugin_partition_count
+            .checked_add(1)
+            .context(
+                "unverified plugin partition count overflows; reduce the graph's node count",
+            )?;
+    }
     for (dtype, bytes) in by_dtype {
         estimate.plugin_packed_decode_bytes = estimate
             .plugin_packed_decode_bytes
@@ -272,7 +286,16 @@ fn estimate_static_outputs(graph: &Graph) -> anyhow::Result<StaticOutputEstimate
             } else {
                 partition.compiled_inventory_issue =
                     Some("the plugin node has no retained source graph".into());
-                estimate.unresolved_plugin_packed_decode_count += 1;
+                estimate.unresolved_plugin_packed_decode_count = estimate
+                    .unresolved_plugin_packed_decode_count
+                    .checked_add(1)
+                    .context(
+                        "unresolved packed-decode count overflows; reduce the graph's node count",
+                    )?;
+                estimate.unverified_plugin_partition_count = estimate
+                    .unverified_plugin_partition_count
+                    .checked_add(1)
+                    .context("unverified plugin partition count overflows; reduce the graph's node count")?;
             }
         }
         if let Some(partition) = partition {
@@ -307,13 +330,17 @@ fn require_packed_plugin_weights(estimate: &StaticOutputEstimate) -> anyhow::Res
         estimate.host_packed_weight_decode_count == 0
             && estimate.host_unclassified_packed_decode_count == 0
             && estimate.plugin_packed_decode_bytes == 0
-            && estimate.unresolved_plugin_packed_decode_count == 0,
-        "plugin plan may materialize full decoded weights before forward: {} host initializer decode(s), {} unclassified host decode(s) ({} logical bytes total), {} plugin packed-decode bytes, and {} unresolved plugin decode(s); use native packed matmul or row-gather kernels for these partitions before retrying",
+            && estimate.compiled_plugin_packed_decode_count == 0
+            && estimate.unresolved_plugin_packed_decode_count == 0
+            && estimate.unverified_plugin_partition_count == 0,
+        "plugin plan may materialize full decoded weights before forward: {} host initializer decode(s), {} unclassified host decode(s) ({} logical bytes total), {} compiled plugin full-decode kernel(s) ({} logical bytes), {} unresolved plugin decode(s), and {} plugin partition(s) without verified compiled-decode inventory; use native packed matmul or row-gather kernels and a plugin that reports its compiled inventory before retrying",
         estimate.host_packed_weight_decode_count,
         estimate.host_unclassified_packed_decode_count,
         estimate.host_packed_decode_bytes,
+        estimate.compiled_plugin_packed_decode_count,
         estimate.plugin_packed_decode_bytes,
         estimate.unresolved_plugin_packed_decode_count,
+        estimate.unverified_plugin_partition_count,
     );
     Ok(())
 }
@@ -438,7 +465,9 @@ fn main() -> anyhow::Result<()> {
             require_full_graph, ..
         } = &mut device
         else {
-            anyhow::bail!("--require-full-graph requires --plugin; select an explicit plugin placement");
+            anyhow::bail!(
+                "--require-full-graph requires --plugin; select an explicit plugin placement"
+            );
         };
         *require_full_graph = true;
     }
@@ -948,6 +977,7 @@ mod tests {
         .unwrap();
         assert_eq!(fallback.plugin_packed_decode_bytes, 128);
         assert_eq!(fallback.unresolved_plugin_packed_decode_count, 1);
+        assert_eq!(fallback.unverified_plugin_partition_count, 1);
         assert_eq!(
             partition.compiled_inventory_issue.as_deref(),
             Some("unavailable")
@@ -968,6 +998,53 @@ mod tests {
         .unwrap();
         assert_eq!(boundary.plugin_packed_decode_bytes, 64);
         assert!(require_packed_plugin_weights(&boundary).is_err());
+    }
+
+    #[test]
+    fn packed_weight_guard_rejects_unverified_inventory_and_empty_full_decodes() {
+        use onnx_runtime_ep_api::abi::packed_decode_inventory::{
+            PackedDecodeBytes, PackedDecodeInventory,
+        };
+
+        for inventory in [
+            None,
+            Some(PackedDecodeInventory::Unknown("unavailable".into())),
+        ] {
+            let mut estimate = StaticOutputEstimate::default();
+            merge_partition_decode_estimate(
+                &mut estimate,
+                &StaticOutputEstimate::default(),
+                &mut PartitionOutputEstimate::default(),
+                inventory.as_ref(),
+            )
+            .unwrap();
+            let error = require_packed_plugin_weights(&estimate).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("1 plugin partition(s) without verified"),
+                "{error}"
+            );
+        }
+
+        let mut estimate = StaticOutputEstimate::default();
+        merge_partition_decode_estimate(
+            &mut estimate,
+            &StaticOutputEstimate::default(),
+            &mut PartitionOutputEstimate::default(),
+            Some(&PackedDecodeInventory::Known(PackedDecodeBytes {
+                full_decode_count: 1,
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        let error = require_packed_plugin_weights(&estimate).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1 compiled plugin full-decode kernel(s)"),
+            "{error}"
+        );
     }
 
     #[test]
