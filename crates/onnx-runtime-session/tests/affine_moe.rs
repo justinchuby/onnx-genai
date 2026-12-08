@@ -1,10 +1,9 @@
-use onnx_runtime_ir::{Attribute as A, DataType as D, Graph, Node, NodeId, ValueId, static_shape};
+use onnx_runtime_ir::{Attribute as A, DataType as D, Graph, Node, NodeId, static_shape};
 use onnx_runtime_ir::{dequantize_packed::Format, routed_moe::OP};
 use onnx_runtime_session::{InferenceSession, Tensor};
 
 use onnx_runtime_ort_testkit::routed_moe::{
-    Fixture, bank, encoded_bank, f32_const, fixture, fixture_banks, input, ints, op,
-    unfused_reference,
+    Fixture, fixture, fixture_banks, input, ints, unfused_reference,
 };
 
 #[test]
@@ -519,155 +518,7 @@ mod softmax_first {
     use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
     use onnx_runtime_optimizer::routed_moe::softmax_first::Fusion;
 
-    const OUTPUT: &str = "output";
-
-    fn fixture(
-        t: usize,
-        k: usize,
-        h: usize,
-        i: usize,
-        block: usize,
-        formats: [Option<Format>; 2],
-    ) -> Fixture {
-        let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 29);
-        let x = input(&mut g, "x", D::Float32, &[t, h]);
-        let logits = input(&mut g, "router", D::Float32, &[1, t, 3]);
-        let last = [("axis", A::Int(-1))];
-        let probability = op(&mut g, "Softmax", &[logits], D::Float32, &[1, t, 3], &last);
-        let flat_router = ints(&mut g, &[-1, 3]);
-        let flat_probability = op(
-            &mut g,
-            "Reshape",
-            &[probability, flat_router],
-            D::Float32,
-            &[t, 3],
-            &[],
-        );
-        let cast_float = [("to", A::Int(1))];
-        let probability = op(
-            &mut g,
-            "Cast",
-            &[flat_probability],
-            D::Float32,
-            &[t, 3],
-            &cast_float,
-        );
-        let k_value = ints(&mut g, &[k as i64]);
-        let routing = g.create_value(D::Float32, static_shape([t, k]));
-        let selected = g.create_value(D::Int64, static_shape([t, k]));
-        let mut node = Node::new(
-            NodeId(0),
-            "TopK",
-            vec![Some(probability), Some(k_value)],
-            vec![routing, selected],
-        );
-        node.attributes.insert("axis".into(), A::Int(-1));
-        let top = g.insert_node(node);
-        let routing = op(&mut g, "Cast", &[routing], D::Float32, &[t, k], &cast_float);
-        let [w1, w2] = [
-            (["w1", "s1", "z1"], 2 * i, h, formats[0]),
-            (["w2", "s2", "z2"], h, i, formats[1]),
-        ]
-        .map(|(names, width, depth, format)| {
-            if format.is_some() {
-                encoded_bank(&mut g, names, width, depth, format)
-            } else {
-                bank(&mut g, names, width, depth, block)
-            }
-        });
-        let trans = [("transB", A::Int(1))];
-        let first = op(
-            &mut g,
-            "GroupedMatMul",
-            &[x, w1, selected],
-            D::Float32,
-            &[t, k, 2 * i],
-            &trans,
-        );
-        let split = ints(&mut g, &[i as i64, i as i64]);
-        let gate = g.create_value(D::Float32, static_shape([t, k, i]));
-        let up = g.create_value(D::Float32, static_shape([t, k, i]));
-        let mut node = Node::new(
-            NodeId(0),
-            "Split",
-            vec![Some(first), Some(split)],
-            vec![gate, up],
-        );
-        node.attributes.insert("axis".into(), A::Int(-1));
-        g.insert_node(node);
-        let f = |g: &mut Graph, name, inputs: &[ValueId]| {
-            op(g, name, inputs, D::Float32, &[t, k, i], &[])
-        };
-        let neg = f(&mut g, "Neg", &[gate]);
-        let exp = f(&mut g, "Exp", &[neg]);
-        let one = f32_const(&mut g, 1.0);
-        let denom = f(&mut g, "Add", &[one, exp]);
-        let silu = f(&mut g, "Div", &[gate, denom]);
-        let act = f(&mut g, "Mul", &[silu, up]);
-        let act_shape = ints(&mut g, &[-1, i as i64]);
-        let id_shape = ints(&mut g, &[-1, 1]);
-        let act = op(
-            &mut g,
-            "Reshape",
-            &[act, act_shape],
-            D::Float32,
-            &[t * k, i],
-            &[],
-        );
-        let ids = op(
-            &mut g,
-            "Reshape",
-            &[selected, id_shape],
-            D::Int64,
-            &[t * k, 1],
-            &[],
-        );
-        let down = op(
-            &mut g,
-            "GroupedMatMul",
-            &[act, w2, ids],
-            D::Float32,
-            &[t * k, 1, h],
-            &trans,
-        );
-        let down_shape = ints(&mut g, &[-1, k as i64, h as i64]);
-        let down = op(
-            &mut g,
-            "Reshape",
-            &[down, down_shape],
-            D::Float32,
-            &[t, k, h],
-            &[],
-        );
-        let axis = ints(&mut g, &[2]);
-        let routing = op(
-            &mut g,
-            "Unsqueeze",
-            &[routing, axis],
-            D::Float32,
-            &[t, k, 1],
-            &[],
-        );
-        let weighted = op(&mut g, "Mul", &[down, routing], D::Float32, &[t, k, h], &[]);
-        let axis = ints(&mut g, &[1]);
-        let output = op(
-            &mut g,
-            "ReduceSum",
-            &[weighted, axis],
-            D::Float32,
-            &[t, h],
-            &[("keepdims", A::Int(0))],
-        );
-        g.value_mut(output).name = Some(OUTPUT.into());
-        g.add_output(output);
-        Fixture {
-            graph: g,
-            selected,
-            banks: [w1, w2],
-            top,
-        }
-    }
+    use onnx_runtime_ort_testkit::routed_moe::softmax_first_fixture;
 
     fn rewrite(graph: &mut Graph) {
         let ctx = PassContext::new();
@@ -677,7 +528,7 @@ mod softmax_first {
 
     fn dynamic_softmax_fixture(k: usize, formats: [Option<Format>; 2]) -> Fixture {
         use onnx_runtime_ir::{Dim, SymbolConstraints, SymbolId};
-        let mut f = fixture(5, k, 32, 32, 16, formats);
+        let mut f = softmax_first_fixture(5, k, 32, 32, 16, formats);
         for (id, name) in [(0, "tokens"), (1, "routes")] {
             f.graph.symbol_constraints.insert(
                 SymbolId(id),
@@ -1247,7 +1098,7 @@ mod softmax_first {
                 banks,
                 selected,
                 ..
-            } = fixture(t, k, h, i, block, [None; 2]);
+            } = softmax_first_fixture(t, k, h, i, block, [None; 2]);
             let ids = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
             for id in ids {
                 graph
@@ -1429,7 +1280,7 @@ mod softmax_first {
             let i = formats[1].map_or(32, |f| f.block().0);
             let Fixture {
                 mut graph, banks, ..
-            } = fixture(t, 2, h, i, 16, formats);
+            } = softmax_first_fixture(t, 2, h, i, 16, formats);
             for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
                 graph
                     .value_mut(id)
@@ -1534,7 +1385,7 @@ mod softmax_first {
         for variant in 0..3 {
             let Fixture {
                 mut graph, banks, ..
-            } = fixture(2, 2, 32, 32, 16, [Some(Format::Q4_0); 2]);
+            } = softmax_first_fixture(2, 2, 32, 32, 16, [Some(Format::Q4_0); 2]);
             if variant == 0 {
                 let decode = graph.value(banks[0]).producer.unwrap();
                 let rounded = graph.create_value(D::Float16, graph.value(banks[0]).shape.clone());
@@ -1617,7 +1468,7 @@ mod softmax_first {
             for t in [0, 1] {
                 let Fixture {
                     mut graph, banks, ..
-                } = fixture(t, 2, 32, 32, 16, formats);
+                } = softmax_first_fixture(t, 2, 32, 32, 16, formats);
                 for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
                     graph
                         .value_mut(id)
@@ -1667,7 +1518,7 @@ mod softmax_first {
     fn odd_affine_and_packed_banks_share_the_same_softmax_first_operation() {
         let Fixture {
             mut graph, banks, ..
-        } = fixture(1, 2, 5, 160, 5, [None, Some(Format::Q4_0)]);
+        } = softmax_first_fixture(1, 2, 5, 160, 5, [None, Some(Format::Q4_0)]);
         for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
             graph
                 .value_mut(id)
@@ -1739,9 +1590,217 @@ mod softmax_first {
         }
     }
 
+    fn preserve_projections(graph: &mut Graph) {
+        Fusion::new(|_, _| true)
+            .preserve_placeable_projections()
+            .run(graph, &PassContext::new())
+            .unwrap();
+    }
+
+    fn projection_count(graph: &Graph) -> usize {
+        graph
+            .nodes
+            .values()
+            .filter(|node| {
+                node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+                    && matches!(
+                        node.op_type.as_str(),
+                        onnx_runtime_ir::quantized_grouped::OP
+                            | onnx_runtime_ir::quantized_grouped::PACKED_OP
+                    )
+            })
+            .count()
+    }
+
+    #[test]
+    fn placement_preserves_both_original_affine_packed_and_mixed_projection_stages() {
+        for formats in [
+            [None, None],
+            [Some(Format::Q4_0), None],
+            [None, Some(Format::Q8_0)],
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+        ] {
+            for dynamic in [false, true] {
+                let mut graph = if dynamic {
+                    dynamic_softmax_fixture(2, formats).graph
+                } else {
+                    softmax_first_fixture(8, 2, 32, 32, 16, formats).graph
+                };
+                QuantizedGroupedFusion
+                    .run(&mut graph, &PassContext::new())
+                    .unwrap();
+                assert_eq!(projection_count(&graph), 2, "{formats:?}");
+                let before = format!("{:?}", graph.nodes);
+                let mut ordinary = graph.clone();
+                Fusion::new(|_, _| true)
+                    .run(&mut ordinary, &PassContext::new())
+                    .unwrap();
+                assert_eq!(
+                    ordinary
+                        .nodes
+                        .values()
+                        .filter(|node| node.op_type == OP)
+                        .count(),
+                    1
+                );
+                preserve_projections(&mut graph);
+                assert_eq!(
+                    format!("{:?}", graph.nodes),
+                    before,
+                    "source nodes/edges/attributes changed: {formats:?}, dynamic={dynamic}"
+                );
+                assert_eq!(projection_count(&graph), 2);
+                assert!(!graph.nodes.values().any(|node| node.op_type == OP));
+                for operation in ["Softmax", "TopK", "Exp", "Split", "ReduceSum"] {
+                    assert_eq!(
+                        graph
+                            .nodes
+                            .values()
+                            .filter(|node| node.op_type == operation)
+                            .count(),
+                        1,
+                        "{operation}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn placement_keeps_native_whole_fusion_if_either_projection_is_not_exportable() {
+        for (h, i, block, formats) in [
+            (16, 18, 2, [None, None]),
+            (32, 18, 2, [Some(Format::Q4_0), None]),
+            (18, 32, 2, [None, Some(Format::Q8_0)]),
+        ] {
+            let mut graph = softmax_first_fixture(2, 2, h, i, block, formats).graph;
+            QuantizedGroupedFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(projection_count(&graph), 2);
+            preserve_projections(&mut graph);
+            assert_eq!(
+                graph
+                    .nodes
+                    .values()
+                    .filter(|node| node.op_type == OP)
+                    .count(),
+                1,
+                "H={h}, I={i}, {formats:?}"
+            );
+            assert_eq!(projection_count(&graph), 0);
+            assert!(!graph.nodes.values().any(|node| node.op_type == "TopK"));
+        }
+    }
+
+    #[test]
+    fn placement_mode_does_not_bypass_source_routing_or_observability_guards() {
+        for variant in ["smallest", "observable_routes", "wrong_softmax_axis"] {
+            let Fixture {
+                mut graph,
+                selected,
+                top,
+                ..
+            } = softmax_first_fixture(2, 2, 32, 32, 16, [None; 2]);
+            match variant {
+                "smallest" => {
+                    graph
+                        .node_mut(top)
+                        .attributes
+                        .insert("largest".into(), A::Int(0));
+                }
+                "observable_routes" => graph.add_output(selected),
+                "wrong_softmax_axis" => {
+                    let id = graph
+                        .nodes
+                        .values()
+                        .find(|n| n.op_type == "Softmax")
+                        .unwrap()
+                        .id;
+                    graph
+                        .node_mut(id)
+                        .attributes
+                        .insert("axis".into(), A::Int(1));
+                }
+                _ => unreachable!(),
+            }
+            QuantizedGroupedFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let before = format!("{:?}", graph.nodes);
+            preserve_projections(&mut graph);
+            assert_eq!(format!("{:?}", graph.nodes), before, "{variant}");
+            assert!(!graph.nodes.values().any(|node| node.op_type == OP));
+        }
+    }
+
+    #[test]
+    fn preserved_stages_match_full_source_for_dynamic_empty_threshold_and_nonfinite_rows() {
+        use std::sync::Arc;
+        for formats in [
+            [None, None],
+            [Some(Format::Q4_0), None],
+            [None, Some(Format::Q8_0)],
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+        ] {
+            let Fixture {
+                mut graph, banks, ..
+            } = dynamic_softmax_fixture(2, formats);
+            // CPU provider preparation runs even at optimization=none. Keep
+            // the complete Exp observable to pin this numeric projection
+            // oracle independently of the configured-cache tests.
+            let exponential = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == "Exp")
+                .unwrap()
+                .outputs[0]
+                .unwrap();
+            graph.add_output(exponential);
+            let mut reference =
+                InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+            QuantizedGroupedFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            preserve_projections(&mut graph);
+            assert_eq!(projection_count(&graph), 2);
+            let mut staged = InferenceSession::builder()
+                .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
+                .option("optimization", "none")
+                .build()
+                .unwrap();
+            assert_eq!(projection_count(staged.graph()), 2);
+            for t in [0, 1, 7, 8, 9, 0, 1] {
+                let mut tensors = encoded_inputs(t, 32, 32, formats);
+                tensors[0].1 = Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                tensors[1].1 = Tensor::from_f32(&[1, t, 3], &tensors[1].1.to_vec_f32()).unwrap();
+                let args = tensors
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value))
+                    .collect::<Vec<_>>();
+                let expected = reference.run(&args).unwrap();
+                let actual = staged.run(&args).unwrap();
+                assert_eq!(actual[0].shape, [t, 32]);
+                assert_eq!(actual[1].shape, [t, 2, 32]);
+                for (a, b) in actual[1].to_vec_f32().iter().zip(expected[1].to_vec_f32()) {
+                    assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+                }
+                let expected = expected[0].to_vec_f32();
+                let actual = actual[0].to_vec_f32();
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert!(
+                        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                        "T={t}, {formats:?}: {a:?} != {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn softmax_first_moe_admission() {
-        let mut accepted = fixture(2, 2, 16, 32, 16, [None; 2]).graph;
+        let mut accepted = softmax_first_fixture(2, 2, 16, 32, 16, [None; 2]).graph;
         assert_eq!(accepted.opset_imports.len(), 1);
         assert_eq!(accepted.opset_imports.get(""), Some(&29));
         assert!(accepted.nodes.values().all(Node::is_default_domain));
@@ -1765,7 +1824,7 @@ mod softmax_first {
                 selected,
                 top,
                 ..
-            } = fixture(2, 2, 16, 32, 16, [None; 2]);
+            } = softmax_first_fixture(2, 2, 16, 32, 16, [None; 2]);
             match variant {
                 "smallest" => {
                     graph
@@ -1817,7 +1876,7 @@ mod softmax_first {
 
     #[test]
     fn softmax_first_preserves_packed_projections_outside_affine_target() {
-        let mut graph = fixture(2, 2, 16, 32, 16, [None; 2]).graph;
+        let mut graph = softmax_first_fixture(2, 2, 16, 32, 16, [None; 2]).graph;
         let ctx = PassContext::new();
         QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
         let id = graph
@@ -1891,7 +1950,7 @@ mod softmax_first {
         drop(plugin);
 
         for (t, poison) in [(1, false), (4, false), (1, true)] {
-            let Fixture { graph, banks, .. } = fixture(t, 2, 16, 32, 16, [None; 2]);
+            let Fixture { graph, banks, .. } = softmax_first_fixture(t, 2, 16, 32, 16, [None; 2]);
             let mut reference =
                 InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
             assert!(

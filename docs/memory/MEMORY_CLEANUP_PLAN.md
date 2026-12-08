@@ -4811,3 +4811,21 @@ cannot be constructed as a finalized lazy bank. CUDA finalization consumes this
 same group decision. Resident groups retain executor-owned dormant kernel
 producers but acquire no armed bitmap, residency reservation or end-of-Run
 telemetry requirement; complete lazy groups retain the strict existing checks.
+
+
+### Softmax-first standard graph expert placement
+
+Cached expert placement now preserves fully matched standard softmax-first
+regions when both original grouped projections export complete tensor programs.
+This reuses independent affine/packed projection caches and strict full-body
+claims. One original TopK supplies both projection IDs and the final probability
+weights; the full occurrence-shaped Exp and original weighted ReduceSum remain
+in the standard graph. Ordinary CPU/CUDA fusion, closure/admission checks and
+whole native fusion for non-exportable source geometry remain in place.
+
+This keeps existing node-level workspace and intermediate lifetimes rather
+than adding a staged execution API or per-expert grants. The two projections
+have distinct grouping snapshots/caches, not a shared layer-wide loan. Authored
+private SoftmaxFirstRoutedMoE nodes still use their native CPU capability;
+standard source preservation does not implement a complete private expert-body
+exporter, selective paging, persistent device residency or asynchronous overlap.

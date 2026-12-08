@@ -365,6 +365,36 @@ therefore does not by itself add residency guards, selective bank paging,
 device placement or overlap. Those steps must preserve the same probability,
 activation and reduction contracts without a second routing authority.
 
+## Softmax-first standard projection placement
+
+When Cached expert placement is configured, CPU preparation retains a fully
+matched standard softmax-first region if both original grouped projections can
+export complete expert programs. The existing logical-geometry, target-admission
+and closed-region checks still run before this choice. If either source
+projection cannot export exactly, ordinary whole-region native fusion remains
+available. Ordinary CPU and CUDA fusion configuration is unchanged.
+
+The original full-axis Softmax and one TopK stay in the source graph. Both
+projections consume that TopK's indices (the down projection uses the original
+flattening reshape), while the selected probability values reach the original
+weighted reduction. Split, Neg, complete occurrence-shaped Exp, Add, Div, Mul
+and ordered ReduceSum retain their original graph positions. Activation is
+never evaluated separately for each expert; zero and non-finite weights are
+not masked or renormalized. Each target receives the complete exported
+projection graph through the existing strict tensor-body claim/compiler path.
+
+First and down projections use independent existing encoded-operand caches,
+route grouping, bounded staging and workspace lifetimes. This is one TopK
+routing authority, not one shared ExpertRoutes object or a single whole-layer
+workspace loan. Standard intermediate tensors remain live according to normal
+Session liveness, so this path is not a claim of lower peak memory or faster
+inference. Cache limits remain per compiled projection specialization. It adds
+no per-expert quota API, asynchronous overlap or selective paging.
+
+This path preserves standard source graphs; it does not expand authored private
+SoftmaxFirstRoutedMoE nodes or add a complete SoftmaxFirst expert-body exporter.
+StaticEligible and EstimatedCosts retain their existing native fusion behavior.
+
 ## Engine hybrid expert placement
 
 `NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a

@@ -673,3 +673,6 @@ mod packed_projection;
 
 #[path = "cache_selection/affine_projection.rs"]
 mod affine_projection;
+
+#[path = "cache_selection/softmax_first.rs"]
+mod softmax_first;
