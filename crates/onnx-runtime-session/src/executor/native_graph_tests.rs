@@ -1315,6 +1315,16 @@ fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_matches_unfused_reference() {
+    check_whole_packed_moe(false);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_reuses_fixed_encoded_banks() {
+    check_whole_packed_moe(true);
+}
+
+fn check_whole_packed_moe(fixed_banks: bool) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     let fixture = fixture_banks(
         3,
@@ -1322,22 +1332,97 @@ fn mlx_whole_packed_moe_matches_unfused_reference() {
         64,
         [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
     );
-    let graph = fixture.graph;
-    let host = provider(Arc::new(WeightStore::new()));
+    let original = fixture.graph;
+    let mut graph = original.clone();
+    if fixed_banks {
+        let initial = whole_packed_moe_inputs(&original, 0, 0);
+        let bank_ids: Vec<_> = graph
+            .inputs
+            .iter()
+            .copied()
+            .filter(|&id| {
+                graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with('w'))
+            })
+            .collect();
+        assert_eq!(bank_ids.len(), 2);
+        for id in &bank_ids {
+            let value = graph.value(*id);
+            let tensor = &initial
+                .iter()
+                .find(|(name, _)| Some(name) == value.name.as_ref())
+                .unwrap()
+                .1;
+            graph.set_initializer(
+                *id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    value.dtype,
+                    onnx_runtime_ir::as_static_shape(&value.shape).unwrap(),
+                    tensor.as_bytes().to_vec(),
+                ))),
+            );
+        }
+        graph.set_inputs(
+            graph
+                .inputs
+                .iter()
+                .copied()
+                .filter(|id| !bank_ids.contains(id))
+                .collect(),
+        );
+    }
+    use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        256 << 20,
+        0,
+    )));
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(
+                    onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap(),
+    );
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the production MLX library");
+    let resources = {
+        let factory =
+            onnx_runtime_ep_api::abi::native_arena::NativeArenaFactory::load(&path).unwrap();
+        let domain = host.resource_domain().unwrap().clone();
+        let funding = domain.funding(DeviceKey::HOST).unwrap();
+        let scopes = [
+            ResourceClass::Weights,
+            ResourceClass::SessionWorkspace,
+            ResourceClass::StepWorkspace,
+        ]
+        .into_iter()
+        .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+        .collect();
+        Arc::new(ExecutionResources::new(domain, scopes).unwrap())
+    };
     let ep = Arc::new(
         crate::PluginExecutionProvider::new(path.into(), None, "mlx_whole_moe", "mlx", host)
             .unwrap()
             .without_cpu_fallback(),
     );
     let mut reference =
-        crate::InferenceSession::from_graph(unfused_reference(&graph, fixture.banks)).unwrap();
-    let mut target = crate::InferenceSession::builder()
+        crate::InferenceSession::from_graph(unfused_reference(&original, fixture.banks)).unwrap();
+    let mut builder = crate::InferenceSession::builder()
         .model_graph(graph.clone(), Arc::new(WeightStore::new()))
         .execution_provider(ep)
-        .option("optimization", "basic")
-        .build()
-        .unwrap();
+        .option("optimization", "basic");
+    builder = builder.execution_resources(resources);
+    let mut target = builder.build().unwrap();
     assert_eq!(
         target.graph().nodes.len(),
         1,
@@ -1353,7 +1438,12 @@ fn mlx_whole_packed_moe_matches_unfused_reference() {
     let fused = target.graph().nodes.values().next().unwrap();
     let source = crate::plugin_provider::plugin_shape_graph(fused)
         .expect("inspect the actual compiled partition's retained source");
-    for (op, count) in [("TopK", 1), ("GroupedMatMul", 2), ("ReduceSum", 1)] {
+    for (op, count) in [
+        ("TopK", 1),
+        ("GroupedMatMul", 2),
+        ("DequantizePacked", 2),
+        ("ReduceSum", 1),
+    ] {
         assert_eq!(
             source
                 .nodes
@@ -1365,51 +1455,19 @@ fn mlx_whole_packed_moe_matches_unfused_reference() {
         );
     }
     for generation in 0..3 {
-        let inputs: Vec<_> = graph
-            .inputs
-            .iter()
-            .map(|&id| {
-                let value = graph.value(id);
-                let name = value.name.clone().unwrap();
-                let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
-                let count = shape.iter().product::<usize>();
-                let tensor = if value.dtype == DataType::Float32 {
-                    let values: Vec<_> = (0..count)
-                        .map(|i| {
-                            if name == "router" {
-                                [
-                                    [4., 3., -2., 4., -2., 3., -2., 4., 3.],
-                                    [-2., 4., 3., 4., 3., -2., 4., -2., 3.],
-                                    [4., -2., 3., -2., 4., 3., 4., 3., -2.],
-                                ][generation][i]
-                            } else if name.starts_with('s') {
-                                0.01 * (1 + (i + generation) % 5) as f32
-                            } else {
-                                0.25 + (i % 7) as f32 * 0.03125 + generation as f32 * 0.015625
-                            }
-                        })
-                        .collect();
-                    Tensor::from_f32(&shape, &values).unwrap()
-                } else {
-                    // Valid GGUF Q4_0 blocks: f16 scale followed by packed nibbles.
-                    let mut bytes = Vec::with_capacity(count);
-                    for block in 0..count / 18 {
-                        bytes.extend_from_slice(&0x1800u16.to_le_bytes());
-                        for k in 0..16 {
-                            let low = 9 + (block + k + generation) % 3;
-                            let high = 9 + (block + k + generation + 1) % 3;
-                            bytes.push(((high << 4) | low) as u8);
-                        }
-                    }
-                    assert_eq!(bytes.len(), count);
-                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
-                };
-                (name, tensor)
-            })
-            .collect();
+        let inputs = whole_packed_moe_inputs(
+            &original,
+            generation,
+            if fixed_banks { 0 } else { generation },
+        );
         let borrowed: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
         let expected = reference.run(&borrowed).unwrap();
-        let actual = target.run(&borrowed).unwrap();
+        let runtime: Vec<_> = borrowed
+            .iter()
+            .copied()
+            .filter(|(name, _)| !fixed_banks || *name == "x" || *name == "router")
+            .collect();
+        let actual = target.run(&runtime).unwrap();
         let expected = expected[0].to_vec_f32();
         let actual = actual[0].to_vec_f32();
         assert_eq!(actual.len(), expected.len());
@@ -1421,4 +1479,53 @@ fn mlx_whole_packed_moe_matches_unfused_reference() {
             );
         }
     }
+}
+
+fn whole_packed_moe_inputs(
+    graph: &Graph,
+    generation: usize,
+    bank_generation: usize,
+) -> Vec<(String, Tensor)> {
+    graph
+        .inputs
+        .iter()
+        .map(|&id| {
+            let value = graph.value(id);
+            let name = value.name.clone().unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let count = shape.iter().product::<usize>();
+            let tensor = if value.dtype == DataType::Float32 {
+                let values: Vec<_> = (0..count)
+                    .map(|i| {
+                        if name == "router" {
+                            [
+                                [4., 3., -2., 4., -2., 3., -2., 4., 3.],
+                                [-2., 4., 3., 4., 3., -2., 4., -2., 3.],
+                                [4., -2., 3., -2., 4., 3., 4., 3., -2.],
+                            ][generation][i]
+                        } else if name.starts_with('s') {
+                            0.01 * (1 + (i + generation) % 5) as f32
+                        } else {
+                            0.25 + (i % 7) as f32 * 0.03125 + generation as f32 * 0.015625
+                        }
+                    })
+                    .collect();
+                Tensor::from_f32(&shape, &values).unwrap()
+            } else {
+                // Valid GGUF Q4_0 blocks: f16 scale followed by packed nibbles.
+                let mut bytes = Vec::with_capacity(count);
+                for block in 0..count / 18 {
+                    bytes.extend_from_slice(&0x1800u16.to_le_bytes());
+                    for k in 0..16 {
+                        let low = 9 + (block + k + bank_generation) % 3;
+                        let high = 9 + (block + k + bank_generation + 1) % 3;
+                        bytes.push(((high << 4) | low) as u8);
+                    }
+                }
+                assert_eq!(bytes.len(), count);
+                Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+            };
+            (name, tensor)
+        })
+        .collect()
 }

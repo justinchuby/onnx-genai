@@ -23,4 +23,9 @@ assert len(summaries) == 1
 summary = summaries[0]
 assert summary["path_eager"] == 3
 assert summary["path_general"] == summary["path_decode"] == summary["path_prefill"] == 0
-print("PASS: one complete MLX partition; three eager executions; numeric oracle test passed")
+regions = [event["args"] for event in trace if event.get("name") == "mlx.region[general]"]
+assert len(regions) == 18
+assert sum(region["cache"] == "MISS" for region in regions) == 6
+assert sum(region["cache"] == "HIT" for region in regions) == 12
+assert all(region["packed_nodes"] == 0 for region in regions)
+print("PASS: one MLX partition; three outer eager runs; six internal regions, twelve warm hits")
