@@ -32,7 +32,7 @@ impl ExternalMappingAdmission for Policy {
     ) -> Result<Box<dyn ExternalMappingLease>, SourceCheckError> {
         let bytes = usize::try_from(bytes)?;
         self.active
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 n.checked_add(bytes).filter(|n| *n <= self.limit)
             })
             .map_err(|_| std::io::Error::other("opened mapping quota denied"))?;

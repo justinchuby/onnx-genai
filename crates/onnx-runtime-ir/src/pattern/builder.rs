@@ -201,7 +201,7 @@ impl PatternBuilder {
     pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let owner = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .unwrap_or(0);
         Self {
             owner,

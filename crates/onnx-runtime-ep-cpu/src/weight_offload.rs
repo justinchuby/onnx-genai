@@ -149,7 +149,7 @@ impl WeightOffloadMetrics {
     pub fn record_bytes_read(&self, bytes: usize) -> Result<(), &'static str> {
         let bytes = u64::try_from(bytes).map_err(|_| "mmap read byte count overflow")?;
         self.bytes_read_from_mmap
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 total.checked_add(bytes)
             })
             .map_err(|_| "mmap read byte total overflow")?;
@@ -183,7 +183,7 @@ impl WeightOffloadMetrics {
     pub fn record_host_cache_evictions(&self, count: usize) -> Result<(), &'static str> {
         let count = u64::try_from(count).map_err(|_| "host-cache eviction count overflow")?;
         self.host_cache_evictions
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 total.checked_add(count)
             })
             .map_err(|_| "host-cache eviction total overflow")?;
@@ -351,7 +351,7 @@ fn adjust_gauge(
     if current >= previous {
         let delta = current - previous;
         let old = gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 total.checked_add(delta)
             })
             .map_err(|_| overflow)?;
@@ -359,7 +359,7 @@ fn adjust_gauge(
     } else {
         let delta = previous - current;
         let old = gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 total.checked_sub(delta)
             })
             .map_err(|_| underflow)?;
@@ -369,7 +369,7 @@ fn adjust_gauge(
 
 fn subtract_gauge_saturating(gauge: &AtomicU64, delta: u64) {
     gauge
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
             Some(total.saturating_sub(delta))
         })
         .expect("saturating gauge subtraction always succeeds");

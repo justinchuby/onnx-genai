@@ -1550,13 +1550,14 @@ mod tests {
         }
 
         let materialized = cache.materialize_sequence(seq).unwrap();
-        for layer in 0..configs.len() {
+        assert_eq!(materialized.layers.len(), configs.len());
+        for (layer, dense) in materialized.layers.iter().enumerate() {
             let expected_k = expected_head_major(&configs, &tokens, layer, false);
             let expected_v = expected_head_major(&configs, &tokens, layer, true);
             // FP8 is lossy; assert within a relative tolerance of the max value.
             let tolerance = expected_k.iter().cloned().fold(0.0_f32, f32::max) * 0.1;
-            assert_close(&materialized.layers[layer].key, &expected_k, tolerance);
-            assert_close(&materialized.layers[layer].value, &expected_v, tolerance);
+            assert_close(&dense.key, &expected_k, tolerance);
+            assert_close(&dense.value, &expected_v, tolerance);
         }
     }
 
@@ -3072,8 +3073,8 @@ mod tests {
         // written, and must match the materialized dense tensors element for
         // element (the accessor is the zero-copy equivalent of materialize).
         let materialized = cache.materialize_sequence(seq).unwrap();
-        for layer_idx in 0..2 {
-            let geom = &materialized.layers[layer_idx];
+        assert_eq!(materialized.layers.len(), 2);
+        for (layer_idx, geom) in materialized.layers.iter().enumerate() {
             for (kind, dense) in [(KvKind::Key, &geom.key), (KvKind::Value, &geom.value)] {
                 for head in 0..geom.num_kv_heads {
                     for position in 0..5 {
