@@ -131,24 +131,18 @@ impl OptimizationPass for ConstantFolding {
                 if unresolved.remove(&nid).is_none() || !graph.nodes.contains(nid) {
                     continue;
                 }
-                let (out, folded) = {
-                    let node = graph.node(nid);
-                    (
-                        node.outputs[0],
-                        fold_node(graph, node, &mut dense_elements_left),
-                    )
-                };
-                let Some(tensor) = folded else { continue };
-                let Some(out) = out else { continue };
-
-                // Only fold outputs that are still needed (have a consumer or
-                // are graph outputs); dead outputs are DCE's job and folding
-                // them would leave a stale initializer referencing a GC'd id.
-                let needed = graph.outputs.contains(&out)
-                    || graph.try_value(out).is_some_and(|_| graph.has_uses(out));
-                if !needed {
+                let node = graph.node(nid);
+                let Some(out) = node.outputs[0] else { continue };
+                // Leave unused outputs for DCE without spending fold budget on them.
+                if !graph
+                    .try_value(out)
+                    .is_some_and(|value| value.is_graph_output || graph.has_uses(out))
+                {
                     continue;
                 }
+                let Some(tensor) = fold_node(graph, node, &mut dense_elements_left) else {
+                    continue;
+                };
 
                 graph.remove_node(nid);
                 // The output survives because it is needed; retype it to the
@@ -1994,6 +1988,35 @@ mod tests {
         );
         assert!(inline_const(&graph, outputs[dense_count]).is_none());
         assert!(inline_const(&graph, small).is_some());
+    }
+
+    #[test]
+    fn dead_dense_folds_leave_budget_for_live_outputs() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let shape = const_init(&mut graph, "shape", vec![2], &[256, 256]);
+        let mut add_fill = || {
+            let output = graph.create_value(DataType::Float32, static_shape([256, 256]));
+            let node = graph.insert_node(Node::new(
+                NodeId(0),
+                "ConstantOfShape",
+                vec![Some(shape)],
+                vec![output],
+            ));
+            (node, output)
+        };
+        let dead: Vec<_> = (0..DENSE_FOLD_PASS_ELEMS / (256 * 256))
+            .map(|_| add_fill().0)
+            .collect();
+        let (_, live) = add_fill();
+        graph.add_output(live);
+
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(inline_const(&graph, live).is_some());
+        assert!(dead.into_iter().all(|node| graph.try_node(node).is_some()));
+        assert!(graph.validate().is_ok());
     }
 
     #[test]
