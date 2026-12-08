@@ -11,6 +11,7 @@ struct Observation {
     compiles: AtomicUsize,
     calls: AtomicUsize,
     failures: AtomicBool,
+    compile_failures: AtomicBool,
 }
 struct Body {
     inner: Box<dyn Kernel>,
@@ -176,6 +177,11 @@ impl ExecutionProvider for Target {
         request: TensorBodyRequest<'_>,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         self.observation.compiles.fetch_add(1, Ordering::Relaxed);
+        if self.observation.compile_failures.load(Ordering::Relaxed) {
+            return Err(EpError::KernelFailed(
+                "injected cached expert compile failure".into(),
+            ));
+        }
         Ok(Box::new(Body {
             inner: if self.reference {
                 Box::new(ReferenceBody::compile(request, self.inner.clone())?)
@@ -431,6 +437,37 @@ fn hybrid_cache_evicts_only_unselected_experts_and_recovers_after_target_failure
     o.failures.store(false, Ordering::Relaxed);
     compare(&mut session, &mut reference, 1, [4., 3., -2.]);
 }
+#[test]
+fn hybrid_cache_compile_failure_keeps_pinned_hits_and_retries_after_eviction() {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, observation) = configured(graph, bytes * 2, 0., 1);
+    compare(&mut session, &mut reference, 1, [4., 3., -2.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+    observation.compile_failures.store(true, Ordering::Relaxed);
+    let (x, router) = inputs(1, [-2., 4., 3.]);
+    let error = session
+        .run(&[("x", &x), ("router", &router)])
+        .expect_err("cold compile fails after evicting the unselected expert");
+    assert!(
+        error
+            .to_string()
+            .contains("injected cached expert compile failure")
+    );
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 4);
+    observation.compile_failures.store(false, Ordering::Relaxed);
+    // Expert 1 stayed pinned; expert 0 was evicted before compiling expert 2.
+    // Reusing the original routes must therefore compile exactly one program.
+    for expected in [5, 5] {
+        let before = observation.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, 1, [4., 3., -2.]);
+        assert_eq!(observation.compiles.load(Ordering::Relaxed), expected);
+        assert_eq!(observation.calls.load(Ordering::Relaxed) - before, 2);
+    }
+    compare(&mut session, &mut reference, 1, [-2., 4., 3.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 6);
+}
+
 #[test]
 fn hybrid_cache_bypasses_large_batches_and_uses_cpu_when_one_expert_cannot_fit() {
     for (rows, budget, max_rows, calls) in [(3, 2u64, 1, 3usize), (1, 0, 1, 0)] {

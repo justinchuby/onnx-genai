@@ -576,3 +576,23 @@ This is a cold graph rewrite with no bank copy, resource grant or execution
 API. It establishes neither a latency gain nor device residency, selective
 paging or asynchronous overlap. See
 [validation](../validation/grouped-bank-transpose-20261208.md).
+
+
+## Expert program recency index
+
+The cache indexes compiled programs directly by the already validated dense
+source expert ID. Resident entries carry previous/next IDs; a warm program hit
+updates fixed links, without scanning or shifting a queue of kernels. Selected
+resident membership is also a direct lookup. Mask preparation still scales with
+the bank expert count, and cold eviction still walks recency until it finds an
+unselected victim. All current-snapshot hits and selected misses remain pinned.
+The fractional CPU-share sequence, including capacity-exhausted misses, is
+unchanged. Eviction still precedes compilation so a failed replacement cannot
+briefly retain more compiled programs than the configured count.
+
+This uses O(E) cold metadata slots for a nonzero-capacity cache, trading a small
+per-expert index for constant-time hot lookup and promotion. A zero-capacity
+cache allocates no program slots. The encoded-payload cache byte setting does
+not account for this metadata or certify total RSS/device residency. No new
+per-expert quota, runtime lock or dependency is introduced. This establishes a
+complexity change, not a measured end-to-end latency gain.
