@@ -224,6 +224,8 @@ pub struct ChatCompletionRequest {
     /// from requests aimed at reasoning models. See [`Self::output_budget`].
     #[serde(default, deserialize_with = "deserialize_token_budget")]
     pub max_tokens: Option<usize>,
+    #[serde(default)]
+    n_predict: Option<PredictionBudget>,
     /// The budget covering reasoning *and* answer tokens, which is the only
     /// output limit OpenAI accepts for a reasoning model.
     #[serde(default)]
@@ -385,6 +387,23 @@ fn deserialize_token_budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<us
         Some(value) => usize::try_from(value).map(Some).map_err(|_| {
             D::Error::custom("max_tokens must be -1 (server limit) or a non-negative integer")
         }),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PredictionBudget {
+    ServerLimit,
+    Tokens(usize),
+}
+
+impl<'de> Deserialize<'de> for PredictionBudget {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match i64::deserialize(d)? {
+            -1 => Ok(Self::ServerLimit),
+            value => usize::try_from(value).map(Self::Tokens).map_err(|_| {
+                D::Error::custom("n_predict must be -1 (server limit) or a non-negative integer")
+            }),
+        }
     }
 }
 
@@ -701,9 +720,8 @@ impl ChatCompletionRequest {
 
     /// How many tokens this turn may decode, given the server's cap.
     ///
-    /// `max_completion_tokens` supersedes `max_tokens`, which OpenAI deprecated
-    /// for chat completions and rejects outright for reasoning models. A client
-    /// that sends neither has asked for no limit of its own — OpenAI decodes
+    /// `max_completion_tokens` supersedes the legacy budget fields. A client
+    /// that sends no explicit limit has asked for no limit of its own — OpenAI decodes
     /// until the model stops or the context runs out — so the budget falls back
     /// to the server's cap rather than to a small fixed default. That
     /// distinction matters most for a reasoning model, whose private thinking
@@ -716,11 +734,19 @@ impl ChatCompletionRequest {
     }
 
     /// The output budget the client asked for and the field it used, or `None`
-    /// when it named neither and left the limit to the server.
+    /// when the budget is left to the server.
     pub(crate) fn requested_output_budget(&self) -> Option<(&'static str, usize)> {
         self.max_completion_tokens
             .map(|budget| ("max_completion_tokens", budget))
-            .or_else(|| self.max_tokens.map(|budget| ("max_tokens", budget)))
+            .or_else(|| self.legacy_output_budget())
+    }
+
+    pub(crate) fn legacy_output_budget(&self) -> Option<(&'static str, usize)> {
+        match self.n_predict {
+            Some(PredictionBudget::ServerLimit) => None,
+            Some(PredictionBudget::Tokens(budget)) => Some(("n_predict", budget)),
+            None => self.max_tokens.map(|budget| ("max_tokens", budget)),
+        }
     }
 
     pub(crate) fn response_schema(&self) -> Option<std::borrow::Cow<'_, JsonSchemaDocument>> {

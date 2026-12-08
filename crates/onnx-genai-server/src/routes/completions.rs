@@ -1981,11 +1981,19 @@ pub(super) fn validate_request(
     request: &ChatCompletionRequest,
     config: &ServerConfig,
 ) -> Result<(), ApiError> {
+    validate_request_with_prefill(request, config, false)
+}
+
+pub(super) fn validate_request_with_prefill(
+    request: &ChatCompletionRequest,
+    config: &ServerConfig,
+    prefill_only: bool,
+) -> Result<(), ApiError> {
     if request.messages.is_empty() {
         return Err(ApiError::invalid_request("messages must not be empty"));
     }
     if let Some((field, requested)) = request.requested_output_budget() {
-        if requested == 0 {
+        if requested == 0 && !prefill_only {
             return Err(ApiError::invalid_request(format!(
                 "{field} must be greater than zero"
             )));
@@ -4968,6 +4976,20 @@ mod output_budget_tests {
             Some(("max_completion_tokens", 2048))
         );
         assert_eq!(request(json!({"max_tokens": 16})).output_budget(4096), 16);
+    }
+
+    #[test]
+    fn llama_prediction_budget_handles_sentinel_and_modern_field_precedence() {
+        let unlimited = request(json!({"n_predict": -1, "max_tokens": 16}));
+        assert_eq!(unlimited.requested_output_budget(), None);
+        assert_eq!(unlimited.output_budget(128), 128);
+        let modern = request(json!({"n_predict": 1, "max_completion_tokens": 2}));
+        assert_eq!(
+            modern.requested_output_budget(),
+            Some(("max_completion_tokens", 2))
+        );
+        let null = request(json!({"n_predict": null, "max_tokens": 16}));
+        assert_eq!(null.requested_output_budget(), Some(("max_tokens", 16)));
     }
 
     // The server cap bounds whatever the client asked for.
