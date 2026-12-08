@@ -740,6 +740,64 @@ fn run_word_expand(
     Ok(())
 }
 
+fn run_fp16_matmul(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let dtype = DataType::Float16;
+    let a = graph.create_named_value("a", dtype, static_shape([2, 3]));
+    let b = graph.create_named_value("b", dtype, static_shape([3, 2]));
+    let y = graph.create_named_value("y", dtype, static_shape([2, 2]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(y);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(a), Some(b)],
+        vec![y],
+    ));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    if session.graph().nodes.len() != 1
+        || !session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused")
+    {
+        return Err("expected one strict browser FP16 MatMul partition".into());
+    }
+    let encode = |values: &[u16]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let a = Tensor::from_raw(
+        dtype,
+        vec![2, 3],
+        &encode(&[0x3c00, 0x4000, 0x4200, 0xbc00, 0, 0x4000]),
+    )?;
+    let b = Tensor::from_raw(
+        dtype,
+        vec![3, 2],
+        &encode(&[0x3c00, 0xbc00, 0x4000, 0, 0x4200, 0x3c00]),
+    )?;
+    let output = &session.run(&[("a", &a), ("b", &b)])?[0];
+    if output.dtype != dtype
+        || output.shape != [2, 2]
+        || output.as_bytes() != encode(&[0x4b00, 0x4000, 0x4500, 0x4200])
+    {
+        return Err("strict browser FP16 MatMul produced incorrect output".into());
+    }
+    println!("PASS strict browser FP16 MatMul");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -942,6 +1000,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_sqrt(provider.clone())?;
     run_word_fill(provider.clone())?;
     run_word_expand(provider.clone())?;
+    run_fp16_matmul(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)

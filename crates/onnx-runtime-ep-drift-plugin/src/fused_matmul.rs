@@ -6,13 +6,14 @@ use std::{
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
-    Attribute, DataType, Node, Shape,
+    Attribute, DataType, Graph, Node, Shape,
     matmul::{Geometry, fused_operand_axes},
 };
 
 use super::{
-    Backend, DeviceGraph, as_static_shape, diagnostic,
+    Backend, DeviceGraph, Lowering, as_static_shape, diagnostic,
     einsum::{Map, Mapping},
+    opcode, validate_disjoint_buffers,
     word_buffer::{WordInput, with_word_output},
 };
 
@@ -36,11 +37,37 @@ pub(super) type Compile =
     unsafe extern "C" fn(*const Descriptor, *mut c_char, usize) -> *mut c_void;
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("ML Drift FusedMatMul: {detail}"))
+    EpError::KernelFailed(format!("ML Drift MatMul/FusedMatMul: {detail}"))
 }
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "FusedMatMul" && opset == 1
+}
+
+pub(super) fn claims_fp16_matmul(node: &Node, graph: &Graph, opset: u64) -> bool {
+    if !cfg!(target_endian = "little") || !matches!(opcode(node, opset), Some(Lowering::MatMul)) {
+        return false;
+    }
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return false;
+    };
+    let (Some(a), Some(b), Some(y)) = (
+        graph.try_value(*a),
+        graph.try_value(*b),
+        graph.try_value(*y),
+    ) else {
+        return false;
+    };
+    a.dtype == DataType::Float16
+        && b.dtype == a.dtype
+        && y.dtype == a.dtype
+        && as_static_shape(&y.shape).is_some()
+        && admit(
+            node,
+            &[a.shape.clone(), b.shape.clone()],
+            &[a.dtype, b.dtype],
+        )
+        .is_ok()
 }
 
 struct Spec {
@@ -285,6 +312,16 @@ impl Kernel for FusedMatMul {
         a.validate()?;
         b.validate()?;
         y.validate()?;
+        let destination = y.data_ptr_mut::<u8>();
+        for input in [a, b] {
+            validate_disjoint_buffers(
+                "MatMul/FusedMatMul",
+                input.data_ptr::<u8>(),
+                input.byte_size(),
+                destination,
+                y.byte_size(),
+            )?;
+        }
         let mut compiled = self
             .compiled
             .lock()
@@ -312,7 +349,7 @@ impl Kernel for FusedMatMul {
                     )
                 };
                 let handle = NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile FusedMatMul", &error))?;
+                    .ok_or_else(|| diagnostic("compile MatMul/FusedMatMul", &error))?;
                 Some(DeviceGraph {
                     handle,
                     backend: Arc::clone(&self.backend),
@@ -349,7 +386,7 @@ impl Kernel for FusedMatMul {
         let sources = words.each_ref().map(|input| input.as_ptr().cast());
         // SAFETY: the dense output is exclusively borrowed for the synchronous backend call.
         unsafe {
-            with_word_output(y.data_ptr_mut::<u8>(), y.byte_size(), |destination| {
+            with_word_output(destination, y.byte_size(), |destination| {
                 let status = (graph.backend.run)(
                     graph.handle.as_ptr(),
                     sources.as_ptr(),
@@ -358,10 +395,120 @@ impl Kernel for FusedMatMul {
                     error.len(),
                 );
                 if status != 0 {
-                    return Err(diagnostic("execute FusedMatMul", &error));
+                    return Err(diagnostic("execute MatMul/FusedMatMul", &error));
                 }
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+    use onnx_runtime_ir::{Attribute, NodeId, static_shape};
+
+    use super::*;
+
+    fn model(dtypes: [DataType; 3], right_inner: usize) -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let a = graph.create_named_value("a", dtypes[0], static_shape([2, 3]));
+        let b = graph.create_named_value("b", dtypes[1], static_shape([right_inner, 4]));
+        let y = graph.create_named_value("y", dtypes[2], static_shape([2, 4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a), Some(b)],
+            vec![y],
+        ));
+        graph
+    }
+
+    #[test]
+    fn standard_matmul_claim_requires_fp16_and_compatible_shapes() {
+        let fp16 = DataType::Float16;
+        let graph = model([fp16; 3], 3);
+        assert_eq!(
+            claims_fp16_matmul(graph.node(NodeId(0)), &graph, 18),
+            cfg!(target_endian = "little")
+        );
+        for dtypes in [
+            [DataType::Float32; 3],
+            [DataType::BFloat16; 3],
+            [fp16, DataType::Float32, fp16],
+            [fp16, fp16, DataType::Float32],
+        ] {
+            let graph = model(dtypes, 3);
+            assert!(!claims_fp16_matmul(graph.node(NodeId(0)), &graph, 18));
+        }
+        let graph = model([fp16; 3], 4);
+        assert!(!claims_fp16_matmul(graph.node(NodeId(0)), &graph, 18));
+        let mut graph = model([fp16; 3], 3);
+        let output = graph.node(NodeId(0)).outputs[0].unwrap();
+        let dynamic = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("n"));
+        graph.value_mut(output).shape[1] = dynamic;
+        assert!(!claims_fp16_matmul(graph.node(NodeId(0)), &graph, 18));
+        let mut graph = model([fp16; 3], 3);
+        graph
+            .node_mut(NodeId(0))
+            .attributes
+            .insert("alpha".into(), Attribute::Float(1.0));
+        assert!(!claims_fp16_matmul(graph.node(NodeId(0)), &graph, 18));
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift GPU backend library"]
+    fn narrow_matmul_rejects_overlapping_output()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let backend_path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .ok_or("set NXRT_ML_DRIFT_BACKEND_LIBRARY to a built Drift GPU backend")?;
+        let graph = model([DataType::Float16; 3], 3);
+        let kernel = prepare(
+            graph.node(NodeId(0)),
+            Arc::new(Backend::load(Path::new(&backend_path))?),
+        )?;
+        let shape = [1, 1];
+        let strides = [1, 1];
+        let mut a = [0x3c00_u16];
+        let mut b = [0x4000_u16];
+        for overlap_a in [true, false] {
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(a.as_ptr().cast()),
+                    DataType::Float16,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(b.as_ptr().cast()),
+                    DataType::Float16,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+            ];
+            let output = if overlap_a {
+                a.as_mut_ptr()
+            } else {
+                b.as_mut_ptr()
+            };
+            let mut outputs = [TensorMut::new(
+                DevicePtrMut(output.cast()),
+                DataType::Float16,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )];
+            let error = kernel
+                .execute(&inputs, &mut outputs)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("overlap") && error.contains("separate valid buffers"));
+        }
+        Ok(())
     }
 }

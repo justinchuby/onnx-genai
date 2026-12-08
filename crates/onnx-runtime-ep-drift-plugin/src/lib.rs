@@ -1379,6 +1379,11 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     .is_some()
+                    || fused_matmul::claims_fp16_matmul(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
                     || axis_math::packed_normalization(
                         node,
                         graph,
@@ -1430,6 +1435,9 @@ impl ExecutionProvider for DriftProvider {
             layer_normalization::Spec::claim_channel(request.node, request.graph, opset)
         {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
+        }
+        if fused_matmul::claims_fp16_matmul(request.node, request.graph, opset) {
+            return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
         }
         if let Some(op) = axis_math::packed_normalization(request.node, request.graph, opset) {
             return Ok(op.prepare(Arc::clone(&self.backend)));

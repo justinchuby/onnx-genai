@@ -218,6 +218,17 @@ jobs:
             grep -Fx "test $test ... ok" "$log"
             grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
           done
+          for test in narrow_matmul_matches_cpu_for_broadcast_batches \
+              narrow_matmul_handles_vectors_and_empty_shapes \
+              narrow_matmul_preserves_fp16_rounding_and_special_values \
+              narrow_matmul_rounds_multi_term_contractions \
+              narrow_matmul_declines_symbolic_output fp32_matmul_path_is_preserved; do
+            log="drift-artifacts/$test.log"
+            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+              --test narrow_matmul -- "$test" --exact --ignored --nocapture | tee "$log"
+            grep -Fx "test $test ... ok" "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+          done
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib
