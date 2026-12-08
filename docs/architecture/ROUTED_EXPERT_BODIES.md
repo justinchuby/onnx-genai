@@ -91,6 +91,31 @@ the operation's admitted lane. Zero expert/row/depth geometry keeps the native
 kernel's existing validation and read-free behavior rather than compiling a
 zero-work target body. Cached placement declines device graph capture.
 
+## Independently routed affine projections
+
+`AffineQuantizedGroupedMatMul` uses the same `Cached` placement driver as packed
+projections. Its complete expert program is MatMulNBits over the original
+UINT4 codes, FLOAT scales and optional packed zero points. Every original
+expert-major operand participates in the cache identity and capacity; scales
+and zero points are retained with their matching codes, never inferred from a
+packed format or decoded into a whole bank.
+
+Export requires a power-of-two block size of at least 16 dividing the original
+depth. When zero points are omitted, the source's implicit zero must equal the
+target MatMulNBits default 8. Explicit zero points preserve row boundaries,
+including odd block counts. Other source geometries retain ordinary CPU support
+but explicitly refuse configured placement. Empty banks remain native; empty
+row or selection batches retain native affine scale validation and execute no
+target body. The same route snapshot, bounded staging, successful-only output
+publication and operation workspace apply to both encoded projection kinds.
+
+On Apple M1 Max, the loaded affine projection cache test also passes with a
+strict real MLX target for both omitted and explicit packed zero points. Across
+four changing route snapshots per case, the test verifies twelve actual target
+body calls, retained-program reuse, full-cache CPU misses and nonzero outputs
+against an independent scalar source decoder. This establishes numerical
+execution on that device; it does not measure latency or GPU allocation bounds.
+
 ## Explicit cost-based selection
 
 The configured IDs establish target eligibility; `StaticEligible` retains the

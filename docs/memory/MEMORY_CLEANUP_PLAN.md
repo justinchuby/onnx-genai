@@ -4494,13 +4494,15 @@ in different group order, cancellation-sensitive original-slot reduction, opaque
 weight bits, invalid geometry/IDs, empty routes and dirty scratch reuse. These
 are contract tests, not CPU/GPU overlap evidence. Existing CPU routing reference,
 QMoE cache/prefetch/governed ownership and BlockQuantizedMoE tests remain in place.
-The standard-graph QuantizedRoutedMoE/SoftmaxFirstRoutedMoE implementations still
-have their own route storage and arithmetic; they have not yet migrated here.
-Neither the shared snapshot nor its two test consumers implement production
-heterogeneous expert placement, GPU expert execution or load/compute overlap.
-The next boundary is an actual first/activation/down expert body that consumes
-these tasks without rerouting, with operation-wide resources and provider-owned
-completion, before wiring both providers into the session driver.
+The standard-graph routed implementations now consume operation-local route
+snapshots. SoftmaxFirst exposes a native CPU `RoutedProgram` over that same
+snapshot: expert partitions preserve one complete activation Exp phase and the
+original slot-ordered weighted reduction. SelectedLogits already supports placed
+complete expert bodies; this does not establish SoftmaxFirst body placement.
+Its remaining boundary is staged first gate/up and down projection placement
+around the existing complete activation barrier, without rerouting or changing
+its numerical semantics. Neither consumed snapshots nor synchronous placed
+bodies establish selective paging or asynchronous load/compute overlap.
 
 ### Identity-bound CPU expert body and unweighted output
 
