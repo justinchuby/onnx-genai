@@ -60,16 +60,12 @@ use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 /// shape-computation-sized tensors.
 const MAX_FOLD_ELEMS: usize = 1024;
 
-/// Allow bounded proofs of coordinate columns without materializing a larger
-/// Concat initializer. Each individual column still fits the ordinary fold cap.
-const MAX_SCATTER_COLUMN_CHECKS: usize = 64 * 1024;
-
-/// Limit dense comparison, fill, broadcast, and mask transforms independently
-/// from shape arithmetic. Cap rank to bound per-element coordinate work.
-const MAX_DENSE_FOLD_ELEMS: usize = 16 * 1024;
+/// Bound coordinate comparisons across scatter proofs without materializing Concat.
+const MAX_SCATTER_COLUMN_CHECKS: usize = 512 * 1024;
+/// Cap rank to bound per-element coordinate work in dense folds.
 const MAX_DENSE_FOLD_RANK: usize = 16;
-/// At most 4 MiB of additional materialization (the widest supported element
-/// takes eight bytes). Folded views also count, conservatively.
+/// At most 4 MiB from folds larger than `MAX_FOLD_ELEMS`; the widest supported
+/// element takes eight bytes. Shared-storage views do not materialize new bytes.
 const DENSE_FOLD_PASS_ELEMS: usize = 512 * 1024;
 
 /// Upper bound on the number of elements `Reshape`/`Transpose` will
@@ -290,7 +286,7 @@ fn fold_node(
     dense_elements_left: &mut usize,
 ) -> Option<TensorData> {
     let mut fold_dense = |fold: fn(&Graph, &onnx_runtime_ir::Node, usize) -> Option<TensorData>| {
-        let limit = (*dense_elements_left).clamp(MAX_FOLD_ELEMS, MAX_DENSE_FOLD_ELEMS);
+        let limit = (*dense_elements_left).max(MAX_FOLD_ELEMS);
         let tensor = fold(graph, node, limit)?;
         let elements = tensor.data.len() / tensor.dtype.byte_size();
         if elements > MAX_FOLD_ELEMS {
@@ -313,7 +309,7 @@ fn fold_node(
         "Reshape" => fold_reshape(graph, node),
         "Transpose" => fold_transpose(graph, node),
         "Gather" => fold_gather(graph, node),
-        "Unsqueeze" => fold_dense(fold_unsqueeze),
+        "Unsqueeze" => fold_unsqueeze(graph, node, DENSE_FOLD_PASS_ELEMS),
         "Range" => fold_range(graph, node),
         _ => None,
     }
@@ -439,9 +435,12 @@ fn prove_scatter_concat_columns(
     shape: &[usize],
     budget: &mut usize,
 ) -> Option<()> {
-    let rows = bounded_dense_numel(shape, MAX_DENSE_FOLD_ELEMS)?;
-    let concat = graph.try_node(concat)?;
     let rank = shape.len();
+    if rank == 0 {
+        return None;
+    }
+    let rows = bounded_dense_numel(shape, *budget / rank)?;
+    let concat = graph.try_node(concat)?;
     if concat.op_type != "Concat"
         || !matches!(concat.domain.as_str(), "" | "ai.onnx")
         || !concat.overload.is_empty()
@@ -470,17 +469,16 @@ fn prove_scatter_concat_columns(
         {
             return None;
         }
-        bounded_dense_int_numel(column, MAX_DENSE_FOLD_ELEMS)?;
-        let coordinates = read_i64(column)?;
+        bounded_dense_int_numel(column, rows)?;
         if rows != 0 {
             let stride = checked_numel(&shape[axis + 1..])?;
             let extent = shape[axis];
-            if coordinates
-                .iter()
-                .enumerate()
-                .any(|(row, &actual)| i64::try_from((row / stride) % extent).ok() != Some(actual))
-            {
-                return None;
+            for (row, bytes) in column.data.chunks_exact(8).enumerate() {
+                let actual = i64::from_le_bytes(bytes.try_into().ok()?);
+                let expected = i64::try_from((row / stride) % extent).ok()?;
+                if actual != expected {
+                    return None;
+                }
             }
         }
     }
@@ -1829,7 +1827,7 @@ mod tests {
 
     #[test]
     fn proves_wide_scatter_overwrite_from_constant_coordinate_columns() {
-        for width in [32, 128] {
+        for width in [32, 128, 256] {
             let (mut graph, scatter, concat, indices) = scatter_coordinate_columns(width);
             assert!(fold_concat(&graph, graph.node(concat)).is_none());
             ConstantFolding
@@ -1857,13 +1855,24 @@ mod tests {
 
     #[test]
     fn folds_dense_static_mask_primitives_without_relaxing_integer_arithmetic() {
+        for extent in [128, 256] {
+            check_dense_static_mask_primitives(extent);
+        }
+    }
+
+    fn check_dense_static_mask_primitives(extent: usize) {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 17);
-        let shape = const_init(&mut graph, "shape", vec![2], &[128, 128]);
+        let shape = const_init(
+            &mut graph,
+            "shape",
+            vec![2],
+            &[extent as i64, extent as i64],
+        );
         let axes = const_init(&mut graph, "axes", vec![1], &[-1]);
-        let axis_values: Vec<_> = (0..128).collect();
-        let row = const_init(&mut graph, "row", vec![128, 1], &axis_values);
-        let column = const_init(&mut graph, "column", vec![128], &axis_values);
+        let axis_values: Vec<_> = (0..extent as i64).collect();
+        let row = const_init(&mut graph, "row", vec![extent, 1], &axis_values);
+        let column = const_init(&mut graph, "column", vec![extent], &axis_values);
         let add = |graph: &mut Graph, op, inputs: &[ValueId], dims, dtype| {
             let out = graph.create_named_value(op, dtype, dims);
             let node = Node::new(
@@ -1878,28 +1887,28 @@ mod tests {
             &mut graph,
             "ConstantOfShape",
             &[shape],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Float32,
         );
         let (_, trilu) = add(
             &mut graph,
             "Trilu",
             &[fill],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Float32,
         );
         let (_, condition) = add(
             &mut graph,
             "Greater",
             &[row, column],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Bool,
         );
         let (cast_node, cast) = add(
             &mut graph,
             "Cast",
             &[condition],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Float32,
         );
         graph.node_mut(cast_node).attributes.insert(
@@ -1910,21 +1919,21 @@ mod tests {
             &mut graph,
             "Expand",
             &[row, shape],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Int64,
         );
         let (_, unsqueeze) = add(
             &mut graph,
             "Unsqueeze",
             &[expand, axes],
-            static_shape([128, 128, 1]),
+            static_shape([extent, extent, 1]),
             DataType::Int64,
         );
         let (arithmetic, sum) = add(
             &mut graph,
             "Add",
             &[row, column],
-            static_shape([128, 128]),
+            static_shape([extent, extent]),
             DataType::Int64,
         );
         for output in [trilu, cast, unsqueeze, sum] {
@@ -1936,11 +1945,11 @@ mod tests {
             .unwrap();
         assert!(graph.try_node(arithmetic).is_some());
         let triangular = inline_const(&graph, trilu).unwrap();
-        assert_eq!(triangular.data.len(), 128 * 128 * 4);
+        assert_eq!(triangular.data.len(), extent * extent * 4);
         let mask = read_vec_le::<f32>(&inline_const(&graph, cast).unwrap().data).unwrap();
-        assert_eq!(&mask[127..130], &[0.0, 1.0, 0.0]);
+        assert_eq!(&mask[extent - 1..extent + 2], &[0.0, 1.0, 0.0]);
         let coordinates = read_i64(inline_const(&graph, unsqueeze).unwrap()).unwrap();
-        assert_eq!(&coordinates[127..130], &[0, 1, 1]);
+        assert_eq!(&coordinates[extent - 1..extent + 2], &[0, 1, 1]);
         assert!(graph.validate().is_ok());
     }
 
@@ -1948,8 +1957,8 @@ mod tests {
     fn dense_folding_stops_at_per_pass_budget_and_keeps_small_folds() {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 17);
-        let dense_shape = const_init(&mut graph, "dense_shape", vec![2], &[128, 128]);
-        let too_large = const_init(&mut graph, "oversized_shape", vec![2], &[128, 129]);
+        let dense_shape = const_init(&mut graph, "dense_shape", vec![2], &[256, 256]);
+        let too_large = const_init(&mut graph, "oversized_shape", vec![2], &[512, 1025]);
         let small_shape = const_init(&mut graph, "small_shape", vec![2], &[2, 2]);
         let output = |graph: &mut Graph, name, shape, dims| {
             let out = graph.create_named_value(name, DataType::Float32, dims);
@@ -1962,10 +1971,15 @@ mod tests {
             graph.add_output(out);
             out
         };
-        let oversized = output(&mut graph, "oversized", too_large, static_shape([128, 129]));
-        let dense_count = DENSE_FOLD_PASS_ELEMS / MAX_DENSE_FOLD_ELEMS;
+        let oversized = output(
+            &mut graph,
+            "oversized",
+            too_large,
+            static_shape([512, 1025]),
+        );
+        let dense_count = DENSE_FOLD_PASS_ELEMS / (256 * 256);
         let outputs: Vec<_> = (0..=dense_count)
-            .map(|_| output(&mut graph, "", dense_shape, static_shape([128, 128])))
+            .map(|_| output(&mut graph, "", dense_shape, static_shape([256, 256])))
             .collect();
         let small = output(&mut graph, "small", small_shape, static_shape([2, 2]));
 
@@ -1980,6 +1994,47 @@ mod tests {
         );
         assert!(inline_const(&graph, outputs[dense_count]).is_none());
         assert!(inline_const(&graph, small).is_some());
+    }
+
+    #[test]
+    fn dense_unsqueeze_views_share_storage_without_spending_fold_budget() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let base = const_init(&mut graph, "base", vec![256, 256], &vec![7; 256 * 256]);
+        let axes = const_init(&mut graph, "axes", vec![1], &[2]);
+        let views: Vec<_> = (0..=DENSE_FOLD_PASS_ELEMS / (256 * 256))
+            .map(|_| {
+                let view = graph.create_value(DataType::Int64, static_shape([256, 256, 1]));
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Unsqueeze",
+                    vec![Some(base), Some(axes)],
+                    vec![view],
+                ));
+                graph.add_output(view);
+                view
+            })
+            .collect();
+        let shape = const_init(&mut graph, "shape", vec![2], &[256, 256]);
+        let filled = graph.create_value(DataType::Float32, static_shape([256, 256]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "ConstantOfShape",
+            vec![Some(shape)],
+            vec![filled],
+        ));
+        graph.add_output(filled);
+
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        let base = inline_const(&graph, base).unwrap();
+        for view in views {
+            let view = inline_const(&graph, view).unwrap();
+            assert!(view.data.shares_owner_with(&base.data));
+        }
+        assert!(inline_const(&graph, filled).is_some());
+        assert!(graph.validate().is_ok());
     }
 
     fn run_reference_ascending_fixpoint(graph: &mut Graph) {
