@@ -3398,10 +3398,10 @@ impl Trilu {
     }
 
     fn accepts_dtypes(self, dtypes: &[DataType]) -> bool {
-        match (self.has_diagonal, dtypes) {
-            (true, [_, DataType::Int64]) | (false, [_] | [_, _]) => true,
-            _ => false,
-        }
+        matches!(
+            (self.has_diagonal, dtypes),
+            (true, [_, DataType::Int64]) | (false, [_] | [_, _])
+        )
     }
 
     fn storage_bytes(self, [matrices, rows, columns]: [i32; 3], dtype: DataType) -> Option<usize> {
