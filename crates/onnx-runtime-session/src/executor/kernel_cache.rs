@@ -403,9 +403,9 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
     let mut symbols = HashSet::new();
     let collect_shape = |symbols: &mut HashSet<SymbolId>, vid: ValueId| {
         if let Some(value) = graph.try_value(vid) {
-            for axis in 0..value.shape.len() {
-                if let Dim::Symbolic(sym) = value.shape[axis] {
-                    symbols.insert(sym);
+            for dim in &value.shape {
+                if let Dim::Symbolic(sym) = dim {
+                    symbols.insert(*sym);
                 }
             }
         }

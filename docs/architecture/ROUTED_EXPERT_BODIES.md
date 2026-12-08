@@ -264,10 +264,18 @@ measured whole-inference latency result or a new resource-accounting guarantee.
 
 One admitted Host workspace contains the operator's immutable routing decisions,
 explicit activity mask, grouping metadata, output staging and bounded token-tile
-buffers. The tile preference budgets 256 KiB for gathered activations, target
-outputs and contributions, with a checked one-row minimum. Global routing and Y
+buffers. Foreign dispatch shares a coarse 1 MiB staging preference for gathered
+activations, target outputs and contributions, with a checked one-row minimum.
+Execution still chooses the largest tile fitting the actual operation loan; a
+larger preference is not mandatory admission or a physical memory ceiling. Global routing and Y
 staging are separate parts of the same workspace. Capacity refusal remains an
 ordinary operation-level admission failure.
+The stock CPU-only tile preference remains separate and unchanged. Prefix
+metadata preparation may cover more row counts at cold/context growth; steady
+lookup still reuses its bounded stable-context table. See the
+[scoped M1 Max A/B study](../benchmarks/2026-12-08-coarse-expert-staging/README.md)
+for the observed fewer synchronous fragments, larger retained Host extent and
+latency result; these do not establish a full-model or CUDA result.
 
 The source computes routing once. Grouping uses the source's explicit activity
 mask, without inferring activity from weights. Tiles borrow stable bucket ranges

@@ -1,0 +1,49 @@
+{
+  "artifact": {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/Cargo.toml",
+    "target": {
+      "kind": [
+        "bench"
+      ],
+      "crate_types": [
+        "bin"
+      ],
+      "name": "expert_cost_calibration",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/benches/expert_cost_calibration.rs",
+      "edition": "2024",
+      "required-features": [
+        "expert-cost-calibration"
+      ],
+      "doc": false,
+      "doctest": false,
+      "test": false
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "features": [
+      "cuda-13000",
+      "default",
+      "expert-cost-calibration"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962"
+    ],
+    "executable": "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962",
+    "fresh": false
+  },
+  "binary_sha256": "57a6b165af586e38a899140c5fddfd77453ab7e0b2a88a90d7f4ee238d513866",
+  "benchmark_source_sha256": "14ec76b1eb950a6af7732108522e56cbfba2d4eb3d6fa1c147104a0d848e56e0",
+  "source_base_commit": "cd5c4a8d9c17823395b4551d6cfd7c7d209602ea",
+  "source_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs": "ddda5fc002da37cbe8b5efd8493178cb548348cfd74aaa6403cfa8ba6975a3f1",
+    "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/dispatch.rs": "03aab7b699206a5a480b6ce54ad7b29c94712aabf31319c86e983f4a45ba067c",
+    "crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs": "12bcda27370a32cb67d998b912eeefa3eb7cfe82d455a01473ee0c3131fce83a"
+  }
+}

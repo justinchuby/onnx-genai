@@ -743,7 +743,7 @@ fn actual_tile_launches(group: ExpertGroup<'_>, tile_rows: NonZeroUsize) -> usiz
     let mut previous = None;
     let mut launches = 0;
     for task in group.iter() {
-        let tile = task.row / tile_rows.get();
+        let tile = task.row / tile_rows;
         if previous != Some(tile) {
             launches += 1;
             previous = Some(tile);
@@ -795,6 +795,14 @@ fn scratch_error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("expert body workspace: {message}"))
 }
 impl ScratchPlans {
+    /// Cross-provider calls pay a synchronous boundary per fragment. Prefer a
+    /// coarse but bounded Host staging batch; the one-row floor and actual-loan
+    /// fit remain authoritative. Target scratch and operation-wide outputs are
+    /// accounted separately by the complete caller layout.
+    pub(crate) fn preferred_tile_rows(rows: usize, bytes_per_row: usize) -> usize {
+        const STAGING_BYTES: usize = 1024 * 1024;
+        rows.min((STAGING_BYTES / bytes_per_row.max(1)).max(1))
+    }
     /// Prepare only missing group sizes under one stable target context. Failed
     /// growth or a changing context leaves the previous prefix cache intact.
     pub(crate) fn prepare<'a>(
@@ -902,7 +910,7 @@ impl Plan {
             .ok_or_else(|| {
                 error("expert tile row byte count overflows; reduce hidden width or k")
             })?;
-        Ok(g.tokens.min((256 * 1024 / per_row).max(1)))
+        Ok(ScratchPlans::preferred_tile_rows(g.tokens, per_row))
     }
     fn new(g: &Geometry, k: usize, rows: usize, scratch: Layout, dynamic: bool) -> Result<Self> {
         let rows = NonZeroUsize::new(rows).filter(|rows| rows.get() <= g.tokens)
