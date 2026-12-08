@@ -732,8 +732,9 @@ pub(super) async fn chat_completions_single(
         .output_constraint
         .as_ref()
         .and_then(|default| default.apply_chat(&mut body));
-    let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(serde_json::Value::Object(body))
-        .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?;
+    let mut request = serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(serde_json::Value::Object(body))
+        .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?
+        .into_request();
     request.startup_constraint = selected_default;
     chat_completions_prepared(state, headers, request, handle).await
 }
@@ -1981,11 +1982,19 @@ pub(super) fn validate_request(
     request: &ChatCompletionRequest,
     config: &ServerConfig,
 ) -> Result<(), ApiError> {
+    validate_request_with_prefill(request, config, false)
+}
+
+pub(super) fn validate_request_with_prefill(
+    request: &ChatCompletionRequest,
+    config: &ServerConfig,
+    prefill_only: bool,
+) -> Result<(), ApiError> {
     if request.messages.is_empty() {
         return Err(ApiError::invalid_request("messages must not be empty"));
     }
     if let Some((field, requested)) = request.requested_output_budget() {
-        if requested == 0 {
+        if requested == 0 && !prefill_only {
             return Err(ApiError::invalid_request(format!(
                 "{field} must be greater than zero"
             )));
@@ -4945,7 +4954,9 @@ mod output_budget_tests {
         for (field, value) in budget.as_object().expect("budget fields") {
             body[field] = value.clone();
         }
-        serde_json::from_value(body).expect("request")
+        serde_json::from_value::<WireChatCompletionRequest>(body)
+            .expect("request")
+            .into_request()
     }
 
     // A reasoning model spends the same budget on thinking as on its answer, so
@@ -4968,6 +4979,21 @@ mod output_budget_tests {
             Some(("max_completion_tokens", 2048))
         );
         assert_eq!(request(json!({"max_tokens": 16})).output_budget(4096), 16);
+    }
+
+    #[test]
+    fn llama_prediction_budget_handles_sentinel_and_modern_field_precedence() {
+        let unlimited = request(json!({"n_predict": -1.9, "max_tokens": 16}));
+        assert_eq!(unlimited.requested_output_budget(), None);
+        assert_eq!(unlimited.output_budget(128), 128);
+        let modern = request(json!({"n_predict": "ignored", "max_completion_tokens": 2}));
+        assert_eq!(
+            modern.requested_output_budget(),
+            Some(("max_completion_tokens", 2))
+        );
+        let null =
+            request(json!({"max_completion_tokens": null, "n_predict": null, "max_tokens": 16}));
+        assert_eq!(null.requested_output_budget(), Some(("max_tokens", 16)));
     }
 
     // The server cap bounds whatever the client asked for.

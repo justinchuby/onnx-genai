@@ -113,13 +113,15 @@ fn chat(
     default: Option<&crate::OutputConstraintDefault>,
 ) -> Result<ChatCompletionRequest, ApiError> {
     let selected_default = default.and_then(|default| default.apply_chat(&mut body));
-    let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(body))
-        .map_err(|err| {
-            ApiError::invalid_request(format!(
-                "invalid generation request: {err}; check messages, tools and sampling fields"
-            ))
-            .with_startup_constraint(selected_default.as_ref())
-        })?;
+    let mut request =
+        serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(Value::Object(body))
+            .map_err(|err| {
+                ApiError::invalid_request(format!(
+                    "invalid generation request: {err}; check messages, tools and sampling fields"
+                ))
+                .with_startup_constraint(selected_default.as_ref())
+            })?
+            .into_request();
     request.startup_constraint = selected_default;
     Ok(request)
 }

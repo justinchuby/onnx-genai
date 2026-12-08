@@ -19,7 +19,18 @@ enum Storage {
     F16,
     BF16,
     Mixed,
+    Fp8Embedding,
 }
+const FP8_VALUES: [(u8, f32); 8] = [
+    (0x00, 0.),
+    (0x01, 0.001953125),
+    (0x88, -0.015625),
+    (0x24, 0.1875),
+    (0xa9, -0.28125),
+    (0x34, 0.75),
+    (0x3a, 1.25),
+    (0xc3, -2.75),
+];
 mod oracle {
     use super::DataType;
     include!(concat!(
@@ -72,6 +83,10 @@ mod oracle {
                 let dtype = match storage {
                     super::Storage::F16 => DataType::Float16,
                     super::Storage::BF16 => DataType::BFloat16,
+                    super::Storage::Fp8Embedding if name == "token_embd.weight" => {
+                        DataType::Float8E4M3FN
+                    }
+                    super::Storage::Fp8Embedding => DataType::Float32,
                     super::Storage::Mixed => {
                         if name == "token_embd.weight"
                             || name.contains("_q_norm")
@@ -93,10 +108,11 @@ mod oracle {
                 *kind = match dtype {
                     DataType::Float16 => 1,
                     DataType::BFloat16 => 30,
+                    DataType::Float8E4M3FN => 43,
                     DataType::Float32 => 0,
                     _ => unreachable!(),
                 };
-                for v in values {
+                for (i, v) in values.iter_mut().enumerate() {
                     match dtype {
                         DataType::Float16 => {
                             let bits = half::f16::from_f32(*v).to_bits();
@@ -109,6 +125,12 @@ mod oracle {
                             *v = half::bf16::from_bits(bits).to_f32();
                         }
                         DataType::Float32 => payload.extend(v.to_le_bytes()),
+                        DataType::Float8E4M3FN => {
+                            let (code, value) =
+                                super::FP8_VALUES[(i + i / 32) % super::FP8_VALUES.len()];
+                            payload.push(code);
+                            *v = value;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -303,6 +325,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             0 => DataType::Float32,
             1 => DataType::Float16,
             30 => DataType::BFloat16,
+            43 => DataType::Float8E4M3FN,
             _ => panic!("not a plainfloat wire tensor"),
         };
         seen.insert(*kind);
@@ -319,6 +342,11 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
                 .chunks_exact(4)
                 .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
                 .collect::<Vec<_>>()
+        } else if *kind == 43 {
+            payload
+                .iter()
+                .map(|b| FP8_VALUES.iter().find(|(code, _)| code == b).unwrap().1)
+                .collect()
         } else {
             payload
                 .chunks_exact(2)
@@ -341,6 +369,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         Storage::F16 => assert_eq!(seen, BTreeSet::from([1])),
         Storage::BF16 => assert_eq!(seen, BTreeSet::from([30])),
         Storage::Mixed => assert_eq!(seen, BTreeSet::from([0, 1, 30])),
+        Storage::Fp8Embedding => assert_eq!(seen, BTreeSet::from([0, 43])),
     }
     let model = gguf::build(
         &admitted_group,
@@ -353,8 +382,19 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             max_nodes: 2000,
             max_inline_bytes: 65536,
         },
-    )
-    .unwrap();
+    );
+    if matches!(storage, Storage::Fp8Embedding) && tied {
+        let error = match model {
+            Ok(_) => panic!("unsupported FP8 output projection widened the original table"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("token_embd.weight") && error.contains("selected-row lookup"),
+            "{error}"
+        );
+        return;
+    }
+    let model = model.unwrap();
     for (name, kind, _, _) in &fixture.wire {
         let (&id, weight) = model
             .graph
@@ -373,13 +413,30 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             .unwrap();
         let dtype = index.tensors[name].storage.dtype;
         assert_eq!(weight.dtype(), dtype);
+        let casts_to_f32 = |source| {
+            model.graph.nodes.values().any(|n| {
+                n.op_type == "Cast"
+                    && n.inputs.first() == Some(&Some(source))
+                    && matches!(
+                        n.attributes.get("to"),
+                        Some(onnx_runtime_ir::Attribute::Int(1))
+                    )
+            })
+        };
         if *kind != 0 {
-            assert!(model.graph.nodes.values().any(|n| n.op_type == "Cast"
-                && n.inputs.first() == Some(&Some(id))
-                && matches!(
-                    n.attributes.get("to"),
-                    Some(onnx_runtime_ir::Attribute::Int(1))
-                )));
+            if name == "token_embd.weight" {
+                let rows = model
+                    .graph
+                    .nodes
+                    .values()
+                    .find(|n| n.op_type == "Gather" && n.inputs.first() == Some(&Some(id)))
+                    .and_then(|n| n.outputs[0])
+                    .expect("gather original narrow rows before casting");
+                assert!(casts_to_f32(rows));
+                assert_eq!(casts_to_f32(id), tied);
+            } else {
+                assert!(casts_to_f32(id));
+            }
         }
     }
     if tied {
@@ -531,4 +588,10 @@ fn mixed_plain_weights_with_qwen3_head_norms_match_scalar_full_outputs() {
 #[test]
 fn mixed_plain_weights_tied_embedding_output_keep_original_binding_and_values() {
     assert_plain(Storage::Mixed, false, true);
+}
+
+#[test]
+fn gguf_fp8_embedding_gathers_original_rows_before_widening() {
+    assert_plain(Storage::Fp8Embedding, false, false);
+    assert_plain(Storage::Fp8Embedding, false, true);
 }
