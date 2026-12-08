@@ -110,14 +110,8 @@ impl CopyDirection {
 
 // ─── Device-id comparison (B2 fix) ───────────────────────────────────────────
 
-/// Determine whether two non-CPU memory devices are on the same physical device.
-///
-/// Uses `MemoryDevice_GetDeviceId` when available. If the function pointer is
-/// absent (`None`), or either memory device pointer is null, **fails closed** —
-/// returns `false` (treated as cross-device → unsupported).
-///
-/// For CPU tensors, this function is irrelevant; callers should only invoke it
-/// when both sides are non-CPU.
+/// Ask ORT whether two non-CPU endpoints describe the same memory device.
+/// A matching ordinal alone can refer to unrelated GPU vendors or memory types.
 fn is_same_device(
     ep_api: &ort::OrtEpApi,
     src: *const ort::OrtMemoryDevice,
@@ -125,26 +119,13 @@ fn is_same_device(
     src_is_cpu: bool,
     dst_is_cpu: bool,
 ) -> bool {
-    // Not a D2D comparison — same_device is only meaningful for non-CPU pairs.
-    if src_is_cpu || dst_is_cpu {
+    if src_is_cpu || dst_is_cpu || src.is_null() || dst.is_null() {
         return false;
     }
-    // Pointer equality is the fast path (same OrtMemoryDevice instance).
-    if src == dst {
-        return true;
-    }
-    // Null guard — fail closed.
-    if src.is_null() || dst.is_null() {
-        return false;
-    }
-    // Try device-id comparison.
-    let get_device_id = match ep_api.MemoryDevice_GetDeviceId {
-        Some(f) => f,
-        None => return false, // fail closed: cannot determine device equality
-    };
-    let src_id = unsafe { get_device_id(src) };
-    let dst_id = unsafe { get_device_id(dst) };
-    src_id == dst_id
+    src == dst
+        || ep_api
+            .MemoryDevice_AreEqual
+            .is_some_and(|equal| unsafe { equal(src, dst) })
 }
 
 /// Best-effort device-id read for the #982 transfer trace. Returns -1 when the
@@ -625,25 +606,9 @@ unsafe extern "C" fn transfer_full_copy_tensors(
             Some(f) => f,
             None => return fail_status("CopyTensors: GetTensorMutableData not available"),
         };
-        let get_type_shape = match api.GetTensorTypeAndShape {
+        let get_tensor_size = match api.GetTensorSizeInBytes {
             Some(f) => f,
-            None => return fail_status("CopyTensors: GetTensorTypeAndShape not available"),
-        };
-        let get_elem_type = match api.GetTensorElementType {
-            Some(f) => f,
-            None => return fail_status("CopyTensors: GetTensorElementType not available"),
-        };
-        let get_dims_count = match api.GetDimensionsCount {
-            Some(f) => f,
-            None => return fail_status("CopyTensors: GetDimensionsCount not available"),
-        };
-        let get_dims = match api.GetDimensions {
-            Some(f) => f,
-            None => return fail_status("CopyTensors: GetDimensions not available"),
-        };
-        let release_type_shape = match api.ReleaseTensorTypeAndShapeInfo {
-            Some(f) => f,
-            None => return fail_status("CopyTensors: ReleaseTensorTypeAndShapeInfo not available"),
+            None => return fail_status("CopyTensors: GetTensorSizeInBytes not available"),
         };
 
         for i in 0..num_tensors {
@@ -702,6 +667,30 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                 ));
             }
 
+            let mut byte_len = 0;
+            let mut dst_len = 0;
+            for (value, size) in [
+                (src_value, &mut byte_len),
+                (dst_value.cast_const(), &mut dst_len),
+            ] {
+                let status = unsafe { get_tensor_size(value, size) };
+                if !status.is_null() {
+                    return status;
+                }
+            }
+            if dst_len != byte_len {
+                return crate::status::status_with_api(
+                    api,
+                    ort::ORT_INVALID_ARGUMENT,
+                    &format!(
+                        "CopyTensors: source and destination byte lengths differ at index {i} ({byte_len} and {dst_len}); allocate a matching destination tensor"
+                    ),
+                );
+            }
+            if byte_len == 0 {
+                continue;
+            }
+
             // Get source data pointer.
             let mut src_data: *const c_void = std::ptr::null();
             let status = unsafe { get_tensor_data(src_value, &mut src_data) };
@@ -720,64 +709,6 @@ unsafe extern "C" fn transfer_full_copy_tensors(
             }
             if dst_data.is_null() {
                 return fail_status(&format!("CopyTensors: null dst data pointer at index {i}"));
-            }
-
-            // Get tensor byte size from type+shape.
-            let mut type_shape: *mut ort::OrtTensorTypeAndShapeInfo = std::ptr::null_mut();
-            let status = unsafe { get_type_shape(src_value, &mut type_shape) };
-            if !status.is_null() || type_shape.is_null() {
-                return fail_status(&format!(
-                    "CopyTensors: GetTensorTypeAndShape failed at index {i}"
-                ));
-            }
-
-            let mut elem_type: ort::ONNXTensorElementDataType = 0;
-            let status = unsafe { get_elem_type(type_shape, &mut elem_type) };
-            if !status.is_null() {
-                unsafe { release_type_shape(type_shape) };
-                return fail_status(&format!(
-                    "CopyTensors: GetTensorElementType failed at index {i}"
-                ));
-            }
-
-            let mut ndim: usize = 0;
-            let status = unsafe { get_dims_count(type_shape, &mut ndim) };
-            if !status.is_null() {
-                unsafe { release_type_shape(type_shape) };
-                return fail_status(&format!(
-                    "CopyTensors: GetDimensionsCount failed at index {i}"
-                ));
-            }
-
-            let mut dims = vec![0i64; ndim];
-            let status = unsafe { get_dims(type_shape, dims.as_mut_ptr(), ndim) };
-            if !status.is_null() {
-                unsafe { release_type_shape(type_shape) };
-                return fail_status(&format!("CopyTensors: GetDimensions failed at index {i}"));
-            }
-            unsafe { release_type_shape(type_shape) };
-
-            // Compute byte size.
-            let dtype = match onnx_runtime_ir::DataType::from_onnx(elem_type as i32) {
-                Some(dt) => dt,
-                None => {
-                    return fail_status(&format!(
-                        "CopyTensors: unsupported element type {elem_type} at index {i}"
-                    ));
-                }
-            };
-
-            let (_, _, byte_len) = match crate::kernel_ctx::validate_dims(
-                &dims,
-                dtype,
-                format_args!("CopyTensors[{i}]"),
-            ) {
-                Ok(v) => v,
-                Err(e) => return fail_status(&e),
-            };
-
-            if byte_len == 0 {
-                continue;
             }
 
             // #982 diagnostic: emit the exact shape of every boundary copy
@@ -872,7 +803,9 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                             match ep.copy_async(&src_buf, &mut dst_buf, byte_len) {
                                 Ok(fence) => {
                                     if !fence.is_signalled() {
-                                        let _ = ep.wait_fence(&fence);
+                                        ep.wait_fence(&fence).map_err(|e| {
+                                            format!("wait_fence failed at index {i}: {e}")
+                                        })?;
                                     }
                                     Ok(())
                                 }
@@ -1490,138 +1423,145 @@ mod tests {
         assert_eq!(dc.count(), 3);
     }
 
-    // ─── B2 fix: is_same_device tests ───────────────────────────────────────
-
-    /// Create a zeroed OrtEpApi with only the specified function pointers set.
-    unsafe fn make_ep_api_for_device_id(
-        get_device_id: Option<unsafe extern "C" fn(*const ort::OrtMemoryDevice) -> u32>,
-    ) -> ort::OrtEpApi {
-        let mut api: ort::OrtEpApi = unsafe { std::mem::zeroed() };
-        api.MemoryDevice_GetDeviceId = get_device_id;
-        api
-    }
-
-    /// Mock GetDeviceId that reads a u32 from the OrtMemoryDevice pointer.
-    /// In tests we point OrtMemoryDevice* at a u32 on the stack.
-    unsafe extern "C" fn mock_get_device_id(mem_device: *const ort::OrtMemoryDevice) -> u32 {
-        // We cast a *const u32 to *const OrtMemoryDevice in tests, so reverse it.
-        unsafe { *(mem_device as *const u32) }
-    }
-
     #[test]
-    fn is_same_device_same_id_different_pointers() {
-        // B2 fix: two distinct OrtMemoryDevice* with the same device id → same device.
-        let device_id_a: u32 = 0;
-        let device_id_b: u32 = 0;
-        let src = &device_id_a as *const u32 as *const ort::OrtMemoryDevice;
-        let dst = &device_id_b as *const u32 as *const ort::OrtMemoryDevice;
-        // Pointers are different.
-        assert_ne!(src, dst);
+    fn full_transfer_uses_ort_byte_sizes_and_checks_destination() {
+        struct TestValue {
+            bytes: Vec<u8>,
+            device_type: ort::OrtMemoryInfoDeviceType,
+        }
 
-        let ep_api = unsafe { make_ep_api_for_device_id(Some(mock_get_device_id)) };
-        let result = is_same_device(&ep_api, src, dst, false, false);
-        assert!(
-            result,
-            "same device id (0 == 0) must be recognized as same device"
-        );
-    }
+        unsafe extern "C" fn memory_device(
+            value: *const ort::OrtValue,
+        ) -> *const ort::OrtMemoryDevice {
+            value.cast()
+        }
+        unsafe extern "C" fn device_type(
+            device: *const ort::OrtMemoryDevice,
+        ) -> ort::OrtMemoryInfoDeviceType {
+            unsafe { (*device.cast::<TestValue>()).device_type }
+        }
+        unsafe extern "C" fn size(
+            value: *const ort::OrtValue,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<TestValue>()).bytes.len() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn data(
+            value: *const ort::OrtValue,
+            out: *mut *const c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<TestValue>()).bytes.as_ptr().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn mutable_data(
+            value: *mut ort::OrtValue,
+            out: *mut *mut c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<TestValue>()).bytes.as_mut_ptr().cast() };
+            std::ptr::null_mut()
+        }
 
-    #[test]
-    fn is_same_device_different_ids_rejected() {
-        // Cross-device: different device ids → must fail closed (not same device).
-        let device_id_a: u32 = 0;
-        let device_id_b: u32 = 1;
-        let src = &device_id_a as *const u32 as *const ort::OrtMemoryDevice;
-        let dst = &device_id_b as *const u32 as *const ort::OrtMemoryDevice;
+        unsafe extern "C" fn create_status(
+            code: ort::OrtErrorCode,
+            _: *const std::ffi::c_char,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(code)).cast()
+        }
 
-        let ep_api = unsafe { make_ep_api_for_device_id(Some(mock_get_device_id)) };
-        let result = is_same_device(&ep_api, src, dst, false, false);
-        assert!(
-            !result,
-            "different device ids (0 != 1) must be rejected as cross-device"
-        );
-    }
-
-    #[test]
-    fn is_same_device_no_get_device_id_fails_closed() {
-        // When MemoryDevice_GetDeviceId is None, fail closed — treat as cross-device.
-        let device_id_a: u32 = 0;
-        let device_id_b: u32 = 0;
-        let src = &device_id_a as *const u32 as *const ort::OrtMemoryDevice;
-        let dst = &device_id_b as *const u32 as *const ort::OrtMemoryDevice;
-        assert_ne!(src, dst);
-
-        let ep_api = unsafe { make_ep_api_for_device_id(None) };
-        let result = is_same_device(&ep_api, src, dst, false, false);
-        assert!(
-            !result,
-            "missing GetDeviceId must fail closed (cross-device)"
-        );
-    }
-
-    #[test]
-    fn is_same_device_pointer_equality_still_works() {
-        // Fast path: same pointer → same device, regardless of GetDeviceId.
-        let device_id: u32 = 7;
-        let ptr = &device_id as *const u32 as *const ort::OrtMemoryDevice;
-
-        // Even with None for GetDeviceId, pointer equality is conclusive.
-        let ep_api = unsafe { make_ep_api_for_device_id(None) };
-        let result = is_same_device(&ep_api, ptr, ptr, false, false);
-        assert!(result, "pointer equality must always mean same device");
-    }
-
-    #[test]
-    fn is_same_device_null_pointer_fails_closed() {
-        let device_id: u32 = 0;
-        let valid = &device_id as *const u32 as *const ort::OrtMemoryDevice;
-
-        let ep_api = unsafe { make_ep_api_for_device_id(Some(mock_get_device_id)) };
-        // null src
-        assert!(!is_same_device(
-            &ep_api,
-            std::ptr::null(),
-            valid,
-            false,
-            false
-        ));
-        // null dst
-        assert!(!is_same_device(
-            &ep_api,
-            valid,
-            std::ptr::null(),
-            false,
-            false
-        ));
-    }
-
-    /// Non-vacuity proof: this test MUST FAIL against the old pointer-equality logic.
-    /// The old code: `same_device = src_memory_device == dst_memory_device`
-    /// would return false for two distinct pointers with device id 0, causing
-    /// `CopyDirection::DeviceToDifferentDevice` (unsupported). The new code
-    /// correctly returns `DeviceToSameDevice` (supported).
-    #[test]
-    fn is_same_device_proves_b2_fix_non_vacuous() {
-        let device_id_a: u32 = 0;
-        let device_id_b: u32 = 0;
-        let src = &device_id_a as *const u32 as *const ort::OrtMemoryDevice;
-        let dst = &device_id_b as *const u32 as *const ort::OrtMemoryDevice;
-        assert_ne!(
-            src, dst,
-            "precondition: pointers must differ to exercise the new path"
-        );
-
-        let ep_api = unsafe { make_ep_api_for_device_id(Some(mock_get_device_id)) };
-        let same = is_same_device(&ep_api, src, dst, false, false);
-        let direction = CopyDirection::classify(false, false, same);
+        let api = ort::OrtApi {
+            CreateStatus: Some(create_status),
+            GetTensorSizeInBytes: Some(size),
+            GetTensorData: Some(data),
+            GetTensorMutableData: Some(mutable_data),
+            ..Default::default()
+        };
+        let ep_api = ort::OrtEpApi {
+            Value_GetMemoryDevice: Some(memory_device),
+            MemoryDevice_GetDeviceType: Some(device_type),
+            ..Default::default()
+        };
+        let provider =
+            Arc::new(Mutex::new(Box::new(MockDeviceEp::new(DropCounter::new()))
+                as Box<dyn ExecutionProvider + Send>));
+        let mut transfer = unsafe {
+            DeviceDataTransferFull::new_shared(
+                provider,
+                DeviceSupport::gpu("MockGpu", 0),
+                &api,
+                &ep_api,
+            )
+        };
+        let mut copy = |source: &TestValue, destination: &mut TestValue| unsafe {
+            transfer_full_copy_tensors(
+                &mut transfer.vtable,
+                &mut std::ptr::from_ref(source).cast(),
+                &mut std::ptr::from_mut(destination).cast(),
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+        let mut host = TestValue {
+            bytes: vec![0x21, 0x43, 0x05],
+            device_type: ort::OrtMemoryInfoDeviceType_CPU,
+        };
+        let mut gpu = TestValue {
+            bytes: vec![0; 2],
+            device_type: ort::OrtMemoryInfoDeviceType_GPU,
+        };
+        let status = copy(&host, &mut gpu);
+        assert!(!status.is_null());
         assert_eq!(
-            direction,
-            CopyDirection::DeviceToSameDevice,
-            "B2 fix: same-device D2D must be classified as DeviceToSameDevice, not DeviceToDifferentDevice"
+            *unsafe { Box::from_raw(status.cast::<ort::OrtErrorCode>()) },
+            ort::ORT_INVALID_ARGUMENT
         );
-        assert!(
-            direction.is_supported(),
-            "same-device D2D must be supported"
-        );
+        assert_eq!(gpu.bytes, [0, 0]);
+
+        gpu.bytes.resize(3, 0);
+        assert!(copy(&host, &mut gpu).is_null());
+        assert_eq!(gpu.bytes, host.bytes);
+        host.bytes.fill(0);
+        assert!(copy(&gpu, &mut host).is_null());
+        assert_eq!(host.bytes, [0x21, 0x43, 0x05]);
+
+        host.bytes.clear();
+        gpu.bytes.clear();
+        assert!(copy(&host, &mut gpu).is_null());
+    }
+
+    #[test]
+    fn copy_device_equality_uses_the_ort_descriptor() {
+        unsafe extern "C" fn equal(
+            left: *const ort::OrtMemoryDevice,
+            right: *const ort::OrtMemoryDevice,
+        ) -> bool {
+            unsafe { *left.cast::<(u32, u32)>() == *right.cast::<(u32, u32)>() }
+        }
+
+        let src = (0u32, 1u32);
+        let same = (0u32, 1u32);
+        let other_vendor = (0u32, 2u32);
+        let src = std::ptr::from_ref(&src).cast();
+        let same = std::ptr::from_ref(&same).cast();
+        let other_vendor = std::ptr::from_ref(&other_vendor).cast();
+        let mut api = ort::OrtEpApi {
+            MemoryDevice_AreEqual: Some(equal),
+            ..Default::default()
+        };
+
+        assert_ne!(src, same);
+        assert!(is_same_device(&api, src, same, false, false));
+        assert!(!is_same_device(&api, src, other_vendor, false, false));
+        assert!(!is_same_device(&api, src, same, true, false));
+        assert!(!is_same_device(
+            &api,
+            std::ptr::null(),
+            std::ptr::null(),
+            false,
+            false
+        ));
+        api.MemoryDevice_AreEqual = None;
+        assert!(is_same_device(&api, src, src, false, false));
+        assert!(!is_same_device(&api, src, same, false, false));
     }
 }
