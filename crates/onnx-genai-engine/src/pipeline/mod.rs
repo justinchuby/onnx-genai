@@ -988,9 +988,13 @@ impl PreparedFileWorkflow {
             |metadata| {
                 WorkflowExecutionAdmission::from_metadata(metadata, EngineDecodeBackend::Native)
                     .require_supported()
-                    .map_err(|error| {
-                        onnx_genai_model_io::ModelIoError::InvalidArgument(error.to_string())
-                    })
+                    .map_err(
+                        |error| onnx_genai_model_io::ModelIoError::BackendExecution {
+                            backend: "Native",
+                            operation: "admit workflow execution".into(),
+                            source: Box::new(error),
+                        },
+                    )
             },
             &config.onnx_load_limits,
         )

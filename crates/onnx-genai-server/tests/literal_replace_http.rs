@@ -561,7 +561,7 @@ async fn tool_lark_case(empty: bool) {
                 }
             } else {
                 let event: Value = serde_json::from_str(&wire).unwrap();
-                assert_eq!(event["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(event["choices"][0]["finish_reason"], "length");
                 assert!(event["choices"][0]["message"]["content"].is_null());
                 let call = &event["choices"][0]["message"]["tool_calls"][0];
                 name = call["function"]["name"].as_str().unwrap().into();

@@ -43,8 +43,7 @@ fn engine_generates_through_explicit_native_backend() -> anyhow::Result<()> {
 }
 
 #[test]
-fn native_backend_rejects_unimplemented_speculation_but_allows_prompt_lookup() -> anyhow::Result<()>
-{
+fn native_backend_requires_a_draft_package_but_allows_prompt_lookup() -> anyhow::Result<()> {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let mut engine = Engine::from_dir(
@@ -68,16 +67,16 @@ fn native_backend_rejects_unimplemented_speculation_but_allows_prompt_lookup() -
     let result = engine.generate(request)?;
     assert_eq!(result.token_ids, vec![1, 1, 1]);
 
-    // Draft-model speculation is not yet ported to native and must be rejected.
+    // Draft speculation requires a separately loaded draft decoder.
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
     request.options.speculative_mode = Some(SpeculativeMode::DraftModel);
     let error = engine
         .generate(request)
-        .expect_err("native backend must reject draft-model speculation");
+        .expect_err("native backend must reject draft speculation without a draft package");
     assert!(
         error
             .to_string()
-            .contains("does not support per-request draft-model speculative decoding"),
+            .contains("no independently loaded draft_model"),
         "unexpected error: {error}"
     );
 

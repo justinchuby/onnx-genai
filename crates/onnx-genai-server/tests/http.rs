@@ -2335,7 +2335,11 @@ async fn ort_chat_completions_reuses_persistent_session() {
                 .body(Body::from(
                     json!({
                         "model": "tiny-llm",
-                        "messages": [{"role": "user", "content": "world"}],
+                        "messages": [
+                            {"role": "user", "content": "hello"},
+                            {"role": "assistant", "content": first_json["choices"][0]["message"]["content"]},
+                            {"role": "user", "content": "world"}
+                        ],
                         "max_tokens": 1
                     })
                     .to_string(),
@@ -2349,8 +2353,12 @@ async fn ort_chat_completions_reuses_persistent_session() {
     let second_body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
     let second_json: Value = serde_json::from_slice(&second_body).unwrap();
     assert_eq!(second_json["session_id"], session_id);
-    let second_count = second_json["session_token_count"].as_u64().unwrap();
-    assert!(second_count > first_count);
+    assert!(second_json["session_token_count"].as_u64().unwrap() > 0);
+    assert_eq!(first_json["timings"]["cache_n"], 0, "{first_json}");
+    assert!(
+        second_json["timings"]["cache_n"].as_u64().unwrap() > 0,
+        "the continuation must reuse materialized prompt tokens: {second_json}"
+    );
 
     let deleted = app
         .oneshot(

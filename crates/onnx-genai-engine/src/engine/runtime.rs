@@ -10147,12 +10147,13 @@ mod canonical_refusal_tests {
         };
         let message = format!("{error:#}");
         assert!(
-            message.contains("declares no pipeline.workflow"),
-            "the refusal must name what is missing: {message}"
+            message.contains("pipeline.workflow"),
+            "the refusal must name the required workflow: {message}"
         );
         assert!(
-            message.contains("migrate_model_io"),
-            "the refusal must name the offline conversion: {message}"
+            message.contains("inference_metadata.yaml")
+                && message.contains("inference_metadata.json"),
+            "the refusal must name the accepted metadata files: {message}"
         );
         std::fs::remove_dir_all(&staging)?;
         Ok(())
