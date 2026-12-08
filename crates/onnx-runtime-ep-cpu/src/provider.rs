@@ -169,7 +169,9 @@ impl CpuExecutionProvider {
             } else {
                 fusion
             };
-            passes.insert(1, Box::new(fusion));
+            // Routed source arithmetic must see all earlier grouped boundary
+            // normalizations, regardless of how many preparatory passes exist.
+            passes.push(Box::new(fusion));
         }
         passes
     }
@@ -2596,6 +2598,11 @@ mod tests {
                 .iter()
                 .position(|name| name == "QuantizedGroupedFusion")
                 .unwrap();
+            let transpose = passes
+                .iter()
+                .position(|name| name == "GroupedMatMulTransposeFusion")
+                .unwrap();
+            assert!(transpose < grouped);
             let silu = passes
                 .iter()
                 .position(|name| name == "CpuSiluFusion")

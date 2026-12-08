@@ -179,6 +179,15 @@ fn compare(
     let outputs = session.run(&args).unwrap();
     assert_eq!(outputs[0].shape, [rows, lanes, WIDTH]);
     let actual = outputs[0].to_vec_f32();
+    if source.graph.outputs.contains(&source.weight_id) {
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1].shape, source.weight_shape());
+        assert_eq!(
+            outputs[1].to_vec_f32(),
+            source.weights,
+            "an observed matrix transpose must still produce its actual source output"
+        );
+    }
     assert_eq!(actual.len(), expected.len());
     if !expected.is_empty() {
         assert!(expected.iter().any(|v| v.abs() > 1e-5));
@@ -239,6 +248,7 @@ fn dense_hybrid_cache_both_weight_layouts_and_bias_keep_hits_and_cpu_misses() {
 fn dense_hybrid_cache_gpu_retains_original_both_layouts_and_separate_bias() {
     warm_and_split(true);
     large_batch_bypass(true);
+    matrix_transpose_warm_and_split(true);
 }
 #[test]
 fn dense_hybrid_cache_preserves_repeated_route_order_and_more_lanes_than_experts() {
@@ -412,10 +422,12 @@ fn dense_hybrid_cache_refuses_graph_strided_bank_without_silently_copying_it() {
     for transposed in [false, true] {
         let mut source = fixture(1, 2, transposed, true);
         source.graph.initializers.remove(&source.weight_id);
+        // Swapping the expert axis is not the matrix transpose identity. It
+        // must remain a genuine noncontiguous original bank at placement.
         let raw_shape = if transposed {
-            vec![EXPERTS, DEPTH, WIDTH]
+            vec![WIDTH, EXPERTS, DEPTH]
         } else {
-            vec![EXPERTS, WIDTH, DEPTH]
+            vec![DEPTH, EXPERTS, WIDTH]
         };
         let raw = source.graph.create_named_value(
             "raw_weights",
@@ -431,7 +443,7 @@ fn dense_hybrid_cache_refuses_graph_strided_bank_without_silently_copying_it() {
         );
         transpose
             .attributes
-            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+            .insert("perm".into(), Attribute::Ints(vec![1, 0, 2]));
         source.graph.insert_node(transpose);
         let mut raw_values = vec![0.; source.weights.len()];
         for expert in 0..EXPERTS {
@@ -443,12 +455,11 @@ fn dense_hybrid_cache_refuses_graph_strided_bank_without_silently_copying_it() {
                         } else {
                             k * WIDTH + column
                         };
-                    let raw_offset = expert * DEPTH * WIDTH
-                        + if transposed {
-                            k * WIDTH + column
-                        } else {
-                            column * DEPTH + k
-                        };
+                    let raw_offset = if transposed {
+                        (column * EXPERTS + expert) * DEPTH + k
+                    } else {
+                        (k * EXPERTS + expert) * WIDTH + column
+                    };
                     raw_values[raw_offset] = source.weights[canonical];
                 }
             }
@@ -540,4 +551,124 @@ fn dense_projection_independent_dynamic_symbols_validate_actual_rows_before_targ
         compare(&mut session, &source, 2, 2, &[0, 1, 1, 2], None, None),
         original
     );
+}
+
+fn matrix_transpose_source(transposed: bool, observed: bool) -> (Fixture, ValueId) {
+    let mut source = fixture(1, 2, transposed, true);
+    source.graph.initializers.remove(&source.weight_id);
+    let raw_shape = if transposed {
+        vec![EXPERTS, DEPTH, WIDTH]
+    } else {
+        vec![EXPERTS, WIDTH, DEPTH]
+    };
+    let mut raw_values = vec![0.; source.weights.len()];
+    for expert in 0..EXPERTS {
+        for k in 0..DEPTH {
+            for column in 0..WIDTH {
+                let output_index = expert * DEPTH * WIDTH
+                    + if transposed {
+                        column * DEPTH + k
+                    } else {
+                        k * WIDTH + column
+                    };
+                let input_index = expert * DEPTH * WIDTH
+                    + if transposed {
+                        k * WIDTH + column
+                    } else {
+                        column * DEPTH + k
+                    };
+                raw_values[input_index] = source.weights[output_index];
+            }
+        }
+    }
+    let raw = source.graph.create_named_value(
+        "original_bank",
+        DataType::Float32,
+        static_shape(raw_shape.iter().copied()),
+    );
+    let bytes: Vec<_> = raw_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    source.graph.set_initializer(
+        raw,
+        aligned_fixture_weight(DataType::Float32, raw_shape, &bytes),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "Transpose",
+        vec![Some(raw)],
+        vec![source.weight_id],
+    );
+    node.attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    source.graph.insert_node(node);
+    if observed {
+        source.graph.add_output(source.weight_id);
+    }
+    source.graph.validate().unwrap();
+    (source, raw)
+}
+fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: bool) {
+    let projections = graph
+        .nodes
+        .values()
+        .filter(|n| n.op_type == "GroupedMatMul")
+        .collect::<Vec<_>>();
+    assert_eq!(projections.len(), 1);
+    let node = projections[0];
+    assert_eq!(
+        node.attr("transB").and_then(Attribute::as_int),
+        Some(i64::from(!transposed))
+    );
+    let bank = node.inputs[1].unwrap();
+    assert_eq!(graph.value(bank).name.as_deref(), Some("original_bank"));
+    assert!(
+        graph.initializers.contains_key(&bank),
+        "retain the original physical bank, not a materialized transpose"
+    );
+    assert_eq!(
+        graph
+            .nodes
+            .values()
+            .filter(|n| n.op_type == "Transpose")
+            .count(),
+        usize::from(observed)
+    );
+    if observed {
+        assert!(graph.outputs.iter().any(|&id| {
+            graph
+                .value(id)
+                .producer
+                .is_some_and(|producer| graph.node(producer).op_type == "Transpose")
+        }));
+    }
+}
+fn matrix_transpose_warm_and_split(hardware: bool) {
+    for transposed in [false, true] {
+        for observed in [false, true] {
+            let (source, _) = matrix_transpose_source(transposed, observed);
+            // Provider preparation passes are part of Native session building,
+            // including the real-plugin helper's optimization=none path.
+            let (mut session, observation) = configured_impl(
+                source.graph.clone(),
+                2 * source.expert_bytes(),
+                1.,
+                1,
+                hardware,
+            );
+            assert_matrix_transpose_folded(session.graph(), transposed, observed);
+            for (ids, calls) in [([0, 1], 2), ([1, 2], 1), ([0, 2], 1), ([0, 1], 2)] {
+                let before = observation.calls.load(Ordering::Relaxed);
+                compare(&mut session, &source, 1, 2, &ids, None, None);
+                assert_eq!(
+                    observation.calls.load(Ordering::Relaxed) - before,
+                    calls,
+                    "matrix-transpose transB={transposed}, observed={observed}, routes={ids:?}"
+                );
+                assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+            }
+        }
+    }
+}
+#[test]
+fn dense_hybrid_cache_folds_matrix_transposes_to_original_bank_with_bias_and_cpu_misses() {
+    matrix_transpose_warm_and_split(false);
 }
