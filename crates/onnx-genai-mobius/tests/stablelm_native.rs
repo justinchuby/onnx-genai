@@ -3,6 +3,7 @@
 // controls. Canonical positive Native graphs use the original admitted group.
 
 use onnx_genai_mobius::gguf::{self, BuildOptions};
+use onnx_genai_mobius::models::dense::QueryKeyNorm;
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
 use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -26,6 +27,24 @@ mod oracle {
     ));
 }
 use oracle::Fixture;
+
+#[test]
+fn downstream_query_key_norm_match_remains_exhaustive() {
+    fn has_original_pair(norm: QueryKeyNorm) -> bool {
+        match norm {
+            QueryKeyNorm::None => false,
+            QueryKeyNorm::PerHeadRms { query, key, .. }
+            | QueryKeyNorm::PerHeadLayer { query, key, .. }
+            | QueryKeyNorm::FullRms { query, key, .. } => query == "q" && key == "k",
+        }
+    }
+    assert!(has_original_pair(QueryKeyNorm::PerHeadLayer {
+        query: "q".to_owned(),
+        key: "k".to_owned(),
+        epsilon: 1e-5,
+    }));
+}
+
 #[derive(Debug, Default)]
 struct MappingPolicy {
     reserves: AtomicUsize,

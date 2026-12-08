@@ -90,12 +90,6 @@ pub enum QueryKeyNorm {
         key: String,
         epsilon: f32,
     },
-    /// Centered per-head normalization on exactly one projection.
-    PerHeadLayerSingle {
-        side: QueryKeySide,
-        scale: String,
-        epsilon: f32,
-    },
     /// Normalize each complete projection before splitting its heads.
     FullRms {
         query: String,
@@ -103,32 +97,31 @@ pub enum QueryKeyNorm {
         epsilon: f32,
     },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueryKeySide {
-    Query,
-    Key,
+#[derive(Clone, Debug)]
+pub(crate) enum SingleHeadLayerNorm {
+    Query { scale: String, epsilon: f32 },
+    Key { scale: String, epsilon: f32 },
 }
-impl QueryKeyNorm {
-    fn per_head_layer_scales(&self) -> Option<([Option<&str>; 2], f32)> {
-        match self {
-            Self::PerHeadLayer {
+fn per_head_layer_scales<'a>(
+    paired: &'a QueryKeyNorm,
+    single: Option<&'a SingleHeadLayerNorm>,
+) -> Option<([Option<&'a str>; 2], f32)> {
+    match (paired, single) {
+        (
+            QueryKeyNorm::PerHeadLayer {
                 query,
                 key,
                 epsilon,
-            } => Some(([Some(query), Some(key)], *epsilon)),
-            Self::PerHeadLayerSingle {
-                side,
-                scale,
-                epsilon,
-            } => Some((
-                match side {
-                    QueryKeySide::Query => [Some(scale), None],
-                    QueryKeySide::Key => [None, Some(scale)],
-                },
-                *epsilon,
-            )),
-            _ => None,
+            },
+            _,
+        ) => Some(([Some(query), Some(key)], *epsilon)),
+        (_, Some(SingleHeadLayerNorm::Query { scale, epsilon })) => {
+            Some(([Some(scale), None], *epsilon))
         }
+        (_, Some(SingleHeadLayerNorm::Key { scale, epsilon })) => {
+            Some(([None, Some(scale)], *epsilon))
+        }
+        _ => None,
     }
 }
 /// Semantic FFN roles; no graph-owned handles or container-specific names.
@@ -334,6 +327,7 @@ pub struct DenseDefinition {
 #[derive(Clone, Debug)]
 struct ResolvedCausalAttention {
     definition: CausalAttentionDefinition,
+    single_head_layer_norm: Option<SingleHeadLayerNorm>,
     projection: Projection3,
     rotary_width: Option<usize>,
     head_width: usize,
@@ -614,6 +608,14 @@ pub fn resolve(
     max_layers: usize,
     max_tensors: usize,
 ) -> Result<ResolvedDenseModel> {
+    resolve_with_single_head_layer_norms(def, max_layers, max_tensors, BTreeMap::new())
+}
+pub(crate) fn resolve_with_single_head_layer_norms(
+    def: DenseDefinition,
+    max_layers: usize,
+    max_tensors: usize,
+    mut single_head_layer_norms: BTreeMap<usize, SingleHeadLayerNorm>,
+) -> Result<ResolvedDenseModel> {
     require(
         "layers",
         !def.layers.is_empty() && def.layers.len() <= max_layers,
@@ -868,7 +870,18 @@ pub fn resolve(
                         used.insert(role.clone());
                     }
                 }
-                if let Some((scales, epsilon)) = w.query_key_norm.per_head_layer_scales() {
+                let single_head_layer_norm = single_head_layer_norms.remove(&ordinal);
+                require(
+                    "query/key LayerNorm",
+                    single_head_layer_norm.is_none()
+                        || matches!(&w.query_key_norm, QueryKeyNorm::None),
+                    &format!(
+                        "layer {ordinal}: declare either a single-side scale or paired query/key normalization, not both"
+                    ),
+                )?;
+                if let Some((scales, epsilon)) =
+                    per_head_layer_scales(&w.query_key_norm, single_head_layer_norm.as_ref())
+                {
                     require(
                         "query/key LayerNorm epsilon",
                         epsilon.is_finite() && epsilon > 0.,
@@ -1026,6 +1039,7 @@ pub fn resolve(
 
                 ResolvedAttention::Causal(Box::new(ResolvedCausalAttention {
                     definition: *attention,
+                    single_head_layer_norm,
                     projection,
                     rotary_width,
                     head_width: width,
@@ -1085,6 +1099,14 @@ pub fn resolve(
             attention,
             finish,
         });
+    }
+    if let Some((&layer, _)) = single_head_layer_norms.first_key_value() {
+        return Err(invalid(
+            "query/key LayerNorm",
+            format!(
+                "layer {layer} has a single-side scale but is not a declared causal layer; attach it only to its original causal projection"
+            ),
+        ));
     }
     if let PositionEncoding::LearnedAbsolute { embedding } = &def.position {
         require(
@@ -2057,7 +2079,6 @@ impl DenseDecoder {
 
                     let weights = &causal.definition;
                     let query_key_normalizer = match &weights.query_key_norm {
-                        QueryKeyNorm::None => None,
                         QueryKeyNorm::PerHeadRms {
                             query,
                             key,
@@ -2075,24 +2096,28 @@ impl DenseDecoder {
                                 DataType::Float32,
                             )?)),
                         }),
-                        kind @ (QueryKeyNorm::PerHeadLayer { .. }
-                        | QueryKeyNorm::PerHeadLayerSingle { .. }) => {
-                            let ([query, key], epsilon) =
-                                kind.per_head_layer_scales().expect("per-head LayerNorm");
-                            let normalize = |name: Option<&str>| {
-                                name.map(|name| -> Result<NormalizationModule> {
-                                    Ok(NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
-                                        parameter(&c, name)?,
-                                        epsilon,
-                                    )?))
+                        QueryKeyNorm::None | QueryKeyNorm::PerHeadLayer { .. } => {
+                            per_head_layer_scales(
+                                &weights.query_key_norm,
+                                causal.single_head_layer_norm.as_ref(),
+                            )
+                            .map(|([query, key], epsilon)| -> Result<QueryKeyNormalizer> {
+                                let normalize = |name: Option<&str>| {
+                                    name.map(|name| -> Result<NormalizationModule> {
+                                        Ok(NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
+                                            parameter(&c, name)?,
+                                            epsilon,
+                                        )?))
+                                    })
+                                    .transpose()
+                                };
+                                Ok(QueryKeyNormalizer {
+                                    extent: NormalizationExtent::HeadFeatures,
+                                    query: normalize(query)?,
+                                    key: normalize(key)?,
                                 })
-                                .transpose()
-                            };
-                            Some(QueryKeyNormalizer {
-                                extent: NormalizationExtent::HeadFeatures,
-                                query: normalize(query)?,
-                                key: normalize(key)?,
                             })
+                            .transpose()?
                         }
                         QueryKeyNorm::FullRms {
                             query,
@@ -2900,13 +2925,17 @@ mod tests {
     }
     #[test]
     fn single_head_layer_normalization_requires_a_valid_epsilon() {
-        let mut def = definition();
-        causal(&mut def.layers[0]).query_key_norm = QueryKeyNorm::PerHeadLayerSingle {
-            side: QueryKeySide::Key,
-            scale: "key norm".into(),
-            epsilon: 0.,
-        };
-        let error = resolve(def, 4, 64).err().unwrap().to_string();
+        let norms = BTreeMap::from([(
+            0,
+            SingleHeadLayerNorm::Key {
+                scale: "key norm".into(),
+                epsilon: 0.,
+            },
+        )]);
+        let error = resolve_with_single_head_layer_norms(definition(), 4, 64, norms)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             error.contains("centered per-head normalization requires finite positive epsilon"),
             "{error}"
