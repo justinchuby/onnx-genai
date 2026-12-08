@@ -55,8 +55,33 @@ numerical parity. Subtracting the shared top token from each implementation's
 values removes any softmax normalizer from the comparison: the maximum
 absolute pairwise logit-gap differences are 0.481 and 0.578. The explicit
 token IDs and this result rule out tokenization and a softmax offset; runtime
-settings and the first divergent operation still need controls. Load
+settings and the first divergent operation were examined separately below. Load
 averages at Native startup were approximately 3.59/4.54/5.83.
+
+A controlled rerun used the same original shards, token IDs and queried
+positions, four CPU workers, context 256 and F32 KV. A CPU-only build of
+llama.cpp `2d4f84836` (no Flash Attention, device offload, or weight
+repacking) exported complete logits directly, without a sampler. Native
+still selected `77` and `220`; it differed from the F32-KV reference by
+0.172 and 0.185 RMSE over the complete vocabulary. Switching only llama.cpp
+KV storage from F32 to F16 changed its own logits by 0.223 and 0.168 RMSE,
+so the cache setting matters, but matching it does not remove the gap.
+The Native compiled graph still had 303 Q8_0 block matmuls, 80 Q2_K and 40
+Q4_K grouped matmuls, two packed gathers and no full `DequantizePacked`.
+
+In the two-token prefill trace, token embedding and selected PLE rows
+matched exactly, and the first attention stream normalization matched to
+within `1.53e-5` maximum absolute error. The first material difference
+observed was `blk.0.hc_attn_down_inject.weight`, a Q8_0 projection before
+any cache read: after stream scaling its two rows differed by 0.0716 and
+0.0506. An independent dot product over the original weight blocks matched
+Native within `1.19e-4` using F32 activations and matched llama.cpp within
+0.00150 using Q8_0 activations. This identifies a precision-policy difference,
+not an incorrect Native unpack or a reason to lower its default activation
+precision. Replacing only this projection's output in llama.cpp with the
+independent F32-activation result lowered the full-logit RMSE against Native
+to 0.165 and 0.157. The intervention changed the final logits but did not
+close the gap; no subsequent divergence has been isolated.
 
 GGML tensor type 43 (`F8_E4M3`) is scalar OCP E4M3, mapped to
 `Float8E4M3FN` one byte per element. Mobius gathers token or n-gram rows
