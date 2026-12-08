@@ -22,6 +22,10 @@ Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right 
 matrix Gather with integer indices. Narrow-element Gather preserves raw values
 across partial words and stages unaligned host buffers. Host staging is explicit.
 
+Fused-region FP32 Add validation and lowering run in Rust during compilation
+through borrowed native builder handles. Other region lowerings remain native;
+the plugin and backend must come from matching builds.
+
 | Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |
 | `metal` | `libnxrt_drift_metal.dylib` | Xcode and a Metal GPU |
