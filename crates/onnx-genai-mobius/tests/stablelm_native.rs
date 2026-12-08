@@ -173,7 +173,29 @@ fn check(parallel: bool, qk: bool, fused: bool) {
     check_with_ffn_bias(parallel, qk, fused, true);
 }
 fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
+    check_with_missing_qk(parallel, qk, fused, ffn_bias, None);
+}
+fn check_with_missing_qk(
+    parallel: bool,
+    qk: bool,
+    fused: bool,
+    ffn_bias: bool,
+    missing: Option<&str>,
+) {
     let mut fixture = Fixture::stablelm(parallel, qk);
+    if let Some(kind) = missing {
+        assert!(qk && matches!(kind, "q" | "k"));
+        fixture.qk_layer_norm = Some(match kind {
+            "q" => oracle::QkLayerNorm::KeyOnly,
+            "k" => oracle::QkLayerNorm::QueryOnly,
+            _ => unreachable!(),
+        });
+        for layer in 0..fixture.head_dims.len() {
+            let name = format!("blk.{layer}.attn_{kind}_norm.weight");
+            assert!(fixture.weights.remove(&name).is_some());
+            fixture.wire.retain(|t| t.0 != name);
+        }
+    }
     if !ffn_bias {
         assert!(
             !parallel && !qk,
@@ -332,7 +354,10 @@ fn check_with_ffn_bias(parallel: bool, qk: bool, fused: bool, ffn_bias: bool) {
             "real head-specific centered normalization must affect output"
         );
     }
-    if ffn_bias && let Ok(directory) = std::env::var("NXRT_STABLELM_EXPORT_DIR") {
+    if ffn_bias
+        && missing.is_none()
+        && let Ok(directory) = std::env::var("NXRT_STABLELM_EXPORT_DIR")
+    {
         let directory = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&directory).unwrap();
         let label = format!(
@@ -383,6 +408,14 @@ fn stablelm_native_sequential_parallel_head_layernorm_and_original_fused_sources
     check_with_ffn_bias(false, false, false, false);
 }
 #[test]
+fn stablelm_native_independent_query_or_key_layernorm() {
+    for missing in ["q", "k"] {
+        for fused in [false, true] {
+            check_with_missing_qk(false, true, fused, true, Some(missing));
+        }
+    }
+}
+#[test]
 fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     let f = Fixture::stablelm(false, true);
     let bytes = f.stablelm_bytes(false);
@@ -397,7 +430,7 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.insert("stablelm.attention.head_count", old);
     let q = index.tensors.remove("blk.0.attn_q_norm.weight").unwrap();
-    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
+    assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_ok());
     index.tensors.insert("blk.0.attn_q_norm.weight".into(), q);
     index.metadata.insert(
         "stablelm.unimplemented_fact",

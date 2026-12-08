@@ -14,6 +14,35 @@ companion-component coverage, including newer upstream additions.
 | Python's pinned llama.cpp census `8d9af256337d1a501250f9bbf4c0859a654bddd6` | 147 | The reference registry adds the separately pinned `qwen4exp` artifact route |
 | llama.cpp `b12974`, `src/llama-arch.cpp::LLM_ARCH_NAMES` | 185 | Excludes the `UNKNOWN` sentinel; includes `clip`, a quant-only projector stub |
 
+The newer [llama.cpp revision `aa16847d7c49`](https://github.com/ggml-org/llama.cpp/tree/aa16847d7c49c1094d076dc8e1cdd2413b485a98)
+also declares architectures such as Gemma 4, DeepSeek 4.1, GLM5-Next and
+LFM3. Their presence upstream is not evidence that Rust Mobius executes them.
+In particular, the Rust text frontend does not currently dispatch these
+architecture names.
+
+The cached `ggml-org/Qwen4-35B-A3B-GGUF` revision
+`a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` has a three-member Q2_K
+text checkpoint. Its headers declare 882 tensors: 324 F32, 304 Q8_0,
+80 Q2_K, 40 Q4_K, 133 BF16 and one IQ4_NL. This is a header inventory,
+not an execution or accuracy result for that checkpoint. The IQ4_NL
+per-layer token table alone has logical shape `[160003584, 128]`;
+decoding it in full is not a viable substitute for selected-row execution.
+A header-only CPU graph rewrite selects packed grouped matmuls for all
+80 Q2_K and 40 Q4_K expert banks and selected-row gather for that IQ4_NL
+table. It also retains 303 full-tensor Q8_0 `DequantizePacked` nodes with
+about 8.4 GB of aggregate logical F32 outputs, including the output head.
+Those are graph sizes, not measured peak memory; this plan neither validates
+execution nor establishes an all-weights-packed execution path. The
+header-only rewrite has no payload bytes, so it cannot establish which
+additional fusions occur with mapped weights.
+
+At that upstream revision GGML additionally declares F8_E4M3 tensor type 43,
+which the GGUF loader does not admit. The existing GGUF packed format
+declarations cover Q4_0/Q4_1, Q5_0/Q5_1, Q8_0/Q8_1, Q2_K through Q8_K,
+IQ1/IQ2/IQ3/IQ4 variants, TQ1_0/TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0.
+Format recognition and CPU kernels are not proof that every format, tensor
+role, architecture or execution provider has been tested end to end.
+
 The earlier 130-entry AST inventory counted constructor expressions, including
 two generator templates. It was not an architecture census. Actual expansion
 is 128 concrete declarations plus 20 generated deferred routes. Aliases are not
@@ -50,7 +79,7 @@ standard or a limit on the port's scope.
 | Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
 | Gemma dense decoder | Bounded full-causal split-half profile: tanh GeGLU, effective GGUF RMS scales without a second offset, exact sqrt(hidden) on lookup only and raw tied embedding logits; Native scalar/Q4, same-source hidden64 Python/NumPy and separate Engine acceptance |
 | Qwen3MoE routed decoder | Shared causal/QK-RMS/split-half path with original expert-major gate/up/down banks, full-softmax TopK and selected normalization; standard-op routed construction, four Native primitive tests and executed same-original-GGUF Native/Python/NumPy tensor reference; no tokenizer/checkpoint or public product acceptance implied |
-| Qwen4 experimental text trunk | Dense-valid B1/F32 `qwen4exp` frontend, conditioned n-gram, GDN/QSA and routed/shared FFN with canonical mixed state; same-original-GGUF Native/NumPy full-output reference, public Engine and split Hub text paths; no full checkpoint, vision, MTP, task padding/packing or GPU acceptance |
+| Qwen4 experimental text trunk | Dense-valid B1/F32 `qwen4exp` frontend, conditioned n-gram, GDN/QSA and routed/shared FFN with canonical mixed state; synthetic Native/NumPy references and one full Q4_K_M Native CPU checkpoint acceptance; vision, MTP, task padding/packing and GPU remain unvalidated |
 | CLIP + MLP / embedding components | Reusable Native modules plus paired original-source Engine/HTTP/Hub paths; source ownership, image-dependent scores, physical context and cancellation/retry are exercised |
 | Shared generation/decision entries | Actual loaded backbone/head sources shared across named entries, with separate mutable state and RNG; Engine and HTTP acceptance |
 | Other companion components | Remaining work; primitive CLIP/embedding coverage is not arbitrary mmproj/any-resolution/audio/video support |
@@ -177,8 +206,11 @@ A seven-token synthetic tokenizer is explicitly embedded HF BPE, not a claim to
 be the full public Qwen4 vocabulary. The original 248k Native vocabulary/profile
 proof is a separate artifact. Quantized source geometry, selected IQ4 table rows
 and actual full-table allocation refusal have separate tests. These scoped
-results do not claim a full public checkpoint, every precision/device, vision,
-MTP, or task-level padding/packing support.
+synthetic results do not claim every precision/device, vision, MTP, or
+task-level padding/packing support. Separate
+[full-checkpoint evidence](../validation/2026-12-05-qwen4-full-native/)
+executes one original Q4_K_M text checkpoint on Native CPU against an
+independent NumPy reference; it does not establish llama.cpp parity.
 
 StarCoder2 now has bounded original-source Native and independent reference acceptance. Full GGUF architecture,
 companion-component and multimedia coverage stays an active goal; this text

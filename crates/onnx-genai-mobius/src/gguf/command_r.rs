@@ -262,8 +262,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                     output: projection(&tensors, &format!("{stem}.attn_output")),
                     query_key_norm: if paired {
                         QueryKeyNorm::PerHeadLayer {
-                            query: qname,
-                            key: kname,
+                            query: Some(qname),
+                            key: Some(kname),
                             epsilon: eps,
                         }
                     } else {

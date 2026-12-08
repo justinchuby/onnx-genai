@@ -150,17 +150,11 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         let kn = format!("{stem}.attn_k_norm.weight");
         let query_key_norm = match (tensors.contains_key(&qn), tensors.contains_key(&kn)) {
             (false, false) => QueryKeyNorm::None,
-            (true, true) => QueryKeyNorm::PerHeadLayer {
-                query: qn,
-                key: kn,
+            (query, key) => QueryKeyNorm::PerHeadLayer {
+                query: query.then_some(qn),
+                key: key.then_some(kn),
                 epsilon,
             },
-            _ => {
-                return Err(bad(
-                    &stem,
-                    "this profile requires both original per-head Q/K LayerNorm scales or neither; asymmetric Q/K normalization needs an explicit independent contract",
-                ));
-            }
         };
         layers.push(DenseLayerDefinition {
             residual: if has_norm {

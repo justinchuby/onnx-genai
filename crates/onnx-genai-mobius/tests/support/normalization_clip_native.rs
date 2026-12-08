@@ -136,8 +136,8 @@ fn config(
                     output: projection(roles, "blk.0.attn_output.weight"),
                     query_key_norm: if f.qk_layer_norm.is_some() {
                         QueryKeyNorm::PerHeadLayer {
-                            query: roles["blk.0.attn_q_norm.weight"].clone(),
-                            key: roles["blk.0.attn_k_norm.weight"].clone(),
+                            query: Some(roles["blk.0.attn_q_norm.weight"].clone()),
+                            key: Some(roles["blk.0.attn_k_norm.weight"].clone()),
                             epsilon: 1e-5,
                         }
                     } else {

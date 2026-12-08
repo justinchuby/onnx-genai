@@ -86,8 +86,8 @@ pub enum QueryKeyNorm {
     },
     /// Head-specific [heads,width] scales, centered feature normalization.
     PerHeadLayer {
-        query: String,
-        key: String,
+        query: Option<String>,
+        key: Option<String>,
         epsilon: f32,
     },
     /// Normalize each complete projection before splitting its heads.
@@ -841,11 +841,17 @@ pub fn resolve(
                 } = &w.query_key_norm
                 {
                     require(
+                        "query/key LayerNorm",
+                        query.is_some() || key.is_some(),
+                        "declare at least one original scale or select no query/key normalization",
+                    )?;
+                    require(
                         "query/key LayerNorm epsilon",
                         epsilon.is_finite() && *epsilon > 0.,
                         "centered per-head normalization requires finite positive epsilon",
                     )?;
                     for (role, heads) in [(query, qh), (key, kh)] {
+                        let Some(role) = role else { continue };
                         require(
                             role,
                             shape(&def.tensors, role)? == [heads, width],
@@ -1469,8 +1475,8 @@ enum NormalizationExtent {
 #[derive(Clone)]
 struct QueryKeyNormalizer {
     extent: NormalizationExtent,
-    query: NormalizationModule,
-    key: NormalizationModule,
+    query: Option<NormalizationModule>,
+    key: Option<NormalizationModule>,
 }
 impl QueryKeyNormalizer {
     fn forward(
@@ -1483,14 +1489,27 @@ impl QueryKeyNormalizer {
         width: usize,
     ) -> Result<(Value, Value)> {
         if matches!(self.extent, NormalizationExtent::FullProjection) {
-            return Ok((self.query.forward(op, query)?, self.key.forward(op, key)?));
+            let query = match &self.query {
+                Some(norm) => norm.forward(op, query)?,
+                None => query,
+            };
+            let key = match &self.key {
+                Some(norm) => norm.forward(op, key)?,
+                None => key,
+            };
+            return Ok((query, key));
         }
-        let query = op.reshape_to(&query, &[0, 0, qh as i64, width as i64])?;
-        let query = self.query.forward(op, query)?;
-        let query = op.reshape_to(&query, &[0, 0, -1])?;
-        let key = op.reshape_to(&key, &[0, 0, kh as i64, width as i64])?;
-        let key = self.key.forward(op, key)?;
-        let key = op.reshape_to(&key, &[0, 0, -1])?;
+        let mut normalize = |value: Value, norm: &Option<NormalizationModule>, heads| {
+            if let Some(norm) = norm {
+                let value = op.reshape_to(&value, &[0, 0, heads as i64, width as i64])?;
+                let value = norm.forward(op, value)?;
+                op.reshape_to(&value, &[0, 0, -1])
+            } else {
+                Ok(value)
+            }
+        };
+        let query = normalize(query, &self.query, qh)?;
+        let key = normalize(key, &self.key, kh)?;
         Ok((query, key))
     }
 }
@@ -2021,16 +2040,16 @@ impl DenseDecoder {
                             epsilon,
                         } => Some(QueryKeyNormalizer {
                             extent: NormalizationExtent::HeadFeatures,
-                            query: NormalizationModule::Rms(RmsNorm::new(
+                            query: Some(NormalizationModule::Rms(RmsNorm::new(
                                 parameter(&c, query)?,
                                 *epsilon,
                                 DataType::Float32,
-                            )?),
-                            key: NormalizationModule::Rms(RmsNorm::new(
+                            )?)),
+                            key: Some(NormalizationModule::Rms(RmsNorm::new(
                                 parameter(&c, key)?,
                                 *epsilon,
                                 DataType::Float32,
-                            )?),
+                            )?)),
                         }),
                         QueryKeyNorm::PerHeadLayer {
                             query,
@@ -2038,14 +2057,24 @@ impl DenseDecoder {
                             epsilon,
                         } => Some(QueryKeyNormalizer {
                             extent: NormalizationExtent::HeadFeatures,
-                            query: NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
-                                parameter(&c, query)?,
-                                *epsilon,
-                            )?),
-                            key: NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
-                                parameter(&c, key)?,
-                                *epsilon,
-                            )?),
+                            query: query
+                                .as_ref()
+                                .map(|name| -> Result<NormalizationModule> {
+                                    Ok(NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
+                                        parameter(&c, name)?,
+                                        *epsilon,
+                                    )?))
+                                })
+                                .transpose()?,
+                            key: key
+                                .as_ref()
+                                .map(|name| -> Result<NormalizationModule> {
+                                    Ok(NormalizationModule::HeadLayer(nn::HeadLayerNorm::new(
+                                        parameter(&c, name)?,
+                                        *epsilon,
+                                    )?))
+                                })
+                                .transpose()?,
                         }),
                         QueryKeyNorm::FullRms {
                             query,
@@ -2053,16 +2082,16 @@ impl DenseDecoder {
                             epsilon,
                         } => Some(QueryKeyNormalizer {
                             extent: NormalizationExtent::FullProjection,
-                            query: NormalizationModule::Rms(RmsNorm::new(
+                            query: Some(NormalizationModule::Rms(RmsNorm::new(
                                 parameter(&c, query)?,
                                 *epsilon,
                                 DataType::Float32,
-                            )?),
-                            key: NormalizationModule::Rms(RmsNorm::new(
+                            )?)),
+                            key: Some(NormalizationModule::Rms(RmsNorm::new(
                                 parameter(&c, key)?,
                                 *epsilon,
                                 DataType::Float32,
-                            )?),
+                            )?)),
                         }),
                     };
 
@@ -2850,6 +2879,20 @@ mod tests {
                 .contains("entire actual projection width")
         );
         Ok(())
+    }
+    #[test]
+    fn head_layer_normalization_requires_an_original_scale() {
+        let mut def = definition();
+        causal(&mut def.layers[0]).query_key_norm = QueryKeyNorm::PerHeadLayer {
+            query: None,
+            key: None,
+            epsilon: 1e-5,
+        };
+        let error = resolve(def, 4, 64).err().unwrap().to_string();
+        assert!(
+            error.contains("declare at least one original scale"),
+            "{error}"
+        );
     }
     #[test]
     fn shared_dense_geometry_is_validated_before_build_and_retries() -> Result<()> {
