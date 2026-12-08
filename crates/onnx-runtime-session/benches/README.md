@@ -156,8 +156,10 @@ uses the original estimated-cost forcing policy. Supplying it selects the
 production Cached policy: MLX gets the declared encoded-source byte budget,
 zero CPU miss share and the maximum requested current/prime row count; CPU uses
 a one-byte effective budget (too small for any complete fixture expert) as an
-explicit all-CPU control. Eligible expert 1 is
-unchanged. This is a fixture calibration knob, not a fitted placement model or
+explicit all-CPU control. The default eligible set is `[1]`.
+Use `--eligible-experts 0,1,2` for every source expert, or another distinct
+ascending comma-separated subset. Out-of-range IDs are rejected against the
+actual source bank before model execution. This is a fixture calibration knob, not a fitted placement model or
 a physical device-memory cap. The plugin's existing Weights arena is separate.
 
 Build with `--features expert-cost-calibration --bench expert_cost_calibration`.
@@ -166,9 +168,12 @@ CPU/MLX and estimated/cached paths before interpreting any trace-off timings.
 Each Full qualification requires actual group decisions to name the requested
 policy, exact target selection, synchronous completed fragments, original
 nonzero arithmetic and A/B/A oracle agreement. A too-small cache that routes
-eligible expert 1 to CPU fails MLX qualification. No benchmark label alone
+an active eligible expert to CPU fails MLX qualification. No benchmark label alone
 proves a cache hit, physical residency, transfer overlap or throughput benefit.
-Results record declared/effective cache budgets, maximum rows and actual policy.
+Results record declared/effective cache budgets, maximum rows, actual policy,
+`eligible_experts` and independent A/B `route_populations`. Every active expert's
+row count is checked against the independent TopK oracle; an eligible expert
+absent from the route contributes zero rows and does not imply GPU execution.
 
 For the dynamic source-owner/rebinding case, use `--scenario funded-window
 --prime-rows 16 --rows 8 --warmup 3 --cache-mib 1`. Qualification-only deliberately
@@ -177,3 +182,10 @@ lock, environment controls, executable/source provenance, independent cohorts
 and planned same-arm repetitions. On Darwin use the shared stable fcntl lock;
 `hostlock.sh` deliberately requires Linux `/proc` and must not be treated as an
 acquired lock when it exits unsupported.
+
+
+For a fixed-route complete-layer comparison, use `--scenario funded-window
+--rows 64 --hidden 512 --intermediate 512 --eligible-experts 0,1,2 --cache-mib 8`
+with no prime rows. Both A/B variants change X while preserving the router.
+Compare Cached and estimated-cost forcing with the same eligible set and source
+form; do not compare absolute timings against an alternating-route/subset study.
