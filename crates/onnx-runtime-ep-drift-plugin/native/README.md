@@ -253,11 +253,11 @@ the recovery or performance work needed for qualification.
 
 ## iOS cross-build
 
-The Drift EP workflow builds the device-target Metal library, Rust plugin and
-strict Session executable for the `drift-ios-arm64` artifact. Install and sign
-the libraries as part of the device application. A signed device-app test
-host is not yet packaged, so the standalone test executable alone is not a
-physical-device deployment procedure.
+The Drift EP workflow builds the device-target Metal library, Rust plugin,
+strict Session and decoder executables for the `drift-ios-arm64` artifact.
+The artifact includes `device.py` to stage each executable as an app and sign
+it with a device provisioning profile. Staging and ad-hoc signature checks are
+not physical-device qualification.
 
 With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
 
@@ -273,7 +273,51 @@ BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --s
   IPHONEOS_DEPLOYMENT_TARGET=17.0 \
   cargo test --locked --target aarch64-apple-ios -p onnx-runtime-ep-drift-plugin \
     --test strict_session --no-run
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+  cargo build --locked --release --target aarch64-apple-ios -p onnx-runtime-session \
+    --bench ml_drift_decoder
 ```
+
+For a physical iOS device, unpack the `drift-ios-arm64` artifact on a Mac
+with Xcode, prepare the pinned FP32 SmolLM2 model as described in
+[decoder validation](decoder-validation.md#trained-smollm2), and use distinct
+bundle identifiers covered by your provisioning profiles. The helper requires
+Python 3.11 or newer. It rejects a decoder fixture whose SHA-256 differs from
+the pinned model. Verify the artifact and stage both apps:
+
+```sh
+cd /path/to/drift-ios-arm64
+shasum -a 256 -c SHA256SUMS
+python3 device.py stage --kind session --artifact-dir "$PWD" \
+  --bundle-id com.example.nxrt-session --output /path/to/NxrtSession.app
+python3 device.py stage --kind decoder --artifact-dir "$PWD" \
+  --bundle-id com.example.nxrt-decoder --output /path/to/NxrtDecoder.app \
+  --model /path/to/model-inferred.onnx
+```
+
+For each app, provide a matching development profile, entitlements and signing
+identity. The install phase prints the device's installed app path; use that
+absolute `.app` path for the run phase. For example:
+
+```sh
+python3 device.py install --app /path/to/NxrtSession.app --device DEVICE_ID \
+  --profile /path/to/session.mobileprovision --entitlements /path/to/session.entitlements \
+  --identity "Apple Development: NAME (TEAM_ID)"
+python3 device.py run --kind session --device DEVICE_ID --bundle-id com.example.nxrt-session \
+  --remote-bundle /absolute/device/path/NxrtSession.app --log session-ios.log
+python3 device.py install --app /path/to/NxrtDecoder.app --device DEVICE_ID \
+  --profile /path/to/decoder.mobileprovision --entitlements /path/to/decoder.entitlements \
+  --identity "Apple Development: NAME (TEAM_ID)"
+python3 device.py run --kind decoder --device DEVICE_ID --bundle-id com.example.nxrt-decoder \
+  --remote-bundle /absolute/device/path/NxrtDecoder.app --log decoder-ios.log
+```
+
+The Session command requires its exact test to pass once. The decoder requires
+one executed Drift partition and zero host nodes for prefill and both cached
+decode steps; the executable also checks CPU token and output parity. Keep the
+logs, artifact checksums, device and driver details together. Signing,
+installation and execution on a physical iOS device remain unverified.
 
 For simulator validation, use Apple platform `ios_sim_arm64`, Rust target
 `aarch64-apple-ios-sim`, and `xcrun --sdk iphonesimulator --show-sdk-path`.

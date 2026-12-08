@@ -322,7 +322,9 @@ jobs:
           ref: ${{ env.DRIFT_REVISION }}
           path: ${{ env.DRIFT_CHECKOUT }}
           persist-credentials: false
-      - name: Build iOS Metal backend and strict Session artifacts
+      - name: Test iOS device staging and launch helpers
+        run: python3 -m unittest discover -s "$DRIFT_CRATE/tests/ios" -p test_device.py -v
+      - name: Build iOS Metal backend, strict Session and decoder artifacts
         shell: bash
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "17.0"
@@ -340,28 +342,34 @@ jobs:
           cargo test --locked --release --target aarch64-apple-ios \
             -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
             --message-format=json-render-diagnostics > drift-ios-artifacts.jsonl
+          cargo build --locked --release --target aarch64-apple-ios \
+            -p onnx-runtime-session --bench ml_drift_decoder \
+            --message-format=json-render-diagnostics >> drift-ios-artifacts.jsonl
           cp target/aarch64-apple-ios/release/libonnx_runtime_ep_drift_plugin.dylib drift-artifacts/
           python3 - <<'PYTHON'
           import json
           import shutil
 
           with open("drift-ios-artifacts.jsonl", encoding="utf-8") as artifacts:
+              events = [json.loads(line) for line in artifacts]
+          for name, kind in (("strict_session", "test"), ("ml_drift_decoder", "bench")):
               executables = [
                   event["executable"]
-                  for event in map(json.loads, artifacts)
+                  for event in events
                   if event["reason"] == "compiler-artifact"
-                  and event["target"]["name"] == "strict_session"
-                  and event["target"]["kind"] == ["test"]
+                  and event["target"]["name"] == name
+                  and kind in event["target"]["kind"]
                   and event["executable"]
               ]
-          if len(executables) != 1:
-              raise SystemExit(f"expected one iOS strict Session executable, got {executables}")
-          shutil.copy2(executables[0], "drift-artifacts/strict_session")
+              if len(executables) != 1:
+                  raise SystemExit(f"expected one iOS {name} executable, got {executables}")
+              shutil.copy2(executables[0], f"drift-artifacts/{name}")
           PYTHON
           for artifact in drift-artifacts/*; do
             test "$(xcrun lipo -archs "$artifact")" = arm64
             xcrun vtool -show-build "$artifact" | grep -E '^[[:space:]]*platform IOS$'
           done
+          cp "$DRIFT_CRATE/tests/ios/device.py" drift-artifacts/device.py
       - name: Record artifact provenance and checksums
         run: |
           cp LICENSE drift-artifacts/LICENSE-nxrt.txt
