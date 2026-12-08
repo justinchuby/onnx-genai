@@ -191,11 +191,26 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let mut base = Engine::from_dir(&decoder, base_config)?;
     let original = base.generate(plain)?;
     assert_eq!(text.token_ids, original.token_ids);
-    assert_eq!(
-        probabilities(&text),
-        probabilities(&original),
-        "absence of media uses no fake image; raw token lookup matches the original decoder"
-    );
+    let actual = probabilities(&text);
+    let expected = probabilities(&original);
+    assert_eq!(actual.len(), expected.len());
+    for ((actual_token, actual_score), (expected_token, expected_score)) in
+        actual.iter().zip(&expected)
+    {
+        assert_eq!(
+            actual_token, expected_token,
+            "top-logprob ordering is preserved"
+        );
+        // Raw token lookup and the embedded-input path can use different CPU
+        // projection tiles. Preserve token identity and a tight f32 score bound.
+        assert!(
+            actual_score.is_finite()
+                && expected_score.is_finite()
+                && (actual_score - expected_score).abs()
+                    <= 4.0 * f32::EPSILON * expected_score.abs().max(1.0),
+            "no-media score differs for token {actual_token}: {actual_score} vs {expected_score}"
+        );
+    }
     assert_eq!(std::fs::read(&decoder)?, source);
     assert_eq!(std::fs::read(&projector)?, clip);
     assert_eq!(
