@@ -8,7 +8,7 @@ use crate::{
     models::dense::{
         self, DenseDefinition, DenseLayerDefinition, DenseWeights, FeedForwardWeights,
         NormalizationKind, NormalizationWeights, PositionEncoding, QueryKeyNorm, ResidualKind,
-        ResolvedDenseModel, RotaryLayout,
+        ResolvedDenseModel, RotaryLayout, SingleHeadLayerNorm,
     },
     nn::Activation,
 };
@@ -104,6 +104,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         }
     }
     let mut layers = Vec::with_capacity(count);
+    let mut single_head_layer_norms = std::collections::BTreeMap::new();
     for i in 0..count {
         let stem = format!("blk.{i}");
         let heads = layer_integer(index, "stablelm.attention.head_count", i, count, None)?;
@@ -155,11 +156,14 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
                 key: kn,
                 epsilon,
             },
-            _ => {
-                return Err(bad(
-                    &stem,
-                    "this profile requires both original per-head Q/K LayerNorm scales or neither; asymmetric Q/K normalization needs an explicit independent contract",
-                ));
+            (true, false) => {
+                single_head_layer_norms
+                    .insert(i, SingleHeadLayerNorm::Query { scale: qn, epsilon });
+                QueryKeyNorm::None
+            }
+            (false, true) => {
+                single_head_layer_norms.insert(i, SingleHeadLayerNorm::Key { scale: kn, epsilon });
+                QueryKeyNorm::None
             }
         };
         layers.push(DenseLayerDefinition {
@@ -204,7 +208,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
             },
         });
     }
-    dense::resolve(
+    dense::resolve_with_single_head_layer_norms(
         DenseDefinition {
             attention_softcap: None,
             final_softcap: None,
@@ -243,5 +247,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         },
         options.max_layers,
         options.max_tensors,
+        single_head_layer_norms,
     )
 }

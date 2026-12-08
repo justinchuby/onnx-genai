@@ -170,6 +170,7 @@ pub(super) fn parse_member_layout(data: &[u8], file_len: u64) -> Result<ParsedMe
                 27 => DataType::Int64,
                 28 => DataType::Float64,
                 30 => DataType::BFloat16,
+                43 => DataType::Float8E4M3FN,
                 _ => {
                     return Err(format!(
                         "GGUF tensor {key:?} uses unsupported GGML type {encoding}"
