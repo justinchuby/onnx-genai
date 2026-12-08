@@ -405,7 +405,8 @@ impl Module for Mlp {
 
 mod routed;
 pub use routed::{
-    ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
+    ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, RouterScore, Routing,
+    SelectedNormalization,
 };
 
 mod projection_views;

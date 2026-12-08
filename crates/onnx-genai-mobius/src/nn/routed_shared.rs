@@ -1,18 +1,18 @@
-//! Routed and shared branches remain independent modules with learned gating.
+//! Routed and shared branches remain independent modules with optional learned gating.
 use super::{GatedMlp, Linear, RoutedMlp, invalid, read_parameter};
 use crate::{
     Result,
     builder::{Module, OpBuilder, Parameter, Value},
 };
 use onnx_runtime_ir::DataType;
-/// routed(x) + sigmoid(shared_gate(x)) * shared(x).
+/// routed(x) + shared(x), optionally with a learned sigmoid gate on shared(x).
 /// The shared MLP is not an additional selected expert and is not normalized
 /// by the routing probabilities. Its scalar gate is learned per token.
 #[derive(Clone)]
 pub struct RoutedWithShared {
     routed: RoutedMlp,
     shared: GatedMlp,
-    shared_gate: SharedGate,
+    shared_gate: Option<SharedGate>,
     hidden: usize,
 }
 #[derive(Clone)]
@@ -39,7 +39,7 @@ impl RoutedWithShared {
                 "shared matrix gate must be bias-free original [1,hidden] in declared compute dtype",
             ));
         }
-        Self::with_gate(routed, shared, SharedGate::Matrix(shared_gate), dtype)
+        Self::with_gate(routed, shared, Some(SharedGate::Matrix(shared_gate)), dtype)
     }
     /// An original source vector [hidden], realized then reshaped for the
     /// scalar projection. No manufactured matrix Parameter or payload copy.
@@ -55,7 +55,10 @@ impl RoutedWithShared {
                 "shared vector gate must retain actual original [hidden] geometry",
             ));
         }
-        Self::with_gate(routed, shared, SharedGate::Vector(gate), dtype)
+        Self::with_gate(routed, shared, Some(SharedGate::Vector(gate)), dtype)
+    }
+    pub(crate) fn ungated(routed: RoutedMlp, shared: GatedMlp, dtype: DataType) -> Result<Self> {
+        Self::with_gate(routed, shared, None, dtype)
     }
     pub fn hidden_width(&self) -> usize {
         self.hidden
@@ -63,7 +66,7 @@ impl RoutedWithShared {
     fn with_gate(
         routed: RoutedMlp,
         shared: GatedMlp,
-        shared_gate: SharedGate,
+        shared_gate: Option<SharedGate>,
         dtype: DataType,
     ) -> Result<Self> {
         let hidden = routed.hidden_width();
@@ -79,7 +82,7 @@ impl RoutedWithShared {
         }
         if shared.pair.input_width() != hidden || shared.down.output_width() != hidden {
             return Err(invalid(format!(
-                "routed-with-shared requires shared MLP input/output hidden width {hidden} and a bias-free learned scalar gate [1,{hidden}]; shared intermediate width is independent of routed experts"
+                "routed-with-shared requires shared MLP input/output hidden width {hidden}; shared intermediate width is independent of routed experts"
             )));
         }
         Ok(Self {
@@ -111,8 +114,9 @@ impl Module for RoutedWithShared {
         let routed = self.routed.forward(op, input.clone())?;
         let shared = self.shared.forward(op, input.clone())?;
         let scalar = match &self.shared_gate {
-            SharedGate::Matrix(linear) => linear.forward(op, input)?,
-            SharedGate::Vector(parameter) => {
+            None => return op.add(&routed, &shared),
+            Some(SharedGate::Matrix(linear)) => linear.forward(op, input)?,
+            Some(SharedGate::Vector(parameter)) => {
                 let vector = read_parameter(op, parameter, DataType::Float32)?;
                 let matrix = op.reshape_to(&vector, &[1, self.hidden as i64])?;
                 let matrix = op.transpose(&matrix, &[1, 0])?;

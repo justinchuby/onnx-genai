@@ -19,6 +19,7 @@ mod gpt2;
 mod gptneox;
 mod internlm2;
 mod linear_rope;
+mod minicpm5_moe;
 mod orion;
 mod phi2;
 mod phi3;
@@ -257,6 +258,15 @@ fn resolve_header_topology(
     }
     if matches!(
         index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("minicpm5_moe"))
+    ) {
+        return Ok(ResolvedDecoder {
+            model: ResolvedKind::Sequential(Box::new(minicpm5_moe::resolve(index, options)?)),
+            context_limit: options.context_limit,
+        });
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen2moe"))
     ) {
         return Ok(ResolvedDecoder {
@@ -399,6 +409,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
+        ("gguf/minicpm5_moe.rs", include_bytes!("minicpm5_moe.rs")),
         (
             "models/sequential_hybrid.rs",
             include_bytes!("../models/sequential_hybrid.rs"),

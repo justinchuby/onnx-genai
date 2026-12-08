@@ -10,10 +10,10 @@ use crate::{
         sequential_hybrid::{
             AttentionDefinition, AttentionProjection, Definition, ExpertProjection, FfnDefinition,
             HeadNormalization, LayerDefinition, MixerDefinition, RoutedDefinition,
-            SequentialHybrid,
+            SequentialHybrid, SharedDefinition,
         },
     },
-    nn::{Activation, Routing, SelectedNormalization},
+    nn::{Activation, RouterScore, Routing, SelectedNormalization},
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
@@ -347,21 +347,14 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 ));
             }
         };
-        let shared_gate = projection(&tensors, &format!("{stem}.ffn_gate_shexp"));
-        if tensors
-            .get(&shared_gate.weight)
-            .is_none_or(|weight| weight.logical_shape != [shared, hidden])
-        {
-            return Err(bad(
-                "expert_shared_feed_forward_length",
-                "actual original shared gate matrix differs from explicit/fallback shared width",
-            ));
-        }
         layers.push(LayerDefinition {
             mixer_norm: format!("{stem}.attn_norm.weight"),
             ffn_norm: format!("{stem}.ffn_norm.weight"),
             mixer: MixerDefinition::Attention(AttentionDefinition {
-                projection: AttentionProjection::Qkv(qkv),
+                projection: AttentionProjection::Qkv {
+                    weights: qkv,
+                    output_gate: None,
+                },
                 head_norm: HeadNormalization::None,
                 output: projection(&tensors, &format!("{stem}.attn_output")),
                 query_heads: heads,
@@ -372,7 +365,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 rotary_scale: scale,
                 rotary_layout: RotaryLayout::SplitHalves,
             }),
-            ffn: FfnDefinition::RoutedShared {
+            ffn: FfnDefinition::Routed {
                 routed: RoutedDefinition {
                     router: projection(&tensors, &format!("{stem}.ffn_gate_inp")),
                     gate_up,
@@ -383,11 +376,16 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                         normalization: SelectedNormalization::None,
                         output_scale,
                     },
+                    score: RouterScore::Softmax,
+                    selection_bias: None,
                 },
-                shared_gate,
-                shared_up: projection(&tensors, &format!("{stem}.ffn_up_shexp")),
-                shared_down: projection(&tensors, &format!("{stem}.ffn_down_shexp")),
-                gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
+                shared: Some(Box::new(SharedDefinition {
+                    gate: projection(&tensors, &format!("{stem}.ffn_gate_shexp")),
+                    up: projection(&tensors, &format!("{stem}.ffn_up_shexp")),
+                    down: projection(&tensors, &format!("{stem}.ffn_down_shexp")),
+                    scalar_gate: Some(format!("{stem}.ffn_gate_inp_shexp.weight")),
+                    declared_width: shared,
+                })),
             },
             declared_ffn: None,
         });

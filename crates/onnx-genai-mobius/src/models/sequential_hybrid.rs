@@ -3,7 +3,8 @@
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
-        self, FeedForwardModule, FeedForwardWeights, KvValues, QkvWeights, Rotary, RotaryLayout,
+        self, FeedForwardModule, FeedForwardWeights, GateUpWeights, KvValues, QkvWeights, Rotary,
+        RotaryLayout,
     },
     state_ports::{PortMode, group, port},
 };
@@ -14,7 +15,7 @@ use crate::{
     nn::{
         Activation, ExpertGateUp, ExpertLinear, GatedDeltaMixer, GatedDeltaMixerConfig,
         GatedDeltaMixerInputs, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Projection3,
-        ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, Routing,
+        ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing,
     },
 };
 use onnx_genai_metadata::{
@@ -52,7 +53,10 @@ pub struct DeltaWeights {
 }
 #[derive(Clone, Debug)]
 pub enum AttentionProjection {
-    Qkv(QkvWeights),
+    Qkv {
+        weights: QkvWeights,
+        output_gate: Option<LinearWeights>,
+    },
     HeadwiseGate {
         query: LinearWeights,
         key: LinearWeights,
@@ -97,16 +101,23 @@ pub struct RoutedDefinition {
     pub down: String,
     pub experts: usize,
     pub routing: Routing,
+    pub score: RouterScore,
+    pub selection_bias: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct SharedDefinition {
+    pub up: LinearWeights,
+    pub down: LinearWeights,
+    pub gate: LinearWeights,
+    pub scalar_gate: Option<String>,
+    pub declared_width: usize,
 }
 #[derive(Clone, Debug)]
 pub enum FfnDefinition {
     Dense(FeedForwardWeights),
-    RoutedShared {
+    Routed {
         routed: RoutedDefinition,
-        shared_gate: LinearWeights,
-        shared_up: LinearWeights,
-        shared_down: LinearWeights,
-        gate: String,
+        shared: Option<Box<SharedDefinition>>,
     },
 }
 #[derive(Clone, Debug)]
@@ -164,7 +175,10 @@ pub struct Outputs {
 }
 #[derive(Clone)]
 enum Projection {
-    Qkv(Projection3),
+    Qkv {
+        weights: Projection3,
+        output_gate: Option<Linear>,
+    },
     HeadwiseGate {
         query: HeadwiseGateProjection,
         key: Linear,
@@ -194,9 +208,16 @@ impl Attention {
         cache: KvValues,
     ) -> Result<(Value, KvValues)> {
         let (mut query, mut key, value, gate) = match &self.projection {
-            Projection::Qkv(projection) => {
-                let projected = projection.forward(op, hidden)?;
-                (projected.query, projected.key, projected.value, None)
+            Projection::Qkv {
+                weights,
+                output_gate,
+            } => {
+                let gate = output_gate
+                    .as_ref()
+                    .map(|gate| gate.forward(op, hidden.clone()))
+                    .transpose()?;
+                let projected = weights.forward(op, hidden)?;
+                (projected.query, projected.key, projected.value, gate)
             }
             Projection::HeadwiseGate { query, key, value } => {
                 let projected = query.forward(op, hidden.clone())?;
@@ -409,7 +430,10 @@ impl SequentialHybrid {
                         ));
                     }
                     let projection = match &a.projection {
-                        AttentionProjection::Qkv(weights) => {
+                        AttentionProjection::Qkv {
+                            weights,
+                            output_gate,
+                        } => {
                             let projection =
                                 dense::source_projection(&def.tensors, weights, &mut used)?;
                             if projection.input_width() != def.hidden
@@ -419,7 +443,22 @@ impl SequentialHybrid {
                                     "original QKV projections must match actual residual/query/KV geometry",
                                 ));
                             }
-                            Projection::Qkv(projection)
+                            let output_gate = output_gate
+                                .as_ref()
+                                .map(|gate| dense::source_affine(&def.tensors, gate, &mut used))
+                                .transpose()?;
+                            if let Some(gate) = &output_gate
+                                && (gate.input_width() != def.hidden || gate.output_width() != q)
+                            {
+                                return Err(bad(format!(
+                                    "attention output gate must project the residual width {} to query width {q}; restore the matching original gate weight",
+                                    def.hidden
+                                )));
+                            }
+                            Projection::Qkv {
+                                weights: projection,
+                                output_gate,
+                            }
                         }
                         AttentionProjection::HeadwiseGate { query, key, value } => {
                             let query = dense::source_affine(&def.tensors, query, &mut used)?;
@@ -533,13 +572,7 @@ impl SequentialHybrid {
                     )?;
                     (Ffn::Dense(m), width)
                 }
-                FfnDefinition::RoutedShared {
-                    routed,
-                    shared_gate,
-                    shared_up,
-                    shared_down,
-                    gate,
-                } => {
+                FfnDefinition::Routed { routed, shared } => {
                     let router = dense::source_affine(&def.tensors, &routed.router, &mut used)?;
                     let gate_up = match &routed.gate_up {
                         ExpertProjection::Separate { gate, up } => ExpertGateUp::separate(
@@ -560,39 +593,58 @@ impl SequentialHybrid {
                             "routed source expert count/residual width differs from its declared original geometry",
                         ));
                     }
-                    let route = RoutedMlp::new(
+                    let selection_bias = routed
+                        .selection_bias
+                        .as_deref()
+                        .map(|name| parameter(name, &mut used))
+                        .transpose()?;
+                    let route = RoutedMlp::with_selection(
                         router,
                         gate_up,
                         ExpertLinear::new(parameter(&routed.down, &mut used)?)?,
                         def.activation,
                         routed.routing,
+                        routed.score,
+                        selection_bias,
                     )?;
-                    let (shared, _) = dense::feed_forward(
-                        &def.tensors,
-                        &FeedForwardWeights::Gated {
-                            gate_up: crate::models::dense::GateUpWeights::Separate {
-                                gate: shared_gate.clone(),
-                                up: shared_up.clone(),
+                    let ffn = if let Some(shared) = shared {
+                        let (module, actual) = dense::feed_forward(
+                            &def.tensors,
+                            &FeedForwardWeights::Gated {
+                                gate_up: GateUpWeights::Separate {
+                                    gate: shared.gate.clone(),
+                                    up: shared.up.clone(),
+                                },
+                                down: shared.down.clone(),
                             },
-                            down: shared_down.clone(),
-                        },
-                        def.activation,
-                        def.hidden,
-                        &mut used,
-                    )?;
-                    let FeedForwardModule::Gated(shared) = shared else {
-                        return Err(bad("validated shared FFN must produce a gated module"));
+                            def.activation,
+                            def.hidden,
+                            &mut used,
+                        )?;
+                        if actual != shared.declared_width {
+                            return Err(bad(format!(
+                                "shared FFN {:?} intermediate width {actual} differs from declared width {}; re-export matching original shared projections",
+                                shared.gate.weight, shared.declared_width
+                            )));
+                        }
+                        let FeedForwardModule::Gated(module) = module else {
+                            return Err(bad("validated shared FFN must produce a gated module"));
+                        };
+                        let with_shared = if let Some(gate) = &shared.scalar_gate {
+                            RoutedWithShared::from_vector_gate(
+                                route,
+                                module,
+                                parameter(gate, &mut used)?,
+                                DataType::Float32,
+                            )?
+                        } else {
+                            RoutedWithShared::ungated(route, module, DataType::Float32)?
+                        };
+                        Ffn::Shared(with_shared)
+                    } else {
+                        Ffn::Dense(FeedForwardModule::Routed(route))
                     };
-                    let gate = parameter(gate, &mut used)?;
-                    (
-                        Ffn::Shared(RoutedWithShared::from_vector_gate(
-                            route,
-                            shared,
-                            gate,
-                            DataType::Float32,
-                        )?),
-                        width,
-                    )
+                    (ffn, width)
                 }
             };
             if l.declared_ffn.is_some_and(|n| n != width) {
