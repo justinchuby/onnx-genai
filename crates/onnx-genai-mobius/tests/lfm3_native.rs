@@ -576,12 +576,16 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
             .zip(expected)
             .map(|(a, e)| (a - e).abs())
             .fold(0., f32::max);
-        println!("{name}: cached-vs-recomputed max absolute delta {max}");
+        assert!(
+            max <= 0.001,
+            "{name}: cached-vs-recomputed max absolute delta {max}"
+        );
     }
-    for (label, result) in [
-        ("prefill", &prefill),
-        ("decode", &decode),
-        ("recomputed", &full),
+    // llama.cpp CPU b12970, same GGUF and token histories, F32 KV.
+    for (label, result, reference) in [
+        ("prefill", &prefill, 38362),
+        ("decode", &decode, 1007),
+        ("recomputed", &full, 1007),
     ] {
         let logits = result["logits"]
             .try_as_slice_f32()
@@ -595,6 +599,6 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .unwrap();
         assert!(logits.iter().all(|x| x.is_finite()));
-        println!("{label}: greedy token {best}");
+        assert_eq!(best, reference, "{label} greedy token");
     }
 }
