@@ -12291,8 +12291,18 @@ mod native_compat {
         assert_eq!(status, StatusCode::OK, "{at_limit}");
         assert_eq!(at_limit["tokens_evaluated"], 16);
         assert_eq!(at_limit["tokens_predicted"], 0);
+        let response = request(
+            router.clone(),
+            "/completion",
+            json!({"prompt":"hello","n_predict":0,"max_completion_tokens":1,
+                "temperature":0,"ignore_eos":true,"logit_bias":{"5":100}}),
+        )
+        .await;
+        let status = response.status();
+        let generated = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{generated}");
+        assert_eq!(generated["tokens_predicted"], 1);
         for invalid in [
-            json!({"prompt":"hello","n_predict":0,"max_completion_tokens":1}),
             json!({"prompt":[999999],"n_predict":0}),
             json!({"prompt":vec![2;17],"n_predict":0}),
         ] {
@@ -12763,13 +12773,151 @@ mod native_compat {
         }
     }
     #[tokio::test]
+    async fn completion_routes_apply_llama_prediction_budget_and_report_its_field() {
+        let router = app(tiny_state());
+        for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
+            let mut body = json!({
+                "n_predict": 1.0, "max_tokens": 2.0, "temperature": 0,
+                "ignore_eos": true, "logit_bias": {"5": 100}
+            });
+            if path == "/v1/chat/completions" {
+                body["messages"] = json!([{"role":"user","content":"hello"}]);
+            } else {
+                body["prompt"] = json!("hello");
+            }
+            let response = request(router.clone(), path, body.clone()).await;
+            let status = response.status();
+            let result = json_body(response).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {result}");
+            if path == "/completion" {
+                assert_eq!(result["tokens_predicted"], 1, "{result}");
+            } else {
+                assert_eq!(result["usage"]["completion_tokens"], 1, "{result}");
+                assert_eq!(result["choices"][0]["finish_reason"], "length", "{result}");
+                let mut streamed = body.clone();
+                streamed["n_predict"] = json!(1.9);
+                streamed["stream"] = json!(true);
+                streamed["stream_options"] = json!({"include_usage":true});
+                let response = request(router.clone(), path, streamed).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                let events = sse_json_events(&bytes);
+                assert_eq!(events.last().unwrap()["usage"]["completion_tokens"], 1);
+                assert!(bytes.ends_with(b"data: [DONE]\n\n"), "{path}");
+            }
+
+            for (value, reason) in [
+                (json!(100_000), "server cap"),
+                (json!(2_147_483_648.0), "2147483647"),
+                (json!(-2.0), "2147483647"),
+                (json!("1"), "must be numeric"),
+            ] {
+                body["n_predict"] = value;
+                let response = request(router.clone(), path, body.clone()).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+                let error = json_body(response).await;
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("n_predict") && message.contains(reason),
+                    "{path}: {error}"
+                );
+            }
+
+            body["max_completion_tokens"] = json!(1);
+            let response = request(router.clone(), path, body).await;
+            let status = response.status();
+            let result = json_body(response).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {result}");
+            if path == "/completion" {
+                assert_eq!(result["tokens_predicted"], 1, "{result}");
+            } else {
+                assert_eq!(result["usage"]["completion_tokens"], 1, "{result}");
+            }
+        }
+        let response = request(
+            router,
+            "/v1/chat/completions",
+            json!({"messages":[{"role":true,"content":"hello"}],"n_predict":1}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json_body(response).await;
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("messages[0].role"),
+            "{error}"
+        );
+    }
+    #[tokio::test]
+    async fn native_prediction_budget_zero_overrides_max_tokens_for_prefill() {
+        let router = app(tiny_state());
+        let response = request(
+            router,
+            "/completion",
+            json!({"prompt":"hello","n_predict":0,"max_tokens":2}),
+        )
+        .await;
+        let status = response.status();
+        let body = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tokens_predicted"], 0, "{body}");
+        assert!(body["tokens_evaluated"].as_u64().unwrap() > 0, "{body}");
+    }
+    #[tokio::test]
+    async fn non_generation_chat_routes_reject_duplicate_typed_json_fields() {
+        let router = app(tiny_state());
+        for path in [
+            "/apply-template",
+            "/chat/completions/input_tokens",
+            "/v1/chat/completions/input_tokens",
+        ] {
+            for (body, field) in [
+                (
+                    r#"{"messages":[{"role":"user","content":"first"}],"messages":[{"role":"user","content":"second"}]}"#,
+                    "messages",
+                ),
+                (
+                    r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":1,"max_tokens":2}"#,
+                    "max_tokens",
+                ),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let error = json_body(response).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error}");
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("duplicate field `{field}`")),
+                    "{path}: {error}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn native_errors_and_token_count_are_actionable() {
         let router = app(tiny_state());
         for (body, field) in [
             (json!({"prompt":[999999],"n_predict":1}), "token id"),
             (
-                json!({"prompt":"hello","n_predict":1,"max_tokens":1}),
-                "not both",
+                json!({"prompt":"hello","n_predict":-2,"max_tokens":1}),
+                "n_predict",
             ),
         ] {
             let response = request(router.clone(), "/completion", body).await;
