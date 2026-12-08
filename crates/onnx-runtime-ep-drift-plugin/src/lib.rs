@@ -1202,7 +1202,12 @@ impl GatherShape {
     }
 
     fn geometry(&self, dtype: DataType) -> Option<[i32; 4]> {
-        let columns = self.columns.checked_mul(words_per_element(dtype)?)?;
+        // Narrow elements can share a word only when every selected row ends on a word boundary.
+        let columns = match dtype.bit_size() {
+            8 if self.columns % 4 == 0 => self.columns / 4,
+            16 if self.columns % 2 == 0 => self.columns / 2,
+            _ => self.columns.checked_mul(words_per_element(dtype)?)?,
+        };
         let outer_columns = i64::from(self.outer) * i64::from(columns);
         let rows = i64::from(self.rows.max(self.indices));
         (outer_columns <= i64::from(i32::MAX - 3) / rows.max(1)).then_some([
@@ -4439,6 +4444,17 @@ struct GatherKernel {
     immutable_table: bool,
 }
 
+fn validate_gather_word_buffers(table: *const f32, output: *mut f32) -> Result<()> {
+    if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
+        return Err(EpError::KernelFailed(
+            "ML Drift Gather requires non-null, 4-byte-aligned table and output buffers; \
+             supply aligned host buffers"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Kernel for GatherKernel {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_table = constants.first() == Some(&true);
@@ -4487,11 +4503,7 @@ impl Kernel for GatherKernel {
         let key = (embedding, geometry[2]);
         let table = table.data_ptr::<f32>();
         let output = output.data_ptr_mut::<f32>();
-        if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
-            return Err(EpError::KernelFailed(
-                "ML Drift Gather table or output is null or unaligned".into(),
-            ));
-        }
+        validate_gather_word_buffers(table, output)?;
         let mut compiled = self
             .compiled
             .lock()
@@ -4776,6 +4788,40 @@ mod tests {
         assert_eq!(shape.right_batch, 2);
         assert!(matmul_shape(&[vec![2, 5, 3], vec![3, 3, 7]]).is_none());
         assert!(matmul_shape(&[vec![2, 5, 3], vec![2, 4, 7]]).is_none());
+    }
+
+    #[test]
+    fn gather_claims_narrow_elements_only_for_complete_words() {
+        let mut shape = GatherShape {
+            outer: 2,
+            rows: 3,
+            columns: 4,
+            indices: 2,
+            output: vec![2, 2, 4],
+            embedding: false,
+        };
+        assert_eq!(shape.geometry(DataType::Float16), Some([2, 3, 2, 2]));
+        assert_eq!(shape.geometry(DataType::BFloat16), Some([2, 3, 2, 2]));
+        assert_eq!(shape.geometry(DataType::Uint8), Some([2, 3, 1, 2]));
+        assert_eq!(shape.geometry(DataType::Float32), Some([2, 3, 4, 2]));
+        shape.columns = 3;
+        assert!(!shape.supports(&[DataType::Float16, DataType::Int64]));
+        assert!(!shape.supports(&[DataType::Uint8, DataType::Int64]));
+        assert!(!shape.supports(&[DataType::Float4E2M1, DataType::Int64]));
+    }
+
+    #[test]
+    fn gather_reports_unaligned_word_buffers() {
+        let data = [0_u32; 2];
+        let mut output = [0_u32; 2];
+        let table = data.as_ptr().cast::<f32>();
+        let target = output.as_mut_ptr().cast::<f32>();
+        assert!(validate_gather_word_buffers(table, target).is_ok());
+        let unaligned = data.as_ptr().cast::<u8>().wrapping_add(2).cast::<f32>();
+        let error = validate_gather_word_buffers(unaligned, target)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("4-byte-aligned") && error.contains("supply aligned host buffers"));
     }
 
     #[test]

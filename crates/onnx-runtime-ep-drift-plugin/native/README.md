@@ -19,7 +19,9 @@ library through nxrt Session with CPU fallback disabled.
 owns its backend context and can be reused across requests. The shared graph layer
 serializes calls on each compiled graph. Its lowering covers dense FP32 elementwise operations, FP32 Transpose, last-axis
 Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right matrix, and row-wise FP32
-matrix Gather with integer indices. Host staging is explicit.
+matrix Gather with integer indices. Narrow-element Gather requires each selected
+row to occupy complete 32-bit words and both host buffers to be 4-byte aligned;
+rows of other widths are not claimed. Host staging is explicit.
 
 | Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |

@@ -16222,6 +16222,47 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
             anyhow::ensure!(error.to_string().contains("index -4 is outside"), "{error}");
         }
     }
+    for (dtype, columns) in [
+        (DataType::Float16, 2),
+        (DataType::BFloat16, 2),
+        (DataType::Uint8, 4),
+        (DataType::Int8, 4),
+    ] {
+        let shape = [2, 3, columns];
+        let output_shape = [2, 4, columns];
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let data = graph.create_named_value("data", dtype, static_shape(shape));
+        let ids = graph.create_named_value("indices", DataType::Int64, static_shape([4]));
+        let output = graph.create_named_value("output", dtype, static_shape(output_shape));
+        graph.add_input(data);
+        graph.add_input(ids);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(data), Some(ids)],
+            vec![output],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(1));
+        graph.insert_node(node);
+
+        let bytes: Vec<_> = (0..24).map(|i| (i * 37 + 129) as u8).collect();
+        let data = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
+        let indices = Tensor::from_i64(&[4], &[-1, 0, 1, -1])?;
+        let result = build(graph)?.run(&[("data", &data), ("indices", &indices)])?;
+        let expected: Vec<_> = (0..2)
+            .flat_map(|batch| [2, 0, 1, 2].map(move |row| batch * 12 + row * 4))
+            .flat_map(|start| bytes[start..start + 4].iter().copied())
+            .collect();
+        anyhow::ensure!(
+            result[0].dtype == dtype
+                && result[0].shape == output_shape
+                && result[0].as_bytes() == expected,
+            "strict {dtype:?} Gather changed packed element bits or axis order"
+        );
+        println!("PASS: strict {dtype:?} Gather preserves narrow elements and negative indices");
+    }
     Ok(())
 }
 
