@@ -774,8 +774,10 @@ fn encode_run<D: EncodeLane>(stage: &[Num], dst: &mut [u8], n: usize) {
 ///
 /// Staging through a fixed-size `Num` batch keeps this at 13 + 13 = 26
 /// monomorphised loops instead of the 144 a fully fused `S x D` loop would
-/// need, while still paying the `DataType` match once per batch rather than
-/// once per element. The staging buffer is 16 KiB and L1-resident.
+/// need for the general numeric conversion matrix, while still paying the
+/// `DataType` match once per batch rather than once per element. The small
+/// float-to-float family bypasses staging with fused loops. The remaining
+/// staging buffer is 16 KiB and L1-resident.
 fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> Result<bool> {
     if !input.is_contiguous() || !output.is_contiguous() {
         return Ok(false);
@@ -827,7 +829,16 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
     let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), n * src_esize) };
     let dst = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), n * dst_esize) };
 
-    if cast_contiguous_simd(input.dtype, to, src, dst, n) {
+    // The existing SIMD helpers form typed slice references. Byte-valid
+    // tensor origins need not satisfy that stronger alignment requirement.
+    // Unaligned floating-point views use the byte-based fused loop below.
+    if (src.as_ptr() as usize).is_multiple_of(src_esize)
+        && (dst.as_ptr() as usize).is_multiple_of(dst_esize)
+        && cast_contiguous_simd(input.dtype, to, src, dst, n)
+    {
+        return Ok(true);
+    }
+    if cast_contiguous_float(input.dtype, to, src, dst) {
         return Ok(true);
     }
 
@@ -862,6 +873,44 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
     Ok(true)
 }
 
+/// Fuse the exact existing decode/encode semantics for the small floating-point
+/// lane family. Both types are fixed at monomorphization, so the temporary Num
+/// exists only as a compiler value: no tagged staging array is stored or read.
+/// Byte slices keep arbitrary valid tensor alignment, and retaining the lane
+/// implementations preserves f64 intermediates and signalling-NaN quieting.
+fn cast_float_run<S: DecodeLane, D: EncodeLane>(src: &[u8], dst: &mut [u8]) {
+    for (source, destination) in src.chunks_exact(S::SIZE).zip(dst.chunks_exact_mut(D::SIZE)) {
+        D::encode(S::decode(source), destination);
+    }
+}
+
+fn cast_float_target<S: DecodeLane>(to: DataType, src: &[u8], dst: &mut [u8]) {
+    match to {
+        DataType::Float32 => cast_float_run::<S, lane::F32>(src, dst),
+        DataType::Float64 => cast_float_run::<S, lane::F64>(src, dst),
+        DataType::Float16 => cast_float_run::<S, lane::F16>(src, dst),
+        DataType::BFloat16 => cast_float_run::<S, lane::BF16>(src, dst),
+        _ => unreachable!("floating-point target eligibility was checked"),
+    }
+}
+
+fn cast_contiguous_float(from: DataType, to: DataType, src: &[u8], dst: &mut [u8]) -> bool {
+    if !matches!(
+        to,
+        DataType::Float32 | DataType::Float64 | DataType::Float16 | DataType::BFloat16
+    ) {
+        return false;
+    }
+    match from {
+        DataType::Float32 => cast_float_target::<lane::F32>(to, src, dst),
+        DataType::Float64 => cast_float_target::<lane::F64>(to, src, dst),
+        DataType::Float16 => cast_float_target::<lane::F16>(to, src, dst),
+        DataType::BFloat16 => cast_float_target::<lane::BF16>(to, src, dst),
+        _ => return false,
+    }
+    true
+}
+
 /// Vector conversions for the float-to-float pairs that dominate transformer
 /// graphs, where an inlined mixed-precision function turns into a `Cast` on
 /// either side of every arithmetic node.
@@ -885,19 +934,12 @@ fn cast_contiguous_simd(
         // contiguous views holding exactly `n` elements of the stated dtype, so
         // reinterpreting their bytes as `n` `u16`/`f32` lanes is in bounds.
         //
-        // On alignment: the helpers themselves issue *unaligned* loads and
-        // stores, but `from_raw_parts` requires the slice *reference* to be
-        // aligned regardless. `validate_view` only pins `byte_offset % esize`,
-        // so this rests on the tensor base pointer being at least 4-byte
-        // aligned -- which every allocator in the path provides (ORT's arena
-        // and the system allocator both return >= 16-byte-aligned blocks). The
-        // `debug_assert`s below trip in debug builds if that ever stops holding.
-        // This is the same assumption already made by `dense_elementwise`,
-        // `add`, `elementwise` and `activations`; it is not introduced here.
+        // The caller checks both origins against their dtype's element
+        // alignment before entering this helper, so the typed references are
+        // aligned as well. The underlying SIMD loads/stores may be unaligned
+        // relative to the vector width.
         match (from, to) {
             (DataType::Float16, DataType::Float32) if f16c::available() => {
-                debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
-                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
@@ -907,8 +949,6 @@ fn cast_contiguous_simd(
                 true
             }
             (DataType::Float32, DataType::Float16) if f16c::available() => {
-                debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
-                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
@@ -1587,6 +1627,10 @@ mod contiguous_fast_path_tests {
         for to in TARGETS {
             let got = run_kernel(DataType::Float16, to, &src);
             let want = reference_bytes(DataType::Float16, to, &src);
+            let mut fused = vec![0; want.len()];
+            if cast_contiguous_float(DataType::Float16, to, &src, &mut fused) {
+                assert_eq!(fused, want, "fused float16 -> {to:?}");
+            }
             assert_eq!(
                 got, want,
                 "float16 -> {to:?} diverged from the generic path"
@@ -1602,6 +1646,10 @@ mod contiguous_fast_path_tests {
         for to in TARGETS {
             let got = run_kernel(DataType::BFloat16, to, &src);
             let want = reference_bytes(DataType::BFloat16, to, &src);
+            let mut fused = vec![0; want.len()];
+            if cast_contiguous_float(DataType::BFloat16, to, &src, &mut fused) {
+                assert_eq!(fused, want, "fused bfloat16 -> {to:?}");
+            }
             assert_eq!(
                 got, want,
                 "bfloat16 -> {to:?} diverged from the generic path"
@@ -1676,6 +1724,13 @@ mod contiguous_fast_path_tests {
         for to in TARGETS {
             let got = run_kernel(DataType::Float32, to, &src);
             let want = reference_bytes(DataType::Float32, to, &src);
+            // Exercise the fused path even on hosts where the aligned kernel
+            // selects a pre-existing SIMD conversion instead. Signalling NaN
+            // quieting must match the original f64 intermediate exactly.
+            let mut fused = vec![0; want.len()];
+            if cast_contiguous_float(DataType::Float32, to, &src, &mut fused) {
+                assert_eq!(fused, want, "fused float32 -> {to:?}");
+            }
             assert_eq!(
                 got, want,
                 "float32 -> {to:?} diverged from the generic path"
@@ -1761,6 +1816,122 @@ mod contiguous_fast_path_tests {
                 let want = reference_bytes(from, to, &src);
                 assert_eq!(got, want, "{from:?} -> {to:?} diverged at n={n}");
             }
+        }
+    }
+
+    #[test]
+    fn fused_float_pairs_match_byte_reference_at_unaligned_origins() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        let floats = [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Float64,
+        ];
+        // Include every exponent class, both signs, signalling NaNs, and a
+        // partial final chunk without relying on the host SIMD instruction set.
+        for from in floats {
+            let size = elem_size(from).unwrap();
+            let src: Vec<u8> = (0..257 * size).map(|i| (i * 37 + 11) as u8).collect();
+            for to in floats {
+                let expected = reference_bytes(from, to, &src);
+                let mut source = vec![0xa5; src.len() + 2];
+                source[1..1 + src.len()].copy_from_slice(&src);
+                let mut actual = vec![0xa5; expected.len() + 2];
+                assert!(cast_contiguous_float(
+                    from,
+                    to,
+                    &source[1..1 + src.len()],
+                    &mut actual[1..1 + expected.len()]
+                ));
+                assert_eq!(
+                    &actual[1..1 + expected.len()],
+                    expected,
+                    "direct {from:?} -> {to:?}"
+                );
+                actual.fill(0xa5);
+                let shape = [257];
+                let strides = [1];
+                // SAFETY: each byte origin points into its own live allocation
+                // with the exact extent for 257 elements. The separate buffers
+                // are nonaliasing; no typed aligned references are constructed.
+                let (input, output) = unsafe {
+                    (
+                        TensorView::new(
+                            DevicePtr(source.as_ptr().add(1).cast()),
+                            from,
+                            &shape,
+                            &strides,
+                            DeviceId::cpu(),
+                        ),
+                        TensorMut::new(
+                            DevicePtrMut(actual.as_mut_ptr().add(1).cast()),
+                            to,
+                            &shape,
+                            &strides,
+                            DeviceId::cpu(),
+                        ),
+                    )
+                };
+                CastKernel {
+                    to: Some(to),
+                    float6: false,
+                    attributes: CastAttributes::defaults(1),
+                }
+                .execute(&[input], &mut [output])
+                .unwrap();
+                assert_eq!(
+                    &actual[1..1 + expected.len()],
+                    expected,
+                    "kernel {from:?} -> {to:?}"
+                );
+                assert_eq!(actual[0], 0xa5);
+                assert_eq!(actual[actual.len() - 1], 0xa5);
+            }
+        }
+    }
+
+    #[test]
+    fn fused_float64_sources_preserve_rounding_nan_payloads_and_subnormals() {
+        let mut bits = vec![
+            0,
+            1,
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0001,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff0_0000_0000_0001,
+            0xfff0_0000_0000_0001,
+            0x7ff8_1234_5678_9abc,
+            0xfff8_1234_5678_9abc,
+        ];
+        // Values at either side of f32 rounding ties expose an accidental
+        // f64->f16/bf16 shortcut that skips the established f32 intermediate.
+        for value in [1., -1., 65504., 65520., f64::from(f32::MIN_POSITIVE)] {
+            let center = value.to_bits();
+            bits.extend([center - 1, center, center + 1]);
+        }
+        let mut state = 17u64;
+        for _ in 0..4097 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            bits.push(state);
+        }
+        let src: Vec<_> = bits.into_iter().flat_map(u64::to_le_bytes).collect();
+        for to in [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Float64,
+        ] {
+            let expected = reference_bytes(DataType::Float64, to, &src);
+            let mut actual = vec![0; expected.len()];
+            assert!(cast_contiguous_float(
+                DataType::Float64,
+                to,
+                &src,
+                &mut actual
+            ));
+            assert_eq!(actual, expected, "float64 -> {to:?}");
         }
     }
 

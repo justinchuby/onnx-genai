@@ -664,6 +664,7 @@ mod hybrid_expert_backend_tests {
             registration_name: None,
             provider_name: "test_target".into(),
             device_label: "test_device".into(),
+            offload_graph: false,
             host_arenas: crate::NativePluginHostArenaCapacities {
                 weights: 1 << 20,
                 session_workspace: 1 << 20,
@@ -693,15 +694,20 @@ mod hybrid_expert_backend_tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn hybrid_expert_offloading_preserves_explicit_native_configuration() {
-        let selected = device();
-        let config = EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(selected.clone()),
-            ..Default::default()
-        };
-        let actual = admit_hybrid_expert_backend(config).unwrap();
-        assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
-        assert_eq!(actual.native_device, Some(selected));
+        for graph_offload in [false, true] {
+            let mut selected = device();
+            if let crate::NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut selected {
+                *offload_graph = graph_offload;
+            }
+            let config = EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(selected.clone()),
+                ..Default::default()
+            };
+            let actual = admit_hybrid_expert_backend(config).unwrap();
+            assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
+            assert_eq!(actual.native_device, Some(selected));
+        }
     }
 
     #[test]

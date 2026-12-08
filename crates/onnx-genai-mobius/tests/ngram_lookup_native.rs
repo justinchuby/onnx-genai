@@ -104,6 +104,25 @@ fn graph(module: &NGramLookup, refuse_foreign: bool) -> Graph {
             },
         )
         .unwrap();
+    {
+        let op = graph.ops();
+        let prefix = vec![
+            onnx_runtime_shape_inference::DimExpr::constant(2),
+            onnx_runtime_shape_inference::DimExpr::from(time),
+        ];
+        for value in [&out.embeddings, &out.indices] {
+            assert_eq!(
+                &op.type_info(value).unwrap().unwrap().shape[..2],
+                prefix.as_slice(),
+                "n-gram output must retain actual input batch/query axes"
+            );
+        }
+        assert_eq!(
+            op.type_info(&out.present_tokens).unwrap().unwrap().shape,
+            vec![onnx_runtime_shape_inference::DimExpr::constant(2); 2],
+            "raw trailing history retains its original fixed geometry"
+        );
+    }
     graph.output("embeddings", &out.embeddings).unwrap();
     graph.output("indices", &out.indices).unwrap();
     graph.output("present", &out.present_tokens).unwrap();

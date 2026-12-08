@@ -1064,7 +1064,7 @@ impl Engine {
                 return if startup_lora {
                     result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
                 } else if prepared.is_imported() {
-                    result.context("load the admitted direct GGUF product on Native CPU; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
+                    result.context("load the admitted direct GGUF product on its selected Native placement; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
                 } else {
                     augment_backend_error(result, EngineDecodeBackend::Native)
                 };
@@ -2960,7 +2960,14 @@ fn native_device_domain(
 ) -> DeviceCompatibilityDomain {
     match device {
         crate::native_decode::NativeDecodeDevice::Cpu
-        | crate::native_decode::NativeDecodeDevice::HybridExperts { .. } => {
+        | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
+        | crate::native_decode::NativeDecodeDevice::Plugin {
+            host_arenas: Some(_),
+            ..
+        } => {
+            // Scoped plugin inputs and fallback tensors retain original Host
+            // backing. The plugin's native scopes govern its device work;
+            // source admission must keep the actual Host authority/domain.
             DeviceCompatibilityDomain::Host
         }
         crate::native_decode::NativeDecodeDevice::Cuda { index } => {
@@ -5475,4 +5482,36 @@ mod pool_sizing_tests {
         assert!(!kv_config.page_geometry_required);
         assert_eq!(scheduler.bytes_per_token, None);
     }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+#[test]
+fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
+    let mut device = crate::NativeDecodeDevice::Plugin {
+        library: "not-loaded.dylib".into(),
+        registration_name: None,
+        provider_name: "SelectedPlugin".into(),
+        require_full_graph: false,
+        dimension_overrides: vec![],
+        host_arenas: Some(crate::NativePluginHostArenaCapacities {
+            weights: 1024,
+            session_workspace: 1024,
+            step_workspace: 1024,
+        }),
+    };
+    assert_eq!(
+        native_device_domain(&device),
+        DeviceCompatibilityDomain::Host
+    );
+    let crate::NativeDecodeDevice::Plugin { host_arenas, .. } = &mut device else {
+        unreachable!()
+    };
+    *host_arenas = None;
+    assert_eq!(
+        native_device_domain(&device),
+        DeviceCompatibilityDomain::Accelerator {
+            backend: "selectedplugin".into(),
+            index: 0,
+        }
+    );
 }

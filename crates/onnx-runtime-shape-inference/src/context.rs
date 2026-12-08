@@ -8,7 +8,6 @@ use onnx_runtime_ir::{DataType, Dim, Node, SymbolId, ValueId, normalize_domain};
 
 use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
-use crate::infer::ANON_SYMBOL_FLOOR;
 use crate::shape_data::ShapeData;
 
 /// An inferred shape: an ordered list of symbolic dimension expressions. The
@@ -195,15 +194,15 @@ pub struct SymbolInterner {
     cache: HashMap<DimExpr, SymbolId>,
     /// Symbols minted during inference, to be registered on the graph.
     fresh: Vec<SymbolId>,
-    /// Every `(loser, winner)` symbol pair that [`broadcast_dim`] unified when
-    /// broadcasting two *distinct* symbolic dimensions onto one representative.
+    /// Every symbol pair that [`equal_dim`] unified
+    /// under an operator's actual equality constraint (not broadcasting).
     /// This is additive bookkeeping: recording a pair never changes the returned
     /// representative or any inferred dim, so inference output stays byte-
     /// identical. Persisted onto [`Graph::symbol_unifications`] so downstream
     /// consumers (e.g. capture-eligibility) can close over the equivalence
     /// classes without re-implementing a partial copy of inference's unification.
     ///
-    /// [`broadcast_dim`]: InferenceContext::broadcast_dim
+    /// [`equal_dim`]: InferenceContext::equal_dim
     /// [`Graph::symbol_unifications`]: onnx_runtime_ir::Graph::symbol_unifications
     unifications: Vec<(SymbolId, SymbolId)>,
     /// Every `(derived, source)` provenance edge recorded when [`lower`] interns
@@ -249,10 +248,9 @@ impl SymbolInterner {
         self.initial_floor
     }
 
-    /// Record that inference unified two distinct symbolic dimensions onto a
-    /// single representative (the `(loser, winner)` substitution in
-    /// [`broadcast_dim`](InferenceContext::broadcast_dim)). Order is irrelevant
-    /// to consumers (they build an undirected equivalence relation); this is a
+    /// Record that an operator requires two symbolic dimensions to be equal.
+    /// Unlike broadcasting, this equality admits no independent unit extent.
+    /// Order is irrelevant to consumers (they build an undirected equivalence relation); this is a
     /// pure append and does not influence the inferred shape.
     fn record_unification(&mut self, a: SymbolId, b: SymbolId) {
         self.unifications.push((a, b));
@@ -530,10 +528,9 @@ impl<'a> InferenceContext<'a> {
         self.interner
     }
 
-    /// Broadcast two shapes under NumPy rules. Where two distinct symbolic dims
-    /// meet, keeps a deterministic representative symbol only when one side is
-    /// anonymous; two distinct *named* graph dims degrade to a fresh symbol (see
-    /// [`broadcast_dim`](Self::broadcast_dim)).
+    /// Broadcast two shapes under NumPy rules. Identical symbolic dimensions
+    /// keep their identity; distinct unknown dimensions yield a fresh derived
+    /// extent (see [`broadcast_dim`](Self::broadcast_dim)).
     /// Errors only under [`MergePolicy::Strict`] on a concrete incompatibility.
     pub fn broadcast(
         &mut self,
@@ -586,40 +583,32 @@ impl<'a> InferenceContext<'a> {
             // must broadcast up to it, or the model is invalid).
             (Some(_), None) => Ok(a.clone()),
             (None, Some(_)) => Ok(b.clone()),
-            // Two distinct symbolic dims. Broadcasting them is only well-defined
-            // if they are equal *or* one of them is 1 at runtime — and a bare
-            // symbol gives us no way to rule the latter out. Which of the two
-            // cases holds decides whether unifying them is sound:
-            //
-            // * One side is an *anonymous* symbol (allocated at/above
-            //   `ANON_SYMBOL_FLOOR`): it is an extent this pass invented for a
-            //   value it could not track, so it carries no independent meaning
-            //   and adopting the other side's identity is exactly the intended
-            //   re-binding (e.g. a `Shape`-driven `Expand` target rediscovering
-            //   the graph's real `seq_len`). Unify, keeping the smaller id so a
-            //   named graph symbol always wins over an anonymous one.
-            // * Both sides are *named graph dim-params* (`batch`, `seq_len`, …):
-            //   the model author declared them as separate, independently valued
-            //   dimensions. Unifying them would assert an equality the graph
-            //   explicitly declines to state, and it is silently wrong for the
-            //   common export that leans on `batch == 1` to broadcast a batch
-            //   dim against a sequence dim (rank-3 `MatMul` rhs right-aligning
-            //   under a rank-4 lhs). Picking either name propagates a dimension
-            //   that is wrong whenever the *other* one is the non-1 side, so we
-            //   degrade to a fresh symbol — the honest "unknown" — and let the
-            //   concrete pass bind the real extent.
-            //
-            // A derived expression (not a bare symbol) has no id to compare, so
-            // it likewise stays a fresh opaque symbol.
+            // Distinct unknown dimensions may be equal, or either may be 1.
+            // Anonymous dimensions still describe independent live extents
+            // (for example two NonZero cardinalities); allocating them during
+            // inference does not prove equality. Keep only dependence on both
+            // operands, so later runtime binding can validate real equalities.
+            (None, None) => Ok(self.fresh_broadcast_dim(a, b)),
+        }
+    }
+
+    /// Reconcile dimensions an operator requires to be equal, such as Concat's
+    /// non-concatenated axes. This is stronger than broadcast compatibility:
+    /// a runtime 1 cannot stand in for a different non-unit extent.
+    pub fn equal_dim(&mut self, a: &DimExpr, b: &DimExpr) -> Result<DimExpr, ShapeInferError> {
+        if a == b {
+            return Ok(a.clone());
+        }
+        match (a.as_const(), b.as_const()) {
+            (Some(x), Some(y)) if x == y => Ok(a.clone()),
+            (Some(x), Some(y)) => Err(ShapeInferError::Invalid {
+                op: self.node.op_type.clone(),
+                detail: format!("dimensions required to be equal differ: {x} != {y}"),
+            }),
+            (Some(_), None) => Ok(a.clone()),
+            (None, Some(_)) => Ok(b.clone()),
             (None, None) => match (a.as_symbol(), b.as_symbol()) {
-                (Some(sa), Some(sb)) if sa.0 >= ANON_SYMBOL_FLOOR || sb.0 >= ANON_SYMBOL_FLOOR => {
-                    // Record the equivalence before returning. This is the SINGLE
-                    // chokepoint every broadcasting handler funnels through
-                    // (elementwise `broadcast`, `MatMul` batch dims, `Einsum`
-                    // ellipsis, `Concat` non-concat axes, `Expand`), so recording
-                    // here captures every symbol substitution inference performs —
-                    // complete by construction, with no per-op enumeration. It is
-                    // additive: the returned representative is unchanged.
+                (Some(sa), Some(sb)) => {
                     self.interner.record_unification(sa, sb);
                     Ok(if sa.0 <= sb.0 { a.clone() } else { b.clone() })
                 }

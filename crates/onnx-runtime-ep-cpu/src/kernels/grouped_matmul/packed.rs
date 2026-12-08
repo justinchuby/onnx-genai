@@ -142,9 +142,7 @@ impl Packed {
                             let activation = rows.get(token, row_scratch)?;
                             for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
                                 let expert = routes[token * l.selections + selection];
-                                for (column, out) in row.iter_mut().enumerate() {
-                                    *out = bank.dot(expert * l.n + column, activation, &mut values);
-                                }
+                                bank.project(expert * l.n, activation, row);
                             }
                         }
                     }
@@ -179,9 +177,7 @@ impl Packed {
                 let activation = rows.get(token)?;
                 for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
                     let expert = routes[token * l.selections + selection];
-                    for (column, out) in row.iter_mut().enumerate() {
-                        *out = bank.dot(expert * l.n + column, activation, values);
-                    }
+                    bank.project(expert * l.n, activation, row);
                 }
             }
             return Ok(());
@@ -196,12 +192,11 @@ impl Packed {
             let occurrences = &order[start..end];
             if let [occurrence] = *occurrences {
                 let activation = rows.get(occurrence / l.selections)?;
-                for (column, out) in output[occurrence * l.n..(occurrence + 1) * l.n]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *out = bank.dot(expert * l.n + column, activation, values);
-                }
+                bank.project(
+                    expert * l.n,
+                    activation,
+                    &mut output[occurrence * l.n..(occurrence + 1) * l.n],
+                );
             } else {
                 let width = bank.block_width();
                 for column in 0..l.n {

@@ -1023,6 +1023,95 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
 }
 
 #[test]
+fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("scoped-plugin.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+    // Preparation proves the original source and placement without loading an
+    // execution image. The actual selected plugin is validated at load time.
+    let library = source.path().join("plugin-image.dylib");
+    std::fs::write(&library, []).unwrap();
+    let mut policy = config();
+    policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
+        library,
+        registration_name: None,
+        provider_name: "test-plugin".into(),
+        require_full_graph: false,
+        dimension_overrides: vec![],
+        host_arenas: Some(crate::NativePluginHostArenaCapacities {
+            weights: 1 << 20,
+            session_workspace: 1 << 20,
+            step_workspace: 1 << 20,
+        }),
+    });
+    let options = SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));
+    let selection = onnx_genai_ort::ModelPackageSelection {
+        execution_provider: Some("CPUExecutionProvider".into()),
+        ..Default::default()
+    };
+    let prepared = PreparedModel::resolve(
+        &path,
+        &policy,
+        &options,
+        &selection,
+        None,
+        ModelLoadControl::uncancelled(),
+    )
+    .unwrap();
+    assert_eq!(
+        Some(prepared.import().unwrap().device.clone()),
+        policy.native_device
+    );
+    prepared.validate_authority(&policy, None).unwrap();
+    for change in 0..3 {
+        let mut changed = policy.clone();
+        let Some(crate::NativeDecodeDevice::Plugin {
+            host_arenas,
+            dimension_overrides,
+            require_full_graph,
+            ..
+        }) = &mut changed.native_device
+        else {
+            unreachable!()
+        };
+        match change {
+            0 => *host_arenas = None,
+            1 => dimension_overrides.push(("input_ids".into(), 0, 1)),
+            _ => *require_full_graph = true,
+        }
+        let error = prepared.validate_authority(&changed, None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("admitted Native placement"),
+            "{error:#}"
+        );
+    }
+    let mut unscoped = policy;
+    let Some(crate::NativeDecodeDevice::Plugin { host_arenas, .. }) = &mut unscoped.native_device
+    else {
+        unreachable!()
+    };
+    *host_arenas = None;
+    let error = PreparedModel::resolve(
+        &path,
+        &unscoped,
+        &options,
+        &selection,
+        None,
+        ModelLoadControl::uncancelled(),
+    )
+    .err()
+    .expect("unscoped plugin must not bypass original Host admission");
+    assert!(
+        format!("{error:#}").contains("explicit host_arenas"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback() {
     let root = tempfile::tempdir().unwrap();
 
@@ -1071,7 +1160,11 @@ fn bare_gguf_admits_plugin_placement_over_the_cpu_host() {
         provider_name: "missing".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
-        host_arenas: None,
+        host_arenas: Some(crate::NativePluginHostArenaCapacities {
+            weights: 1 << 20,
+            session_workspace: 1 << 20,
+            step_workspace: 1 << 20,
+        }),
     });
     let error = match Engine::from_dir_with_session_options(
         &path,

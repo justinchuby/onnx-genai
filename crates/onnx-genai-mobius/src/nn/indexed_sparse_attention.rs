@@ -138,7 +138,8 @@ impl Module for IndexedSparseAttention {
                 || ty.shape[2].as_const() != Some(width)
             {
                 return Err(invalid(format!(
-                    "indexed {name} requires F32 [B,S,{width}] aligned with actual hidden query positions"
+                    "indexed {name} requires F32 [B,S,{width}] aligned with actual hidden query positions; got {name}={:?}{:?}, hidden={:?}{:?}; preserve the same batch/query axes and configured projection width rather than equating independent unknown dimensions",
+                    ty.dtype, ty.shape, hidden.dtype, hidden.shape,
                 )));
             }
         }

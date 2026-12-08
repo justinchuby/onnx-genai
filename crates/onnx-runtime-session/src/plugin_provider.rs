@@ -112,6 +112,7 @@ struct PluginArtifact {
 /// This graph describes the claimed source nodes for diagnostics and shape
 /// inference; it is not evidence that the plugin executed a particular kernel.
 /// Model-supplied graph attributes cannot supply this runtime metadata.
+/// Returns `None` for ordinary nodes and uncompiled model-authored nodes.
 pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
     Some(
         node.runtime_artifact::<PluginArtifact>()?
@@ -431,18 +432,41 @@ impl ExecutionProvider for PluginExecutionProvider {
                     .retains_model_function(node, opset, dtypes, function, has_local_calls))
     }
 
+    fn nested_graph_policy(&self) -> onnx_runtime_ep_api::NestedGraphPolicy {
+        if self.allow_cpu_fallback {
+            self.cpu.nested_graph_policy()
+        } else {
+            onnx_runtime_ep_api::NestedGraphPolicy::PartitionIndependently
+        }
+    }
+
     fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
         use onnx_runtime_ep_api::Kernel;
-        graph
-            .nodes
-            .iter()
-            .filter(|(_, node)| is_plugin_fused(node))
-            .filter_map(|(id, node)| match artifact_kernel(node, &self.identity) {
-                Ok(kernel) if kernel.has_kernel_sized_outputs() => Some(Ok(id)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+        let mut claims = Vec::new();
+        let mut seen = HashSet::new();
+        if self.allow_cpu_fallback {
+            for id in self.cpu.claim_graph(graph)? {
+                let node = graph.try_node(id).ok_or_else(|| EpError::KernelFailed(format!(
+                    "plugin CPU fallback '{}' claimed missing graph node #{}; return only live nodes from this graph",
+                    self.cpu.name(), id.0,
+                )))?;
+                if is_plugin_fused(node) || !seen.insert(id) {
+                    return Err(EpError::KernelFailed(format!(
+                        "plugin CPU fallback '{}' returned an overlapping or duplicate graph claim for node #{} '{}'; preserve plugin artifact ownership and claim each fallback node once",
+                        self.cpu.name(),
+                        id.0,
+                        node.name,
+                    )));
+                }
+                claims.push(id);
+            }
+        }
+        for (id, node) in graph.nodes.iter().filter(|(_, node)| is_plugin_fused(node)) {
+            if artifact_kernel(node, &self.identity)?.has_kernel_sized_outputs() {
+                claims.push(id);
+            }
+        }
+        Ok(claims)
     }
 
     fn get_graph_kernel(
@@ -451,7 +475,13 @@ impl ExecutionProvider for PluginExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
-        self.get_kernel(request.node, shapes, opset)
+        if is_plugin_fused(request.node) || !self.allow_cpu_fallback {
+            return self.get_kernel(request.node, shapes, opset);
+        }
+        // Preserve the complete original graph, immutable resolver, resources,
+        // positional boundary and executor scope. Leaf get_kernel loses the
+        // capability needed by independently placed fallback expert bodies.
+        self.cpu.get_graph_kernel(request, shapes, opset)
     }
 
     fn get_tensor_body_kernel(
@@ -601,13 +631,24 @@ impl ExecutionProvider for PluginExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
-        vec![Box::new(PluginFusionPass {
+        // This wrapper has no separate preparation phase: it consumes each
+        // fallback phase here exactly once, around its own device partition.
+        let mut passes = if self.allow_cpu_fallback {
+            self.cpu.partition_preparation_passes()
+        } else {
+            Vec::new()
+        };
+        passes.push(Box::new(PluginFusionPass {
             device_label: self.device_label.clone(),
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
             allow_cpu_fallback: self.allow_cpu_fallback,
             function_matcher: self.identity.function_matcher(),
-        })]
+        }));
+        if self.allow_cpu_fallback {
+            passes.extend(self.cpu.custom_passes());
+        }
+        passes
     }
 }
 
@@ -1527,3 +1568,7 @@ mod domain_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "plugin_provider/fallback_tests.rs"]
+mod fallback_tests;

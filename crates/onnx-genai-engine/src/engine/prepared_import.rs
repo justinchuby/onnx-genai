@@ -517,7 +517,7 @@ impl PreparedImport {
         use sha2::{Digest, Sha256};
         ensure!(
             config.decode_backend != EngineDecodeBackend::Ort,
-            "bare GGUF source '{}' requires Native CPU graph import; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
+            "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
             path.display()
         );
         let device = resolve_native_decode_device(config.native_device.clone(), session_options)
@@ -527,9 +527,12 @@ impl PreparedImport {
                 device,
                 crate::NativeDecodeDevice::Cpu
                     | crate::NativeDecodeDevice::HybridExperts { .. }
-                    | crate::NativeDecodeDevice::Plugin { .. }
+                    | crate::NativeDecodeDevice::Plugin {
+                        host_arenas: Some(_),
+                        ..
+                    }
             ),
-            "bare GGUF graph import requires a Host-executed graph (Native CPU, HybridExperts, or a plugin over the CPU Host executor), but the requested or automatically resolved device is {device:?}; select one of those devices, or use a package supporting that device; no CPU fallback was performed"
+            "bare GGUF graph import requires actual Host resources for its original keyed sources, but the requested or automatically resolved device is {device:?}; select Native CPU, HybridExperts, or Plugin with explicit host_arenas, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),

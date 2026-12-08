@@ -21,6 +21,12 @@ sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# sha2 0.10 selects its runtime-detected ARM SHA256 backend only with asm.
+# The assembly crate does not support Windows; all other targets keep the
+# existing feature selection, and ARM still has a software fallback.
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "windows")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tempfile = "3"
 prost = { workspace = true }

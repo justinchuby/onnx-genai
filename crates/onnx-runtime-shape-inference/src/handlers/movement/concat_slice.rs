@@ -76,7 +76,7 @@ pub fn concat(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
                         }
                         (None, Some(_)) => out[non_concat_axis] = incoming.clone(),
                         (None, None) if current != incoming => {
-                            out[non_concat_axis] = ctx.broadcast_dim(current, incoming)?;
+                            out[non_concat_axis] = ctx.equal_dim(current, incoming)?;
                         }
                         _ => {}
                     }

@@ -323,6 +323,8 @@ fn main() -> anyhow::Result<()> {
     let mut plan_only = false;
     let mut benchmark = None;
     let mut device = NativeDecodeDevice::Cpu;
+    let mut offload_graph = false;
+    let mut require_full_graph = false;
     loop {
         match args.first().map(String::as_str) {
             Some("--plan-only") => {
@@ -345,7 +347,48 @@ fn main() -> anyhow::Result<()> {
                 benchmark = Some((values[0], values[1], values[2]));
                 args.drain(..4);
             }
+            Some("--hybrid-graph") => {
+                offload_graph = true;
+                args.remove(0);
+            }
+            Some("--require-full-graph") => {
+                require_full_graph = true;
+                args.remove(0);
+            }
+            Some("--plugin") => {
+                ensure!(
+                    matches!(device, NativeDecodeDevice::Cpu) && !offload_graph,
+                    "--plugin cannot be combined with --hybrid-experts or --hybrid-graph; select one explicit placement"
+                );
+                ensure!(
+                    args.len() >= 6,
+                    "--plugin requires LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
+                );
+                device = NativeDecodeDevice::Plugin {
+                    library: args[1].clone().into(),
+                    registration_name: None,
+                    provider_name: args[2].clone(),
+                    require_full_graph: false,
+                    dimension_overrides: vec![],
+                    host_arenas: Some(NativePluginHostArenaCapacities {
+                        weights: args[3]
+                            .parse()
+                            .context("parse plugin Host weights arena bytes")?,
+                        session_workspace: args[4]
+                            .parse()
+                            .context("parse plugin Host session arena bytes")?,
+                        step_workspace: args[5]
+                            .parse()
+                            .context("parse plugin Host step arena bytes")?,
+                    }),
+                };
+                args.drain(..6);
+            }
             Some("--hybrid-experts") => {
+                ensure!(
+                    matches!(device, NativeDecodeDevice::Cpu),
+                    "--hybrid-experts cannot be combined with --plugin or repeated; select one explicit placement"
+                );
                 ensure!(
                     args.len() >= 10,
                     "--hybrid-experts requires LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
@@ -355,6 +398,7 @@ fn main() -> anyhow::Result<()> {
                     registration_name: None,
                     provider_name: args[2].clone(),
                     device_label: args[3].clone(),
+                    offload_graph: false,
                     cache: onnx_runtime_ep_api::ExpertCachePolicy::new(
                         args[4]
                             .parse()
@@ -378,43 +422,38 @@ fn main() -> anyhow::Result<()> {
                 };
                 args.drain(..10);
             }
-            Some("--plugin") => {
-                ensure!(
-                    args.len() >= 7,
-                    "--plugin requires LIBRARY PROVIDER STRICT(0|1) WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES; use 0 arena bytes for the unscoped path"
-                );
-                let arenas = args[4..7]
-                    .iter()
-                    .map(|s| s.parse::<u64>())
-                    .collect::<Result<Vec<_>, _>>()
-                    .context("parse plugin Host arena bytes")?;
-                device = NativeDecodeDevice::Plugin {
-                    library: args[1].clone().into(),
-                    registration_name: None,
-                    provider_name: args[2].clone(),
-                    require_full_graph: args[3] == "1",
-                    dimension_overrides: Vec::new(),
-                    host_arenas: arenas.iter().any(|&v| v != 0).then(|| {
-                        NativePluginHostArenaCapacities {
-                            weights: arenas[0],
-                            session_workspace: arenas[1],
-                            step_workspace: arenas[2],
-                        }
-                    }),
-                };
-                args.drain(..7);
-            }
             _ => break,
         }
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --plugin LIBRARY PROVIDER STRICT(0|1) WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; all-zero plugin arenas select the unscoped plugin path; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--require-full-graph --plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
         "--plan-only and --benchmark are mutually exclusive"
     );
+    if require_full_graph {
+        let NativeDecodeDevice::Plugin {
+            require_full_graph, ..
+        } = &mut device
+        else {
+            anyhow::bail!("--require-full-graph requires --plugin; select an explicit plugin placement");
+        };
+        *require_full_graph = true;
+    }
+    if offload_graph {
+        ensure!(
+            !matches!(device, NativeDecodeDevice::Plugin { .. }),
+            "--hybrid-graph cannot be combined with --plugin; select whole-graph plugin placement or cached expert placement"
+        );
+        let NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut device else {
+            anyhow::bail!(
+                "--hybrid-graph requires --hybrid-experts with an explicit plugin and arenas"
+            );
+        };
+        *offload_graph = true;
+    }
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
         .parse()
@@ -535,6 +574,24 @@ fn main() -> anyhow::Result<()> {
             })
         })
         .collect::<Vec<_>>();
+    // This is the source graph for each claim, not the rewritten kernel plan.
+    let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
+        let source = onnx_runtime_session::plugin_shape_graph(node)?;
+        let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
+            let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
+                Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(
+                    |error| serde_json::json!({"error":error}),
+                    |m| serde_json::json!({"shape":m.shape(),"format":format!("{:?}",m.format()),"encoded_bytes":m.packed_bytes()}),
+                ))
+            } else { None };
+            serde_json::json!({"id":id.0,"domain":node.domain,"op":node.op_type,
+                "inputs":node.inputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),
+                "outputs":node.outputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),"packed":packed})
+        }).collect();
+        Some(serde_json::json!({"node":id.0,"name":node.name,
+            "inputs":source.inputs.iter().map(|v| v.0).collect::<Vec<_>>(),
+            "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
+    }).collect();
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)
@@ -546,7 +603,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"largest_static_outputs":largest_static_outputs,"memory_estimate":{"scope":"unmeasured mapped-file capacity, static Host outputs, and compiled full-decode outputs (including boundaries) when declared; otherwise conservative source full packed decodes. This can double-count reusable or boundary payloads and excludes dynamic tensors, other provider allocations and physical residency","mapped_weight_capacity_bytes":mapped_weight_capacity_bytes,"metal_allocated_bytes":null,"static_outputs":memory_estimate}}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"largest_static_outputs":largest_static_outputs,"memory_estimate":{"scope":"unmeasured mapped-file capacity, static Host outputs, and compiled full-decode outputs (including boundaries) when declared; otherwise conservative source full packed decodes. This can double-count reusable or boundary payloads and excludes dynamic tensors, other provider allocations and physical residency","mapped_weight_capacity_bytes":mapped_weight_capacity_bytes,"metal_allocated_bytes":null,"static_outputs":memory_estimate}}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -635,8 +692,25 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ProcessUsage {
+    cpu_seconds: f64,
+    minor_page_faults: u64,
+    major_page_faults: u64,
+}
+
+impl ProcessUsage {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            cpu_seconds: self.cpu_seconds - earlier.cpu_seconds,
+            minor_page_faults: self.minor_page_faults - earlier.minor_page_faults,
+            major_page_faults: self.major_page_faults - earlier.major_page_faults,
+        }
+    }
+}
+
 #[cfg(unix)]
-fn process_cpu_seconds() -> Option<f64> {
+fn process_usage() -> Option<ProcessUsage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage initializes this correctly sized output on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
@@ -644,14 +718,16 @@ fn process_cpu_seconds() -> Option<f64> {
     }
     // SAFETY: getrusage succeeded and initialized usage.
     let usage = unsafe { usage.assume_init() };
-    Some(
-        usage.ru_utime.tv_sec as f64
+    Some(ProcessUsage {
+        cpu_seconds: usage.ru_utime.tv_sec as f64
             + usage.ru_stime.tv_sec as f64
             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1e6,
-    )
+        minor_page_faults: u64::try_from(usage.ru_minflt).ok()?,
+        major_page_faults: u64::try_from(usage.ru_majflt).ok()?,
+    })
 }
 #[cfg(not(unix))]
-fn process_cpu_seconds() -> Option<f64> {
+fn process_usage() -> Option<ProcessUsage> {
     None
 }
 
@@ -674,14 +750,16 @@ fn benchmark_forward(
             } else {
                 std::slice::from_ref(&teacher)
             };
-            let cpu = process_cpu_seconds();
+            let usage_before = process_usage();
             let begin = std::time::Instant::now();
             // Stops at synchronous Host logits, before validation and file I/O.
             let logits = native
                 .decode(tokens, past)
                 .with_context(|| format!("benchmark run {run} forward {step}"))?;
             let wall_s = begin.elapsed().as_secs_f64();
-            let cpu_s = cpu.zip(process_cpu_seconds()).map(|(a, b)| b - a);
+            let usage = usage_before
+                .zip(process_usage())
+                .map(|(before, after)| after.since(before));
             past += tokens.len();
             ensure!(
                 native.current_len() == past,
@@ -733,7 +811,7 @@ fn benchmark_forward(
             file.flush()?;
             println!(
                 "{}",
-                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":cpu_s,"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
             );
         }
     }

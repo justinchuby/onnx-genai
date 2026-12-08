@@ -343,9 +343,13 @@ activation and reduction contracts without a second routing authority.
 ## Engine hybrid expert placement
 
 `NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a
-strict plugin only for exported expert programs. It does not place the whole
-graph on the plugin or use ORT. Routing, independent projection boundaries,
-activations and model state remain with their original graph operations.
+strict plugin for exported expert programs. With `offload_graph: false`, other
+graph operations remain on CPU. With `offload_graph: true`, the same plugin may
+claim supported non-expert partitions, with CPU fallback for the remainder.
+Sparse-gather and routed-packed normalization precede plugin claims so indirect
+embedding lookup does not decode an entire table and expert cache boundaries
+remain visible. Both modes preserve original routing, projection boundaries,
+activations and state semantics, and execute without ORT.
 The explicit choice requires Native support and rejects an ORT backend selection.
 
 ```rust
@@ -366,6 +370,7 @@ let config = EngineConfig {
             step_workspace: 64 << 20,
         },
         cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
+        offload_graph: false,
     }),
     ..Default::default()
 };
@@ -408,3 +413,26 @@ Use the same binary, checkpoint, inputs and thread configuration for CPU and
 hybrid arms; inspect target traces separately to establish actual target calls.
 Successful graph construction or a CPU output alone does not establish target
 execution or a performance improvement.
+
+The checkpoint probe accepts `--hybrid-graph` together with `--hybrid-experts`
+to measure the explicit graph-offload mode. Inspect the compiled graph and
+actual target trace before interpreting performance: capability and partition
+cost determine which partitions the plugin accepts. Unsupported target expert
+programs remain errors; ordinary unclaimed graph nodes use the declared CPU
+fallback. This is synchronous execution and does not imply overlap.
+
+On a target with suitable memory sharing and packed grouped kernels, the probe
+also accepts `--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES
+STEP_ARENA_BYTES`. This selects ordinary plugin graph partitioning without the
+per-expert CPU cache wrapper. Bare GGUF import requires explicit Host arenas;
+unscoped plugin and CUDA selections still fail before source admission. Sparse
+gather preparation protects indirect table lookups, while standard grouped
+projections remain available to the plugin's capability matcher. Unclaimed
+operations retain explicit CPU fallback; inspect the actual compiled partitions
+and trace rather than assuming the whole graph executed on the target.
+
+Probe plan output also includes the source topology of each actual retained
+plugin partition (node IDs, edges, boundaries and packed metadata, without weight
+payloads). This permits a pre-forward audit that packed decoders and their
+consumers share a claim, and that a decoded bank has not become an external
+partition output. `--plan-only` exports this evidence without executing decode.
