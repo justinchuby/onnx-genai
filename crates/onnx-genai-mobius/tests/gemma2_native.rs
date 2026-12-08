@@ -80,12 +80,20 @@ fn values(tensor: &Tensor) -> Vec<f32> {
         dtype => panic!("unexpected numeric output dtype {dtype:?}"),
     }
 }
-fn near(actual: &[f32], expected: &[f32], label: &str) {
+fn near(actual: &[f32], expected: &[f32], dtype: DataType, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}");
     for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        // Float32 accumulation can straddle a BF16 rounding boundary.
+        let adjacent_bf16 = dtype == DataType::BFloat16
+            && half::bf16::from_f32(a)
+                .to_bits()
+                .abs_diff(half::bf16::from_f32(e).to_bits())
+                == 1;
         assert!(
-            a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
-            "{label}[{i}] Native={a} scalar={e}"
+            a.is_finite()
+                && e.is_finite()
+                && ((a - e).abs() <= 0.00015 * (1. + e.abs()) || adjacent_bf16),
+            "{label}[{i}] {dtype:?} Native={a} scalar={e}"
         );
     }
 }
@@ -156,7 +164,7 @@ fn assert_outputs(
                 vec![1, fixture.kv_heads, total_tokens, fixture.head_dims[layer]]
             );
             assert_eq!(tensor.dtype, dtype);
-            near(&data, reference, name);
+            near(&data, reference, dtype, name);
         } else {
             assert_eq!(tensor.dtype, DataType::Float32);
             let width = if name == "logits" {
@@ -168,6 +176,7 @@ fn assert_outputs(
             near(
                 &data,
                 &reference[reference.len() - current_tokens * width..],
+                tensor.dtype,
                 name,
             );
         }
@@ -268,6 +277,19 @@ fn execute_fixture_layout(
         let offset = history.len();
         history.extend(chunk.iter().map(|&id| id as usize));
         let outputs = execute(&mut session, chunk, offset, &cache, &fixture, dtype);
+        for (name, past) in &cache {
+            let present = &outputs[name];
+            let past_head_bytes = past.as_bytes().len() / fixture.kv_heads;
+            let present_head_bytes = present.as_bytes().len() / fixture.kv_heads;
+            for (head, past_head) in past.as_bytes().chunks_exact(past_head_bytes).enumerate() {
+                let start = head * present_head_bytes;
+                assert_eq!(
+                    &present.as_bytes()[start..start + past_head_bytes],
+                    past_head,
+                    "{name} head {head}: cache append must preserve existing KV bytes"
+                );
+            }
+        }
         assert_outputs(
             &outputs,
             &fixture.reference(&history, 1.0, dtype.to_onnx()),
