@@ -381,7 +381,7 @@ fn compare(
     let expected = reference.run(&args).unwrap()[0].to_vec_f32();
     let actual = session.run(&args).unwrap()[0].to_vec_f32();
     assert!(
-        expected.iter().any(|v| v.abs() > 1e-5),
+        expected.is_empty() || expected.iter().any(|v| v.abs() > 1e-5),
         "real nonzero expert arithmetic"
     );
     assert_eq!(actual.len(), expected.len());
@@ -716,3 +716,47 @@ mod softmax_first;
 
 #[path = "cache_selection/dense_projection.rs"]
 mod dense_projection;
+
+fn selected_row_shape_rebinding(hardware: bool) {
+    use onnx_runtime_ir::Dim;
+    let (mut graph, mut original, _, bytes) = fixture(5);
+    for graph in [&mut graph, &mut original] {
+        let tokens = Dim::Symbolic(graph.intern_symbol("retained_selected_tokens"));
+        let occurrences = Dim::Symbolic(graph.intern_symbol("retained_selected_occurrences"));
+        let values = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        for id in values {
+            for dim in &mut graph.value_mut(id).shape {
+                *dim = match *dim {
+                    Dim::Static(5) => tokens,
+                    Dim::Static(10) => occurrences,
+                    other => other,
+                };
+            }
+        }
+    }
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, observation) = configured_impl(graph, bytes * 2, 1., 7, hardware);
+    for rows in [1, 2, 5, 3, 7, 0, 9, 1, 4, 1] {
+        let before = observation.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, rows, [4., 3., -2.]);
+        assert_eq!(
+            observation.compiles.load(Ordering::Relaxed),
+            3,
+            "selected X[1,T,H] must retain one body/cache as T changes to {rows}"
+        );
+        if rows == 0 {
+            assert_eq!(observation.calls.load(Ordering::Relaxed), before);
+        } else {
+            assert!(observation.calls.load(Ordering::Relaxed) > before);
+        }
+    }
+}
+#[test]
+fn selected_cached_programs_survive_token_rebinding_and_large_batch_bypass() {
+    selected_row_shape_rebinding(false);
+}
+#[test]
+#[ignore = "requires an explicitly configured real MLX expert target"]
+fn selected_cached_programs_survive_token_rebinding_on_real_mlx() {
+    selected_row_shape_rebinding(true);
+}

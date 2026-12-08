@@ -492,8 +492,10 @@ let config = EngineConfig {
 These numbers are explicit example capacities, not portable performance defaults.
 The cache allowance is **per compiled exporting operation specialization**: 120 independent projections
 configured with 2 MiB can retain up to 240 MiB of original operands, plus target
-programs and provider-derived storage. Different input-shape specializations can
-retain separate caches; they do not share a whole-model GPU memory allowance.
+programs and provider-derived storage. Token/selection changes accepted by an explicit kernel rebind capability retain
+the same cache within one node and compilation context. Different bank geometry,
+shape facts or contexts can still retain separate specializations; these do not
+share a whole-model GPU memory allowance.
 An expert larger than its operation's cache allowance executes on CPU; choose a
 capacity appropriate to the original source geometry and measured device tier.
 
@@ -623,3 +625,30 @@ applicable immutable import still use their existing copy behavior. No C ABI
 extension or new source allocation/grant is introduced. This enables the
 existing MLX source-import path; it does not guarantee physical GPU residency,
 absence of every device copy, selective paging or asynchronous overlap.
+
+
+## Retain expert programs across row shapes
+
+The selected routed dispatcher and independently placed dense/affine/packed
+projections explicitly support token-axis rebinding. Grouped projections also
+support varying selection axes. Hidden widths, banks, bias, positional signatures
+and ranks stay fixed; actual source geometry, routing and workspace checks remain
+mandatory. Other kernels retain exact-shape specialization by default, and a
+rebind rejection explains the unsupported boundary rather than guessing.
+
+On a shape miss, Session may move the same kernel Box from its old complete
+shape key to the new complete key. It does not alias two cache entries, introduce
+a wildcard lookup, or share mutable caches through locks. Node, shape facts,
+input dtypes, graph/input identities, constant mask/data descriptions, provider,
+opset, executor artifact configuration, scope and resource Arc identity must all
+match within the same Session graph/WeightStore lifetime. These cold identity
+checks are not ownership or funding proofs; existing owners remain authoritative.
+
+All owned capture tokens reset before any cache/memo/readiness mutation. A reset
+failure keeps the old entry and workspace evidence; an earlier successful native
+reset is not rolled back. Success revokes old workspace collection subscriptions,
+moves the same compiled kernel and node state, and replans workspace from actual
+metadata. Steady exact-shape prebinding remains unchanged. Changing T therefore
+does not duplicate a proved expert cache or recompile its retained target bodies.
+This removes a per-shape source of retained programs, not the distinction between
+per-operation encoded cache limits and the actual shared backend Weights arena.

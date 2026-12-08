@@ -4903,3 +4903,18 @@ resource context or plugin C ABI is added. MLX source tracing validates import
 and lifetime separately from mere compiled-program retention. Global device
 residency, selective paging and async overlap remain open work.
 Validation: `docs/validation/fixed-initializer-source-20261208.md`.
+
+
+### Retain one expert cache across token and selection shapes
+
+Session can now move a proved shape-rebindable expert dispatcher to a new full
+shape key in the same node/context. This preserves original source owners and
+resident target programs across prefill/decode row changes instead of retaining
+several independent caches solely for T. Cold context/type/constant proofs must
+match; owned captures reset before old workspace subscriptions are revoked.
+Workspace is recalculated from actual metadata and the original source validators
+remain active. Ordinary kernels keep exact-shape specialization. No shared mutable
+pool, hot mutex, per-expert credit or wildcard shape key is introduced. Separate
+bank/context specializations and separate operations remain independently cached;
+the backend's actual arena continues to guard physical allocations.
+Validation: `docs/validation/expert-row-rebinding-20261208.md`.

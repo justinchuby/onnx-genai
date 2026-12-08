@@ -672,3 +672,86 @@ fn matrix_transpose_warm_and_split(hardware: bool) {
 fn dense_hybrid_cache_folds_matrix_transposes_to_original_bank_with_bias_and_cpu_misses() {
     matrix_transpose_warm_and_split(false);
 }
+
+fn row_shape_rebinding(hardware: bool) {
+    use onnx_runtime_ir::Dim;
+    for transposed in [false, true] {
+        let mut source = fixture(1, 2, transposed, true);
+        let x = source.graph.inputs[0];
+        let routes = source.graph.inputs[1];
+        let output = source.graph.outputs[0];
+        let rows = Dim::Symbolic(source.graph.intern_symbol("rebound_rows"));
+        let selections = Dim::Symbolic(source.graph.intern_symbol("rebound_selections"));
+        source
+            .graph
+            .value_mut(x)
+            .set_tensor_facts(DataType::Float32, vec![rows, Dim::Static(DEPTH)]);
+        source
+            .graph
+            .value_mut(routes)
+            .set_tensor_facts(DataType::Int64, vec![rows, selections]);
+        source.graph.value_mut(output).set_tensor_facts(
+            DataType::Float32,
+            vec![rows, selections, Dim::Static(WIDTH)],
+        );
+        let (mut session, observation) = configured_impl(
+            source.graph.clone(),
+            2 * source.expert_bytes(),
+            1.,
+            7,
+            hardware,
+        );
+        // More than four shapes, plus empty and bypassed batches, must not
+        // multiply original-bank caches or recompile the prototype body.
+        for (rows, lanes) in [
+            (1, 2),
+            (2, 3),
+            (5, 2),
+            (3, 2),
+            (7, 3),
+            (0, 2),
+            (9, 2),
+            (1, 2),
+            (4, 2),
+            (1, 2),
+        ] {
+            let ids = (0..rows * lanes)
+                .map(|slot| (slot % 2) as i64)
+                .collect::<Vec<_>>();
+            let before = observation.calls.load(Ordering::Relaxed);
+            compare(&mut session, &source, rows, lanes, &ids, None, None);
+            assert_eq!(
+                observation.compiles.load(Ordering::Relaxed),
+                3,
+                "rows={rows}, lanes={lanes}: one prototype and two cached expert programs survive rebinding"
+            );
+            if rows == 0 {
+                assert_eq!(observation.calls.load(Ordering::Relaxed), before);
+            } else {
+                assert!(observation.calls.load(Ordering::Relaxed) > before);
+            }
+        }
+        let x = Tensor::from_f32(&[2, DEPTH], &activation(2)).unwrap();
+        let routes = Tensor::from_i64(&[2, 2], &[0, 1, 0, 1]).unwrap();
+        observation.failures.store(true, Ordering::Relaxed);
+        assert!(
+            session
+                .run(&[("x", &x), ("routes", &routes)])
+                .unwrap_err()
+                .to_string()
+                .contains("injected cached expert failure")
+        );
+        observation.failures.store(false, Ordering::Relaxed);
+        compare(&mut session, &source, 1, 2, &[0, 1], None, None);
+        assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+    }
+}
+#[test]
+fn dense_cached_programs_survive_row_rebinding_and_workspace_replanning() {
+    row_shape_rebinding(false);
+}
+#[test]
+#[ignore = "requires an explicitly configured real MLX expert target"]
+fn dense_cached_programs_survive_row_rebinding_on_real_mlx() {
+    row_shape_rebinding(true);
+}

@@ -1423,6 +1423,23 @@ pub trait NodeRunState: Any + Send + Sync {
 
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
+    /// Check whether this same compiled kernel can serve the next input shapes.
+    ///
+    /// Callers may query this only for the same node, input dtypes, constant
+    /// mask, shape facts and compiled context. Success permits shape
+    /// rebinding, not reuse of a previous workspace layout or output geometry.
+    /// The kernel must validate actual geometry and workspace on every call
+    /// and must retain no captured shape-local state invalidated by the change.
+    /// This cold capability must not execute, allocate, reserve, or mutate
+    /// runtime state. Rejection explains why a new specialization is required.
+    fn check_input_shape_rebind(
+        &self,
+        _previous: &[Vec<usize>],
+        _next: &[Vec<usize>],
+    ) -> std::result::Result<(), &'static str> {
+        Err("kernel requires exact input shapes; compile a new specialization")
+    }
+
     /// Optional scoped routed execution for resident tensor-view delivery.
     /// Discovery returns only a compiled capability; it must not route inputs,
     /// allocate storage or obtain memory grants. Other delivery seams remain

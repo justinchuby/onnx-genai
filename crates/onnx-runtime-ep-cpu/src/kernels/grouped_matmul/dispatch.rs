@@ -593,6 +593,14 @@ unsafe fn initialize<'a, T: Copy>(view: WorkspaceView, value: T) -> &'a mut [T] 
     unsafe { std::slice::from_raw_parts_mut(ptr, len) }
 }
 impl Kernel for Dispatched {
+    fn check_input_shape_rebind(
+        &self,
+        previous: &[Vec<usize>],
+        next: &[Vec<usize>],
+    ) -> std::result::Result<(), &'static str> {
+        crate::kernels::expert_shapes::projection(previous, next)
+    }
+
     fn resolve_output_shapes(
         &self,
         inputs: &[TensorMetadata<'_>],
