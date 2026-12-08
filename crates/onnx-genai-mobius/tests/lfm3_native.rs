@@ -68,6 +68,13 @@ impl Fixture {
             values: BTreeMap::new(),
             packed,
         };
+        if packed {
+            fixture.facts.push((
+                "general.quantization_version".into(),
+                4,
+                2u32.to_le_bytes().to_vec(),
+            ));
+        }
         fixture.add("token_embd.weight", &[VOCAB, H], false);
         if !packed {
             fixture.add("output.weight", &[VOCAB, H], false);
