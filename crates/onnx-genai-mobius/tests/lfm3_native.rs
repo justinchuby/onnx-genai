@@ -476,3 +476,125 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
     field.2[12] = 1;
     assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
 }
+
+#[test]
+#[ignore = "requires the original LiquidAI LFM3-1.7B Q4_K_M checkpoint in LFM3_GGUF"]
+fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
+    let path = std::env::var_os("LFM3_GGUF").expect("set LFM3_GGUF to the original vendor file");
+    let original = source::open(std::path::Path::new(&path));
+    let group = AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&original),
+        1,
+        original.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let built = gguf::build(&group, options()).unwrap();
+    let state_shapes: BTreeMap<_, _> = built
+        .decoder
+        .state_groups
+        .iter()
+        .flat_map(|g| &g.ports)
+        .map(|p| {
+            use onnx_genai_metadata::TensorDimension;
+            let shape = p
+                .initializer
+                .as_ref()
+                .unwrap()
+                .contract
+                .shape
+                .iter()
+                .map(|d| match d {
+                    TensorDimension::Fixed(n) => usize::try_from(*n).unwrap(),
+                    _ => panic!("zero-state dimensions must be fixed for {}", p.input),
+                })
+                .collect();
+            (p.input.clone(), (p.output.clone(), shape))
+        })
+        .collect();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let mut counts = BTreeMap::new();
+    for (_, node) in session.graph().nodes.iter() {
+        *counts.entry(node.op_type.as_str()).or_insert(0) += 1;
+    }
+    assert_eq!(counts.get("BlockQuantizedMatMul"), Some(&154));
+    assert_eq!(counts.get("DequantizePackedGather"), Some(&1));
+    assert!(!counts.contains_key("DequantizePacked"));
+    let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+    let initial = || {
+        state_shapes
+            .iter()
+            .map(|(name, (_, shape)): (&String, &(String, Vec<usize>))| {
+                (
+                    name.clone(),
+                    Tensor::zeros(DataType::Float32, shape.clone()).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut turn = |tokens: &[i64], start: i64, carry: &BTreeMap<String, Tensor>| {
+        let ids = Tensor::from_i64(&[1, tokens.len()], tokens).unwrap();
+        let positions: Vec<_> = (start..start + tokens.len() as i64).collect();
+        let pos = Tensor::from_i64(&[1, tokens.len()], &positions).unwrap();
+        let mut inputs = vec![("input_ids", &ids), ("position_ids", &pos)];
+        inputs.extend(carry.iter().map(|(name, t)| (name.as_str(), t)));
+        names
+            .iter()
+            .cloned()
+            .zip(session.run(&inputs).unwrap())
+            .collect::<BTreeMap<_, _>>()
+    };
+    let prefill = turn(&[1000, 1007], 0, &initial());
+    let cached = state_shapes
+        .iter()
+        .map(|(input, (output, _))| (input.clone(), prefill[output].clone()))
+        .collect();
+    let decode = turn(&[1007], 2, &cached);
+    let full = turn(&[1000, 1007, 1007], 0, &initial());
+    for (name, tensor) in &decode {
+        let a = tensor.try_as_slice_f32().unwrap();
+        let f = full[name].try_as_slice_f32().unwrap();
+        let expected = if matches!(name.as_str(), "logits" | "last_hidden_state") {
+            &f[f.len() - a.len()..]
+        } else {
+            f
+        };
+        assert_eq!(a.len(), expected.len(), "{name}");
+        assert!(
+            a.iter()
+                .zip(expected)
+                .all(|(a, e)| a.is_finite() && e.is_finite()),
+            "{name}"
+        );
+        let max = a
+            .iter()
+            .zip(expected)
+            .map(|(a, e)| (a - e).abs())
+            .fold(0., f32::max);
+        println!("{name}: cached-vs-recomputed max absolute delta {max}");
+    }
+    for (label, result) in [
+        ("prefill", &prefill),
+        ("decode", &decode),
+        ("recomputed", &full),
+    ] {
+        let logits = result["logits"]
+            .try_as_slice_f32()
+            .unwrap()
+            .rchunks_exact(built.output_vocab)
+            .next()
+            .unwrap();
+        let (best, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert!(logits.iter().all(|x| x.is_finite()));
+        println!("{label}: greedy token {best}");
+    }
+}
