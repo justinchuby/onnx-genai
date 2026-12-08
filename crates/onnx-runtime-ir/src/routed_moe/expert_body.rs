@@ -95,6 +95,79 @@ impl ExpertOperand {
     }
 }
 
+/// Prove the original independent projection boundary, without assuming a
+/// concrete token/selection count or substituting a new routing authority.
+fn check_projection_boundary(
+    source: &Graph,
+    node: &Node,
+    values: [ValueId; 3],
+    depth: usize,
+    width: usize,
+) -> Result<(), String> {
+    let [x, routes, y] = values;
+    let fail = |detail: &str| {
+        format!(
+            "{} node {:?} '{}': {detail}",
+            node.op_type, node.id, node.name
+        )
+    };
+    if source.value(x).dtype != DataType::Float32 || source.value(y).dtype != DataType::Float32 {
+        return Err(fail(
+            "projection boundary requires FLOAT activation and output; preserve the original dtype",
+        ));
+    }
+    if !matches!(
+        source.value(routes).dtype,
+        DataType::Int32 | DataType::Int64
+    ) {
+        return Err(fail(
+            "group_indices must retain INT32 or INT64 source routing; bind the original integer routes",
+        ));
+    }
+    let xs = source.value(x).tensor_shape().ok_or_else(|| {
+        fail("activation must have declared rank two and a concrete last dimension K")
+    })?;
+    if xs.len() != 2 || xs[1].as_static() != Some(depth) {
+        return Err(fail(&format!(
+            "activation must have rank two and last dimension equal to original bank K={depth}, got {xs:?}; preserve projection geometry"
+        )));
+    }
+    let ys = source.value(y).tensor_shape().ok_or_else(|| {
+        fail("projection output must declare rank three and its last dimension N")
+    })?;
+    if ys.last().and_then(|dim| dim.as_static()) != Some(width) {
+        return Err(fail(&format!(
+            "projection output last dimension must equal original bank N={width}, got {ys:?}; preserve projection geometry"
+        )));
+    }
+    let rs = source.value(routes).tensor_shape().ok_or_else(|| {
+        fail("group_indices must declare rank two [M,S]; supply the original route geometry")
+    })?;
+    if rs.len() != 2 || ys.len() != 3 {
+        return Err(fail(&format!(
+            "routes must have rank two [M,S] and output rank three [M,S,N], got {rs:?}/{ys:?}; declare complete projection ranks"
+        )));
+    }
+    // Distinct symbols do not prove inequality. The source kernel still
+    // validates the actual M/S geometry before invoking an expert body.
+    let conflicting_static = |dims: &[Dim]| {
+        let mut known = None;
+        for value in dims.iter().filter_map(|dim| dim.as_static()) {
+            if known.is_some_and(|previous| previous != value) {
+                return true;
+            }
+            known = Some(value);
+        }
+        false
+    };
+    if conflicting_static(&[xs[0], rs[0], ys[0]]) || conflicting_static(&[rs[1], ys[1]]) {
+        return Err(fail(&format!(
+            "activation, routes and output have conflicting known static M or S dimensions, got {xs:?}/{rs:?}/{ys:?}; bind matching live projection geometry"
+        )));
+    }
+    Ok(())
+}
+
 struct AffineProjection {
     experts: usize,
     width: usize,
@@ -243,6 +316,168 @@ impl ExpertTensorProgram {
         self.experts
     }
 
+    /// Export a FLOAT source projection, retaining physical bank orientation
+    /// and the separately rounded MatMul -> Add boundary for optional bias.
+    pub fn from_dense_projection(source: &Graph, node: &Node) -> Result<Self, String> {
+        let fail = |detail: &str| {
+            format!(
+                "{} node {:?} '{}': {detail}",
+                node.op_type, node.id, node.name
+            )
+        };
+        if node.op_type != "GroupedMatMul"
+            || !crate::is_default_domain(&node.domain)
+            || !node.overload.is_empty()
+            || source.effective_opset(node) != Some(29)
+            || node.attributes.keys().any(|key| key != "transB")
+        {
+            return Err(fail(
+                "expected standard GroupedMatMul-29 with only transB; preserve the original projection contract",
+            ));
+        }
+        let transposed = match node.attr("transB") {
+            None => false,
+            Some(Attribute::Int(value)) => *value != 0,
+            _ => {
+                return Err(fail(
+                    "transB must be an INT; bind the original weight orientation",
+                ));
+            }
+        };
+        let (x, w, routes, bias) = match node.inputs.as_slice() {
+            [Some(x), Some(w), Some(routes)] => (*x, *w, *routes, None),
+            [Some(x), Some(w), Some(routes), bias] => (*x, *w, *routes, *bias),
+            _ => {
+                return Err(fail(
+                    "expected activation, weights, routes and optional bias",
+                ));
+            }
+        };
+        let [Some(y)] = node.outputs.as_slice() else {
+            return Err(fail("expected exactly one grouped output"));
+        };
+        for id in node.inputs.iter().flatten().chain(std::iter::once(y)) {
+            if source.try_value(*id).is_none() {
+                return Err(fail(
+                    "source operand is not live; supply the complete graph",
+                ));
+            }
+        }
+        if std::iter::once(w)
+            .chain(bias)
+            .any(|id| source.value(id).dtype != DataType::Float32)
+        {
+            return Err(fail(
+                "projection bank and bias must be FLOAT; retain other dtypes on the native path",
+            ));
+        }
+        let shape = |id| {
+            source
+                .value(id)
+                .tensor_shape()
+                .ok_or_else(|| fail("operand tensor rank must be declared; supply source geometry"))
+        };
+        let bank = as_static_shape(shape(w)?)
+            .ok_or_else(|| fail("weight bank requires concrete expert-major geometry"))?;
+        let [experts, a, b] = bank.as_slice() else {
+            return Err(fail("weight bank must have rank three"));
+        };
+        let (depth, width) = if transposed { (*b, *a) } else { (*a, *b) };
+        if *experts == 0 || depth == 0 || width == 0 {
+            return Err(fail(
+                "empty bank axes retain native zero-K and route validation; export a nonempty bank",
+            ));
+        }
+        check_projection_boundary(source, node, [x, routes, *y], depth, width)?;
+        if let Some(bias) = bias
+            && as_static_shape(shape(bias)?).as_deref() != Some(&[*experts, width])
+        {
+            return Err(fail("bias must retain exact expert-major [E,N] geometry"));
+        }
+        let mut graph = Graph::new();
+        graph.ir_version = source.ir_version;
+        graph.model_metadata_props = source.model_metadata_props.clone();
+        graph.opset_imports.insert(String::new(), 29);
+        let rows = graph.intern_symbol("expert_rows");
+        let activation = graph.create_named_value(
+            "expert_input",
+            DataType::Float32,
+            vec![Dim::Symbolic(rows), Dim::Static(depth)],
+        );
+        graph.add_input(activation);
+        let weight =
+            graph.create_named_value("expert_weights", DataType::Float32, static_shape([*a, *b]));
+        graph.add_input(weight);
+        let mut operands = vec![
+            ExpertOperand::new(
+                SourceInputSlot(1),
+                weight,
+                bank.clone(),
+                vec![*a, *b],
+                DataType::Float32,
+                *experts,
+            )
+            .map_err(|detail| fail(&detail))?,
+        ];
+        let matrix = if transposed {
+            let matrix = graph.create_value(DataType::Float32, static_shape([depth, width]));
+            let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(weight)], vec![matrix]);
+            transpose
+                .attributes
+                .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+            graph.insert_node(transpose);
+            matrix
+        } else {
+            weight
+        };
+        let output_shape = vec![Dim::Symbolic(rows), Dim::Static(width)];
+        let product = graph.create_value(DataType::Float32, output_shape.clone());
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(activation), Some(matrix)],
+            vec![product],
+        ));
+        let output = if bias.is_some() {
+            let bias =
+                graph.create_named_value("expert_bias", DataType::Float32, static_shape([width]));
+            graph.add_input(bias);
+            operands.push(
+                ExpertOperand::new(
+                    SourceInputSlot(3),
+                    bias,
+                    vec![*experts, width],
+                    vec![width],
+                    DataType::Float32,
+                    *experts,
+                )
+                .map_err(|detail| fail(&detail))?,
+            );
+            let output = graph.create_value(DataType::Float32, output_shape);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(product), Some(bias)],
+                vec![output],
+            ));
+            output
+        } else {
+            product
+        };
+        graph.add_output(output);
+        graph.validate().map_err(|errors| {
+            fail(&format!(
+                "generated dense expert graph is invalid: {errors:?}"
+            ))
+        })?;
+        Ok(Self {
+            graph,
+            activation,
+            operands,
+            experts: *experts,
+        })
+    }
+
     /// Export one original affine projection without routing or reduction.
     /// Codes, scales and optional zero points remain exact expert-major slices.
     pub fn from_affine_projection(source: &Graph, node: &Node) -> Result<Self, String> {
@@ -303,37 +538,7 @@ impl ExpertTensorProgram {
         if *experts == 0 || *width == 0 || depth == 0 {
             return Err(fail("expert count, N and K must be positive"));
         }
-        let xs = source
-            .value(x)
-            .tensor_shape()
-            .ok_or_else(|| fail("activation rank must be declared"))?;
-        let rs = source
-            .value(routes)
-            .tensor_shape()
-            .ok_or_else(|| fail("route rank must be declared"))?;
-        let ys = source
-            .value(*y)
-            .tensor_shape()
-            .ok_or_else(|| fail("output rank must be declared"))?;
-        if source.value(x).dtype != DataType::Float32
-            || source.value(*y).dtype != DataType::Float32
-            || !matches!(
-                source.value(routes).dtype,
-                DataType::Int32 | DataType::Int64
-            )
-            || xs.len() != 2
-            || xs[1].as_static() != Some(depth)
-            || rs.len() != 2
-            || ys.len() != 3
-            || xs[0] != rs[0]
-            || ys[0] != rs[0]
-            || ys[1] != rs[1]
-            || ys[2].as_static() != Some(*width)
-        {
-            return Err(fail(
-                "preserve FLOAT [M,K] activation, integer [M,L] routes and FLOAT [M,L,N] output",
-            ));
-        }
+        check_projection_boundary(source, node, [x, routes, *y], depth, *width)?;
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
@@ -423,44 +628,10 @@ impl ExpertTensorProgram {
                 metadata.shape()
             )));
         }
-        if metadata.dtype() != DataType::Float32
-            || source.value(*x).dtype != DataType::Float32
-            || source.value(*y).dtype != DataType::Float32
-        {
-            return Err(fail(&format!(
-                "projection requires FLOAT activation, decoded weights and output, got {:?}/{:?}/{:?}; retain the original output_dtype or use a supported source projection",
-                source.value(*x).dtype,
-                metadata.dtype(),
-                source.value(*y).dtype,
-            )));
-        }
-        let input_shape = source.value(*x).tensor_shape().ok_or_else(|| {
-            fail("activation must have declared rank and a concrete last dimension K")
-        })?;
-        if input_shape.len() != 2
-            || input_shape.last().and_then(|dim| dim.as_static()) != Some(*depth)
-        {
-            return Err(fail(&format!(
-                "activation must have rank two and last dimension equal to original bank K={depth}, got {input_shape:?}; preserve original projection geometry",
-            )));
-        }
-        let output_shape = source
-            .value(*y)
-            .tensor_shape()
-            .ok_or_else(|| fail("projection output must declare its last dimension N"))?;
-        if output_shape.last().and_then(|dim| dim.as_static()) != Some(*width) {
-            return Err(fail(&format!(
-                "projection output last dimension must equal original bank N={width}, got {output_shape:?}; preserve original projection geometry",
-            )));
-        }
-        if !matches!(
-            source.value(*routes).dtype,
-            DataType::Int32 | DataType::Int64
-        ) {
-            return Err(fail(&format!(
-                "group_indices must retain INT32 or INT64 source routing, got {:?}; supply the original integer route tensor",
-                source.value(*routes).dtype,
-            )));
+        if metadata.dtype() != DataType::Float32 {
+            return Err(fail(
+                "decoded weights must be FLOAT; use a supported source projection output_dtype",
+            ));
         }
         let source_shape = source
             .value(*w)
@@ -470,6 +641,7 @@ impl ExpertTensorProgram {
         metadata
             .validate_input(source.value(*w).dtype, &source_shape)
             .map_err(|detail| fail(&format!("original encoded bank input 1: {detail}")))?;
+        check_projection_boundary(source, node, [*x, *routes, *y], *depth, *width)?;
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
@@ -953,6 +1125,186 @@ mod tests {
         assert_eq!((last as usize + 1) * 4, repaired.expert_bytes());
     }
 
+    fn dense_projection(
+        transposed: bool,
+        bias: bool,
+        depth: usize,
+        width: usize,
+    ) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let weights = if transposed {
+            vec![3, width, depth]
+        } else {
+            vec![3, depth, width]
+        };
+        let mut inputs = Vec::new();
+        for (dtype, dims) in [
+            (DataType::Float32, vec![2, depth]),
+            (DataType::Float32, weights),
+            (DataType::Int32, vec![2, 2]),
+        ] {
+            let v = graph.create_value(dtype, static_shape(dims));
+            graph.add_input(v);
+            inputs.push(Some(v));
+        }
+        if bias {
+            let b = graph.create_value(DataType::Float32, static_shape([3, width]));
+            graph.add_input(b);
+            inputs.push(Some(b));
+        }
+        let y = graph.create_value(DataType::Float32, static_shape([2, 2, width]));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "GroupedMatMul", inputs, vec![y]);
+        if transposed {
+            node.attributes.insert("transB".into(), Attribute::Int(1));
+        }
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn dense_projection_preserves_physical_orientation_and_separate_bias_add() {
+        for (depth, width) in [(1, 3), (5, 2)] {
+            for transposed in [false, true] {
+                for biased in [false, true] {
+                    let (mut graph, id) = dense_projection(transposed, biased, depth, width);
+                    // Both spellings of an omitted optional operand have the same body.
+                    if !biased {
+                        graph.node_mut(id).inputs.push(None);
+                    }
+                    let program =
+                        ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).unwrap();
+                    assert_eq!(program.experts(), 3);
+                    let operand = &program.operands()[0];
+                    let physical = if transposed {
+                        vec![width, depth]
+                    } else {
+                        vec![depth, width]
+                    };
+                    assert_eq!(operand.body_shape(), physical);
+                    assert_eq!(operand.expert_bytes(), depth * width * 4);
+                    assert_eq!(operand.body_strides(), &[physical[1] as i64, 1]);
+                    assert_eq!(program.operands().len(), if biased { 2 } else { 1 });
+                    let order = program.graph().topological_order().unwrap();
+                    let ops = order
+                        .iter()
+                        .map(|&id| program.graph().node(id).op_type.as_str())
+                        .collect::<Vec<_>>();
+                    let mut expected = Vec::new();
+                    if transposed {
+                        expected.push("Transpose");
+                    }
+                    expected.push("MatMul");
+                    if biased {
+                        expected.push("Add");
+                    }
+                    assert_eq!(ops, expected);
+                    assert!(program.graph().initializers.is_empty());
+                    if biased {
+                        let b = &program.operands()[1];
+                        assert_eq!(b.source().get(), 3);
+                        assert_eq!(b.body_shape(), &[width]);
+                        assert_eq!(b.expert_bytes(), width * 4);
+                    }
+                    // Original expert-major storage versus the exported matrix's
+                    // physical strides, with a separately applied bias boundary.
+                    let weights = (0..3 * depth * width)
+                        .map(|i| (i as f32 - 9.0) / 8.0)
+                        .collect::<Vec<_>>();
+                    for expert in 0..3 {
+                        for column in 0..width {
+                            let mut source = 0.0f32;
+                            let mut body = 0.0f32;
+                            for k in 0..depth {
+                                let x = (k as f32 - 2.0) / 4.0;
+                                let source_index = expert * depth * width
+                                    + if transposed {
+                                        column * depth + k
+                                    } else {
+                                        k * width + column
+                                    };
+                                source += x * weights[source_index];
+                                let coordinates =
+                                    if transposed { [column, k] } else { [k, column] };
+                                let offset = coordinates
+                                    .iter()
+                                    .zip(operand.body_strides())
+                                    .map(|(&v, &s)| v * s as usize)
+                                    .sum::<usize>();
+                                body += x * weights[expert * operand.expert_bytes() / 4 + offset];
+                            }
+                            let bias = if biased {
+                                expert as f32 - column as f32
+                            } else {
+                                0.0
+                            };
+                            assert_eq!((source + bias).to_bits(), (body + bias).to_bits());
+                        }
+                    }
+                }
+            }
+        }
+        // A bias-seeded dot loses this bias to cancellation. The exported
+        // graph must instead feed a completed MatMul into a separate Add.
+        let dot = [1.0e20f32, -1.0e20]
+            .into_iter()
+            .fold(0.0f32, |sum, v| sum + v);
+        assert_eq!(dot + 1.0, 1.0);
+        assert_eq!(
+            [1.0e20f32, -1.0e20]
+                .into_iter()
+                .fold(1.0f32, |sum, v| sum + v),
+            0.0
+        );
+        let (graph, id) = dense_projection(false, true, 1, 1);
+        let program = ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).unwrap();
+        let order = program.graph().topological_order().unwrap();
+        let add = program.graph().node(*order.last().unwrap());
+        assert_eq!(add.op_type, "Add");
+        assert_eq!(
+            program.graph().value(add.inputs[0].unwrap()).producer,
+            Some(order[0])
+        );
+    }
+
+    #[test]
+    fn dense_projection_rejects_unproved_contracts_and_recovers() {
+        let (mut graph, id) = dense_projection(false, true, 5, 2);
+        let original = graph.node(id).clone();
+        for (name, value) in [
+            ("transB", Attribute::String(b"1".to_vec())),
+            ("extra", Attribute::Int(0)),
+        ] {
+            graph.node_mut(id).attributes.insert(name.into(), value);
+            assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+            *graph.node_mut(id) = original.clone();
+        }
+        graph.node_mut(id).domain = "custom".into();
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        *graph.node_mut(id) = original.clone();
+        graph.node_mut(id).inputs[2] = None;
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        *graph.node_mut(id) = original.clone();
+        let routes = original.inputs[2].unwrap();
+        graph.value_mut(routes).shape = static_shape([3, 2]);
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        graph.value_mut(routes).shape = static_shape([2, 2]);
+        let w = original.inputs[1].unwrap();
+        graph.value_mut(w).dtype = DataType::Float64;
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        graph.value_mut(w).dtype = DataType::Float32;
+        let bias = original.inputs[3].unwrap();
+        graph.value_mut(bias).shape = static_shape([3, 1]);
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        graph.value_mut(bias).shape = static_shape([3, 2]);
+        assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_ok());
+        for (depth, width) in [(0, 2), (5, 0)] {
+            let (graph, id) = dense_projection(false, true, depth, width);
+            assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
+        }
+    }
+
     fn affine_projection(explicit_zero: bool) -> (Graph, NodeId) {
         let mut graph = Graph::new();
         graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
@@ -1148,6 +1500,73 @@ mod tests {
         node.outputs = vec![Some(y)];
         let id = graph.insert_node(node);
         (graph, id)
+    }
+
+    #[test]
+    fn independent_projection_boundaries_accept_runtime_validated_symbols_and_reject_static_conflicts()
+     {
+        use crate::dequantize_packed::Format;
+        let fixtures = [
+            dense_projection(false, true, 5, 2),
+            affine_projection(true),
+            packed_projection(Format::Q4_0, false),
+        ];
+        for (mut graph, id) in fixtures {
+            let export = |graph: &Graph| match graph.node(id).op_type.as_str() {
+                "GroupedMatMul" => {
+                    ExpertTensorProgram::from_dense_projection(graph, graph.node(id))
+                }
+                crate::quantized_grouped::OP => {
+                    ExpertTensorProgram::from_affine_projection(graph, graph.node(id))
+                }
+                _ => ExpertTensorProgram::from_packed_projection(graph, graph.node(id)),
+            };
+            let node = graph.node(id);
+            let x = node.inputs[0].unwrap();
+            let routes = node.inputs[2].unwrap();
+            let y = node.outputs[0].unwrap();
+            let m = Dim::Symbolic(graph.intern_symbol("shared_rows"));
+            let other = Dim::Symbolic(graph.intern_symbol("different_rows"));
+            let selections = Dim::Symbolic(graph.intern_symbol("shared_selections"));
+            for value in [x, routes, y] {
+                graph.value_mut(value).shape[0] = m;
+            }
+            graph.value_mut(routes).shape[1] = selections;
+            graph.value_mut(y).shape[1] = selections;
+            assert!(export(&graph).is_ok());
+            graph.value_mut(routes).shape[0] = other;
+            graph.value_mut(y).shape[0] = Dim::Symbolic(graph.intern_symbol("output_rows"));
+            graph.value_mut(y).shape[1] = Dim::Symbolic(graph.intern_symbol("output_selections"));
+            assert!(export(&graph).is_ok());
+            // Check every pair of known M extents, including route versus
+            // output when activation M remains symbolic.
+            for known_pair in [[0, 1], [0, 2], [1, 2]] {
+                for value in [x, routes, y] {
+                    graph.value_mut(value).shape[0] = m;
+                }
+                let values = [x, routes, y];
+                graph.value_mut(values[known_pair[0]]).shape[0] = Dim::Static(2);
+                graph.value_mut(values[known_pair[1]]).shape[0] = Dim::Static(3);
+                assert!(export(&graph).is_err());
+            }
+            for value in [x, routes, y] {
+                graph.value_mut(value).shape[0] = m;
+            }
+            graph.value_mut(routes).shape[1] = Dim::Static(2);
+            graph.value_mut(y).shape[1] = Dim::Static(3);
+            assert!(export(&graph).is_err());
+            graph.value_mut(routes).shape[1] = selections;
+            graph.value_mut(y).shape[1] = Dim::Static(3);
+            assert!(export(&graph).is_ok());
+            let output_shape = graph.value(y).shape.clone();
+            graph.value_mut(y).shape.remove(1);
+            assert!(export(&graph).is_err());
+            graph.value_mut(y).shape = output_shape;
+            graph.value_mut(routes).shape.push(Dim::Static(1));
+            assert!(export(&graph).is_err());
+            graph.value_mut(routes).shape.pop();
+            assert!(export(&graph).is_ok());
+        }
     }
 
     #[test]

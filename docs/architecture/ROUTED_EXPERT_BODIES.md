@@ -62,6 +62,40 @@ explicit placement refusal with the actual source encodings in the diagnostic.
 A complete plugin body claim does not imply general compilation or a single GPU
 kernel: the MLX packed path may execute eagerly or decode then call GEMM.
 
+## Independently routed dense projections
+
+Standard GroupedMatMul-29 with FLOAT activations, weights and outputs supports
+`Cached` expert placement through the same driver as encoded projections.
+Each expert program retains its original physical weight slice: [K,N] for
+transB=0, or [N,K] followed by standard Transpose for transB=1. MatMul produces
+its result before a separate standard Add applies the optional original [N]
+bias. Neither bias initialization nor Gemm replaces that arithmetic boundary.
+Routing and output occurrence order stay with the original grouped operation.
+
+Every weight and bias operand must have concrete expert-major geometry.
+Dynamic M and S may use independent symbolic names: the original runtime
+protocol still derives and validates [M,K], [M,S] and [M,S,N] before body
+execution. The same cold boundary validator checks all three projection kinds,
+rejecting conflicting known static extents and invalid route/output ranks. Live source dtype, exact shape, Host span and contiguity are
+checked before any target call. A graph-produced strided bank is explicitly
+refused rather than silently copying the entire bank through Session's view
+materializer. Strided activations and routes retain their ordinary row/snapshot
+support. Bind a contiguous bank or omit expert placement for such source views.
+
+CPU misses share Native's original ascending-K contraction order, then apply
+bias. Dense, affine and packed programs reuse the existing certified source
+owners, byte-limited cache, bounded operation workspace, scratch checks and
+successful-only publication. Larger batches bind actual current weights/bias
+without retaining them; uncertified mutable small-batch operands remain on CPU.
+No new per-expert admission/return or execution protocol is introduced.
+
+FLOAT16, BFLOAT16 and DOUBLE grouped operations keep their existing native
+capabilities and precision; this FLOAT placement boundary does not cast them.
+Empty expert/width/depth axes also retain native execution, including zero-K
+bias and invalid-route behavior. Empty M/S batches execute no target body and
+retain the source kernel's validation rules. Independent projection placement
+currently uses Cached policy and declines device graph capture.
+
 ## Independently routed packed projections
 
 `PackedGroupedMatMul` supports `Cached` placement over the source operation's
@@ -159,7 +193,7 @@ cannot fit. Eviction never exceeds the configured entry capacity. Large batches
 use the existing uncached target path. A budget smaller than one complete expert
 selects CPU. No measured latency improvement is implied by this policy.
 
-Capacity is computed from original encoded operands, including scales and zero
+Capacity is computed from original dense or encoded operands, including scales and zero
 points. It bounds retained programs by encoded weight size, rather than claiming
 a hard VRAM or process RSS ceiling. Target-derived allocations remain governed
 by the provider allocator and existing execution resource context. There is no
@@ -444,7 +478,7 @@ let config = EngineConfig {
 
 These numbers are explicit example capacities, not portable performance defaults.
 The cache allowance is **per compiled exporting operation specialization**: 120 independent projections
-configured with 2 MiB can retain up to 240 MiB of encoded operands, plus target
+configured with 2 MiB can retain up to 240 MiB of original operands, plus target
 programs and provider-derived storage. Different input-shape specializations can
 retain separate caches; they do not share a whole-model GPU memory allowance.
 An expert larger than its operation's cache allowance executes on CPU; choose a

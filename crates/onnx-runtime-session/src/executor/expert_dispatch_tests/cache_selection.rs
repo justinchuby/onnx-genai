@@ -676,3 +676,6 @@ mod affine_projection;
 
 #[path = "cache_selection/softmax_first.rs"]
 mod softmax_first;
+
+#[path = "cache_selection/dense_projection.rs"]
+mod dense_projection;
