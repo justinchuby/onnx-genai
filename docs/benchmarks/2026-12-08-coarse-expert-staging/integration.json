@@ -1,0 +1,47 @@
+{
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "rebased_main_commit": "842e74c",
+  "cohort_timing_compiler": "Rust 1.98.0; not rerun on 1.100.1",
+  "tests": {
+    "cache": {
+      "passed": 47,
+      "log": "cache-rust1100.log.gz",
+      "raw_sha256": "370b3ad51ec94c5135464ee8cf248b6ca09b8bd22a26e71a234843e7a26625fe"
+    },
+    "loans": {
+      "passed": 3,
+      "log": "loans-rust1100.log.gz",
+      "raw_sha256": "afc0585766022bca743aec03b8833e02ae2895134ad1c19c3f09c01ef8f7c85f"
+    },
+    "symbols": {
+      "passed": 2,
+      "log": "symbols-rust1100.log.gz",
+      "raw_sha256": "9a2a9561814075710b854aa39ef2448767c514b3ef366e1fd3215214b0aa14b1"
+    },
+    "softmax": {
+      "passed": 1,
+      "log": "softmax-rust1100.log.gz",
+      "raw_sha256": "222707071bdba6135c30c9a2cc9ab799e0f1f022492668ce55da2f87b758b0f7"
+    },
+    "routing": {
+      "passed": 1,
+      "log": "routing-rust1100.log.gz",
+      "raw_sha256": "98352cd1c8202b3dd5d40905445221881edb0254b2bff78634d796419f81f205"
+    },
+    "pool": {
+      "passed": 24,
+      "log": "pool-rust1100.log.gz",
+      "raw_sha256": "fcc5223fe99217d14cdb81c655cbbe611e1d63ff98f865a4289bb563173f96bd"
+    }
+  },
+  "clippy": "CPU EP, plugin and session --lib --tests -- -D warnings passed",
+  "rustfmt": "changed Rust sources passed",
+  "source_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs": "730cbd153eb705f0557f6525d18629b8859a85e42dd5c48f436783c6f9612fc7",
+    "crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs": "3391a031114fb4ef9366674a5bd5002a28d716af74bed43a57e8b93356a75ff6",
+    "crates/onnx-runtime-ep-plugin/src/host_pool.rs": "8c923c6f117ed8ed1ccb05d110520f5084f9ec2320837e9bc7000532aba9d14c",
+    "crates/onnx-runtime-session/src/executor/kernel_cache.rs": "e7cfc5c098043b0d322986af3292a4ba9f28591375aa692538928708e27e8eb3",
+    "crates/onnx-runtime-ep-cpu/src/kernels/moe.rs": "1bc32de099565597ef5726fc5870c624569fb1ba6ef563ad676aa30591085772"
+  },
+  "scope": "post-rebase toolchain integration; keep frozen cohort sources/hashes unchanged"
+}

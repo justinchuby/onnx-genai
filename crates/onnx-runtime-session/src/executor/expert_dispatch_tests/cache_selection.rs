@@ -443,6 +443,23 @@ fn hybrid_cache_warms_keeps_hits_on_target_and_computes_misses_on_cpu() {
     }
 }
 #[test]
+fn cached_target_batches_complete_groups_with_bounded_coarse_staging() {
+    let rows = 512;
+    let (graph, original, _, bytes) = fixture(rows);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, observation) = configured(graph, bytes * 2, 0., rows);
+    for _ in 0..2 {
+        let before = observation.calls.load(Ordering::Relaxed);
+        compare(&mut session, &mut reference, rows, [4., 3., -2.]);
+        assert_eq!(
+            observation.calls.load(Ordering::Relaxed) - before,
+            2,
+            "each complete selected expert fits one coarse target batch"
+        );
+        assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+    }
+}
+#[test]
 fn hybrid_cache_evicts_only_unselected_experts_and_recovers_after_target_failure() {
     let (graph, original, _, bytes) = fixture(1);
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();

@@ -1,0 +1,45 @@
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/dispatch.rs b/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/dispatch.rs
+index 2c76775..1ee3926 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/dispatch.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/dispatch.rs
+@@ -280 +280 @@ impl Dispatched {
+-        let tile = l.routes.min((256 * 1024 / width.max(1)).max(1));
++        let tile = ScratchPlans::preferred_tile_rows(l.routes, width);
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
+index 04d018c..8ac72b3 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
+@@ -797,0 +798,8 @@ impl ScratchPlans {
++    /// Cross-provider calls pay a synchronous boundary per fragment. Prefer a
++    /// coarse but bounded Host staging batch; the one-row floor and actual-loan
++    /// fit remain authoritative. Target scratch and operation-wide outputs are
++    /// accounted separately by the complete caller layout.
++    pub(crate) fn preferred_tile_rows(rows: usize, bytes_per_row: usize) -> usize {
++        const STAGING_BYTES: usize = 1024 * 1024;
++        rows.min((STAGING_BYTES / bytes_per_row.max(1)).max(1))
++    }
+@@ -905 +913 @@ impl Plan {
+-        Ok(g.tokens.min((256 * 1024 / per_row).max(1)))
++        Ok(ScratchPlans::preferred_tile_rows(g.tokens, per_row))
+diff --git a/crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs b/crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs
+index a6bc410..9c542fd 100644
+--- a/crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs
++++ b/crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs
+@@ -445,0 +446,17 @@ fn hybrid_cache_warms_keeps_hits_on_target_and_computes_misses_on_cpu() {
++fn cached_target_batches_complete_groups_with_bounded_coarse_staging() {
++    let rows = 512;
++    let (graph, original, _, bytes) = fixture(rows);
++    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
++    let (mut session, observation) = configured(graph, bytes * 2, 0., rows);
++    for _ in 0..2 {
++        let before = observation.calls.load(Ordering::Relaxed);
++        compare(&mut session, &mut reference, rows, [4., 3., -2.]);
++        assert_eq!(
++            observation.calls.load(Ordering::Relaxed) - before,
++            2,
++            "each complete selected expert fits one coarse target batch"
++        );
++        assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
++    }
++}
++#[test]

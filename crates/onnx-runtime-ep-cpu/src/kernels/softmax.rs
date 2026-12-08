@@ -470,7 +470,7 @@ pub(crate) fn checked_row_width(
     if !elements.is_multiple_of(width.get()) {
         return Err(EpError::KernelFailed(format!(
             "Softmax rows: {elements} elements do not form complete rows of {columns} columns ({} trailing elements); supply complete contiguous rows",
-            elements % width.get()
+            elements % width
         )));
     }
     Ok(Some(width))

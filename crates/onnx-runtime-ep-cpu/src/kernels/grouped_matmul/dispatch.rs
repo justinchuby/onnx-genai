@@ -277,7 +277,7 @@ impl Dispatched {
             l.k.checked_add(l.n)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| error("hybrid projection tile geometry overflows"))?;
-        let tile = l.routes.min((256 * 1024 / width.max(1)).max(1));
+        let tile = ScratchPlans::preferred_tile_rows(l.routes, width);
         let prepared =
             ScratchPlans::prepare(&self.scratch, &self.workspace_context, tile, |rows| {
                 let x = [rows, l.k];
