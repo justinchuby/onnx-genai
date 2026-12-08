@@ -19,7 +19,7 @@ pub struct Routing {
     pub output_scale: f32,
 }
 #[derive(Clone, Copy, Debug)]
-pub enum RouterScore {
+pub(crate) enum RouterScore {
     Softmax,
     Sigmoid,
 }

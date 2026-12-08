@@ -382,7 +382,7 @@ fn qwen2moe_original_bias_free_fused_projection_executes() {
 }
 
 #[test]
-fn legacy_public_sequential_constructors_build_without_new_fields() {
+fn legacy_public_sequential_constructors_and_exhaustive_matches_remain_valid() {
     use onnx_genai_mobius::{
         builder::Limits,
         component::{LinearWeights, TensorBinding},
@@ -432,64 +432,72 @@ fn legacy_public_sequential_constructors_build_without_new_fields() {
         weight: name.into(),
         bias: None,
     };
-    let model = SequentialHybrid::resolve(
-        Definition {
-            hidden: 2,
-            context: 8,
-            input_vocab: Some(3),
-            epsilon: 1e-5,
-            activation: Activation::Silu,
-            embedding: "tokens".into(),
-            output_norm: "norm".into(),
-            output: affine("tokens"),
-            layers: vec![LayerDefinition {
-                mixer_norm: "norm".into(),
-                ffn_norm: "norm".into(),
-                mixer: MixerDefinition::Attention(AttentionDefinition {
-                    projection: AttentionProjection::Qkv(QkvWeights::Separate {
-                        query: affine("q"),
-                        key: affine("k"),
-                        value: affine("v"),
-                    }),
-                    head_norm: HeadNormalization::None,
-                    output: affine("out"),
-                    query_heads: 1,
-                    kv_heads: 1,
-                    head_width: 2,
-                    rotary_width: 2,
-                    rotary_base: 10000.,
-                    rotary_scale: 1.,
-                    rotary_layout: RotaryLayout::SplitHalves,
+    let definition = Definition {
+        hidden: 2,
+        context: 8,
+        input_vocab: Some(3),
+        epsilon: 1e-5,
+        activation: Activation::Silu,
+        embedding: "tokens".into(),
+        output_norm: "norm".into(),
+        output: affine("tokens"),
+        layers: vec![LayerDefinition {
+            mixer_norm: "norm".into(),
+            ffn_norm: "norm".into(),
+            mixer: MixerDefinition::Attention(AttentionDefinition {
+                projection: AttentionProjection::Qkv(QkvWeights::Separate {
+                    query: affine("q"),
+                    key: affine("k"),
+                    value: affine("v"),
                 }),
-                ffn: FfnDefinition::RoutedShared {
-                    routed: RoutedDefinition {
-                        router: affine("route"),
-                        gate_up: ExpertProjection::Separate {
-                            gate: "gate_bank".into(),
-                            up: "up_bank".into(),
-                        },
-                        down: "down_bank".into(),
-                        experts: 2,
-                        routing: Routing {
-                            selected: 1,
-                            normalization: SelectedNormalization::None,
-                            output_scale: 1.,
-                        },
+                head_norm: HeadNormalization::None,
+                output: affine("out"),
+                query_heads: 1,
+                kv_heads: 1,
+                head_width: 2,
+                rotary_width: 2,
+                rotary_base: 10000.,
+                rotary_scale: 1.,
+                rotary_layout: RotaryLayout::SplitHalves,
+            }),
+            ffn: FfnDefinition::RoutedShared {
+                routed: RoutedDefinition {
+                    router: affine("route"),
+                    gate_up: ExpertProjection::Separate {
+                        gate: "gate_bank".into(),
+                        up: "up_bank".into(),
                     },
-                    shared_gate: affine("shared_gate"),
-                    shared_up: affine("shared_up"),
-                    shared_down: affine("shared_down"),
-                    gate: "shared_selector".into(),
+                    down: "down_bank".into(),
+                    experts: 2,
+                    routing: Routing {
+                        selected: 1,
+                        normalization: SelectedNormalization::None,
+                        output_scale: 1.,
+                    },
                 },
-                declared_ffn: Some(3),
-            }],
-            tensors,
+                shared_gate: affine("shared_gate"),
+                shared_up: affine("shared_up"),
+                shared_down: affine("shared_down"),
+                gate: "shared_selector".into(),
+            },
+            declared_ffn: Some(3),
+        }],
+        tensors,
+    };
+    let layer = &definition.layers[0];
+    let projection_kind = match &layer.mixer {
+        MixerDefinition::Attention(attention) => match &attention.projection {
+            AttentionProjection::Qkv(_) => "qkv",
+            AttentionProjection::HeadwiseGate { .. } => "headwise gate",
         },
-        1,
-        shapes.len(),
-        4096,
-    )
-    .unwrap();
+        MixerDefinition::GatedDelta { .. } => "delta",
+    };
+    let ffn_kind = match &layer.ffn {
+        FfnDefinition::Dense(_) => "dense",
+        FfnDefinition::RoutedShared { .. } => "routed shared",
+    };
+    assert_eq!((projection_kind, ffn_kind), ("qkv", "routed shared"));
+    let model = SequentialHybrid::resolve(definition, 1, shapes.len(), 4096).unwrap();
     let built = model
         .build(
             TaskOptions {

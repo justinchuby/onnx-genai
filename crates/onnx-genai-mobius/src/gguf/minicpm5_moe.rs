@@ -9,9 +9,9 @@ use crate::{
     models::{
         dense::{FeedForwardWeights, GateUpWeights, RotaryLayout},
         sequential_hybrid::{
-            AttentionDefinition, AttentionProjection, Definition, ExpertProjection, FfnDefinition,
-            HeadNormalization, LayerDefinition, MixerDefinition, RoutedDefinition,
-            SequentialHybrid, SharedDefinition,
+            AttentionDefinition, AttentionProjection, DecoderSources, ExpertProjection, FfnSources,
+            HeadNormalization, LayerSources, MixerSources, RoutedDefinition, SequentialHybrid,
+            SharedSources,
         },
     },
     nn::{Activation, RouterScore, Routing, SelectedNormalization},
@@ -211,25 +211,29 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         };
         let q = projection_width(heads)?;
         let k = projection_width(kv_heads)?;
-        let mixer = MixerDefinition::Attention(AttentionDefinition {
-            projection: AttentionProjection::GatedQkv {
-                weights: super::projection::qkv(&tensors, &stem, [q, k, k])?,
-                output_gate: weight(&format!("{stem}.attn_gate")),
+        let mixer = MixerSources::Attention {
+            definition: AttentionDefinition {
+                projection: AttentionProjection::Qkv(super::projection::qkv(
+                    &tensors,
+                    &stem,
+                    [q, k, k],
+                )?),
+                head_norm: HeadNormalization::None,
+                output: weight(&format!("{stem}.attn_output")),
+                query_heads: heads,
+                kv_heads,
+                head_width,
+                rotary_width,
+                rotary_base: base,
+                rotary_scale: scale,
+                rotary_layout: RotaryLayout::SplitHalves,
             },
-            head_norm: HeadNormalization::None,
-            output: weight(&format!("{stem}.attn_output")),
-            query_heads: heads,
-            kv_heads,
-            head_width,
-            rotary_width,
-            rotary_base: base,
-            rotary_scale: scale,
-            rotary_layout: RotaryLayout::SplitHalves,
-        });
+            output_gate: Some(weight(&format!("{stem}.attn_gate"))),
+        };
         let (ffn, width) = if i < dense_count {
             let width = layer_fact("minicpm5_moe.feed_forward_length", None)?;
             (
-                FfnDefinition::Dense(FeedForwardWeights::Gated {
+                FfnSources::Dense(FeedForwardWeights::Gated {
                     gate_up: GateUpWeights::Separate {
                         gate: weight(&format!("{stem}.ffn_gate")),
                         up: weight(&format!("{stem}.ffn_up")),
@@ -249,7 +253,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                         format!("{stem} shared FFN width overflows"),
                     )
                 })?;
-                Some(Box::new(SharedDefinition {
+                Some(Box::new(SharedSources {
                     gate: weight(&format!("{stem}.ffn_gate_shexp")),
                     up: weight(&format!("{stem}.ffn_up_shexp")),
                     down: weight(&format!("{stem}.ffn_down_shexp")),
@@ -258,7 +262,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 }))
             };
             (
-                FfnDefinition::Routed {
+                FfnSources::Routed {
                     routed: RoutedDefinition {
                         router: weight(&format!("{stem}.ffn_gate_inp")),
                         gate_up: ExpertProjection::Separate {
@@ -280,7 +284,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 width,
             )
         };
-        layers.push(LayerDefinition {
+        layers.push(LayerSources {
             mixer_norm: format!("{stem}.attn_norm.weight"),
             ffn_norm: format!("{stem}.ffn_norm.weight"),
             mixer,
@@ -288,8 +292,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             declared_ffn: Some(width),
         });
     }
-    SequentialHybrid::resolve(
-        Definition {
+    SequentialHybrid::resolve_sources(
+        DecoderSources {
             hidden,
             context: scalar(index, "minicpm5_moe.context_length")?,
             input_vocab: index
@@ -302,9 +306,9 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             embedding: "token_embd.weight".into(),
             output_norm: "output_norm.weight".into(),
             output,
-            layers,
             tensors,
         },
+        layers,
         options.max_layers,
         options.max_tensors,
         options.max_inline_bytes,
