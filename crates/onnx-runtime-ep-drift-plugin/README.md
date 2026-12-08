@@ -133,6 +133,10 @@ kernels cover Flatten, Identity, and Squeeze, including Squeeze with omitted
 axes or an explicit runtime INT64 axes input from opset 13.
 Standalone Transpose uses bit-preserving GPU permutation for fixed-width
 numeric and Boolean inputs, with explicit or default axis order.
+For byte-aligned numeric and Boolean values other than FP32, ConstantOfShape
+repeats the value bits, including FP16 and BF16, for runtime shapes through
+rank four on little-endian hosts. FP32 retains its existing expand path;
+complex, sub-byte and variable-width fill values are not claimed.
 CastLike preserves FP32 and INT64 values when their type already matches
 the template, and converts INT64 or BOOL to FP32. The output shape follows
 the data input.

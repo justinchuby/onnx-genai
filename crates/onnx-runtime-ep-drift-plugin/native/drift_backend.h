@@ -238,6 +238,11 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_packed_unary(uint32_t op, int32_t elements, char *error,
                                 size_t error_size);
 
+// Fill a word buffer by repeating one or two input pattern words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_word_fill(int32_t words, int32_t pattern_words, char *error,
+                             size_t error_size);
+
 // Dense FP32 matrices use row-major [batch, rows, columns] storage.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,

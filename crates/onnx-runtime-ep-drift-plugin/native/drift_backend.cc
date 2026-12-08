@@ -8240,6 +8240,55 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 } // namespace
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_word_fill(int32_t words, int32_t pattern_words, char *error,
+                             size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (words <= 0 || words > std::numeric_limits<int>::max() - 3 ||
+        (pattern_words != 1 && pattern_words != 2)) {
+      throw std::invalid_argument(
+          "ML Drift word fill requires a positive representable word count and one or two pattern words; reduce the output size or supply a supported pattern width");
+    }
+    const BHWC source_shape(1, 1, 1, pattern_words);
+    const BHWC output_shape(1, 1, 1, words);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(source_shape, DataType::kInt32);
+    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
+    auto op = FlatOutputProgram(output);
+    op->AddSrcTensor("src", source.tensor_desc);
+    op->args_.AddInt("pattern_words", pattern_words);
+    op->code_ += R"(
+  int4 pattern = args.src.Read(0, 0, 0);
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word < args.dst.Channels()) result[lane] = pattern[word % args.pattern_words];
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({source}, output, std::move(op), "onnx_word_fill");
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{source_shape, DataType::kInt32}};
+    graph->output_ports = {{output_shape, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift word fill",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_packed_unary(uint32_t op, int32_t elements, char *error,
                                 size_t error_size) {
   try {

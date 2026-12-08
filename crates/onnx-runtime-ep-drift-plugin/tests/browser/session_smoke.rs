@@ -640,6 +640,54 @@ fn run_packed_sqrt(
     Ok(())
 }
 
+fn run_word_fill(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::error::Error>> {
+    let cases: &[(DataType, &[u8])] = &[
+        (DataType::Float16, &[0xe2, 0xf0]),
+        (DataType::BFloat16, &[0x01, 0x00]),
+        (DataType::Uint8, &[0xa5]),
+        (DataType::Uint64, &[1, 2, 3, 4, 5, 6, 7, 0x88]),
+    ];
+    for &(dtype, value) in cases {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 25);
+        let shape = graph.create_named_value("shape", DataType::Int64, static_shape([1]));
+        let output = graph.create_named_value("output", dtype, static_shape([5]));
+        graph.add_input(shape);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "ConstantOfShape",
+            vec![Some(shape)],
+            vec![output],
+        );
+        node.attributes.insert(
+            "value".into(),
+            Attribute::Tensor(TensorData::from_raw(dtype, vec![1], value.to_vec())),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()?;
+        if session.graph().nodes.len() != 1
+            || !session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused")
+        {
+            return Err(format!("expected one strict browser {dtype:?} fill partition").into());
+        }
+        let shape = Tensor::from_i64(&[1], &[5])?;
+        let output = &session.run(&[("shape", &shape)])?[0];
+        if output.dtype != dtype || output.shape != [5] || output.as_bytes() != value.repeat(5) {
+            return Err(format!("strict browser {dtype:?} fill changed element bits").into());
+        }
+    }
+    println!("PASS strict browser fixed-width ConstantOfShape preserves element bits");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -840,6 +888,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_binary(provider.clone())?;
     run_packed_mean(provider.clone())?;
     run_packed_sqrt(provider.clone())?;
+    run_word_fill(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)

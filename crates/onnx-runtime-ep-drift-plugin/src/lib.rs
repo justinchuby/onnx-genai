@@ -241,6 +241,7 @@ struct Backend {
     compile_packed_binary: packed_binary::Compile,
     compile_packed_mean: reduction::CompilePackedMean,
     compile_packed_unary: packed_unary::Compile,
+    compile_word_fill: unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
@@ -535,6 +536,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_packed_unary: *library
                     .get(b"nxrt_drift_compile_packed_unary")
+                    .map_err(symbol_error)?,
+                compile_word_fill: *library
+                    .get(b"nxrt_drift_compile_word_fill")
                     .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")
@@ -3039,7 +3043,25 @@ fn metadata_op(node: &Node, opset: u64) -> bool {
         }
 }
 
-fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
+enum FillValue {
+    Float32(f32),
+    Words {
+        dtype: DataType,
+        pattern: [u32; 2],
+        pattern_words: i32,
+    },
+}
+
+impl FillValue {
+    fn dtype(&self) -> DataType {
+        match self {
+            Self::Float32(_) => DataType::Float32,
+            Self::Words { dtype, .. } => *dtype,
+        }
+    }
+}
+
+fn constant_fill(node: &Node, opset: u64) -> Option<FillValue> {
     if !node.is_default_domain()
         || node.op_type != "ConstantOfShape"
         || opset < 9
@@ -3050,15 +3072,38 @@ fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
         return None;
     }
     if node.attributes.is_empty() {
-        return Some(0.0);
+        return Some(FillValue::Float32(0.0));
     }
     let onnx_runtime_ir::Attribute::Tensor(value) = node.attr("value")? else {
         return None;
     };
-    if value.dtype != DataType::Float32 || value.dims != [1] {
+    if value.dims != [1] {
         return None;
     }
-    Some(f32::from_le_bytes((&value.data[..]).try_into().ok()?))
+    if value.dtype == DataType::Float32 {
+        return Some(FillValue::Float32(f32::from_le_bytes(
+            (&value.data[..]).try_into().ok()?,
+        )));
+    }
+    let width = value.dtype.byte_size();
+    if !cfg!(target_endian = "little")
+        || value.dtype.is_complex()
+        || !matches!(width, 1 | 2 | 4 | 8)
+        || value.data.len() != width
+    {
+        return None;
+    }
+    let pattern_words = width.div_ceil(4);
+    let mut pattern = [0; 2];
+    for (word, dst) in pattern.iter_mut().take(pattern_words).enumerate() {
+        let bytes = std::array::from_fn(|byte| value.data[(word * 4 + byte) % width]);
+        *dst = u32::from_le_bytes(bytes);
+    }
+    Some(FillValue::Words {
+        dtype: value.dtype,
+        pattern,
+        pattern_words: pattern_words as i32,
+    })
 }
 
 fn fill_rank(shapes: &[Vec<usize>]) -> Option<usize> {
@@ -3072,15 +3117,22 @@ fn fill_rank(shapes: &[Vec<usize>]) -> Option<usize> {
 struct FillKernel {
     backend: Arc<Backend>,
     rank: usize,
-    value: f32,
-    compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    value: FillValue,
+    compiled: Mutex<Option<(FillGeometry, DeviceGraph)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillGeometry {
+    Float32([i32; 4]),
+    Words(i32),
 }
 
 impl Kernel for FillKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([shape], [output]) = (inputs, outputs) else {
             return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape requires one shape and one output".into(),
+                "ML Drift ConstantOfShape requires one shape and one output; provide both tensors"
+                    .into(),
             ));
         };
         let source = shape.data_ptr::<i64>();
@@ -3091,15 +3143,18 @@ impl Kernel for FillKernel {
             || shape.is_absent()
             || (self.rank > 0 && (source.is_null() || !source.is_aligned()))
             || output.shape.len() != self.rank
-            || output.dtype != DataType::Float32
+            || output.dtype != self.value.dtype()
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
-            return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape requires dense INT64 shape and FP32 output".into(),
-            ));
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift ConstantOfShape requires a dense INT64 shape and {:?} output; provide matching host tensors",
+                self.value.dtype()
+            )));
         }
+        shape.validate()?;
+        output.validate()?;
         let values = if self.rank == 0 {
             &[]
         } else {
@@ -3111,41 +3166,88 @@ impl Kernel for FillKernel {
             .zip(output.shape)
             .all(|(&requested, &actual)| usize::try_from(requested) == Ok(actual))
         {
-            return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape output does not match requested dimensions".into(),
-            ));
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift ConstantOfShape requested dimensions {values:?} do not match output {:?}; provide nonnegative dimensions and a matching output",
+                output.shape
+            )));
         }
         if output.shape.contains(&0) {
             return Ok(());
         }
         let dims = bhwc(output.shape).ok_or_else(|| {
-            EpError::KernelFailed(format!("ML Drift cannot fill output {:?}", output.shape))
+            EpError::KernelFailed(format!(
+                "ML Drift cannot fill output {:?}; use at most four dimensions within GPU indexing limits",
+                output.shape
+            ))
         })?;
-        let destination = output.data_ptr_mut::<f32>();
-        if destination.is_null() || !destination.is_aligned() {
+        let destination = output.data_ptr_mut::<u8>();
+        if destination.is_null()
+            || (matches!(self.value, FillValue::Float32(_))
+                && !destination.cast::<f32>().is_aligned())
+        {
             return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape output is null or unaligned".into(),
+                "ML Drift ConstantOfShape output is null or unaligned; provide a valid host buffer"
+                    .into(),
             ));
         }
+        let geometry = match &self.value {
+            FillValue::Float32(_) => FillGeometry::Float32(dims),
+            FillValue::Words { .. } => {
+                validate_disjoint_buffers(
+                    "ConstantOfShape",
+                    source.cast(),
+                    shape.byte_size(),
+                    destination,
+                    output.byte_size(),
+                )?;
+                let words = i32::try_from(output.byte_size().div_ceil(4))
+                    .ok()
+                    .filter(|&words| words <= i32::MAX - 3)
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(
+                            "ML Drift ConstantOfShape output exceeds GPU word indexing limits; use a smaller shape".into(),
+                        )
+                    })?;
+                FillGeometry::Words(words)
+            }
+        };
         let mut cache = self.compiled.lock().map_err(|_| {
-            EpError::KernelFailed("ML Drift ConstantOfShape graph lock was poisoned".into())
+            EpError::KernelFailed(
+                "ML Drift ConstantOfShape graph lock was poisoned; recreate the Session".into(),
+            )
         })?;
         let mut error = [0; 1024];
         let graph = match cache.as_ref() {
-            Some((shape, graph)) if *shape == dims => graph,
+            Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: the scalar and output descriptors each contain four positive extents.
+                // SAFETY: the dimensions, word count, pattern width and error buffer are valid.
                 let handle = unsafe {
-                    (self.backend.compile_expand)(
-                        [1; 4].as_ptr(),
-                        dims.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
+                    match (&self.value, geometry) {
+                        (FillValue::Float32(_), FillGeometry::Float32(dims)) => {
+                            (self.backend.compile_expand)(
+                                [1; 4].as_ptr(),
+                                dims.as_ptr(),
+                                error.as_mut_ptr(),
+                                error.len(),
+                            )
+                        }
+                        (
+                            FillValue::Words { pattern_words, .. },
+                            FillGeometry::Words(words),
+                        ) => (self.backend.compile_word_fill)(
+                            words,
+                            *pattern_words,
+                            error.as_mut_ptr(),
+                            error.len(),
+                        ),
+                        _ => return Err(EpError::KernelFailed(
+                            "ML Drift ConstantOfShape compiled inconsistent output geometry; recreate the Session".into(),
+                        )),
+                    }
                 };
                 &cache
                     .insert((
-                        dims,
+                        geometry,
                         DeviceGraph {
                             handle: NonNull::new(handle)
                                 .ok_or_else(|| diagnostic("compile ConstantOfShape", &error))?,
@@ -3155,20 +3257,42 @@ impl Kernel for FillKernel {
                     .1
             }
         };
-        // SAFETY: the fill scalar and the validated output view remain live throughout the call.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [std::ptr::from_ref(&self.value).cast::<c_void>()].as_ptr(),
-                [destination.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute ConstantOfShape", &error));
+        match &self.value {
+            FillValue::Float32(value) => {
+                // SAFETY: the fill scalar and validated output remain live through the call.
+                let status = unsafe {
+                    (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        [std::ptr::from_ref(value).cast::<c_void>()].as_ptr(),
+                        [destination.cast::<c_void>()].as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                if status != 0 {
+                    return Err(diagnostic("execute ConstantOfShape", &error));
+                }
+                Ok(())
+            }
+            FillValue::Words { pattern, .. } => {
+                // SAFETY: the validated output is writable and disjoint from the shape input.
+                unsafe {
+                    word_buffer::with_word_output(destination, output.byte_size(), |dst| {
+                        let status = (graph.backend.run)(
+                            graph.handle.as_ptr(),
+                            [pattern.as_ptr().cast()].as_ptr(),
+                            [dst.cast()].as_ptr(),
+                            error.as_mut_ptr(),
+                            error.len(),
+                        );
+                        if status != 0 {
+                            return Err(diagnostic("execute ConstantOfShape", &error));
+                        }
+                        Ok(())
+                    })
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -5284,7 +5408,129 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+    use onnx_runtime_ir::{Attribute, NodeId, TensorData, ValueId};
+
+    #[test]
+    fn word_fill_admission_rejects_invalid_values() {
+        let mut node = Node::new(
+            NodeId(0),
+            "ConstantOfShape",
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
+        for (dtype, dims, bytes) in [
+            (DataType::Float16, vec![1], vec![0xe2]),
+            (DataType::Float16, vec![2], vec![0xe2, 0xf0, 0xe2, 0xf0]),
+            (DataType::Int4, vec![1], vec![0x0d]),
+            (DataType::Complex64, vec![1], vec![0; 8]),
+            (DataType::Complex128, vec![1], vec![0; 16]),
+            (DataType::String, vec![1], vec![]),
+        ] {
+            node.attributes.insert(
+                "value".into(),
+                Attribute::Tensor(TensorData::from_raw(dtype, dims, bytes)),
+            );
+            assert!(constant_fill(&node, 25).is_none(), "{dtype:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift GPU backend library"]
+    fn word_fill_stages_unaligned_and_rejects_bad_views()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+
+        let backend_path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .ok_or("set NXRT_ML_DRIFT_BACKEND_LIBRARY to a built Drift GPU backend")?;
+        let kernel = FillKernel {
+            backend: Arc::new(Backend::load(Path::new(&backend_path))?),
+            rank: 1,
+            value: FillValue::Words {
+                dtype: DataType::Uint8,
+                pattern: [0xa5a5_a5a5, 0],
+                pattern_words: 1,
+            },
+            compiled: Mutex::new(None),
+        };
+        let requested = [5_i64];
+        let shape_shape = [1];
+        let shape_strides = [1];
+        let input = TensorView::new(
+            DevicePtr(requested.as_ptr().cast()),
+            DataType::Int64,
+            &shape_shape,
+            &shape_strides,
+            DeviceId::cpu(),
+        );
+        let mut storage = [0xa5_u32; 3];
+        // SAFETY: the slice spans the live exclusively borrowed storage.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<u8>(), 12) };
+        bytes.fill(0x5a);
+        assert!(!bytes[1..].as_ptr().cast::<u32>().is_aligned());
+        let output_shape = [5];
+        let output_strides = [1];
+        let mut output = [TensorMut::new(
+            DevicePtrMut(bytes[1..].as_mut_ptr().cast()),
+            DataType::Uint8,
+            &output_shape,
+            &output_strides,
+            DeviceId::cpu(),
+        )];
+        kernel.execute(&[input], &mut output)?;
+        assert_eq!(&bytes[1..6], &[0xa5; 5]);
+        assert_eq!(bytes[0], 0x5a);
+        assert_eq!(&bytes[6..], &[0x5a; 6]);
+
+        let wrong_shape = [4];
+        let mut output = [TensorMut::new(
+            DevicePtrMut(bytes[1..].as_mut_ptr().cast()),
+            DataType::Uint8,
+            &wrong_shape,
+            &output_strides,
+            DeviceId::cpu(),
+        )];
+        let error = kernel
+            .execute(&[input], &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requested dimensions") && error.contains("matching output"));
+
+        let mut output = [TensorMut::new(
+            DevicePtrMut(bytes[1..].as_mut_ptr().cast()),
+            DataType::Int8,
+            &output_shape,
+            &output_strides,
+            DeviceId::cpu(),
+        )];
+        let error = kernel
+            .execute(&[input], &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Uint8") && error.contains("matching host tensors"));
+
+        let mut shared = [5_i64];
+        let input = TensorView::new(
+            DevicePtr(shared.as_ptr().cast()),
+            DataType::Int64,
+            &shape_shape,
+            &shape_strides,
+            DeviceId::cpu(),
+        );
+        let mut output = [TensorMut::new(
+            DevicePtrMut(shared.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &output_shape,
+            &output_strides,
+            DeviceId::cpu(),
+        )];
+        let error = kernel
+            .execute(&[input], &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlap") && error.contains("separate valid buffers"));
+        Ok(())
+    }
 
     #[test]
     fn trilu_admission_checks_dtypes_and_word_capacity() {
