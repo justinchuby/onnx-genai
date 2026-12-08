@@ -6256,6 +6256,47 @@ MAIN_FUNCTION($0) {
 
 } // namespace
 
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
+                                char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    constexpr int kFloat = 1, kInt32 = 6, kFloat16 = 10, kBFloat16 = 16;
+    const bool unpack = (from == kFloat16 || from == kBFloat16) && to == kFloat;
+    const bool pack = from == kFloat && (to == kFloat16 || to == kBFloat16);
+    const bool int_to_float = from == kInt32 && to == kFloat;
+    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4 ||
+        (!unpack && !pack && !int_to_float)) {
+      throw std::invalid_argument("ML Drift Cast received unsupported types or element count");
+    }
+    const BHWC input_shape(1, 1, 1, unpack ? (elements + 1) / 2 : elements);
+    const DataType input_type = from == kFloat ? DataType::kFloat32 : DataType::kInt32;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, input_type);
+    const auto output = unpack
+        ? UnpackFloat16Words(builder, source, elements, from == kBFloat16)
+        : pack ? PackFloat16Words(builder, source, elements, to == kBFloat16)
+               : builder.Cast(source, DataType::kFloat32);
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input_shape, input_type}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift numeric Cast",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 namespace {
 
 enum class LookupKeyMode { kRaw, kCanonicalFloat, kSignExtend, kTruncateFloat };
