@@ -45,6 +45,7 @@ mod label_encoder;
 mod layer_normalization;
 mod linear_attention;
 mod loss;
+mod lowering_add;
 mod matmul_integer;
 mod matmul_nbits;
 mod matrix_ops;
@@ -142,6 +143,7 @@ type CompileRegion = unsafe extern "C" fn(
     usize,
     *const u32,
     usize,
+    lowering_add::LowerRegionAdd,
     *mut c_char,
     usize,
 ) -> *mut c_void;
@@ -270,7 +272,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region")
+                    .get(b"nxrt_drift_compile_typed_region_v2")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
