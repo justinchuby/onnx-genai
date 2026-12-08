@@ -531,21 +531,6 @@ impl Dispatched {
             &strides,
             DeviceId::cpu()
         )];
-        let mut cache = self
-            .cache
-            .as_ref()
-            .filter(|_| use_cache)
-            .map(|cache| cache.borrow_mut());
-        let body: &dyn Kernel = if let Some(cache) = cache.as_mut() {
-            cache.program(
-                self.source.program(),
-                group.expert(),
-                self._target.as_ref(),
-                &self.compile_context,
-            )?
-        } else {
-            self.body.as_ref()
-        };
         if !use_cache {
             for operand in self.source.operands() {
                 let source = &inputs[operand.source().get()];
@@ -581,17 +566,18 @@ impl Dispatched {
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();
-        let preparation = body.workspace_requirement_for_execution(
-            &views,
-            &destinations,
-            &metadata,
-            &[OutputMetadata::tensor(DataType::Float32, &shape)],
-            if use_cache { None } else { Some(cached) },
-        )?;
-        // Resolve actual-view and optional Bind preparation inside the existing
-        // lane. HostAdmission is explicitly unsupported: no expert-level loans.
-        let bound = cached.require_ready()?;
-        let resolved = preparation.resolve_execution::<EpError>(
+        let mut run = |body: &dyn Kernel| -> Result<()> {
+            let preparation = body.workspace_requirement_for_execution(
+                &views,
+                &destinations,
+                &metadata,
+                &[OutputMetadata::tensor(DataType::Float32, &shape)],
+                if use_cache { None } else { Some(cached) },
+            )?;
+            // Resolve actual-view and optional Bind preparation inside the existing
+            // lane. HostAdmission is explicitly unsupported: no expert-level loans.
+            let bound = cached.require_ready()?;
+            let resolved = preparation.resolve_execution::<EpError>(
             body, &views, None, WorkspaceTightFloor::Unresolved,
             |request| {
                 let WorkspaceAdmissionRequest::Fit(requirement) = request else {
@@ -602,15 +588,27 @@ impl Dispatched {
                 Ok(Some(scratch))
             },
         )?;
-        // Keep the preparation guard through synchronous execution, including
-        // failures. Even zero demand gets an explicit lane, never hidden grants.
-        let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
-        let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-        body.execute_in_context(
-            &views,
-            &mut destinations,
-            kernel_execution_context.for_workspace(Some(used)),
-        )
+            // Keep the preparation guard through synchronous execution, including
+            // failures. Even zero demand gets an explicit lane, never hidden grants.
+            let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
+            let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
+            body.execute_in_context(
+                &views,
+                &mut destinations,
+                kernel_execution_context.for_workspace(Some(used)),
+            )
+        };
+        if let Some(cache) = self.cache.as_ref().filter(|_| use_cache) {
+            cache.borrow_mut().with_program(
+                self.source.program(),
+                group.expert(),
+                self._target.as_ref(),
+                &self.compile_context,
+                run,
+            )
+        } else {
+            run(self.body.as_ref())
+        }
     }
 }
 impl Kernel for Dispatched {

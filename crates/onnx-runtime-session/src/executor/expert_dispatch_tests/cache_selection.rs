@@ -12,10 +12,18 @@ struct Observation {
     calls: AtomicUsize,
     failures: AtomicBool,
     compile_failures: AtomicBool,
+    preparation_failures: AtomicBool,
+    execution_panics: AtomicBool,
+    live_bodies: AtomicUsize,
 }
 struct Body {
     inner: Box<dyn Kernel>,
     observation: Arc<Observation>,
+}
+impl Drop for Body {
+    fn drop(&mut self) {
+        self.observation.live_bodies.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 impl Kernel for Body {
     fn workspace_requirement(
@@ -33,6 +41,15 @@ impl Kernel for Body {
         output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        if self
+            .observation
+            .preparation_failures
+            .load(Ordering::Relaxed)
+        {
+            return Err(EpError::KernelFailed(
+                "injected cached expert preparation failure".into(),
+            ));
+        }
         self.inner.workspace_requirement_for_execution(
             inputs,
             outputs,
@@ -67,6 +84,10 @@ impl Kernel for Body {
     ) -> onnx_runtime_ep_api::Result<()> {
         self.observation.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.execute_in_context(inputs, outputs, context)?;
+        assert!(
+            !self.observation.execution_panics.load(Ordering::Relaxed),
+            "injected cached expert execution panic"
+        );
         if self.observation.failures.load(Ordering::Relaxed) {
             return Err(EpError::KernelFailed(
                 "injected cached expert failure after actual computation".into(),
@@ -182,12 +203,14 @@ impl ExecutionProvider for Target {
                 "injected cached expert compile failure".into(),
             ));
         }
+        let inner = if self.reference {
+            Box::new(ReferenceBody::compile(request, self.inner.clone())?) as Box<dyn Kernel>
+        } else {
+            self.inner.get_tensor_body_kernel(request)?
+        };
+        self.observation.live_bodies.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(Body {
-            inner: if self.reference {
-                Box::new(ReferenceBody::compile(request, self.inner.clone())?)
-            } else {
-                self.inner.get_tensor_body_kernel(request)?
-            },
+            inner,
             observation: self.observation.clone(),
         }))
     }
@@ -759,4 +782,99 @@ fn selected_cached_programs_survive_token_rebinding_and_large_batch_bypass() {
 #[ignore = "requires an explicitly configured real MLX expert target"]
 fn selected_cached_programs_survive_token_rebinding_on_real_mlx() {
     selected_row_shape_rebinding(true);
+}
+
+#[derive(Clone, Copy)]
+enum ColdFailure {
+    Preparation,
+    Execution,
+    Unwind,
+}
+fn injected_target_failure(
+    session: &mut crate::InferenceSession,
+    observation: &Observation,
+    failure: ColdFailure,
+    inputs: &[(&str, &Tensor)],
+) {
+    match failure {
+        ColdFailure::Preparation => observation
+            .preparation_failures
+            .store(true, Ordering::Relaxed),
+        ColdFailure::Execution => observation.failures.store(true, Ordering::Relaxed),
+        ColdFailure::Unwind => observation.execution_panics.store(true, Ordering::Relaxed),
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run(inputs)));
+    match (failure, result) {
+        (ColdFailure::Unwind, Err(_)) => {}
+        (ColdFailure::Unwind, Ok(result)) => assert!(result.is_err()),
+        (ColdFailure::Preparation, Ok(result)) => assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected cached expert preparation failure")
+        ),
+        (ColdFailure::Execution, Ok(result)) => assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected cached expert failure")
+        ),
+        (_, Err(_)) => panic!("non-panic failure must propagate its original error"),
+    }
+    observation
+        .preparation_failures
+        .store(false, Ordering::Relaxed);
+    observation.failures.store(false, Ordering::Relaxed);
+    observation.execution_panics.store(false, Ordering::Relaxed);
+}
+fn failed_cold_program_is_not_retained(failure: ColdFailure) {
+    let (graph, original, _, bytes) = fixture(1);
+    let mut reference = crate::InferenceSession::from_graph(original).unwrap();
+    let (mut session, observation) = configured(graph, bytes * 2, 0., 1);
+    // Resident experts 1 and 2 are known-good. The next snapshot pins 1,
+    // evicts unselected 2, and executes cold expert 0 first.
+    compare(&mut session, &mut reference, 1, [-2., 4., 3.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+    assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 3);
+    let (x, router) = inputs(1, [4., 3., -2.]);
+    injected_target_failure(
+        &mut session,
+        &observation,
+        failure,
+        &[("x", &x), ("router", &router)],
+    );
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        observation.live_bodies.load(Ordering::Relaxed),
+        2,
+        "only the prototype and pinned known-good expert survive a failed cold warmup"
+    );
+    // The old victim is not restored and the failed new program is not ready.
+    compare(&mut session, &mut reference, 1, [-2., 4., 3.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 5);
+    compare(&mut session, &mut reference, 1, [4., 3., -2.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 6);
+    assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 3);
+    // A warm failure keeps the successfully executed entry and needs no compile
+    // on its healthy retry. This is different from failed first publication.
+    observation.failures.store(true, Ordering::Relaxed);
+    assert!(session.run(&[("x", &x), ("router", &router)]).is_err());
+    observation.failures.store(false, Ordering::Relaxed);
+    compare(&mut session, &mut reference, 1, [4., 3., -2.]);
+    assert_eq!(observation.compiles.load(Ordering::Relaxed), 6);
+    assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 3);
+    drop(session);
+    assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn cold_preparation_failure_does_not_publish_a_cached_expert() {
+    failed_cold_program_is_not_retained(ColdFailure::Preparation);
+}
+#[test]
+fn cold_execution_failure_does_not_publish_a_cached_expert() {
+    failed_cold_program_is_not_retained(ColdFailure::Execution);
+}
+#[test]
+fn cold_unwind_does_not_publish_a_cached_expert() {
+    failed_cold_program_is_not_retained(ColdFailure::Unwind);
 }

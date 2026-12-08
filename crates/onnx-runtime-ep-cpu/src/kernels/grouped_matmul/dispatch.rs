@@ -518,12 +518,6 @@ impl Dispatched {
             &stride_x,
             DeviceId::cpu()
         )];
-        let mut cache = self.cache.borrow_mut();
-        let body = if use_cache {
-            cache.program(&self.source, expert, self.target.as_ref(), &self.context)?
-        } else {
-            self.body.as_ref()
-        };
         if !use_cache {
             for operand in self.source.operands() {
                 let source = &inputs[operand.source().get()];
@@ -556,26 +550,47 @@ impl Dispatched {
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();
-        let preparation = body.workspace_requirement_for_execution(
-            &views,
-            &outputs,
-            &metadata,
-            &[OutputMetadata::tensor(DataType::Float32, &shape_y)],
-            if use_cache {
-                None
-            } else {
-                Some(self.scratch.borrow().preparation(count))
-            },
-        )?;
-        let resolved=preparation.resolve_execution::<EpError>(body,&views,None,WorkspaceTightFloor::Unresolved,|request| {
-            let WorkspaceAdmissionRequest::Fit(requirement)=request else {return Err(error("target projection requested per-expert Host admission; declare bounded metadata-ready scratch"));};
-            let layout=ScratchPlans::bounded_layout(requirement,bound,count)?;
-            WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-            Ok(Some(scratch))
-        })?;
-        let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, count)?;
-        let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-        body.execute_in_context(&views, &mut outputs, context.for_workspace(Some(used)))
+        let mut run = |body: &dyn Kernel| -> Result<()> {
+            let preparation = body.workspace_requirement_for_execution(
+                &views,
+                &outputs,
+                &metadata,
+                &[OutputMetadata::tensor(DataType::Float32, &shape_y)],
+                if use_cache {
+                    None
+                } else {
+                    Some(self.scratch.borrow().preparation(count))
+                },
+            )?;
+            let resolved = preparation.resolve_execution::<EpError>(
+                body,
+                &views,
+                None,
+                WorkspaceTightFloor::Unresolved,
+                |request| {
+                    let WorkspaceAdmissionRequest::Fit(requirement) = request else {
+                        return Err(error("target projection requested per-expert Host admission; declare bounded metadata-ready scratch"));
+                    };
+                    let layout = ScratchPlans::bounded_layout(requirement, bound, count)?;
+                    WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
+                    Ok(Some(scratch))
+                },
+            )?;
+            let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, count)?;
+            let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
+            body.execute_in_context(&views, &mut outputs, context.for_workspace(Some(used)))
+        };
+        if use_cache {
+            self.cache.borrow_mut().with_program(
+                &self.source,
+                expert,
+                self.target.as_ref(),
+                &self.context,
+                run,
+            )
+        } else {
+            run(self.body.as_ref())
+        }
     }
 }
 // SAFETY: caller owns exclusive live Host backing; each complete checked typed

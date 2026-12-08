@@ -652,3 +652,23 @@ metadata. Steady exact-shape prebinding remains unchanged. Changing T therefore
 does not duplicate a proved expert cache or recompile its retained target bodies.
 This removes a per-shape source of retained programs, not the distinction between
 per-operation encoded cache limits and the actual shared backend Weights arena.
+
+
+## Publish cold programs after successful execution
+
+A cold cached expert remains a local compiled owner while actual workspace
+preparation, bounded binding and its first complete body execution run. Only a
+successful return inserts it into the resident LRU. Preparation/execute errors
+and unwinds never publish that cold program. The previous unselected victim is
+still evicted before compilation, so entries plus the local program never exceed
+the configured program count. Selected hits stay protected. A warm hit retains
+its existing touch/execute behavior, including keeping its entry after a failed
+call.
+
+Both selected MoE and independent grouped projections use the same cache
+transaction. The execution closure contains preparation guards, so they settle
+before a failed local kernel wrapper drops. Backend owners, deferred releases
+and quarantine remain responsible for actual device completion and backing;
+dropping the wrapper does not certify completion or immediate physical release.
+Errors still propagate. This does not add an automatic CPU fallback for opaque
+plugin failures, per-expert resource grants, a readiness flag or a mutable pool.

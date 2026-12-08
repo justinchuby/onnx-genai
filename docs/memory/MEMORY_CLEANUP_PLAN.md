@@ -4918,3 +4918,15 @@ pool, hot mutex, per-expert credit or wildcard shape key is introduced. Separate
 bank/context specializations and separate operations remain independently cached;
 the backend's actual arena continues to guard physical allocations.
 Validation: `docs/validation/expert-row-rebinding-20261208.md`.
+
+
+### Do not retain failed first-use expert programs
+
+Cold compilation now owns the target program locally through actual preparation
+and execution. The resident cache is published only after that call succeeds;
+error and unwind drop the uncommitted wrapper, with original backend lifetime
+and quarantine obligations preserved. Existing hits, pinning, miss-share logic
+and eviction-before-compile remain. No per-expert reservation or new cache state
+is introduced. Capacity fallback still requires a reliable backend error class
+and settled execution proof; opaque plugin errors continue to propagate.
+Validation: `docs/validation/cold-expert-publication-20261208.md`.
