@@ -138,9 +138,10 @@ explicit nxrt settings.
   Numeric `n_predict` values truncate toward zero before validation against
   the range `-1` through `2147483647` and the configured server cap.
   Unlike llama.cpp, nxrt retains precedence for a non-null
-  `max_completion_tokens`. A zero budget requests prefill only on the native
-  routes, without `max_completion_tokens`; the OpenAI routes require a
-  positive explicit generation budget.
+  `max_completion_tokens`. Only the highest-priority non-null field is validated;
+  overridden spellings are ignored. An effective zero `n_predict` or
+  `max_tokens` requests prefill only on native routes. `max_completion_tokens`
+  and the OpenAI routes require a positive explicit generation budget.
 - `seed: -1` selects an unseeded request; unsigned 64-bit seeds remain accepted.
 - `repeat_penalty` and `typ_p` map to the existing repetition/typical controls.
   `repetition_penalty` is an alternate spelling of `repeat_penalty`. A non-null

@@ -4983,12 +4983,13 @@ mod output_budget_tests {
         let unlimited = request(json!({"n_predict": -1.9, "max_tokens": 16}));
         assert_eq!(unlimited.requested_output_budget(), None);
         assert_eq!(unlimited.output_budget(128), 128);
-        let modern = request(json!({"n_predict": 1, "max_completion_tokens": 2}));
+        let modern = request(json!({"n_predict": "ignored", "max_completion_tokens": 2}));
         assert_eq!(
             modern.requested_output_budget(),
             Some(("max_completion_tokens", 2))
         );
-        let null = request(json!({"n_predict": null, "max_tokens": 16}));
+        let null =
+            request(json!({"max_completion_tokens": null, "n_predict": null, "max_tokens": 16}));
         assert_eq!(null.requested_output_budget(), Some(("max_tokens", 16)));
     }
 

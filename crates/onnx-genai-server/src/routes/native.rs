@@ -211,7 +211,6 @@ fn parse(
             Some(Value::Bool(value)) => value,
             Some(_) => return Err(ApiError::invalid_request("return_tokens must be a boolean")),
         };
-        let has_max_completion_tokens = body.contains_key("max_completion_tokens");
         body.insert("messages".into(), json!([{"role":"user","content":""}]));
         let mut sampling: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(
             body,
@@ -223,13 +222,8 @@ fn parse(
         })?;
         sampling.startup_constraint = selected_default.clone();
         let prefill_only = sampling
-            .legacy_output_budget()
-            .is_some_and(|(_, budget)| budget == 0);
-        if prefill_only && has_max_completion_tokens {
-            return Err(ApiError::invalid_request(
-                "send n_predict=0 or max_tokens=0 without max_completion_tokens",
-            ));
-        }
+            .requested_output_budget()
+            .is_some_and(|(field, budget)| field != "max_completion_tokens" && budget == 0);
         if sampling.has_tool_context() {
             return Err(ApiError::invalid_request(
                 "native completions do not render tools; use /v1/chat/completions for tool calling",

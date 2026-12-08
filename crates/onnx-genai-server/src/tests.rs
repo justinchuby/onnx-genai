@@ -12291,8 +12291,18 @@ mod native_compat {
         assert_eq!(status, StatusCode::OK, "{at_limit}");
         assert_eq!(at_limit["tokens_evaluated"], 16);
         assert_eq!(at_limit["tokens_predicted"], 0);
+        let response = request(
+            router.clone(),
+            "/completion",
+            json!({"prompt":"hello","n_predict":0,"max_completion_tokens":1,
+                "temperature":0,"ignore_eos":true,"logit_bias":{"5":100}}),
+        )
+        .await;
+        let status = response.status();
+        let generated = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{generated}");
+        assert_eq!(generated["tokens_predicted"], 1);
         for invalid in [
-            json!({"prompt":"hello","n_predict":0,"max_completion_tokens":1}),
             json!({"prompt":[999999],"n_predict":0}),
             json!({"prompt":vec![2;17],"n_predict":0}),
         ] {
@@ -12767,7 +12777,7 @@ mod native_compat {
         let router = app(tiny_state());
         for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
             let mut body = json!({
-                "n_predict": 1.0, "max_tokens": 2, "temperature": 0,
+                "n_predict": 1.0, "max_tokens": 2.0, "temperature": 0,
                 "ignore_eos": true, "logit_bias": {"5": 100}
             });
             if path == "/v1/chat/completions" {
@@ -12812,6 +12822,17 @@ mod native_compat {
                     message.contains("n_predict") && message.contains(reason),
                     "{path}: {error}"
                 );
+            }
+
+            body["max_completion_tokens"] = json!(1);
+            let response = request(router.clone(), path, body).await;
+            let status = response.status();
+            let result = json_body(response).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {result}");
+            if path == "/completion" {
+                assert_eq!(result["tokens_predicted"], 1, "{result}");
+            } else {
+                assert_eq!(result["usage"]["completion_tokens"], 1, "{result}");
             }
         }
     }

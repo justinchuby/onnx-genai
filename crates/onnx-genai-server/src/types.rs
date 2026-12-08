@@ -220,16 +220,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    /// Deprecated by OpenAI in favour of `max_completion_tokens`, and absent
-    /// from requests aimed at reasoning models. See [`Self::output_budget`].
-    #[serde(default, deserialize_with = "deserialize_token_budget")]
-    pub max_tokens: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_prediction_budget")]
-    n_predict: Option<PredictionBudget>,
-    /// The budget covering reasoning *and* answer tokens, which is the only
-    /// output limit OpenAI accepts for a reasoning model.
-    #[serde(default)]
-    pub max_completion_tokens: Option<usize>,
+    #[serde(flatten)]
+    output_budget: OutputBudget,
     /// Absent when the caller left sampling to the model. See
     /// [`Self::sampling_overrides`].
     #[serde(default)]
@@ -380,38 +372,57 @@ fn default_true() -> bool {
     true
 }
 
-fn deserialize_token_budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
-    let value = Option::<i64>::deserialize(d)?;
-    match value {
-        None | Some(-1) => Ok(None),
-        Some(value) => usize::try_from(value).map(Some).map_err(|_| {
-            D::Error::custom("max_tokens must be -1 (server limit) or a non-negative integer")
-        }),
-    }
-}
+#[derive(Debug)]
+struct OutputBudget(Option<(&'static str, usize)>);
 
-#[derive(Debug, Clone, Copy)]
-enum PredictionBudget {
-    ServerLimit,
-    Tokens(usize),
-}
+impl<'de> Deserialize<'de> for OutputBudget {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            max_completion_tokens: Option<serde_json::Value>,
+            n_predict: Option<serde_json::Value>,
+            max_tokens: Option<serde_json::Value>,
+        }
 
-fn deserialize_prediction_budget<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<PredictionBudget>, D::Error> {
-    const MAX: i64 = i32::MAX as i64;
-    let value = serde_json::Value::deserialize(d)?;
-    let invalid = || {
-        D::Error::custom(format_args!(
-            "n_predict must be numeric and truncate toward zero to an integer from -1 through {MAX}; use -1 for the server limit or send a non-negative token count"
-        ))
-    };
-    match parse_llama_integer(&value, "n_predict", MAX).map_err(|_| invalid())? {
-        None => Ok(None),
-        Some(-1) => Ok(Some(PredictionBudget::ServerLimit)),
-        Some(value) => usize::try_from(value)
-            .map(|count| Some(PredictionBudget::Tokens(count)))
-            .map_err(|_| invalid()),
+        let fields = Fields::deserialize(d)?;
+        if let Some(value) = fields.max_completion_tokens {
+            let count = usize::deserialize(value).map_err(|_| {
+                D::Error::custom(
+                    "max_completion_tokens must be a non-negative integer; send null to use a legacy budget field",
+                )
+            })?;
+            return Ok(Self(Some(("max_completion_tokens", count))));
+        }
+        if let Some(value) = fields.n_predict {
+            const MAX: i64 = i32::MAX as i64;
+            let invalid = || {
+                D::Error::custom(format_args!(
+                    "n_predict must be numeric and truncate toward zero to an integer from -1 through {MAX}; use -1 for the server limit or send a non-negative token count"
+                ))
+            };
+            let count = parse_llama_integer(&value, "n_predict", MAX).map_err(|_| invalid())?;
+            return match count {
+                Some(-1) | None => Ok(Self(None)),
+                Some(count) => usize::try_from(count)
+                    .map(|count| Self(Some(("n_predict", count))))
+                    .map_err(|_| invalid()),
+            };
+        }
+        if let Some(value) = fields.max_tokens {
+            if value.as_i64() == Some(-1) {
+                return Ok(Self(None));
+            }
+            let count = value
+                .as_i64()
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| {
+                    D::Error::custom(
+                        "max_tokens must be -1 (server limit) or a non-negative integer",
+                    )
+                })?;
+            return Ok(Self(Some(("max_tokens", count))));
+        }
+        Ok(Self(None))
     }
 }
 
@@ -744,17 +755,7 @@ impl ChatCompletionRequest {
     /// The output budget the client asked for and the field it used, or `None`
     /// when the budget is left to the server.
     pub(crate) fn requested_output_budget(&self) -> Option<(&'static str, usize)> {
-        self.max_completion_tokens
-            .map(|budget| ("max_completion_tokens", budget))
-            .or_else(|| self.legacy_output_budget())
-    }
-
-    pub(crate) fn legacy_output_budget(&self) -> Option<(&'static str, usize)> {
-        match self.n_predict {
-            Some(PredictionBudget::ServerLimit) => None,
-            Some(PredictionBudget::Tokens(budget)) => Some(("n_predict", budget)),
-            None => self.max_tokens.map(|budget| ("max_tokens", budget)),
-        }
+        self.output_budget.0
     }
 
     pub(crate) fn response_schema(&self) -> Option<std::borrow::Cow<'_, JsonSchemaDocument>> {
