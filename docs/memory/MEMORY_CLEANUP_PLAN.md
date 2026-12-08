@@ -4948,3 +4948,24 @@ the new callback test covers success, argument error, engine error and unknown
 code with identical capacity-like text. It checks exact owned fields and an
 actionable displayed error. This is error evidence preservation, not automatic
 fallback, selective paging, completion proof or a performance result.
+
+
+### Borrow unchanged expert-cache source owners
+
+Cache preparation now gathers borrowed inline/source views, validates every
+current operand and compares the same complete identity/offset/extent keys.
+Only a changed complete source set retains new owners. Warm requests preserve
+the existing source leases rather than cloning and dropping every owner.
+Up to eight operand views fit in the existing SmallVec dependency's inline
+storage; larger source programs remain supported through its ordinary spill.
+No per-expert grants, new pool or cached validation exemption is added. Invalid
+or unproven mutable sources still invalidate retained programs; source lookup
+still checks actual backing, bounds, original admission and model ownership.
+
+The full cache-selection suite passed: 46 tests, including 8 real MLX cases on
+M1 Max with the plugin and absent ORT setup recorded in
+[cold expert validation](../validation/cold-expert-publication-20261208.md).
+Coverage includes mutable inputs, empty/large batches, mapped original banks,
+row rebinds, warm hits, eviction and preparation/execution/unwind recovery.
+This removes source-owner churn by construction; it makes no latency, physical
+residency, selective-paging or asynchronous-overlap claim.

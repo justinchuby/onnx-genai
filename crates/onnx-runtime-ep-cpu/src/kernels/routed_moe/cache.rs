@@ -3,13 +3,15 @@
 //! additional misses to CPU rather than evicting a live hit or over-allocating.
 use onnx_runtime_ep_api::{
     EpError, ExecutionProvider, ExpertCachePolicy, ExpertProgramContext, Kernel, Result,
-    TensorBodyOutputStorage, TensorBodyRequest, TensorView, routed_experts::ExpertRoutes,
-    sources::SourceLease,
+    TensorBodyOutputStorage, TensorBodyRequest, TensorView,
+    routed_experts::ExpertRoutes,
+    sources::{SourceLease, SourceView},
 };
 use onnx_runtime_ir::{
     Graph, TensorByteStorage, TensorBytes, TensorData, WeightRef,
     routed_moe::expert_body::ExpertTensorProgram,
 };
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 fn fail(message: impl std::fmt::Display) -> EpError {
@@ -30,11 +32,38 @@ impl BankOwner {
     }
     fn key(&self) -> (u8, usize, usize, usize) {
         match self {
-            Self::Inline(data) => (0, data.as_ptr() as usize, 0, data.len()),
+            Self::Inline(data) => BankView::Inline(data).key(),
             Self::Mapped(lease) => (1, lease.identity(), lease.offset(), lease.bytes().len()),
         }
     }
 }
+/// Inspect the current call's certified backing without cloning its owner.
+/// Only a changed complete source set needs new retained leases.
+enum BankView<'a> {
+    Inline(&'a TensorBytes),
+    Mapped(SourceView<'a>),
+}
+impl BankView<'_> {
+    fn key(&self) -> (u8, usize, usize, usize) {
+        match self {
+            Self::Inline(data) => (0, data.as_ptr() as usize, 0, data.len()),
+            Self::Mapped(view) => (1, view.identity(), view.offset(), view.len()),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(data) => data.len(),
+            Self::Mapped(view) => view.len(),
+        }
+    }
+    fn retain(self) -> BankOwner {
+        match self {
+            Self::Inline(data) => BankOwner::Inline(data.clone()),
+            Self::Mapped(view) => BankOwner::Mapped(view.retain()),
+        }
+    }
+}
+
 struct ExpertBytes {
     owner: BankOwner,
     offset: usize,
@@ -201,7 +230,7 @@ impl ExpertCache {
             self.ready = false;
             return Ok(true);
         }
-        let mut banks = Vec::with_capacity(source.operands().len());
+        let mut banks = SmallVec::<[BankView<'_>; 8]>::new();
         for (operand, cold) in source.operands().iter().zip(&self.cold_sources) {
             let input = &inputs[operand.source().get()];
             let pointer = (input.data.0 as usize).checked_add(input.byte_offset);
@@ -209,9 +238,9 @@ impl ExpertCache {
                 pointer == Some(data.as_ptr() as usize) && input.byte_size() == data.len()
             });
             let owner = if let Some(data) = inline {
-                BankOwner::Inline(data.clone())
+                BankView::Inline(data)
             } else if let Some(view) = context.input_source(input)? {
-                BankOwner::Mapped(view.retain())
+                BankView::Mapped(view)
             } else {
                 // Mutable/unproven input bytes are never cached. CPU execution
                 // consumes the actual current values, and a later valid source
@@ -226,11 +255,11 @@ impl ExpertCache {
                 .expert_bytes()
                 .checked_mul(source.experts())
                 .ok_or_else(|| fail("expert cache source byte extent overflow"))?;
-            if owner.bytes().len() != expected {
+            if owner.len() != expected {
                 return Err(fail(format!(
                     "expert cache source input {} owns {} bytes, expected {expected}; preserve complete expert-major source extents",
                     operand.source().get(),
-                    owner.bytes().len()
+                    owner.len()
                 )));
             }
             banks.push(owner);
@@ -243,13 +272,13 @@ impl ExpertCache {
         if !self.ready
             || !banks
                 .iter()
-                .map(BankOwner::key)
+                .map(BankView::key)
                 .eq(self.banks.iter().map(BankOwner::key))
         {
             self.entries.clear();
             self.carry = 0;
+            self.banks = banks.into_iter().map(BankView::retain).collect();
         }
-        self.banks = banks;
         self.ready = true;
         Ok(true)
     }
