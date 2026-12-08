@@ -318,16 +318,57 @@ fn decode_q6_k_block(block: &[u8], output: &mut [f32]) {
 fn decode_q4_k_block(block: &[u8], output: &mut [f32]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
-    for (j, value) in output.iter_mut().enumerate() {
-        let (scale, minimum) = q4_k_scale_min(&block[4..16], j / 32);
-        let quant = (block[16 + j / 64 * 32 + j % 32] >> (4 * (j / 32 % 2))) & 15;
-        *value = d * f32::from(scale) * f32::from(quant) - dmin * f32::from(minimum);
+    // Each 32-lane subblock shares its scale, minimum and nibble plane.
+    // Hoist that metadata work out of the lane loop and leave contiguous,
+    // independent outputs for the compiler to vectorize. Keep both multiply
+    // roundings and the final subtraction in their original order.
+    for (subblock, values) in output.chunks_exact_mut(32).enumerate() {
+        let (scale, minimum) = q4_k_scale_min(&block[4..16], subblock);
+        let scale = d * f32::from(scale);
+        let minimum = dmin * f32::from(minimum);
+        let quants = &block[16 + subblock / 2 * 32..][..32];
+        let shift = 4 * (subblock % 2);
+        for (value, &packed) in values.iter_mut().zip(quants) {
+            let quant = (packed >> shift) & 15;
+            *value = scale * f32::from(quant) - minimum;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn q4_k_subblocks_preserve_scalar_rounding_and_all_scale_bits() {
+        // Exercise every packed scale/minimum bit, both nibble planes, signed
+        // zeros, subnormals and nonfinite scale classes against the original
+        // per-lane wire equation, independent of the optimized loop geometry.
+        for seed in 0..256u32 {
+            let mut block = [0u8; 144];
+            let mut state = seed + 1;
+            for byte in &mut block {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (state >> 24) as u8;
+            }
+            let scales = [0u16, 0x8000, 1, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0x7e00];
+            block[..2].copy_from_slice(&scales[seed as usize % scales.len()].to_le_bytes());
+            block[2..4].copy_from_slice(&scales[seed as usize / 8 % scales.len()].to_le_bytes());
+            let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
+            let mut actual = [0.; 256];
+            dequantize_gguf_block(Format::Q4K, &block, &mut actual).unwrap();
+            for (j, actual) in actual.into_iter().enumerate() {
+                let (scale, minimum) = q4_k_scale_min(&block[4..16], j / 32);
+                let quant = (block[16 + j / 64 * 32 + j % 32] >> (4 * (j / 32 % 2))) & 15;
+                let expected = d * f32::from(scale) * f32::from(quant) - dmin * f32::from(minimum);
+                assert!(
+                    actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                    "seed={seed} lane={j}: {actual:?} versus {expected:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn independent_q4_q5_planes_affine_minima_and_rows_match_wire_goldens() {
         for (format, header, expected) in [

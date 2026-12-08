@@ -2,6 +2,10 @@
 //! callers bind their complete operation arena before borrowing payload bytes.
 use onnx_runtime_ep_api::{EpError, Result, TensorView};
 use onnx_runtime_ir::dequantize_packed::Metadata;
+use rayon::prelude::*;
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 pub(super) struct Prepared<'a> {
     view: &'a TensorView<'a>,
@@ -81,6 +85,48 @@ impl Bank<'_> {
         &scratch[..self.width]
     }
 
+    /// Independent output rows share immutable encoded weights and activation.
+    /// Each task has private block scratch, and each dot retains the original
+    /// sequential K reduction. The caller still owns final output publication.
+    pub(super) fn project(&self, first: usize, input: &[f32], output: &mut [f32]) {
+        let compute = |start: usize, output: &mut [f32]| {
+            self.project_serial(first + start, input, output);
+        };
+        // Partition only substantial projections. Use the existing bounded
+        // caller pool, without creating workers or nesting a parallel dot.
+        if output.len().saturating_mul(self.depth) >= 64 * 1024 && rayon::current_num_threads() > 1
+        {
+            output
+                .par_chunks_mut(64)
+                .enumerate()
+                .for_each(|(chunk, out)| {
+                    compute(chunk * 64, out);
+                });
+        } else {
+            compute(0, output);
+        }
+    }
+
+    fn project_serial(&self, first: usize, input: &[f32], output: &mut [f32]) {
+        #[cfg(target_arch = "aarch64")]
+        if output.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+            assert_eq!(
+                input.len(),
+                self.depth,
+                "packed bank dot depth must match validated activation row"
+            );
+            // SAFETY: runtime NEON detection, original validated bank geometry,
+            // exact activation depth and the caller's exclusive output staging.
+            // Every decoder writes at most 256 lanes into private stack scratch.
+            unsafe { neon::project(self, first, input, output) };
+            return;
+        }
+        let mut scratch = [0.; 256];
+        for (column, value) in output.iter_mut().enumerate() {
+            *value = self.dot(first + column, input, &mut scratch);
+        }
+    }
+
     pub(super) fn dot(&self, row: usize, input: &[f32], scratch: &mut [f32; 256]) -> f32 {
         assert_eq!(
             input.len(),
@@ -99,5 +145,163 @@ impl Bank<'_> {
             }
         }
         sum
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    #[test]
+    fn parallel_projection_preserves_each_dot_and_partial_output_chunk() {
+        let depth = 512;
+        let first = 5;
+        let columns = 137;
+        for format in [Format::Q4K, Format::Q8_0] {
+            let (width, block_bytes) = format.block();
+            let mut data = vec![0u8; (first + columns) * (depth / width) * block_bytes];
+            for (i, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+                for (lane, byte) in block.iter_mut().enumerate() {
+                    *byte = (i * 37 + lane * 19) as u8;
+                }
+                block[..2].copy_from_slice(&0x3000u16.to_le_bytes());
+                if format == Format::Q4K {
+                    block[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+                }
+            }
+            let bank = Bank {
+                data: &data,
+                depth,
+                width,
+                block_bytes,
+                decode: super::super::dequantize_packed::decoder(format),
+            };
+            let input: Vec<_> = (0..depth).map(|i| (i as f32 - 257.) / 512.).collect();
+            let mut scratch = [0.; 256];
+            let expected: Vec<_> = (0..columns)
+                .map(|i| bank.dot(first + i, &input, &mut scratch).to_bits())
+                .collect();
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut actual = vec![f32::NAN; columns];
+                pool.install(|| bank.project(first, &input, &mut actual));
+                assert_eq!(
+                    actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected
+                );
+                // The serial size threshold and empty output must also agree.
+                pool.install(|| bank.project(first, &input, &mut actual[..3]));
+                pool.install(|| bank.project(first, &input, &mut []));
+                assert_eq!(
+                    actual[..3].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected[..3]
+                );
+            }
+        }
+    }
+
+    fn decode_test_f32_block(source: &[u8], output: &mut [f32]) {
+        for (bytes, value) in source.chunks_exact(4).zip(output) {
+            *value = f32::from_le_bytes(bytes.try_into().unwrap());
+        }
+    }
+
+    #[test]
+    fn projection_keeps_one_accumulator_across_blocks_without_fused_multiply_add() {
+        let eps = f32::EPSILON;
+        for (input, weights, want) in [
+            ([1e20, 1., -1e20, 1., 1e20, 1., -1e20, 1.], [1.; 8], 1.),
+            (
+                [-1., 1. + eps, 0., 0., 0., 0., 0., 0.],
+                [1., 1. - eps, 0., 0., 0., 0., 0., 0.],
+                0.,
+            ),
+        ] {
+            // Exact f32 fixture blocks isolate the reduction contract from any
+            // quantizer's representable values. Seven rows exercise a four-row
+            // SIMD tile followed by all three scalar tail rows.
+            let data: Vec<_> = weights
+                .repeat(7)
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let bank = Bank {
+                data: &data,
+                depth: 8,
+                width: 4,
+                block_bytes: 16,
+                decode: decode_test_f32_block,
+            };
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut output = [f32::NAN; 7];
+                pool.install(|| bank.project(0, &input, &mut output));
+                assert!(
+                    output.iter().all(|v| v.to_bits() == f32::to_bits(want)),
+                    "threads={threads}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projection_preserves_nonfinite_classes_zeros_and_subnormals() {
+        let first = 3;
+        let columns = 137;
+        let depth = 512;
+        let scales = [0u16, 0x8000, 1, 0x3000, 0x7c00, 0xfc00, 0x7e00];
+        for format in [Format::Q4K, Format::Q8_0] {
+            let (width, block_bytes) = format.block();
+            let blocks = depth / width;
+            let mut data = vec![0; (first + columns) * blocks * block_bytes];
+            for (i, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+                for (lane, byte) in block.iter_mut().enumerate() {
+                    *byte = (i * 11 + lane * 29) as u8;
+                }
+                let row = i / blocks;
+                block[..2].copy_from_slice(&scales[row % scales.len()].to_le_bytes());
+                if format == Format::Q4K {
+                    block[2..4].copy_from_slice(&scales[(row + 1) % scales.len()].to_le_bytes());
+                }
+            }
+            let bank = Bank {
+                data: &data,
+                depth,
+                width,
+                block_bytes,
+                decode: super::super::dequantize_packed::decoder(format),
+            };
+            let values = [0., -0., f32::from_bits(1), -f32::from_bits(1), 1., -1.];
+            let input: Vec<_> = (0..depth).map(|i| values[i % values.len()]).collect();
+            let mut scratch = [0.; 256];
+            let expected: Vec<_> = (0..columns)
+                .map(|i| bank.dot(first + i, &input, &mut scratch))
+                .collect();
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut guarded = vec![29.; columns + 2];
+                pool.install(|| bank.project(first, &input, &mut guarded[1..1 + columns]));
+                assert_eq!((guarded[0], guarded[columns + 1]), (29., 29.));
+                for (i, (&actual, &expected)) in
+                    guarded[1..1 + columns].iter().zip(&expected).enumerate()
+                {
+                    assert!(
+                        actual.to_bits() == expected.to_bits()
+                            || actual.is_nan() && expected.is_nan(),
+                        "{format:?} threads={threads} output={i}: {actual:?} versus {expected:?}"
+                    );
+                }
+            }
+        }
     }
 }

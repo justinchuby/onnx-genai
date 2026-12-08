@@ -73,7 +73,8 @@ pub(super) fn run_ep_scoped_passes(
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
 ) -> Result<()> {
-    let passes = ep.custom_passes();
+    let mut passes = ep.partition_preparation_passes();
+    passes.extend(ep.custom_passes());
     if passes.is_empty() {
         return Ok(());
     }

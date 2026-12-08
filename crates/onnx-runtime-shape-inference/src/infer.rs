@@ -100,7 +100,12 @@ impl InferenceRegistry {
         let declared_outputs: HashMap<ValueId, Vec<Dim>> = graph
             .outputs
             .iter()
-            .filter_map(|&vid| graph.try_value(vid).map(|v| (vid, v.shape.clone())))
+            .filter_map(|&vid| {
+                graph
+                    .try_value(vid)?
+                    .tensor_shape()
+                    .map(|shape| (vid, shape.clone()))
+            })
             .collect();
 
         let mut child_scope = None;

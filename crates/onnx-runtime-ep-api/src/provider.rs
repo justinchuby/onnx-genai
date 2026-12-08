@@ -2918,7 +2918,20 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
-    /// EP-specific optimization passes, run after the generic optimizer.
+    /// Normalize boundaries that must remain with this provider before an
+    /// enclosing provider partitions the remaining source graph. These passes
+    /// must not lower unrelated compute into provider-private operations.
+    /// Hosts run this phase before `custom_passes`; a composite provider runs
+    /// its fallback's preparation before its own claims, then the fallback's
+    /// ordinary passes on the remaining graph. Each phase runs exactly once.
+    fn partition_preparation_passes(
+        &self,
+    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        Vec::new()
+    }
+
+    /// EP-specific optimization passes, after partition preparation and the
+    /// generic optimizer. Composite providers preserve their fallback's order.
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         Vec::new()
     }

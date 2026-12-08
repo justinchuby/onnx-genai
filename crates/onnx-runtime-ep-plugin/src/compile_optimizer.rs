@@ -30,7 +30,11 @@ pub(crate) fn optimize<'a>(
     let mut graph = seed_metadata(original, metadata);
     let mut admitted = Cow::Borrowed(original);
     let context = PassContext::new();
-    for pass in provider.custom_passes() {
+    for pass in provider
+        .partition_preparation_passes()
+        .into_iter()
+        .chain(provider.custom_passes())
+    {
         // IR clones share immutable payload owners, including expert banks.
         let mut candidate = graph.as_ref().clone();
         onnx_runtime_optimizer::run_passes(&mut candidate, std::slice::from_ref(&pass), &context)

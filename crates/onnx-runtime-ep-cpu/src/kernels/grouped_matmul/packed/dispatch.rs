@@ -255,7 +255,6 @@ impl Dispatched {
                 selected.copy_from_slice(&self.eligible);
             }
             let bank = bank.read();
-            let mut weights = [0f32; 256];
             #[cfg(feature = "tracing")]
             if let Some(trace) = crate::trace::expert_calibration_context() {
                 let target_groups = routes.groups().filter(|g| selected[g.expert()]).count();
@@ -279,11 +278,11 @@ impl Dispatched {
                     for task in group.iter() {
                         let x = rows.get(task.row, &mut row_scratch[..rows.scratch_len()])?;
                         let slot = task.slot;
-                        for (column, value) in
-                            y[slot * l.n..(slot + 1) * l.n].iter_mut().enumerate()
-                        {
-                            *value = bank.dot(group.expert() * l.n + column, x, &mut weights);
-                        }
+                        bank.project(
+                            group.expert() * l.n,
+                            x,
+                            &mut y[slot * l.n..(slot + 1) * l.n],
+                        );
                     }
                     continue;
                 }

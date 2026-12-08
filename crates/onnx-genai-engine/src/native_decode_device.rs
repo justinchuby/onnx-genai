@@ -31,8 +31,9 @@ pub enum NativeDecodeDevice {
     Cuda {
         index: Option<u32>,
     },
-    /// Keep the graph, routing and mutable state on CPU while placing eligible
-    /// exported expert programs on a strict tensor-body plugin. The cache byte
+    /// Place eligible exported expert programs on a strict tensor-body plugin.
+    /// Optionally offload other supported graph partitions to the same target,
+    /// retaining CPU fallback for unsupported operations. The cache byte
     /// limit applies to each exporting operation, not the entire model or VRAM.
     HybridExperts {
         library: std::path::PathBuf,
@@ -44,6 +45,9 @@ pub enum NativeDecodeDevice {
         /// imports and bounded plugin scratch under this Engine's Host domain.
         host_arenas: NativePluginHostArenaCapacities,
         cache: onnx_runtime_ep_api::ExpertCachePolicy,
+        /// Let the plugin claim non-expert graph partitions after sparse/routed
+        /// normalization. False keeps graph execution on the CPU primary.
+        offload_graph: bool,
     },
     Plugin {
         library: std::path::PathBuf,
@@ -79,14 +83,15 @@ impl NativeDecodeDevice {
 }
 
 /// Compile expert bodies against the same CPU Host owner used by the enclosing
-/// graph. The returned provider remains CPU; only exported complete expert
-/// programs may use the target. Target refusal never retries on CPU.
+/// graph. Exported complete expert programs use a strict target. When requested,
+/// an enclosing plugin also claims supported graph partitions and delegates the
+/// remainder to that CPU provider. Expert target refusal never retries on CPU.
 #[cfg(feature = "native-backend")]
 pub(crate) fn hybrid_expert_execution_provider(
     device: &NativeDecodeDevice,
     cpu: std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
 ) -> anyhow::Result<(
-    std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+    std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
 )> {
     use anyhow::Context;
@@ -97,6 +102,7 @@ pub(crate) fn hybrid_expert_execution_provider(
         device_label,
         host_arenas,
         cache,
+        offload_graph,
     } = device
     else {
         anyhow::bail!(
@@ -116,6 +122,19 @@ pub(crate) fn hybrid_expert_execution_provider(
             onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(*cache),
         )
         .context("install target expert cache on the original CPU execution provider")?;
+    let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
+        std::sync::Arc::new(
+            onnx_runtime_session::PluginExecutionProvider::new(
+                library.clone(), registration_name.clone(), provider_name.clone(),
+                device_label.clone(), provider,
+            ).with_context(|| format!(
+                "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
+                library.display()
+            ))?,
+        )
+    } else {
+        provider
+    };
     Ok((provider, std::sync::Arc::new(resources)))
 }
 
