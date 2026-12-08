@@ -9,6 +9,31 @@ the enclosing graph's separate gate/up/down and activation operations. Source al
 interleaved gate/up rows, threshold masking and multiplication order remain part
 of the proved source contract.
 
+## Whole-layer device execution is a separate placement contract
+
+The expert-body configuration below keeps routing and final reduction on the
+Host. Even when every expert is eligible, it invokes complete expert programs
+separately; eligibility alone does not fuse the whole layer into a device plan.
+
+An explicitly selected primary plugin can instead claim the original standard
+ONNX graph, including routing, both GroupedMatMul projections, activation,
+weighting and reduction. Validate its actual compiled region and outputs with
+CPU fallback disabled. A single plugin region does not prove a single GPU
+kernel, absence of internal host reads, device graph capture, or persistent
+encoded-weight residency.
+
+Do not select this strategy automatically from a Cached expert policy: claiming
+the whole graph may bind all banks and bypass the intended encoded-byte cache
+and CPU-miss behavior. Whole-layer admission must establish its own coarse
+capacity boundary, backing ownership and completion semantics before replacing
+that policy. Index validation must also stay in place unless a region-local
+proof establishes the live index range; having observed valid indices on a
+previous run is insufficient.
+
+The [Q4_0 whole-layer correctness qualification](../validation/whole-layer-mlx-moe-20261208/README.md)
+exercises this separate primary-plugin route on an actual Apple GPU. Its eager
+execution result is not evidence of capture or bounded whole-layer residency.
+
 ## Configuration
 
 Configure and initialize the Host CPU provider with the session's resources and

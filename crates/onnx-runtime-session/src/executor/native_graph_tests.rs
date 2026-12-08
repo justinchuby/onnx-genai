@@ -1311,3 +1311,114 @@ mod expert_dispatch_fixture;
 fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
     expert_dispatch_fixture::check_affine_expert_source(true, true);
 }
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_matches_unfused_reference() {
+    use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
+    let fixture = fixture_banks(
+        3,
+        64,
+        64,
+        [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+    );
+    let graph = fixture.graph;
+    let host = provider(Arc::new(WeightStore::new()));
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the production MLX library");
+    let ep = Arc::new(
+        crate::PluginExecutionProvider::new(path.into(), None, "mlx_whole_moe", "mlx", host)
+            .unwrap()
+            .without_cpu_fallback(),
+    );
+    let mut reference =
+        crate::InferenceSession::from_graph(unfused_reference(&graph, fixture.banks)).unwrap();
+    let mut target = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+        .execution_provider(ep)
+        .option("optimization", "basic")
+        .build()
+        .unwrap();
+    assert_eq!(
+        target.graph().nodes.len(),
+        1,
+        "one whole-layer device region is required"
+    );
+    assert!(
+        target
+            .graph()
+            .nodes
+            .values()
+            .all(crate::plugin_provider::is_plugin_fused_node)
+    );
+    let fused = target.graph().nodes.values().next().unwrap();
+    let source = crate::plugin_provider::plugin_shape_graph(fused)
+        .expect("inspect the actual compiled partition's retained source");
+    for (op, count) in [("TopK", 1), ("GroupedMatMul", 2), ("ReduceSum", 1)] {
+        assert_eq!(
+            source
+                .nodes
+                .values()
+                .filter(|node| node.op_type == op)
+                .count(),
+            count,
+            "the device partition must retain the complete {op} source contract"
+        );
+    }
+    for generation in 0..3 {
+        let inputs: Vec<_> = graph
+            .inputs
+            .iter()
+            .map(|&id| {
+                let value = graph.value(id);
+                let name = value.name.clone().unwrap();
+                let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+                let count = shape.iter().product::<usize>();
+                let tensor = if value.dtype == DataType::Float32 {
+                    let values: Vec<_> = (0..count)
+                        .map(|i| {
+                            if name == "router" {
+                                [
+                                    [4., 3., -2., 4., -2., 3., -2., 4., 3.],
+                                    [-2., 4., 3., 4., 3., -2., 4., -2., 3.],
+                                    [4., -2., 3., -2., 4., 3., 4., 3., -2.],
+                                ][generation][i]
+                            } else if name.starts_with('s') {
+                                0.01 * (1 + (i + generation) % 5) as f32
+                            } else {
+                                0.25 + (i % 7) as f32 * 0.03125 + generation as f32 * 0.015625
+                            }
+                        })
+                        .collect();
+                    Tensor::from_f32(&shape, &values).unwrap()
+                } else {
+                    // Valid GGUF Q4_0 blocks: f16 scale followed by packed nibbles.
+                    let mut bytes = Vec::with_capacity(count);
+                    for block in 0..count / 18 {
+                        bytes.extend_from_slice(&0x1800u16.to_le_bytes());
+                        for k in 0..16 {
+                            let low = 9 + (block + k + generation) % 3;
+                            let high = 9 + (block + k + generation + 1) % 3;
+                            bytes.push(((high << 4) | low) as u8);
+                        }
+                    }
+                    assert_eq!(bytes.len(), count);
+                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                };
+                (name, tensor)
+            })
+            .collect();
+        let borrowed: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
+        let expected = reference.run(&borrowed).unwrap();
+        let actual = target.run(&borrowed).unwrap();
+        let expected = expected[0].to_vec_f32();
+        let actual = actual[0].to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        assert!(expected.iter().any(|v| v.abs() > 1e-3));
+        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                a.is_finite() && (a - e).abs() <= 2e-5 * e.abs().max(1.),
+                "generation={generation} output[{i}] actual={a} expected={e}"
+            );
+        }
+    }
+}
