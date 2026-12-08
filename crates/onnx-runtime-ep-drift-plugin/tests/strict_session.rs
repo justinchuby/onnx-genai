@@ -16715,6 +16715,8 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
         1.000_976_6,
         -0.000_061_035_156,
     ];
+    let mut fp16_bits = floats.map(|x| half::f16::from_f32(x).to_bits());
+    fp16_bits[14..].copy_from_slice(&[0x7c01, 0xfd55]);
     let integers = [
         0_i32,
         -1,
@@ -16756,9 +16758,9 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
                     .iter()
                     .flat_map(|x| x.to_le_bytes())
                     .collect(),
-                DataType::Float16 => floats[..count]
+                DataType::Float16 => fp16_bits[..count]
                     .iter()
-                    .flat_map(|&x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                    .flat_map(|x| x.to_le_bytes())
                     .collect(),
                 DataType::BFloat16 => floats[..count]
                     .iter()

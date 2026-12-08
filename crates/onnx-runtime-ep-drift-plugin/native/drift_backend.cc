@@ -7889,6 +7889,7 @@ TensorHandle UnpackFloat16Words(GpuModelBuilder &builder,
     uint widened = sign;
     if (exponent == 31u) {
       widened = sign | 0x7f800000u | (fraction << 13u);
+      if (fraction != 0u) widened |= 0x00400000u;
     } else if (exponent != 0u) {
       widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
     } else if (fraction != 0u) {

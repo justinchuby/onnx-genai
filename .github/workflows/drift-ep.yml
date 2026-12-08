@@ -102,10 +102,13 @@ jobs:
         run: |
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libonnx_runtime_ep_drift_plugin.so"
-          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
-            --test strict_session -- strict_session --exact --ignored --nocapture \
-            | tee drift-artifacts/strict-session.log
-          grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+          for test in strict_session strict_numeric_cast; do
+            log="drift-artifacts/${test//_/-}.log"
+            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+              --test strict_session -- "$test" --exact --ignored --nocapture \
+              | tee "$log"
+            grep -F '1 passed; 0 failed' "$log"
+          done
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib
