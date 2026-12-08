@@ -246,9 +246,25 @@ impl Module for PooledKeyIndexer {
             || tail.shape[1].as_const() != Some(self.config.group_size as i64)
             || tail.shape[2].as_const() != Some(self.raw_width as i64)
         {
-            return Err(invalid(
-                "pooled indexer expects configured dtype hidden[B,S,H], actual cos/sin[B or1,S,R], pooled[B,P,D] and raw tail[B,G,D+2R]",
-            ));
+            return Err(invalid(format!(
+                "pooled indexer expects configured dtype {:?} hidden[B,S,{}], actual cos/sin[B or1,S,{}], pooled[B,P,{}] and raw tail[B,{},{}]; got hidden={:?}{:?}, cos={:?}{:?}, sin={:?}{:?}, pooled={:?}{:?}, tail={:?}{:?}; preserve each input's actual batch/query axes and configured widths rather than equating independent unknown dimensions",
+                self.config.dtype,
+                self.config.hidden,
+                self.config.rotary_width,
+                self.config.head_width,
+                self.config.group_size,
+                self.raw_width,
+                hidden.dtype,
+                hidden.shape,
+                cos.dtype,
+                cos.shape,
+                sin.dtype,
+                sin.shape,
+                old.dtype,
+                old.shape,
+                tail.dtype,
+                tail.shape,
+            )));
         }
         if hidden.shape[1].as_const() == Some(0) {
             return Err(invalid(

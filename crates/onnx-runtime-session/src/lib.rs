@@ -58,7 +58,7 @@ pub use external_tensor_binding::ExternalTensorBinding;
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
-pub use plugin_provider::{PluginExecutionProvider, is_plugin_fused_node};
+pub use plugin_provider::{PluginExecutionProvider, is_plugin_fused_node, plugin_shape_graph};
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
     PendingHostTensor, PersistentInputBacking, Tensor, cpu_allocator,

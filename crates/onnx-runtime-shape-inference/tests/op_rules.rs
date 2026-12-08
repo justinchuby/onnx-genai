@@ -2561,24 +2561,33 @@ fn add_symbolic_vs_concrete_prefers_concrete() {
 }
 
 #[test]
-fn add_two_distinct_symbols_keeps_named_representative() {
-    // Broadcasting a data-dependent/anonymous symbol (high-range id, as minted
-    // by inference for an unresolved extent) against a named graph symbol
-    // (low-range id) must re-unify onto the *named* one — never a fresh symbol
-    // — so the session can bind it. This is the invariant that keeps a
-    // `Shape`-driven `Expand`/`Add` chain resolvable end-to-end.
-    let named = sym(1);
-    let anon = sym(0x8000_0000);
+fn add_distinct_unknown_symbols_preserves_independent_cardinalities() {
+    let named = SymbolId(1);
+    let anonymous = SymbolId(0x8000_0000);
     let n = node("Add", 2, 1);
-    // Order-independent: named wins whether it is the left or the right operand.
-    let outs = run(
-        &n,
-        vec![f32in(vec![anon.clone()]), f32in(vec![named.clone()])],
-        13,
-    );
-    assert_eq!(out_shape(&outs), vec![named.clone()]);
-    let outs = run(&n, vec![f32in(vec![named.clone()]), f32in(vec![anon])], 13);
-    assert_eq!(out_shape(&outs), vec![named]);
+    let registry = InferenceRegistry::default_registry();
+    let imports = HashMap::from([(String::new(), 13)]);
+    for (a, b) in [(named, anonymous), (anonymous, named)] {
+        let mut interner = SymbolInterner::new(anonymous.0 + 1);
+        let outputs = registry
+            .infer_node(
+                &n,
+                &imports,
+                vec![
+                    f32in(vec![DimExpr::symbol(a)]),
+                    f32in(vec![DimExpr::symbol(b)]),
+                ],
+                MergePolicy::Strict,
+                &mut interner,
+            )
+            .unwrap();
+        let fresh = out_shape(&outputs)[0].as_symbol().unwrap();
+        assert_ne!(fresh, named);
+        assert_ne!(fresh, anonymous);
+        assert!(interner.unifications().is_empty());
+        assert!(interner.derivations().contains(&(fresh, named)));
+        assert!(interner.derivations().contains(&(fresh, anonymous)));
+    }
 }
 
 #[test]
@@ -6971,7 +6980,7 @@ fn einsum_ellipsis_uses_the_inference_context_lineage_chokepoint() {
     imports.insert(String::new(), 12);
     let anonymous = SymbolId(0x8000_0001);
     let named = SymbolId(7);
-    let mut interner = SymbolInterner::new(0x8000_0000);
+    let mut interner = SymbolInterner::new(anonymous.0 + 1);
     let output = reg
         .infer_node(
             &node,
@@ -6984,8 +6993,14 @@ fn einsum_ellipsis_uses_the_inference_context_lineage_chokepoint() {
             &mut interner,
         )
         .unwrap();
-    assert_eq!(out_shape(&output), vec![DimExpr::symbol(named), c(3)]);
-    assert_eq!(interner.unifications(), &[(anonymous, named)]);
+    let shape = out_shape(&output);
+    assert_eq!(shape[1], c(3));
+    let fresh = shape[0].as_symbol().unwrap();
+    assert_ne!(fresh, anonymous);
+    assert_ne!(fresh, named);
+    assert!(interner.unifications().is_empty());
+    assert!(interner.derivations().contains(&(fresh, anonymous)));
+    assert!(interner.derivations().contains(&(fresh, named)));
 }
 
 #[test]

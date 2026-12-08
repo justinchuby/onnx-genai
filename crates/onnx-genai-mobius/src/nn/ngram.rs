@@ -157,12 +157,24 @@ impl Module for NGramLookup {
             &[(&input.past_tokens).into(), (&input.token_ids).into()],
             &[("axis", Attribute::Int(1))],
         )?;
+        let query_shape = op.shape(&input.token_ids)?;
+        let history_shape = op.shape(&input.past_tokens)?;
         let present_tokens = slice_tokens(op, &history, -context, i64::MAX)?;
+        // The source history has exactly context entries, so its trailing
+        // context rows retain the original history geometry for every chunk.
+        let present_tokens = op.reshape(&present_tokens, &history_shape)?;
         let mut shifts = vec![input.token_ids.clone()];
         let mut valid: Option<Value> = None;
         for shift in 1..self.size {
             let shift = shift as i64;
             let previous = slice_tokens(op, &history, context - shift, -shift)?;
+            // history has context+S positions and 1 <= shift <= context:
+            // [context-shift : context+S-shift] contains exactly S positions.
+            // Express that actual extent through the current input's Shape;
+            // a symbolic Slice with negative ends cannot infer this identity.
+            // Reshape checks the live element count instead of asserting that
+            // unrelated unknown dimensions happen to have equal identities.
+            let previous = op.reshape(&previous, &query_shape)?;
             let is_eos = op.onnx(
                 "Equal",
                 &[(&previous).into(), Input::I64(self.eos_token)],

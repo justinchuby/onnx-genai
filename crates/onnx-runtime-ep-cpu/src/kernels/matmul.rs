@@ -1967,7 +1967,7 @@ fn gemm_bt_block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k: usize, n:
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if rows >= 4 && n >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+    if (rows >= 4 || n >= 4) && std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection and the caller's exact matrix extents;
         // each tile reads immutable inputs and exclusively overwrites its C tile.
         unsafe { gemm_bt_neon::block(a, bt, c, rows, k, n) };
