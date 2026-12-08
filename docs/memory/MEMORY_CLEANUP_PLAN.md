@@ -4877,3 +4877,14 @@ currency or per-expert admission API is introduced. Standard intermediate
 lifetimes and independent projection caches still apply; this is not a
 whole-layer loan, device residency, selective paging or overlap implementation.
 Validation: `docs/validation/authored-softmax-first-placement-20261208.md`.
+
+
+### Constant-time expert program hits
+
+Replace repeated compiled-program queue scans and middle removal with dense
+expert-ID lookup and fixed recency links. Preserve snapshot pinning, fractional
+CPU miss sharing, source invalidation and eviction-before-compile failure
+behavior. Only cold victim search scans retained entries. The index is cold
+O(E) metadata (absent at capacity zero), not a new resource account or a hard
+process/device memory ceiling. Ordinary source ownership validation is unchanged.
+Validation: `docs/validation/expert-cache-index-20261208.md`.
