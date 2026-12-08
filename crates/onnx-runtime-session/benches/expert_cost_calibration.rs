@@ -38,6 +38,7 @@ struct Config {
     warmup: usize,
     arena_bytes: usize,
     cache_bytes: Option<u64>,
+    eligible: Vec<usize>,
     output: PathBuf,
     trace: Option<PathBuf>,
     plugin: Option<PathBuf>,
@@ -68,6 +69,7 @@ impl Config {
             warmup: 3,
             arena_bytes: 64 << 20,
             cache_bytes: None,
+            eligible: vec![1],
             output: PathBuf::new(),
             trace: None,
             plugin: None,
@@ -101,12 +103,19 @@ impl Config {
                 "--cache-mib" => {
                     c.cache_bytes = Some(u64::try_from(product(&[number()?, 1 << 20])?)?)
                 }
+                "--eligible-experts" => {
+                    c.eligible = value.split(',').enumerate().map(|(index, id)| {
+                        id.parse::<usize>().map_err(|error| reject(format!(
+                            "--eligible-experts entry {index} {id:?} is not a nonnegative expert ID: {error}; supply distinct ascending comma-separated IDs"
+                        )))
+                    }).collect::<Result<Vec<_>>>()?;
+                }
                 "--output" => c.output = value.into(),
                 "--trace" => c.trace = Some(value.into()),
                 "--plugin" => c.plugin = Some(value.into()),
                 _ => {
                     return Err(reject(format!(
-                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH] [--cache-mib N]"
+                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH] [--cache-mib N] [--eligible-experts ID,ID,...]"
                     )));
                 }
             }
@@ -141,6 +150,11 @@ impl Config {
         {
             return Err(reject(
                 "rows must be positive and divisible by 4; hidden/intermediate positive multiples of 16; iterations/warmup/arena-mib positive",
+            ));
+        }
+        if c.eligible.is_empty() || c.eligible.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(reject(
+                "--eligible-experts must be nonempty, distinct and ascending; supply comma-separated source expert IDs",
             ));
         }
         if c.cache_bytes == Some(0) {
@@ -205,6 +219,15 @@ impl Config {
             ));
         }
         Ok(c)
+    }
+    fn targets(&self, expert: usize) -> bool {
+        self.arm == "mlx" && self.eligible.binary_search(&expert).is_ok()
+    }
+    fn eligible_rows(&self, populations: &std::collections::BTreeMap<usize, usize>) -> usize {
+        self.eligible
+            .iter()
+            .map(|id| populations.get(id).copied().unwrap_or(0))
+            .sum()
     }
 }
 struct Files(PathBuf);
@@ -281,6 +304,20 @@ fn data(c: &Config) -> Result<Data> {
             Tensor::from_raw(v.dtype, shape, &values)?
         };
         inputs.push((name, tensor));
+    }
+    let experts = inputs
+        .iter()
+        .find(|(name, _)| name == "w1")
+        .and_then(|(_, tensor)| tensor.shape.first())
+        .copied()
+        .ok_or_else(|| {
+            reject("fixture gate bank has no expert dimension; preserve the complete source bank")
+        })?;
+    if c.eligible.last().is_some_and(|&id| id >= experts) {
+        return Err(reject(format!(
+            "--eligible-experts {:?} exceeds source bank with {experts} experts; supply IDs below {experts}",
+            c.eligible
+        )));
     }
     Ok(Data {
         graph: f.graph,
@@ -608,6 +645,7 @@ struct Workload {
     route: String,
     inputs: [Vec<(String, Tensor)>; 2],
     expected: [Vec<f32>; 2],
+    populations: [std::collections::BTreeMap<usize, usize>; 2],
 }
 fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Workload> {
     let mut local = c.clone();
@@ -642,6 +680,7 @@ fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Worklo
         runtime_inputs(&data, &local, 1)?,
     ];
     let mut expected = Vec::new();
+    let mut populations = Vec::new();
     for runtime in &inputs {
         let args = data
             .inputs
@@ -657,18 +696,20 @@ fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Worklo
             })
             .collect::<Vec<_>>();
         let output = oracle.run(&args)?;
+        let mut counts = std::collections::BTreeMap::new();
+        for id in output[selected].to_vec_i64() {
+            let expert = usize::try_from(id).map_err(|_| {
+                reject("independent TopK oracle returned an invalid negative expert ID")
+            })?;
+            *counts.entry(expert).or_insert(0usize) += 1;
+        }
         let expected_rows = if route == "dense" { rows } else { rows / 4 };
-        if output[selected]
-            .to_vec_i64()
-            .iter()
-            .filter(|&&e| e == 1)
-            .count()
-            != expected_rows
-        {
+        if counts.get(&1).copied().unwrap_or(0) != expected_rows {
             return Err(reject(
                 "independent standard TopK row population disagrees with requested route",
             ));
         }
+        populations.push(counts);
         let reference = output[0].to_vec_f32();
         let peak = reference.iter().map(|v| v.abs()).fold(0f32, f32::max);
         if reference.is_empty()
@@ -700,6 +741,9 @@ fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Worklo
         rows,
         route: route.into(),
         inputs,
+        populations: populations
+            .try_into()
+            .map_err(|_| reject("oracle must produce exactly A/B route populations"))?,
         expected: expected
             .try_into()
             .map_err(|_| reject("oracle must produce exactly A/B references"))?,
@@ -814,7 +858,8 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
         } else {
             ExpertPlacementPolicy::EstimatedCosts { cpu, target }
         };
-        let provider = host.fork_with_expert_body_provider(plugin, vec![1], placement)?;
+        let provider =
+            host.fork_with_expert_body_provider(plugin, c.eligible.clone(), placement)?;
         (provider, resources)
     };
     let builder = InferenceSession::builder()
@@ -1130,7 +1175,8 @@ fn execute(c: &Config) -> Result<Value> {
                 .iter()
                 .filter(|e| e.name == "cpu.expert.fragment")
                 .collect::<Vec<_>>();
-            let expected_groups = if workload.route == "dense" { 2 } else { 3 };
+            let populations = &workload.populations[variant];
+            let expected_groups = populations.len();
             if decisions.len() != expected_groups || fragments.is_empty() {
                 return Err(reject(
                     "Full qualification must contain one complete-group decision per active expert and real fragment spans; check expert-cost-calibration feature",
@@ -1157,6 +1203,10 @@ fn execute(c: &Config) -> Result<Value> {
                 let expert = args["expert"]
                     .as_u64()
                     .ok_or_else(|| reject("group decision missing expert"))?;
+                let expert = usize::try_from(expert)?;
+                let expected_rows = populations.get(&expert).ok_or_else(|| {
+                    reject("group decision names an expert absent from independent TopK results")
+                })?;
                 if !seen.insert(expert) {
                     return Err(reject("duplicate group decision in one successful Run"));
                 }
@@ -1174,27 +1224,24 @@ fn execute(c: &Config) -> Result<Value> {
                         sum.checked_add(e.args.as_ref()?.get("rows")?.as_u64()?)
                     })
                     .ok_or_else(|| reject("invalid fragment rows"))?;
-                if args["rows"] != json!(rows) || args["fragments"] != json!(actual.len()) {
+                if args["rows"] != json!(rows)
+                    || args["fragments"] != json!(actual.len())
+                    || rows != *expected_rows as u64
+                {
                     return Err(reject(
                         "complete group decision rows/fragments disagree with actual synchronous fragment spans",
                     ));
                 }
-                if args["target"] != json!(expert == 1 && c.arm == "mlx") {
+                if args["target"] != json!(c.targets(expert)) {
                     return Err(reject(
-                        "complete-group target differs from explicit forcing policy; only eligible expert1 may use the target in the MLX arm",
+                        "complete-group target differs from the declared eligible set; increase the cache budget to fit active eligible experts or correct the requested placement",
                     ));
                 }
-                if expert == 1 {
-                    selected_rows = usize::try_from(rows)?;
+                if c.eligible.binary_search(&expert).is_ok() {
+                    selected_rows += usize::try_from(rows)?;
                 }
             }
-            if selected_rows
-                != if workload.route == "dense" {
-                    workload.rows
-                } else {
-                    workload.rows / 4
-                }
-            {
+            if selected_rows != c.eligible_rows(populations) {
                 return Err(reject(
                     "actual eligible group rows disagree with independent TopK population",
                 ));
@@ -1212,7 +1259,8 @@ fn execute(c: &Config) -> Result<Value> {
                 let expert = args["expert"]
                     .as_u64()
                     .ok_or_else(|| reject("fragment missing expert identity"))?;
-                if args["target"] != json!(expert == 1 && c.arm == "mlx") {
+                let expert = usize::try_from(expert)?;
+                if args["target"] != json!(c.targets(expert)) {
                     return Err(reject(
                         "actual fragment target differs from explicit forcing policy; forced CPU and all ineligible experts must remain CPU",
                     ));
@@ -1224,7 +1272,7 @@ fn execute(c: &Config) -> Result<Value> {
                     ))
                     .or_default() += 1;
             }
-            qualification_runs.push(json!({"run_index":index,"phase":phase,"iteration":iteration,"variant":variant,"rows":workload.rows,"route":workload.route,"group_decisions":decisions.iter().map(|e|e.args.as_ref()).collect::<Vec<_>>(),"fragment_histogram":histogram,"resources_after_run":session.snapshot()?}));
+            qualification_runs.push(json!({"run_index":index,"phase":phase,"iteration":iteration,"variant":variant,"rows":workload.rows,"route":workload.route,"eligible_rows":selected_rows,"group_decisions":decisions.iter().map(|e|e.args.as_ref()).collect::<Vec<_>>(),"fragment_histogram":histogram,"resources_after_run":session.snapshot()?}));
         }
         if events.dropped() != 0 {
             return Err(reject(
@@ -1252,7 +1300,9 @@ fn execute(c: &Config) -> Result<Value> {
     .into_iter()
     .map(|name| (name, std::env::var(name).ok()))
     .collect::<std::collections::BTreeMap<_, _>>();
-    let mut result = json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":if c.cache_bytes.is_some() {"cached eligible expert1; CPU arm has a one-byte budget (zero complete experts), MLX arm uses declared encoded-byte budget; no fitted costs"} else {"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs"},"scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required" });
+    let mut result = json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_rows":c.eligible_rows(&current.populations[0]),"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":if c.cache_bytes.is_some() {"cached declared eligible set; CPU arm has a one-byte budget (zero complete experts), MLX arm uses declared encoded-byte budget; no fitted costs"} else {"explicit zero/nonzero forcing coefficients over declared eligible experts; not fitted costs"},"scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required" });
+    result["eligible_experts"] = json!(c.eligible);
+    result["route_populations"] = json!(current.populations);
     result["placement"] = json!(if c.cache_bytes.is_some() {
         "cached"
     } else {
