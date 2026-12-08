@@ -299,13 +299,14 @@ impl ExpertCache {
         }
         Ok(())
     }
-    pub(crate) fn program(
+    pub(crate) fn with_program(
         &mut self,
         source: &ExpertTensorProgram,
         expert: usize,
         target: &dyn ExecutionProvider,
         context: &ExpertProgramContext,
-    ) -> Result<&dyn Kernel> {
+        run: impl FnOnce(&dyn Kernel) -> Result<()>,
+    ) -> Result<()> {
         if !self.ready || !self.protected.get(expert).copied().unwrap_or(false) {
             return Err(fail(format!(
                 "expert {expert} has no complete cached-target placement in this route snapshot; retain its prepared source selection"
@@ -313,6 +314,7 @@ impl ExpertCache {
         }
         if self.entries.contains(expert) {
             self.entries.touch(expert);
+            run(self.entries.kernel(expert))
         } else {
             if self.entries.len == self.capacity {
                 let victim = self.entries.victim(&self.protected).ok_or_else(|| fail("expert cache cannot evict a currently selected target program; prepare a capacity-bounded complete route plan"))?;
@@ -337,9 +339,13 @@ impl ExpertCache {
                         target.name()
                     ))
                 })?;
+            // Complete actual preparation and synchronous execution before
+            // publishing a cold program. Error or unwind drops this local owner;
+            // backend completion/quarantine remains the backend's responsibility.
+            run(kernel.as_ref())?;
             self.entries.insert(expert, kernel);
+            Ok(())
         }
-        Ok(self.entries.kernel(expert))
     }
 
     fn graph(&self, source: &ExpertTensorProgram, expert: usize) -> Result<Graph> {

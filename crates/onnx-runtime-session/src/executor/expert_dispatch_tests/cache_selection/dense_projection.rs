@@ -755,3 +755,39 @@ fn dense_cached_programs_survive_row_rebinding_and_workspace_replanning() {
 fn dense_cached_programs_survive_row_rebinding_on_real_mlx() {
     row_shape_rebinding(true);
 }
+
+#[test]
+fn dense_cold_warmup_failures_do_not_retain_programs() {
+    for transposed in [false, true] {
+        for failure in [
+            ColdFailure::Preparation,
+            ColdFailure::Execution,
+            ColdFailure::Unwind,
+        ] {
+            let source = fixture(1, 2, transposed, true);
+            let (mut session, observation) =
+                configured(source.graph.clone(), 2 * source.expert_bytes(), 0., 1);
+            compare(&mut session, &source, 1, 2, &[1, 2], None, None);
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
+            assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 3);
+            let x = Tensor::from_f32(&[1, DEPTH], &activation(1)).unwrap();
+            let routes = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
+            injected_target_failure(
+                &mut session,
+                &observation,
+                failure,
+                &[("x", &x), ("routes", &routes)],
+            );
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 4);
+            assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 2);
+            compare(&mut session, &source, 1, 2, &[1, 2], None, None);
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 5);
+            compare(&mut session, &source, 1, 2, &[0, 1], None, None);
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 6);
+            compare(&mut session, &source, 1, 2, &[0, 1], None, None);
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 6);
+            drop(session);
+            assert_eq!(observation.live_bodies.load(Ordering::Relaxed), 0);
+        }
+    }
+}
