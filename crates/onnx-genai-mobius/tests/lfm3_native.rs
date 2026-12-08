@@ -1,0 +1,604 @@
+//! Original GGUF -> Native CPU versus independent scalar token-step LFM3.
+use onnx_genai_metadata::SequenceInputKind;
+use onnx_genai_mobius::gguf::{self, BuildOptions};
+use onnx_runtime_ir::DataType;
+use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
+use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
+#[path = "support/admitted_gguf_source.rs"]
+mod source;
+#[path = "support/build_gguf_lora.rs"]
+mod wire;
+
+const H: usize = 32;
+const VOCAB: usize = 11;
+const FF: usize = 32;
+const EPS: f32 = 1e-5;
+const KERNEL: usize = 3;
+const WINDOW: usize = 2;
+const IDS: [i64; 5] = [2, 7, 1, 8, 3];
+const POSITIONS: [i64; 5] = [1, 2, 3, 4, 5];
+
+struct Fixture {
+    facts: Vec<wire::Fact>,
+    wire: Vec<wire::Tensor>,
+    values: BTreeMap<String, Vec<f32>>,
+    packed: bool,
+}
+
+fn array(key: &str, dtype: u32, count: usize, data: impl IntoIterator<Item = u8>) -> wire::Fact {
+    let mut body = dtype.to_le_bytes().to_vec();
+    body.extend((count as u64).to_le_bytes());
+    body.extend(data);
+    (key.into(), 9, body)
+}
+
+impl Fixture {
+    fn new(packed: bool) -> Self {
+        let u = |key: &str, n: usize| (format!("lfm3.{key}"), 4, (n as u32).to_le_bytes().to_vec());
+        let f = |key: &str, n: f32| (format!("lfm3.{key}"), 6, n.to_le_bytes().to_vec());
+        let mut fixture = Self {
+            facts: vec![
+                ("general.architecture".into(), 8, wire::string("lfm3")),
+                u("block_count", 3),
+                u("context_length", 64),
+                u("embedding_length", H),
+                u("feed_forward_length", FF),
+                u("attention.head_count", 2),
+                array(
+                    "lfm3.attention.head_count_kv",
+                    4,
+                    3,
+                    [0u32, 1, 1].into_iter().flat_map(u32::to_le_bytes),
+                ),
+                array("lfm3.attention.sliding_window_pattern", 7, 3, [0, 0, 1]),
+                u("attention.sliding_window", WINDOW),
+                u("attention.key_length", 4),
+                u("attention.value_length", 4),
+                u("attention.key_length_swa", 6),
+                u("attention.value_length_swa", 6),
+                u("rope.dimension_count", 4),
+                f("rope.freq_base", 81.),
+                f("rope.freq_base_swa", 16.),
+                f("attention.layer_norm_rms_epsilon", EPS),
+                u("shortconv.l_cache", KERNEL),
+            ],
+            wire: vec![],
+            values: BTreeMap::new(),
+            packed,
+        };
+        if packed {
+            fixture.facts.push((
+                "general.quantization_version".into(),
+                4,
+                2u32.to_le_bytes().to_vec(),
+            ));
+        }
+        fixture.add("token_embd.weight", &[VOCAB, H], false);
+        if !packed {
+            fixture.add("output.weight", &[VOCAB, H], false);
+        }
+        fixture.add("output_norm.weight", &[H], true);
+        fixture.put("rope_freqs.weight", &[2], vec![0.7, 1.65], false);
+        for i in 0..3 {
+            let mut add = |role: &str, dims: &[usize], norm| {
+                fixture.add(&format!("blk.{i}.{role}.weight"), dims, norm)
+            };
+            add("attn_norm", &[H], true);
+            add("ffn_norm", &[H], true);
+            if i != 1 {
+                add("post_attention_norm", &[H], true);
+                add("post_ffw_norm", &[H], true);
+            }
+            add("ffn_gate", &[FF, H], false);
+            add("ffn_up", &[FF, H], false);
+            add("ffn_down", &[H, FF], false);
+            if i == 0 {
+                add("shortconv.conv", &[H, KERNEL], false);
+                add("shortconv.in_proj", &[3 * H, H], false);
+                add("shortconv.out_proj", &[H, H], false);
+            } else {
+                let width = if i == 1 { 4 } else { 6 };
+                if i == 1 {
+                    add("attn_q", &[2 * width, H], false);
+                    add("attn_k", &[width, H], false);
+                    add("attn_v", &[width, H], false);
+                } else {
+                    add("attn_qkv", &[4 * width, H], false);
+                }
+                add("attn_q_norm", &[width], true);
+                add("attn_k_norm", &[width], true);
+                add("attn_gate", &[2, H], false);
+                add("attn_output", &[H, 2 * width], false);
+            }
+        }
+        fixture
+    }
+
+    fn add(&mut self, name: &str, shape: &[usize], norm: bool) {
+        let salt = self.wire.len() as f32 + 1.;
+        let values = (0..shape.iter().product())
+            .map(|i| {
+                let i = i as f32;
+                let v = (i * 1.713 + salt * 0.77).sin() + 0.4 * (i * 0.543 - salt * 0.94).cos();
+                if norm { 0.91 + 0.12 * v } else { 0.18 * v }
+            })
+            .collect();
+        self.put(
+            name,
+            shape,
+            values,
+            self.packed && shape.len() == 2 && shape[1] == H,
+        );
+    }
+
+    fn put(&mut self, name: &str, shape: &[usize], mut values: Vec<f32>, packed: bool) {
+        let (kind, bytes) = if packed {
+            let mut bytes = vec![];
+            for row in values.chunks_exact_mut(32) {
+                let mut nibble = [0u8; 32];
+                for (i, x) in row.iter_mut().enumerate() {
+                    nibble[i] = ((*x * 32.).round() as i32 + 8).clamp(0, 15) as u8;
+                    *x = (f32::from(nibble[i]) - 8.) / 32.;
+                }
+                bytes.extend(0x2800u16.to_le_bytes()); // binary16 1/32
+                bytes.extend((0..16).map(|i| nibble[i] | nibble[i + 16] << 4));
+            }
+            (2, bytes)
+        } else {
+            (0, values.iter().flat_map(|v| v.to_le_bytes()).collect())
+        };
+        self.values.insert(name.into(), values);
+        self.wire.push((
+            name.into(),
+            kind,
+            shape.iter().map(|&n| n as u64).collect(),
+            bytes,
+        ));
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        wire::container(&self.facts, &self.wire)
+    }
+
+    fn weight(&self, layer: usize, role: &str) -> &[f32] {
+        &self.values[&format!("blk.{layer}.{role}.weight")]
+    }
+
+    fn expected(&self, end: usize, local_window: usize) -> BTreeMap<String, Vec<f32>> {
+        let mut outputs = BTreeMap::<String, Vec<f32>>::new();
+        let mut history = [[0.; KERNEL - 1]; H];
+        let mut cache: [[Vec<f32>; 2]; 2] = std::array::from_fn(|_| [vec![], vec![]]);
+        for (&id, &pos) in IDS.iter().zip(&POSITIONS).take(end) {
+            let embedding = &self.values["token_embd.weight"];
+            let mut x = embedding[id as usize * H..][..H].to_vec();
+            for i in 0..3 {
+                let norm = |role| self.weight(i, role);
+                let h = rms(&x, norm("attn_norm"));
+                let mut y = if i == 0 {
+                    let bcx = matvec(norm("shortconv.in_proj"), &h);
+                    let filter = norm("shortconv.conv");
+                    let conv = (0..H)
+                        .map(|j| {
+                            let bx = bcx[j] * bcx[2 * H + j];
+                            let ys = filter[j * KERNEL] * history[j][0]
+                                + filter[j * KERNEL + 1] * history[j][1]
+                                + filter[j * KERNEL + 2] * bx;
+                            history[j] = [history[j][1], bx];
+                            ys * bcx[H + j]
+                        })
+                        .collect::<Vec<_>>();
+                    matvec(norm("shortconv.out_proj"), &conv)
+                } else {
+                    let local = i == 2;
+                    let d = if local { 6 } else { 4 };
+                    let [q, k, v] = if local {
+                        let fused = matvec(norm("attn_qkv"), &h);
+                        [
+                            fused[..2 * d].to_vec(),
+                            fused[2 * d..3 * d].to_vec(),
+                            fused[3 * d..].to_vec(),
+                        ]
+                    } else {
+                        ["attn_q", "attn_k", "attn_v"].map(|role| matvec(norm(role), &h))
+                    };
+                    let rotate = |head: &[f32], gamma: &[f32]| {
+                        let mut r = rms(head, gamma);
+                        let base: f32 = if local { 16. } else { 81. };
+                        for j in 0..2 {
+                            let factor = if local {
+                                1.
+                            } else {
+                                self.values["rope_freqs.weight"][j]
+                            };
+                            let (s, c) =
+                                (pos as f32 * base.powf(-0.5 * j as f32) / factor).sin_cos();
+                            let (a, b) = (r[j], r[j + 2]);
+                            (r[j], r[j + 2]) = (a * c - b * s, b * c + a * s);
+                        }
+                        r
+                    };
+                    let [keys, vals] = &mut cache[i - 1];
+                    keys.extend(rotate(&k, norm("attn_k_norm")));
+                    vals.extend(v);
+                    let gate = matvec(norm("attn_gate"), &h);
+                    let context = q
+                        .chunks_exact(d)
+                        .zip(gate)
+                        .flat_map(|(qh, g)| {
+                            let qh = rotate(qh, norm("attn_q_norm"));
+                            let count = keys.len() / d;
+                            let start = if local {
+                                count.saturating_sub(local_window)
+                            } else {
+                                0
+                            };
+                            let scores: Vec<_> = keys
+                                .chunks_exact(d)
+                                .skip(start)
+                                .map(|key| dot(&qh, key) / (d as f32).sqrt())
+                                .collect();
+                            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let exp: Vec<_> = scores.iter().map(|s| (s - max).exp()).collect();
+                            let sum: f32 = exp.iter().sum();
+                            (0..d)
+                                .map(|j| {
+                                    exp.iter()
+                                        .zip(vals.chunks_exact(d).skip(start))
+                                        .map(|(p, row)| p / sum * row[j])
+                                        .sum::<f32>()
+                                        * sigmoid(g)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    matvec(norm("attn_output"), &context)
+                };
+                if i != 1 {
+                    y = rms(&y, norm("post_attention_norm"));
+                }
+                add_assign(&mut x, &y);
+                let ff_in = rms(&x, norm("ffn_norm"));
+                let f = matvec(norm("ffn_gate"), &ff_in)
+                    .into_iter()
+                    .zip(matvec(norm("ffn_up"), &ff_in))
+                    .map(|(g, up)| g * sigmoid(g) * up)
+                    .collect::<Vec<_>>();
+                let mut f = matvec(norm("ffn_down"), &f);
+                if i != 1 {
+                    f = rms(&f, norm("post_ffw_norm"));
+                }
+                add_assign(&mut x, &f);
+            }
+            let h = rms(&x, &self.values["output_norm.weight"]);
+            let output = self.values.get("output.weight").unwrap_or(embedding);
+            outputs
+                .entry("logits".into())
+                .or_default()
+                .extend(matvec(output, &h));
+            outputs
+                .entry("last_hidden_state".into())
+                .or_default()
+                .extend(h);
+        }
+        outputs.insert(
+            "present_state.0.shortconv".into(),
+            history.into_iter().flatten().collect(),
+        );
+        for (i, [k, v]) in cache.into_iter().enumerate() {
+            outputs.insert(format!("present.{}.key", i + 1), k);
+            outputs.insert(format!("present.{}.value", i + 1), v);
+        }
+        outputs
+    }
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1. / (1. + (-x).exp())
+}
+fn dot(x: &[f32], y: &[f32]) -> f32 {
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
+}
+fn matvec(w: &[f32], x: &[f32]) -> Vec<f32> {
+    w.chunks_exact(x.len()).map(|r| dot(r, x)).collect()
+}
+fn rms(x: &[f32], gamma: &[f32]) -> Vec<f32> {
+    let r = (dot(x, x) / x.len() as f32 + EPS).sqrt().recip();
+    x.iter().zip(gamma).map(|(x, g)| x * g * r).collect()
+}
+fn add_assign(x: &mut [f32], y: &[f32]) {
+    for (a, b) in x.iter_mut().zip(y) {
+        *a += b;
+    }
+}
+
+fn options() -> BuildOptions {
+    BuildOptions {
+        sequence_source: SequenceInputKind::TokenIds,
+        context_limit: NonZeroUsize::new(8),
+        cache_dtype: DataType::Float32,
+        max_layers: 64,
+        max_tensors: 512,
+        max_nodes: 4096,
+        max_inline_bytes: 65536,
+    }
+}
+
+#[test]
+fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weights() {
+    for packed in [false, true] {
+        let fixture = Fixture::new(packed);
+        let bytes = fixture.bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let original = source::open(&path);
+        let group = AdmittedGgufGroup::from_sources(
+            std::slice::from_ref(&original),
+            1,
+            bytes.len(),
+            || Ok(()),
+        )
+        .unwrap();
+        let built = gguf::build(&group, options()).unwrap();
+        assert_eq!(built.max_sequence_length, 8);
+        assert_eq!(built.decoder.state_groups.len(), 3);
+        assert!(
+            built
+                .decoder
+                .state_groups
+                .iter()
+                .all(|g| g.capabilities.cascade.len() == 2)
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(original)],
+            )
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        if packed {
+            assert!(
+                session
+                    .graph()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.op_type == "DequantizePackedGather")
+            );
+            assert!(
+                !session
+                    .graph()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.op_type == "DequantizePacked"),
+                "no full weight decode in the Native CPU graph"
+            );
+        }
+        let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+        let full = fixture.expected(IDS.len(), WINDOW);
+        let no_window = fixture.expected(IDS.len(), IDS.len());
+        assert!(
+            full["logits"]
+                .iter()
+                .zip(&no_window["logits"])
+                .any(|(a, b)| (a - b).abs() > 0.001),
+            "oracle must discriminate omission of the window"
+        );
+        for chunks in [&[5][..], &[2, 1, 2][..], &[1, 1, 1, 1, 1][..]] {
+            let mut carry = BTreeMap::from([(
+                "past_state.0.shortconv".to_owned(),
+                Tensor::zeros(DataType::Float32, vec![1, H, KERNEL - 1]).unwrap(),
+            )]);
+            for (i, d) in [(1, 4), (2, 6)] {
+                for role in ["key", "value"] {
+                    carry.insert(
+                        format!("past_key_values.{i}.{role}"),
+                        Tensor::zeros(DataType::Float32, vec![1, 1, 0, d]).unwrap(),
+                    );
+                }
+            }
+            let mut end = 0;
+            for &n in chunks {
+                let start = end;
+                end += n;
+                let ids = Tensor::from_i64(&[1, n], &IDS[start..end]).unwrap();
+                let pos = Tensor::from_i64(&[1, n], &POSITIONS[start..end]).unwrap();
+                let mut inputs = vec![("input_ids", &ids), ("position_ids", &pos)];
+                inputs.extend(carry.iter().map(|(k, t)| (k.as_str(), t)));
+                let actual: BTreeMap<_, _> = names
+                    .iter()
+                    .cloned()
+                    .zip(session.run(&inputs).unwrap())
+                    .collect();
+                let expected = fixture.expected(end, WINDOW);
+                assert_eq!(expected.len(), actual.len());
+                for (name, tensor) in actual {
+                    let e = &expected[&name];
+                    let e = match name.as_str() {
+                        "logits" => &e[start * VOCAB..],
+                        "last_hidden_state" => &e[start * H..],
+                        _ => &e[..],
+                    };
+                    let a = tensor.try_as_slice_f32().unwrap();
+                    assert_eq!(a.len(), e.len(), "{name}");
+                    for (i, (&a, &e)) in a.iter().zip(e).enumerate() {
+                        let tolerance = if packed { 0.025 } else { 0.0004 };
+                        assert!(
+                            (a - e).abs() <= tolerance * (1. + e.abs()),
+                            "{name}[{i}] at {start}..{end}, packed={packed}: Native {a}, scalar {e}"
+                        );
+                    }
+                    if let Some(state) = name.strip_prefix("present_state.") {
+                        carry.insert(format!("past_state.{state}"), tensor);
+                    } else if let Some(state) = name.strip_prefix("present.") {
+                        carry.insert(format!("past_key_values.{state}"), tensor);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
+    let inspect = |f: &Fixture| {
+        let bytes = f.bytes();
+        let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
+        gguf::inspect_headers(&index, options(), None)
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let mut noncausal = Fixture::new(false);
+    noncausal
+        .facts
+        .push(("lfm3.attention.causal".into(), 7, vec![0]));
+    assert!(inspect(&noncausal).contains("only causal text"));
+
+    let mut unpaired = Fixture::new(false);
+    unpaired
+        .wire
+        .retain(|t| t.0 != "blk.0.post_ffw_norm.weight");
+    assert!(
+        inspect(&unpaired)
+            .contains("both blk.0.post_attention_norm.weight and blk.0.post_ffw_norm.weight")
+    );
+
+    let mut bad_window = Fixture::new(false);
+    let field = bad_window
+        .facts
+        .iter_mut()
+        .find(|f| f.0.ends_with("sliding_window_pattern"))
+        .unwrap();
+    field.2[12] = 1;
+    assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
+}
+
+#[test]
+#[ignore = "requires the original LiquidAI LFM3-1.7B Q4_K_M checkpoint in LFM3_GGUF"]
+fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
+    let path = std::env::var_os("LFM3_GGUF").expect("set LFM3_GGUF to the original vendor file");
+    let original = source::open(std::path::Path::new(&path));
+    let group = AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&original),
+        1,
+        original.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let built = gguf::build(&group, options()).unwrap();
+    let state_shapes: BTreeMap<_, _> = built
+        .decoder
+        .state_groups
+        .iter()
+        .flat_map(|g| &g.ports)
+        .map(|p| {
+            use onnx_genai_metadata::TensorDimension;
+            let shape = p
+                .initializer
+                .as_ref()
+                .unwrap()
+                .contract
+                .shape
+                .iter()
+                .map(|d| match d {
+                    TensorDimension::Fixed(n) => usize::try_from(*n).unwrap(),
+                    _ => panic!("zero-state dimensions must be fixed for {}", p.input),
+                })
+                .collect();
+            (p.input.clone(), (p.output.clone(), shape))
+        })
+        .collect();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let mut counts = BTreeMap::new();
+    for (_, node) in session.graph().nodes.iter() {
+        *counts.entry(node.op_type.as_str()).or_insert(0) += 1;
+    }
+    assert_eq!(counts.get("BlockQuantizedMatMul"), Some(&154));
+    assert_eq!(counts.get("DequantizePackedGather"), Some(&1));
+    assert!(!counts.contains_key("DequantizePacked"));
+    let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+    let initial = || {
+        state_shapes
+            .iter()
+            .map(|(name, (_, shape)): (&String, &(String, Vec<usize>))| {
+                (
+                    name.clone(),
+                    Tensor::zeros(DataType::Float32, shape.clone()).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut turn = |tokens: &[i64], start: i64, carry: &BTreeMap<String, Tensor>| {
+        let ids = Tensor::from_i64(&[1, tokens.len()], tokens).unwrap();
+        let positions: Vec<_> = (start..start + tokens.len() as i64).collect();
+        let pos = Tensor::from_i64(&[1, tokens.len()], &positions).unwrap();
+        let mut inputs = vec![("input_ids", &ids), ("position_ids", &pos)];
+        inputs.extend(carry.iter().map(|(name, t)| (name.as_str(), t)));
+        names
+            .iter()
+            .cloned()
+            .zip(session.run(&inputs).unwrap())
+            .collect::<BTreeMap<_, _>>()
+    };
+    let prefill = turn(&[1000, 1007], 0, &initial());
+    let cached = state_shapes
+        .iter()
+        .map(|(input, (output, _))| (input.clone(), prefill[output].clone()))
+        .collect();
+    let decode = turn(&[1007], 2, &cached);
+    let full = turn(&[1000, 1007, 1007], 0, &initial());
+    for (name, tensor) in &decode {
+        let a = tensor.try_as_slice_f32().unwrap();
+        let f = full[name].try_as_slice_f32().unwrap();
+        let expected = if matches!(name.as_str(), "logits" | "last_hidden_state") {
+            &f[f.len() - a.len()..]
+        } else {
+            f
+        };
+        assert_eq!(a.len(), expected.len(), "{name}");
+        assert!(
+            a.iter()
+                .zip(expected)
+                .all(|(a, e)| a.is_finite() && e.is_finite()),
+            "{name}"
+        );
+        let max = a
+            .iter()
+            .zip(expected)
+            .map(|(a, e)| (a - e).abs())
+            .fold(0., f32::max);
+        assert!(
+            max <= 0.001,
+            "{name}: cached-vs-recomputed max absolute delta {max}"
+        );
+    }
+    // llama.cpp CPU b12970, same GGUF and token histories, F32 KV.
+    for (label, result, reference) in [
+        ("prefill", &prefill, 38362),
+        ("decode", &decode, 1007),
+        ("recomputed", &full, 1007),
+    ] {
+        let logits = result["logits"]
+            .try_as_slice_f32()
+            .unwrap()
+            .rchunks_exact(built.output_vocab)
+            .next()
+            .unwrap();
+        let (best, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(best, reference, "{label} greedy token");
+    }
+}
