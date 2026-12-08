@@ -4428,10 +4428,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             gemm_bt_neon::block_calls(),
-            before + 1,
-            "unit-row calls retain the existing portable route"
+            before + 2,
+            "four output columns use the NEON tile even with one input row"
         );
         assert_eq!(decode.map(f32::to_bits), [0x3fd9_6455; 4]);
+        let mut scalar = [f32::NAN];
+        gemm_bt_serial_with_backend(
+            &weights[..K],
+            &inputs[..K],
+            &mut scalar,
+            1,
+            K,
+            1,
+            CpuBackend::Generic,
+        )
+        .unwrap();
+        assert_eq!(scalar[0].to_bits(), 0x3fd9_6455);
+        assert_eq!(
+            gemm_bt_neon::block_calls(),
+            before + 2,
+            "a single output in both dimensions retains the portable route"
+        );
         assert_eq!(gemm_bt_neon::eight_row_tiles(), wide_before);
         let mut wide_weights = weights;
         wide_weights.resize(8 * K, 0.0);
@@ -4446,7 +4463,7 @@ mod tests {
             CpuBackend::Generic,
         )
         .unwrap();
-        assert_eq!(gemm_bt_neon::block_calls(), before + 2);
+        assert_eq!(gemm_bt_neon::block_calls(), before + 3);
         assert_eq!(
             gemm_bt_neon::eight_row_tiles(),
             wide_before + 1,
