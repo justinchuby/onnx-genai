@@ -151,7 +151,7 @@ async fn native_chat_bad_mixed_media_refuses_before_sse_and_allows_retry() {
     assert_eq!(props["modalities"]["vision"], true, "{props}");
     assert_eq!(props["modalities"]["audio"], true, "{props}");
     assert_eq!(props["total_slots"], 1, "{props}");
-    assert_eq!(props["endpoint_slots"], false, "{props}");
+    assert_eq!(props["endpoint_slots"], true, "{props}");
     let cache = router
         .clone()
         .oneshot(
@@ -162,7 +162,7 @@ async fn native_chat_bad_mixed_media_refuses_before_sse_and_allows_retry() {
         )
         .await
         .unwrap();
-    assert_eq!(cache.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(cache.status(), StatusCode::OK);
 
     let image = std::fs::read(fixtures.join("decision_images/black.png")).unwrap();
     let wav = onnx_genai_preprocess::audio::encode_wav_f32(&[0.0; 512], 16000, 1).unwrap();

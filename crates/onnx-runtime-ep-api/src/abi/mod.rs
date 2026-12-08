@@ -128,6 +128,59 @@ pub struct PluginExecutionPlan {
     kernels: Vec<Arc<PluginKernelShared>>,
 }
 
+/// A pinned native plugin image shared by one provider's compile and allocation paths.
+#[derive(Clone)]
+pub struct PluginLibrary {
+    path: std::path::PathBuf,
+    image: Arc<code::NativeCodeImage>,
+}
+
+impl PluginLibrary {
+    /// Open an explicitly configured plugin library and retain its original image.
+    ///
+    /// # Safety
+    /// The selected image and its native dependencies must be trusted and
+    /// implement the configured plugin ABI.
+    pub unsafe fn open(path: &Path) -> Result<Self> {
+        // SAFETY: the runtime loads this library as native code by explicit configuration.
+        let library = unsafe { libloading::Library::new(path) }.map_err(|err| {
+            EpError::EpLoadFailed {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "failed to open plugin dynamic library ({err}); fix by building the plugin dylib and passing the correct absolute path"
+                ),
+            }
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            image: code::NativeCodeImage::new(library),
+        })
+    }
+
+    /// Read the optional function-candidacy callback from the pinned image.
+    ///
+    /// # Safety
+    /// The returned callback must only be invoked under this ABI's contract
+    /// while a clone of this library remains live.
+    pub unsafe fn retain_model_function(&self) -> Option<RetainModelFunction> {
+        // SAFETY: the native plugin's optional symbol uses this versioned ABI.
+        let symbol = unsafe {
+            self.image
+                .library()
+                .get::<RetainModelFunction>(RETAIN_MODEL_FUNCTION_SYMBOL)
+        };
+        symbol.ok().map(|symbol| *symbol)
+    }
+
+    /// Discover the optional allocator from this already loaded plugin image.
+    pub fn shared_tensor_allocator(
+        &self,
+        registration: Option<&CStr>,
+    ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
+        shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
+    }
+}
+
 /// An ORT plugin EP loaded through its stable C ABI.
 ///
 /// Plugin EPs claim and compile *graphs*, rather than individual Rust
@@ -135,7 +188,7 @@ pub struct PluginExecutionPlan {
 /// declines individual-node dispatch; use [`PluginExecutionPlan::compile`] to
 /// query its graph-level capabilities and obtain runnable kernels.
 pub struct LegacyOrtEp {
-    inner: PluginRuntime,
+    _inner: PluginRuntime,
     name: String,
 }
 
@@ -175,7 +228,10 @@ impl LegacyOrtEp {
                 .and_then(|stem| stem.to_str())
                 .map_or_else(|| "legacy_ort_ep".into(), |stem| format!("legacy_{stem}"))
         });
-        Ok(Self { inner, name })
+        Ok(Self {
+            _inner: inner,
+            name,
+        })
     }
 }
 
@@ -284,10 +340,13 @@ impl PluginExecutionPlan {
         registration_name: Option<&CStr>,
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        // SAFETY: the execution provider library is explicitly configured as
+        // trusted native code, as required by the plugin compiler.
+        let library = unsafe { PluginLibrary::open(library_path.as_ref()) }?;
         Self::compile_with_device_label(
             graph,
             initializer_resolver,
-            library_path,
+            &library,
             registration_name,
             "plugin",
             host_provider,
@@ -299,7 +358,7 @@ impl PluginExecutionPlan {
     pub fn compile_with_device_label(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
-        library_path: impl AsRef<Path>,
+        library: &PluginLibrary,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
@@ -308,7 +367,7 @@ impl PluginExecutionPlan {
         Self::compile_checked(
             graph,
             initializer_resolver,
-            library_path.as_ref(),
+            library,
             registration_name,
             device_label.into(),
             host_provider,
@@ -322,7 +381,7 @@ impl PluginExecutionPlan {
     pub fn compile_tensor_body(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
-        library_path: impl AsRef<Path>,
+        library: &PluginLibrary,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
@@ -330,7 +389,7 @@ impl PluginExecutionPlan {
         let (mut claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
-            library_path.as_ref(),
+            library,
             registration_name,
             device_label.into(),
             host_provider,
@@ -345,7 +404,7 @@ impl PluginExecutionPlan {
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
-        library_path: &Path,
+        library: &PluginLibrary,
         registration_name: Option<&CStr>,
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
@@ -359,8 +418,8 @@ impl PluginExecutionPlan {
         }
         let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
-        let legacy = LegacyOrtEp::load_with_registration_name(library_path, registration_name)?;
-        let mut runtime = legacy.inner;
+        let library_path = &library.path;
+        let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
         let host = HostGraph::new(
             graph,
             host_provider.resource_domain().cloned(),

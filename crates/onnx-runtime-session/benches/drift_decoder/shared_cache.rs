@@ -74,28 +74,24 @@ impl SharedStep<'_> {
                 // SAFETY: previous retains the allocation for all runs. These bindings
                 // are read-only and previous is not simultaneously bound as an output.
                 bindings.push(unsafe {
-                    session.device_binding_from_external_memory(ExternalMemorySpec::input(
+                    session.device_binding_from_external_memory(ExternalMemorySpec::dense_input(
                         &input.name,
-                        None::<String>,
                         DataType::Float32,
-                        cache.shape().to_vec(),
-                        cache.shape().to_vec(),
-                        cache.as_ptr().cast(),
-                        cache.byte_len(),
+                        cache.shape(),
+                        cache,
                     ))?
                 });
             }
         }
         for (name, cache) in outputs.iter_mut() {
+            let shape = cache.shape().to_vec();
             // SAFETY: each output has a distinct allocation and the owner outlives the run.
             bindings.push(unsafe {
-                session.device_binding_from_external_memory(ExternalMemorySpec::output(
+                session.device_binding_from_external_memory(ExternalMemorySpec::dense_output(
                     name,
                     DataType::Float32,
-                    cache.shape().to_vec(),
-                    cache.shape().to_vec(),
-                    cache.as_mut_ptr().cast(),
-                    cache.byte_len(),
+                    &shape,
+                    cache,
                 ))?
             });
         }

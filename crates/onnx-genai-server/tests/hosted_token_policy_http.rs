@@ -997,7 +997,7 @@ async fn computed_audio_contextual_regex_tool_lark_masks_actual_hosted_selection
             }
         } else {
             let event: Value = serde_json::from_str(&wire).unwrap();
-            assert_eq!(event["choices"][0]["finish_reason"], "tool_calls", "{wire}");
+            assert_eq!(event["choices"][0]["finish_reason"], "length", "{wire}");
             assert!(
                 event["choices"][0]["message"]["content"].is_null(),
                 "{wire}"

@@ -1024,30 +1024,6 @@ impl NativeDecodeSession {
         Ok(rows)
     }
 
-    /// Bind caller-owned KV memory to this native decoder's executor.
-    ///
-    /// # Safety
-    /// The allocation must satisfy the device, alignment, lifetime and aliasing
-    /// contract of `InferenceSession::device_binding_from_external_memory`.
-    pub unsafe fn bind_external_kv(
-        &self,
-        spec: onnx_runtime_session::ExternalMemorySpec,
-    ) -> anyhow::Result<DeviceIoBinding> {
-        anyhow::ensure!(
-            spec.bind_input
-                && spec.output_name.is_none()
-                && self.kv_inputs.contains(&spec.input_name)
-                || !spec.bind_input
-                    && spec
-                        .output_name
-                        .as_ref()
-                        .is_some_and(|name| self.present_to_past.contains_key(name)),
-            "external KV binding must select exactly one declared past input or present output"
-        );
-        // SAFETY: the caller upholds the Session's external-memory contract.
-        Ok(unsafe { self.session.device_binding_from_external_memory(spec) }?)
-    }
-
     /// Execute a fixed-shape native plugin decoder with caller-owned KV state.
     ///
     /// All present ports must be bound. For a nonempty prefix, all past ports
@@ -1055,12 +1031,19 @@ impl NativeDecodeSession {
     /// buffers on success. This entry point leaves the decoder's internal KV
     /// history empty and can reuse the compiled executor with another prefix
     /// matching its input shape. Discard the output buffers if the step fails.
-    pub fn decode_with_external_kv(
+    ///
+    /// # Safety
+    /// All bound allocations must belong to the selected device and context.
+    /// The plugin must finish accessing them before returning even on failure.
+    pub unsafe fn decode_with_external_kv(
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
-        kv: &mut [DeviceIoBinding],
-    ) -> anyhow::Result<LogitsBatch> {
+        kv: &mut [onnx_runtime_session::ExternalTensorBinding<'_>],
+    ) -> anyhow::Result<(
+        LogitsBatch,
+        Vec<onnx_runtime_session::DeviceBindingTransferStats>,
+    )> {
         anyhow::ensure!(
             !token_ids.is_empty(),
             "external KV decode requires at least one token"
@@ -1086,9 +1069,10 @@ impl NativeDecodeSession {
         let mut inputs = std::collections::HashSet::new();
         let mut outputs = std::collections::HashSet::new();
         for binding in kv.iter() {
-            let (past, length) = if let Some(output) = binding.output_name() {
+            let (past, length) = if binding.is_output() {
+                let output = binding.name();
                 anyhow::ensure!(
-                    binding.input_name().is_empty() && outputs.insert(output),
+                    outputs.insert(output),
                     "external KV output '{output}' must be output-only and bound once"
                 );
                 (
@@ -1101,7 +1085,7 @@ impl NativeDecodeSession {
                     total_len,
                 )
             } else {
-                let past = binding.input_name();
+                let past = binding.name();
                 anyhow::ensure!(
                     self.kv_inputs.iter().any(|name| name == past) && inputs.insert(past),
                     "external KV input '{past}' must be a declared past port bound once"
@@ -1113,7 +1097,7 @@ impl NativeDecodeSession {
                 .with_context(|| {
                     format!("external KV port '{past}' has no resolved append contract")
                 })?
-                .validate_shape(past, binding.dtype, binding.logical_shape(), length)?;
+                .validate_shape(past, binding.dtype(), binding.shape(), length)?;
         }
         anyhow::ensure!(
             outputs.len() == self.present_to_past.len()
@@ -1137,10 +1121,12 @@ impl NativeDecodeSession {
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
             .collect();
-        let tensors = self
-            .session
-            .run_with_device_bindings(&step_inputs, kv)
-            .context("run native decoder with external KV bindings")?;
+        // SAFETY: the caller guarantees affinity and synchronous completion.
+        let (tensors, stats) = unsafe {
+            self.session
+                .run_with_external_tensor_bindings(&step_inputs, kv)
+        }
+        .context("run native decoder with external KV bindings")?;
         let logit_index = self
             .session
             .outputs()
@@ -1166,7 +1152,7 @@ impl NativeDecodeSession {
             false,
             NativeCpuForwardPurpose::Generation,
         )? {
-            NativeCpuDecodeResult::Logits(logits) => Ok(logits),
+            NativeCpuDecodeResult::Logits(logits) => Ok((logits, stats)),
             NativeCpuDecodeResult::Token(_) => unreachable!("full logits were requested"),
         }
     }

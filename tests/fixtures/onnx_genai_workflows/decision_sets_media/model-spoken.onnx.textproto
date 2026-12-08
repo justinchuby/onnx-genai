@@ -1,5 +1,5 @@
 ir_version: 11
-opset_import { domain: "" version: 18 }
+opset_import { domain: "" version: 24 }
 graph { name: "typed_set_attention_fixture"
 node { input: "tokens" input: "axis0" output: "flat_tokens" op_type: "Squeeze" }
 node { input: "embedding" input: "flat_tokens" output: "embedded" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }

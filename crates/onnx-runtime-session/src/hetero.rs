@@ -258,6 +258,12 @@ fn node_capability(graph: &Graph, node: &Node, provider: &dyn ExecutionProvider)
     provider.supports_op(node, opset, &shapes, &dtypes, &layouts)
 }
 
+fn executor_owns_node(node: &Node) -> bool {
+    crate::executor::is_control_flow_op(&node.op_type, &node.domain)
+        || crate::executor::is_container_op(&node.op_type, &node.domain)
+        || onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain)
+}
+
 /// Assign every node to the highest-priority provider that supports it.
 ///
 /// Returns an error naming the first node no provider can run, so placement
@@ -265,6 +271,12 @@ fn node_capability(graph: &Graph, node: &Node, provider: &dyn ExecutionProvider)
 fn assign_nodes(graph: &Graph, providers: &[ProviderPlacement]) -> Result<HashMap<NodeId, EpId>> {
     let mut placement = HashMap::new();
     for (node_id, node) in graph.nodes.iter() {
+        if let [provider] = providers
+            && executor_owns_node(node)
+        {
+            placement.insert(node_id, provider.ep);
+            continue;
+        }
         let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
         let matches = providers
             .iter()
@@ -335,6 +347,9 @@ fn unsupported_function_nodes(
 ) -> Result<Vec<NodeId>> {
     let mut out = Vec::new();
     for (node_id, node) in graph.nodes.iter() {
+        if providers.len() == 1 && executor_owns_node(node) {
+            continue;
+        }
         let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
         let (shapes, dtypes, layouts) = node_capability_inputs(graph, node);
         if providers.iter().any(|slot| {

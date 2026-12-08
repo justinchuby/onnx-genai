@@ -2302,6 +2302,9 @@ impl<'input> ExternalBindings<'input> {
     pub(super) fn into_scratch(mut self) -> ExternalBindings<'static> {
         for value in self.inputs.values_mut().chain(self.outputs.values_mut()) {
             value.backing_source = None;
+            if self.lifetime == RunBindingLifetime::Scoped {
+                value.ptr = 0;
+            }
         }
         ExternalBindings {
             lifetime: self.lifetime,

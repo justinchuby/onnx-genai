@@ -11,10 +11,19 @@ fn tiny_fixture() -> anyhow::Result<PathBuf> {
         .canonicalize()?)
 }
 
-fn cursor_fallback_fixture() -> anyhow::Result<PathBuf> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/tiny-llm-cursor-fallback")
-        .canonicalize()?)
+fn cursor_fallback_fixture() -> anyhow::Result<tempfile::TempDir> {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-cursor-fallback");
+    let package = tempfile::tempdir()?;
+    for name in [
+        "inference_metadata.yaml",
+        "manifest.json",
+        "model.onnx.textproto",
+        "tokenizer.json",
+    ] {
+        std::fs::copy(source.join(name), package.path().join(name))?;
+    }
+    Ok(package)
 }
 
 fn priority_config() -> EngineConfig {
@@ -49,7 +58,8 @@ fn cursor_ineligible_topology_dispatches_through_generic_generation() -> anyhow:
         engine.generate_in_session(session, request.clone())?
     };
 
-    let mut engine = Engine::from_dir(&cursor_fallback_fixture()?, priority_config())?;
+    let package = cursor_fallback_fixture()?;
+    let mut engine = Engine::from_dir(package.path(), priority_config())?;
     let session = engine.create_session()?;
     let results = engine.drive_prioritized_requests(vec![PrioritizedGenerateRequest {
         session_id: session,

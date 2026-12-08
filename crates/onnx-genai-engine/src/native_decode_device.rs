@@ -226,21 +226,6 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
 
-    use crate::native_decode::NativeExternalKvBuffer;
-    use onnx_runtime_ep_drift_plugin::shared_tensor::SharedTensor;
-    use std::{ffi::c_void, ptr::NonNull};
-
-    // SAFETY: the native Metal handle owns a distinct, stable allocation.
-    unsafe impl NativeExternalKvBuffer for SharedTensor {
-        fn address(&self) -> NonNull<c_void> {
-            NonNull::new(self.as_ptr().cast()).expect("shared tensor guarantees non-null backing")
-        }
-
-        fn byte_len(&self) -> usize {
-            self.byte_len()
-        }
-    }
-
     #[test]
     fn native_plugin_requires_exclusive_claim_only_in_strict_mode() {
         use onnx_runtime_ep_api::ExecutionProvider;
@@ -270,21 +255,27 @@ mod tests {
             Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
             NativeDecodeExtent, NativeExternalKvDecoder,
         };
-        use onnx_runtime_ep_api::abi::shared_tensor::{
-            PluginSharedTensor, PluginSharedTensorAllocator,
-        };
+        use onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensor;
         use prost::Message;
 
         let plugin = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
             .ok_or_else(|| anyhow::anyhow!("set NXRT_ML_DRIFT_TEST_PLUGIN to the Drift plugin"))?;
         let plugin_path = std::path::Path::new(&plugin);
-        // SAFETY: the test explicitly supplies a trusted, built Drift plugin.
-        let allocator =
-            unsafe { PluginSharedTensorAllocator::load(plugin_path, Some("ml_drift:metal")) }?
-                .expect("the selected Metal registration must expose shared tensors");
-        // SAFETY: this is the same trusted image and an intentionally mismatched registration.
-        let mismatch =
-            unsafe { PluginSharedTensorAllocator::load(plugin_path, Some("ml_drift:opencl")) };
+        let cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> =
+            std::sync::Arc::new(CpuExecutionProvider::new()?);
+        let selected_provider = |registration: &str| {
+            plugin_execution_provider(
+                plugin_path.to_path_buf(),
+                Some(registration.into()),
+                "ml_drift".into(),
+                true,
+                cpu.clone(),
+            )
+        };
+        let allocator = selected_provider("ml_drift:metal")?
+            .shared_tensor_allocator()?
+            .expect("the selected Metal registration must expose shared tensors");
+        let mismatch = selected_provider("ml_drift:opencl")?.shared_tensor_allocator();
         assert!(
             mismatch
                 .err()

@@ -1,5 +1,5 @@
 
-ir_version: 8
+ir_version: 11
 graph {
   node { output: "split_sizes" op_type: "Constant" attribute { name: "value" t { dims: 5 data_type: 7 int64_data: 2 int64_data: 2 int64_data: 2 int64_data: 2 int64_data: 2 } type: TENSOR } }
   node { input: "target_features" input: "split_sizes" output: "feature_5" output: "feature_19" output: "feature_33" output: "feature_47" output: "feature_61" op_type: "Split" attribute { name: "axis" i: 2 type: INT } }
@@ -142,4 +142,4 @@ float_data: 0.0
   output { name: "draft_history_out" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "total_sequence" } } } } }
   output { name: "binding_signature" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
 }
-opset_import { domain: "" version: 18 }
+opset_import { domain: "" version: 24 }

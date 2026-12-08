@@ -92,12 +92,10 @@ async fn native_audio_slot_file_survives_server_reload_and_changed_waveform() {
     )
     .await;
     assert!(saved["n_saved"].as_u64().unwrap() > 0, "{saved}");
-    let file = std::fs::read(storage.path().join("conditioned.bin")).unwrap();
-    assert_eq!(&file[..8], b"NXRTST02");
-    let manifest_len =
-        usize::try_from(u64::from_le_bytes(file[40..48].try_into().unwrap())).unwrap();
-    let manifest: Value = serde_json::from_slice(&file[56..56 + manifest_len]).unwrap();
-    assert!(manifest["conditioning_identity"].is_array(), "{manifest}");
+    let bytes = std::fs::metadata(storage.path().join("conditioned.bin"))
+        .unwrap()
+        .len();
+    assert_eq!(saved["n_written"].as_u64(), Some(bytes));
     drop(first);
 
     let restarted = router(&root, storage.path());

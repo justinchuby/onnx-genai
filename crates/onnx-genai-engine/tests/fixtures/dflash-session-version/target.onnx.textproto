@@ -1,5 +1,5 @@
 
-ir_version: 8
+ir_version: 11
 graph {
   node { input: "tokens" output: "shape" op_type: "Shape" }
   node {
@@ -52,4 +52,4 @@ graph {
   initializer { name: "lm_head" data_type: 1 dims: 2 dims: 4 float_data: 1 float_data: 0 float_data: -1 float_data: 0 float_data: 0 float_data: 1 float_data: 0 float_data: -1 }
   initializer { name: "lm_head_decoy" data_type: 1 dims: 2 dims: 4 float_data: 2 float_data: 1 float_data: -1 float_data: 1 float_data: 1 float_data: 2 float_data: 1 float_data: -1 }
 }
-opset_import { domain: "" version: 18 }
+opset_import { domain: "" version: 24 }
