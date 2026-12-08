@@ -17,8 +17,11 @@ it does not replace the runtime banks with constants.
 
 Recorded result on M1 Max / Rust 1.100.1: **1 test passed**, with all **30/30**
 post-folding source nodes in **one** plugin partition. The plugin summary records
-**three eager executions**, zero general/decode/prefill capture paths. These are
-execution-path counts, not GPU synchronization counts.
+**three outer eager executions**, zero outer general/decode/prefill paths.
+The same raw trace also records six internal general regions: six cold MISS
+and twelve warm HIT events, with zero captured packed nodes in those regions.
+Outer path counters therefore do not establish absence of internal capture.
+Neither set of counts measures GPU synchronization.
 
 Run on an Apple GPU with a resource-enabled production MLX plugin:
 

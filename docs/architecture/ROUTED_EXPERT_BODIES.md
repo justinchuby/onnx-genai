@@ -32,7 +32,15 @@ previous run is insufficient.
 
 The [Q4_0 whole-layer correctness qualification](../validation/whole-layer-mlx-moe-20261208/README.md)
 exercises this separate primary-plugin route on an actual Apple GPU. Its eager
-execution result is not evidence of capture or bounded whole-layer residency.
+execution result is not evidence of whole-layer capture or bounded residency.
+The trace includes internal general-region cache hits despite the outer eager
+path. Inspect regional events separately from whole-Compute path counters;
+those internal regions do not report captured packed projections.
+
+A [fixed-bank follow-up](../validation/whole-layer-fixed-banks-20261208/README.md)
+qualifies immutable encoded initializers with the existing coarse resource
+scopes. Its runtime bank-wrap reduction does not establish physical residency,
+whole-layer capacity or elimination of internal host reads.
 
 ## Configuration
 
