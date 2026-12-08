@@ -238,6 +238,7 @@ struct Backend {
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_packed_binary: packed_binary::Compile,
+    compile_packed_mean: reduction::CompilePackedMean,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
@@ -526,6 +527,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_packed_binary: *library
                     .get(b"nxrt_drift_compile_packed_binary")
+                    .map_err(symbol_error)?,
+                compile_packed_mean: *library
+                    .get(b"nxrt_drift_compile_packed_mean")
                     .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")

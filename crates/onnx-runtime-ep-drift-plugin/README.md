@@ -299,6 +299,12 @@ homogeneous FP16. These narrow paths round GPU results to the input dtype and
 preserve BF16 subnormal arithmetic even on devices that flush FP32 subnormals.
 They support broadcast shapes through rank four and equal shapes at higher
 ranks. BF16 Pow is declined; use FP16/FP32 or permit CPU fallback.
+
+On little-endian hosts, ReduceMean and GlobalAveragePool also accept dense FP16
+inputs of rank up to four, alongside existing FP32 support. The FP16 path widens
+on the GPU, reduces in FP32, then rounds the result to FP16. A no-op reduction
+preserves the input bits. BF16 mean reductions are declined; use FP16/FP32 or
+permit CPU fallback.
 BitwiseAnd, BitwiseOr, BitwiseXor and BitwiseNot preserve signed and unsigned
 8-, 16-, 32- and 64-bit integer values. Binary forms support multidirectional
 broadcasting on static shapes up to rank four.

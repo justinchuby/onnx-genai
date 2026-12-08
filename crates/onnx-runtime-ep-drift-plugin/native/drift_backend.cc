@@ -8240,6 +8240,64 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 } // namespace
 
 extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_mean(const int32_t input[4], const int32_t geometry[4],
+                               char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!input || !geometry) {
+      throw std::invalid_argument("ML Drift FP16 ReduceMean requires input dimensions and axes geometry");
+    }
+    const int elements = Channels(input, 4, "FP16 ReduceMean input");
+    if (geometry[0] < 0 || geometry[0] > 15 ||
+        (geometry[1] != 0 && geometry[1] != 1) ||
+        (geometry[1] && geometry[0]) || geometry[2] || geometry[3]) {
+      throw std::invalid_argument("ML Drift FP16 ReduceMean axes geometry is invalid; provide a BHWC axes mask and valid no-op flag");
+    }
+    const BHWC shape(input[0], input[1], input[2], input[3]);
+    std::array<int32_t, 4> output_dims{input[0], input[1], input[2], input[3]};
+    const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
+    std::set<Axis> reduced;
+    for (int i = 0; i < 4; ++i) {
+      if (geometry[0] & (1 << i)) {
+        reduced.insert(axes[i]);
+        output_dims[i] = 1;
+      }
+    }
+    const int output_elements = Channels(output_dims.data(), 4, "FP16 ReduceMean output");
+    const BHWC input_shape(1, 1, 1, (elements + 1) / 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
+    auto output = source;
+    if (reduced.empty()) {
+      output = builder.AddTensor(input_shape, DataType::kInt32);
+      builder.Copy(source, output);
+    } else {
+      const auto values = builder.Reshape(UnpackFloat16Words(builder, source, elements, false), shape);
+      const auto mean = builder.Reduce(values, Reduce::Type::kMean, reduced);
+      const auto flat = builder.Reshape(mean, BHWC(1, 1, 1, output_elements));
+      output = PackFloat16Words(builder, flat, output_elements, false);
+    }
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input_shape, DataType::kInt32}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift FP16 ReduceMean",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
 nxrt_drift_compile_packed_binary(uint32_t op, const int32_t left[4],
                                  const int32_t right[4], int32_t storage,
                                  char *error, size_t error_size) {

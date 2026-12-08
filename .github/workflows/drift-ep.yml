@@ -180,6 +180,16 @@ jobs:
             --exact --ignored --nocapture | tee drift-artifacts/bf16-pow-rejection.log
           grep -F 'test rejects_bf16_pow_without_cpu_fallback ... ok' drift-artifacts/bf16-pow-rejection.log
           grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/bf16-pow-rejection.log
+          for test in packed_mean_matches_cpu_for_axes_and_shapes \
+              packed_mean_preserves_noop_bits packed_mean_replans_for_runtime_axes \
+              packed_global_average_pool_matches_cpu packed_mean_rejects_bf16_without_cpu_fallback \
+              packed_mean_rejects_invalid_descriptors; do
+            log="drift-artifacts/$test.log"
+            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+              --test packed_mean_dtypes -- "$test" --exact --ignored --nocapture | tee "$log"
+            grep -Fx "test $test ... ok" "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+          done
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib

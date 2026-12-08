@@ -1,9 +1,18 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    ffi::{c_char, c_void},
+    sync::{Arc, Mutex},
+};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, bhwc, diagnostic};
+use super::{
+    Backend, DeviceGraph, bhwc, diagnostic, validate_disjoint_buffers,
+    word_buffer::with_word_buffers,
+};
+
+pub(super) type CompilePackedMean =
+    unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -165,10 +174,10 @@ impl Reduction {
                 if !data.is_empty() && bhwc(data).is_some() && axis.is_empty());
         }
         match (self.runtime_axes, shapes, types) {
-            (true, [input, axes], [DataType::Float32, DataType::Int64]) => {
+            (true, [input, axes], [data, DataType::Int64]) if self.supports_data(*data) => {
                 bhwc(input).is_some() && matches!(axes.as_slice(), [count] if *count <= input.len())
             }
-            (false, [input], [DataType::Float32]) => {
+            (false, [input], [data]) if self.supports_data(*data) => {
                 bhwc(input).is_some()
                     && self
                         .plan(input, self.axes.as_deref().unwrap_or_default())
@@ -176,6 +185,14 @@ impl Reduction {
             }
             _ => false,
         }
+    }
+
+    fn supports_data(&self, dtype: DataType) -> bool {
+        dtype == DataType::Float32
+            || (dtype == DataType::Float16
+                && cfg!(target_endian = "little")
+                && self.scan.is_none()
+                && matches!(self.operation, Operation::Mean))
     }
 
     fn plan(&self, input: &[usize], axes: &[i64]) -> Result<([i32; 4], Vec<usize>)> {
@@ -305,7 +322,7 @@ struct ReductionKernel {
     spec: Reduction,
     input_shape: Vec<usize>,
     axes_count: Option<usize>,
-    graph: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    graph: Mutex<Option<([i32; 4], DataType, DeviceGraph)>>,
 }
 
 impl Kernel for ReductionKernel {
@@ -317,7 +334,7 @@ impl Kernel for ReductionKernel {
         };
         let invalid = || {
             EpError::KernelFailed(
-                "ML Drift reduction requires dense host FP32 data and optional INT64 axes".into(),
+                "ML Drift reduction requires dense host FP32 data or FP16 mean data with valid axes; use compatible tensors or enable CPU fallback".into(),
             )
         };
         let axis;
@@ -371,29 +388,41 @@ impl Kernel for ReductionKernel {
         let [output] = outputs else {
             return Err(invalid());
         };
-        if !dense(input) || input.dtype != DataType::Float32 || input.shape != self.input_shape {
+        if !dense(input) || !self.spec.supports_data(input.dtype) || input.shape != self.input_shape
+        {
             return Err(invalid());
         }
         let (geometry, expected) = self.spec.plan(&self.input_shape, axes)?;
-        if output.dtype != DataType::Float32
+        if output.dtype != input.dtype
             || output.shape != expected
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift reduction output must be dense FP32 with shape {expected:?}, got {:?}",
-                output.shape
+                "ML Drift reduction output must be dense {:?} with shape {expected:?}, got {:?} {:?}; use matching output metadata",
+                input.dtype, output.dtype, output.shape
             )));
         }
-        let source = input.data_ptr::<f32>();
-        let destination = output.data_ptr_mut::<f32>();
+        let source = input.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
         if source.is_null()
-            || !source.is_aligned()
             || destination.is_null()
-            || !destination.is_aligned()
+            || (input.dtype == DataType::Float32
+                && (!source.cast::<f32>().is_aligned() || !destination.cast::<f32>().is_aligned()))
         {
             return Err(invalid());
+        }
+        if input.dtype == DataType::Float16 {
+            input.validate()?;
+            output.validate()?;
+            validate_disjoint_buffers(
+                "FP16 ReduceMean",
+                source,
+                input.byte_size(),
+                destination,
+                output.byte_size(),
+            )?;
         }
         let mut error = [0; 1024];
         let mut cache = self.graph.lock().map_err(|_| {
@@ -401,21 +430,31 @@ impl Kernel for ReductionKernel {
         })?;
         if !cache
             .as_ref()
-            .is_some_and(|(cached, _)| *cached == geometry)
+            .is_some_and(|(cached, dtype, _)| *cached == geometry && *dtype == input.dtype)
         {
             let input = bhwc(&self.input_shape).ok_or_else(invalid)?;
             // SAFETY: both arrays contain the four validated native descriptor words.
             let handle = unsafe {
-                (self.backend.compile_layout)(
-                    self.spec.operation as u32,
-                    input.as_ptr(),
-                    geometry.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                if output.dtype == DataType::Float16 {
+                    (self.backend.compile_packed_mean)(
+                        input.as_ptr(),
+                        geometry.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                } else {
+                    (self.backend.compile_layout)(
+                        self.spec.operation as u32,
+                        input.as_ptr(),
+                        geometry.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
             };
             *cache = Some((
                 geometry,
+                output.dtype,
                 DeviceGraph {
                     handle: std::ptr::NonNull::new(handle)
                         .ok_or_else(|| diagnostic("compile reduction", &error))?,
@@ -423,21 +462,43 @@ impl Kernel for ReductionKernel {
                 },
             ));
         }
-        let (_, graph) = cache.as_ref().ok_or_else(invalid)?;
-        // SAFETY: both buffers match the compiled graph and remain live through the synchronous call.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute reduction", &error));
+        let (_, _, graph) = cache.as_ref().ok_or_else(invalid)?;
+        if input.dtype == DataType::Float16 {
+            // SAFETY: the validated host view spans the stated input bytes and
+            // is disjoint from the writable output for the synchronous run.
+            let bytes = unsafe { std::slice::from_raw_parts(source, input.byte_size()) };
+            // SAFETY: the validated output is writable and disjoint from the input.
+            unsafe {
+                with_word_buffers(bytes, destination, output.byte_size(), |src, dst| {
+                    let status = (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        [src.cast()].as_ptr(),
+                        [dst.cast()].as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    );
+                    if status != 0 {
+                        return Err(diagnostic("execute FP16 ReduceMean", &error));
+                    }
+                    Ok(())
+                })
+            }
+        } else {
+            // SAFETY: both buffers match the compiled graph and remain live through the synchronous call.
+            let status = unsafe {
+                (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    [source.cast()].as_ptr(),
+                    [destination.cast()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            if status != 0 {
+                return Err(diagnostic("execute reduction", &error));
+            }
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -445,6 +506,53 @@ impl Kernel for ReductionKernel {
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn fp16_admission_is_limited_to_mean_reductions() {
+        let shape = vec![2, 3, 5];
+        let mean = Node::new(
+            NodeId(0),
+            "ReduceMean",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        let mean = Reduction::for_node(&mean, 18).unwrap();
+        let shapes = [shape.clone(), vec![1]];
+        assert!(mean.supports(&shapes, &[DataType::Float32, DataType::Int64]));
+        assert_eq!(
+            mean.supports(&shapes, &[DataType::Float16, DataType::Int64]),
+            cfg!(target_endian = "little")
+        );
+        assert!(!mean.supports(&shapes, &[DataType::BFloat16, DataType::Int64]));
+        assert!(!mean.supports(&shapes, &[DataType::Float16, DataType::Int32]));
+        assert!(!mean.supports(
+            &[vec![1, 1, 1, 1, 1], vec![1]],
+            &[DataType::Float16, DataType::Int64]
+        ));
+        let sum = Node::new(
+            NodeId(1),
+            "ReduceSum",
+            vec![Some(ValueId(0))],
+            vec![ValueId(2)],
+        );
+        assert!(
+            !Reduction::for_node(&sum, 18)
+                .unwrap()
+                .supports(&[shape], &[DataType::Float16])
+        );
+        let average = Node::new(
+            NodeId(2),
+            "GlobalAveragePool",
+            vec![Some(ValueId(0))],
+            vec![ValueId(2)],
+        );
+        assert_eq!(
+            Reduction::for_node(&average, 18)
+                .unwrap()
+                .supports(&[vec![1, 2, 3, 5]], &[DataType::Float16]),
+            cfg!(target_endian = "little")
+        );
+    }
 
     #[test]
     fn axes_inputs_respect_schema_and_empty_axes_semantics() {

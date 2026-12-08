@@ -227,6 +227,12 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
+// FP16 ReduceMean uses packed 16-bit input/output words. Geometry contains a
+// BHWC axes bitmask, the no-op flag, and two reserved zero words.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_mean(const int32_t input[4], const int32_t geometry[4],
+                               char *error, size_t error_size);
+
 // Dense FP32 matrices use row-major [batch, rows, columns] storage.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,

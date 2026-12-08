@@ -513,6 +513,84 @@ fn run_packed_binary(
     Ok(())
 }
 
+fn run_packed_mean(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (shape, output_shape, axes, bits, expected, noop) in [
+        (
+            &[3, 3][..],
+            &[3][..],
+            &[-1][..],
+            &[
+                0x0001_u16, 0x0002, 0x0003, 0x3c00, 0x4000, 0x4200, 0xbc00, 0x0000, 0x3c00,
+            ][..],
+            &[0x0002_u16, 0x4000, 0x0000][..],
+            false,
+        ),
+        (
+            &[3][..],
+            &[3][..],
+            &[][..],
+            &[0x8000_u16, 0x7d01, 0x0001][..],
+            &[0x8000_u16, 0x7d01, 0x0001][..],
+            true,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let x =
+            graph.create_named_value("x", DataType::Float16, static_shape(shape.iter().copied()));
+        let axis = graph.create_named_value("axes", DataType::Int64, static_shape([axes.len()]));
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float16,
+            static_shape(output_shape.iter().copied()),
+        );
+        graph.add_input(x);
+        graph.add_input(axis);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "ReduceMean", vec![Some(x), Some(axis)], vec![y]);
+        node.attributes.insert("keepdims".into(), Attribute::Int(0));
+        if noop {
+            node.attributes
+                .insert("noop_with_empty_axes".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()?;
+        if session.graph().nodes.len() != 1
+            || !session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused")
+        {
+            return Err("expected one strict browser FP16 ReduceMean partition".into());
+        }
+        let bytes = bits
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let data = Tensor::from_raw(DataType::Float16, shape.to_vec(), &bytes)?;
+        let axes_tensor = Tensor::from_i64(&[axes.len()], axes)?;
+        let result = &session.run(&[("x", &data), ("axes", &axes_tensor)])?[0];
+        if result.dtype != DataType::Float16
+            || result.shape != output_shape
+            || result.as_bytes() != expected
+        {
+            return Err("strict browser FP16 ReduceMean returned incorrect values".into());
+        }
+    }
+    println!("PASS strict browser FP16 ReduceMean and bit-preserving no-op");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -711,6 +789,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_top_k(provider.clone())?;
     run_packed_trilu(provider.clone())?;
     run_packed_binary(provider.clone())?;
+    run_packed_mean(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)
