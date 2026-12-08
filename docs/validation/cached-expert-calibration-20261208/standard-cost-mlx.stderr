@@ -1,0 +1,1 @@
+onnx-genai: CPU decode budget 1 bounded the global Rayon pool (native prefill parallelism capped at 1 workers)

@@ -147,3 +147,33 @@ model throughput or isolate quota/Mutex costs from decoded backing reuse. Use
 identical harness bytes in distinct verified parent and candidate builds,
 two repetitions per sample, scalar brackets and the same eight-position paired
 protocol; retain all samples and unresolved results.
+
+
+## Cached expert calibration
+
+`expert_cost_calibration` also accepts `--cache-mib N` (positive). Omitting it
+uses the original estimated-cost forcing policy. Supplying it selects the
+production Cached policy: MLX gets the declared encoded-source byte budget,
+zero CPU miss share and the maximum requested current/prime row count; CPU uses
+a one-byte effective budget (too small for any complete fixture expert) as an
+explicit all-CPU control. Eligible expert 1 is
+unchanged. This is a fixture calibration knob, not a fitted placement model or
+a physical device-memory cap. The plugin's existing Weights arena is separate.
+
+Build with `--features expert-cost-calibration --bench expert_cost_calibration`.
+Use independent `--qualification-only --trace PATH --output PATH` processes for
+CPU/MLX and estimated/cached paths before interpreting any trace-off timings.
+Each Full qualification requires actual group decisions to name the requested
+policy, exact target selection, synchronous completed fragments, original
+nonzero arithmetic and A/B/A oracle agreement. A too-small cache that routes
+eligible expert 1 to CPU fails MLX qualification. No benchmark label alone
+proves a cache hit, physical residency, transfer overlap or throughput benefit.
+Results record declared/effective cache budgets, maximum rows and actual policy.
+
+For the dynamic source-owner/rebinding case, use `--scenario funded-window
+--prime-rows 16 --rows 8 --warmup 3 --cache-mib 1`. Qualification-only deliberately
+emits no latency/transition samples. Formal timings retain the existing shared
+lock, environment controls, executable/source provenance, independent cohorts
+and planned same-arm repetitions. On Darwin use the shared stable fcntl lock;
+`hostlock.sh` deliberately requires Linux `/proc` and must not be treated as an
+acquired lock when it exits unsupported.

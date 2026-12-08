@@ -1,0 +1,6 @@
+{
+  "crates/onnx-runtime-session/benches/expert_cost_calibration.rs": "340cf2d28e05b021f01d88a20f1cad4b9a83118431c2638f780ffbeb0f3435bc",
+  "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/cache.rs": "c922b0fccb9b79fad96d80ced6fe9ede49445e90a5a54f3be539fc2a9e506233",
+  "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs": "00843103a9b79c4f107d9dcbb2da164771b5263d4d9f4af02503bd3f7306bc15",
+  "crates/onnx-runtime-ep-api/src/abi/runtime.rs": "337d34645a63900a09f27bf5d34839e4861fc164f567609ab5eeafd926485720"
+}

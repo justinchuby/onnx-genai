@@ -2,7 +2,9 @@
 //! Run release builds under the shared validation lock; compare independent arms.
 use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
 use onnx_runtime_ep_api::sources::ResourceMappingAdmission;
-use onnx_runtime_ep_api::{ExecutionProvider, ExpertCostEstimate, ExpertPlacementPolicy};
+use onnx_runtime_ep_api::{
+    ExecutionProvider, ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy,
+};
 use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use onnx_runtime_ir::{DataType, TensorData, WeightRef};
 use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
@@ -35,6 +37,7 @@ struct Config {
     iterations: usize,
     warmup: usize,
     arena_bytes: usize,
+    cache_bytes: Option<u64>,
     output: PathBuf,
     trace: Option<PathBuf>,
     plugin: Option<PathBuf>,
@@ -64,6 +67,7 @@ impl Config {
             iterations: 10,
             warmup: 3,
             arena_bytes: 64 << 20,
+            cache_bytes: None,
             output: PathBuf::new(),
             trace: None,
             plugin: None,
@@ -94,12 +98,15 @@ impl Config {
                 "--iterations" => c.iterations = number()?,
                 "--warmup" => c.warmup = number()?,
                 "--arena-mib" => c.arena_bytes = product(&[number()?, 1 << 20])?,
+                "--cache-mib" => {
+                    c.cache_bytes = Some(u64::try_from(product(&[number()?, 1 << 20])?)?)
+                }
                 "--output" => c.output = value.into(),
                 "--trace" => c.trace = Some(value.into()),
                 "--plugin" => c.plugin = Some(value.into()),
                 _ => {
                     return Err(reject(format!(
-                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH]"
+                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH] [--cache-mib N]"
                     )));
                 }
             }
@@ -134,6 +141,11 @@ impl Config {
         {
             return Err(reject(
                 "rows must be positive and divisible by 4; hidden/intermediate positive multiples of 16; iterations/warmup/arena-mib positive",
+            ));
+        }
+        if c.cache_bytes == Some(0) {
+            return Err(reject(
+                "--cache-mib must be positive; omit it for the estimated-cost path",
             ));
         }
         if c.iterations > 100_000 || c.warmup > 100_000 {
@@ -793,11 +805,16 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
         } else {
             (ExpertCostEstimate::new(1, 1), ExpertCostEstimate::new(0, 0))
         };
-        let provider = host.fork_with_expert_body_provider(
-            plugin,
-            vec![1],
-            ExpertPlacementPolicy::EstimatedCosts { cpu, target },
-        )?;
+        let placement = if let Some(bytes) = c.cache_bytes {
+            ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(
+                if c.arm == "cpu" { 1 } else { bytes },
+                0.0,
+                c.rows.max(c.prime_rows),
+            )?)
+        } else {
+            ExpertPlacementPolicy::EstimatedCosts { cpu, target }
+        };
+        let provider = host.fork_with_expert_body_provider(plugin, vec![1], placement)?;
         (provider, resources)
     };
     let builder = InferenceSession::builder()
@@ -1127,6 +1144,16 @@ fn execute(c: &Config) -> Result<Value> {
                     .args
                     .as_ref()
                     .ok_or_else(|| reject("group decision missing arguments"))?;
+                let expected_policy = if c.cache_bytes.is_some() {
+                    "cached_miss_share"
+                } else {
+                    "estimated_costs"
+                };
+                if args["policy"] != expected_policy {
+                    return Err(reject(
+                        "actual complete-group placement policy differs from the requested calibration path",
+                    ));
+                }
                 let expert = args["expert"]
                     .as_u64()
                     .ok_or_else(|| reject("group decision missing expert"))?;
@@ -1225,9 +1252,20 @@ fn execute(c: &Config) -> Result<Value> {
     .into_iter()
     .map(|name| (name, std::env::var(name).ok()))
     .collect::<std::collections::BTreeMap<_, _>>();
-    Ok(
-        json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs","scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required"}),
-    )
+    let mut result = json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":if c.cache_bytes.is_some() {"cached eligible expert1; CPU arm has a one-byte budget (zero complete experts), MLX arm uses declared encoded-byte budget; no fitted costs"} else {"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs"},"scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required" });
+    result["placement"] = json!(if c.cache_bytes.is_some() {
+        "cached"
+    } else {
+        "estimated_costs"
+    });
+    result["declared_cache_bytes"] = json!(c.cache_bytes);
+    result["effective_cache_bytes"] =
+        json!(
+            c.cache_bytes
+                .map(|bytes| if c.arm == "cpu" { 1 } else { bytes })
+        );
+    result["cache_max_batch_rows"] = json!(c.cache_bytes.map(|_| c.rows.max(c.prime_rows)));
+    Ok(result)
 }
 
 fn main() -> Result<()> {
