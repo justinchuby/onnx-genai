@@ -92,6 +92,7 @@ mod transpose;
 mod unique;
 mod window;
 mod word_buffer;
+mod word_concat;
 mod word_gather;
 
 pub mod shared_tensor;
@@ -182,6 +183,7 @@ struct Backend {
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
     compile_concat: CompileConcat,
+    compile_word_concat: word_concat::Compile,
     compile_select: CompileSelect,
     compile_eye_like: eye_like::Compile,
     compile_one_hot: one_hot::Compile,
@@ -517,6 +519,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_concat: *library
                     .get(b"nxrt_drift_compile_concat")
+                    .map_err(symbol_error)?,
+                compile_word_concat: *library
+                    .get(b"nxrt_drift_compile_word_concat")
                     .map_err(symbol_error)?,
                 compile_trilu: *library
                     .get(b"nxrt_drift_compile_trilu_v2")
@@ -971,7 +976,7 @@ struct ConcatShape {
     axis: i32,
 }
 
-fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
+fn concat_output_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<(Vec<usize>, usize)> {
     let first = shapes.first()?;
     let rank = first.len();
     if !(1..=4).contains(&rank) {
@@ -981,7 +986,6 @@ fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
     let axis = usize::try_from(if axis < 0 { axis + rank as i64 } else { axis }).ok()?;
     let mut output = first.clone();
     *output.get_mut(axis)? = 0;
-    let mut inputs = Vec::new();
     for shape in shapes {
         if shape.len() != rank
             || shape
@@ -992,16 +996,23 @@ fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
         {
             return None;
         }
-        if shape[axis] > 0 {
-            inputs.push(bhwc(shape)?);
-            output[axis] = output[axis].checked_add(shape[axis])?;
-        }
+        output[axis] = output[axis].checked_add(shape[axis])?;
     }
+    Some((output, axis))
+}
+
+fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
+    let (output, axis) = concat_output_shape(node, shapes)?;
+    let inputs = shapes
+        .iter()
+        .filter(|shape| shape[axis] > 0)
+        .map(|shape| bhwc(shape))
+        .collect::<Option<Vec<_>>>()?;
     bhwc(&output)?;
     Some(ConcatShape {
         inputs,
+        axis: (4 - output.len() + axis) as i32,
         output,
-        axis: (4 - rank + axis) as i32,
     })
 }
 
@@ -1384,6 +1395,7 @@ impl ExecutionProvider for DriftProvider {
                         graph,
                         graph.effective_opset(node).unwrap_or(0),
                     )
+                    || word_concat::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
                     || axis_math::packed_normalization(
                         node,
                         graph,
@@ -1438,6 +1450,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if fused_matmul::claims_fp16_matmul(request.node, request.graph, opset) {
             return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
+        }
+        if word_concat::claims(request.node, request.graph, opset) {
+            return word_concat::prepare(request.node, request.graph, Arc::clone(&self.backend));
         }
         if let Some(op) = axis_math::packed_normalization(request.node, request.graph, opset) {
             return Ok(op.prepare(Arc::clone(&self.backend)));

@@ -140,6 +140,10 @@ complex, sub-byte and variable-width fill values are not claimed.
 Expand broadcasts byte-aligned fixed-width values other than FP32 without
 changing their bits, including FP16, BF16 and complex values, through rank
 four or rank five with a leading singleton. FP32 retains its existing path.
+Concat preserves byte-aligned fixed-width values other than FP32 through rank
+four for statically known input and output shapes on little-endian hosts.
+Multiple inputs are combined in GPU passes; odd-sized or unaligned buffers can
+require host staging. FP32 retains its existing path.
 FP16 MatMul with a statically known output uses the existing fused-matmul GPU
 path, widening to FP32 for the product and rounding back to FP16. Symbolic
 outputs and BF16 MatMul are not claimed by this path; FP32 retains its existing

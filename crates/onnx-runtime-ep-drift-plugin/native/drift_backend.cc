@@ -7585,6 +7585,185 @@ nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
   }
 }
 
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_word_concat(const int32_t *shapes, size_t input_count,
+                               int32_t axis, int32_t element_bytes,
+                               char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!shapes || input_count == 0 || input_count > UINT32_MAX / 4 ||
+        axis < 0 || axis >= 4 ||
+        (element_bytes != 1 && element_bytes != 2 && element_bytes != 4 &&
+         element_bytes != 8 && element_bytes != 16)) {
+      throw std::invalid_argument(
+          "ML Drift word Concat requires positive BHWC input shapes, an axis in [0, 4), and a 1-, 2-, 4-, 8- or 16-byte element width; provide a valid descriptor");
+    }
+    std::array<int32_t, 4> output_shape;
+    std::copy_n(shapes, 4, output_shape.begin());
+    output_shape[axis] = 0;
+    std::vector<int> counts;
+    counts.reserve(input_count);
+    for (size_t i = 0; i < input_count; ++i) {
+      const auto *dims = shapes + i * 4;
+      const int count = Channels(dims, 4, "word Concat input");
+      for (int j = 0; j < 4; ++j) {
+        if (j != axis && dims[j] != output_shape[j]) {
+          throw std::invalid_argument(
+              "ML Drift word Concat input dimensions differ outside the concatenation axis; use matching shapes");
+        }
+      }
+      if (dims[axis] > INT32_MAX - output_shape[axis]) {
+        throw std::invalid_argument(
+            "ML Drift word Concat axis exceeds GPU indexing limits; reduce the input shapes");
+      }
+      output_shape[axis] += dims[axis];
+      counts.push_back(count);
+    }
+    const int elements = Channels(output_shape.data(), 4, "word Concat output");
+    const auto words = [element_bytes](int count) {
+      const int64_t result = (int64_t{count} * element_bytes + 3) / 4;
+      if (result > INT32_MAX - 3) {
+        throw std::invalid_argument(
+            "ML Drift word Concat exceeds GPU word indexing limits; reduce the input shapes");
+      }
+      return static_cast<int>(result);
+    };
+    words(elements);
+    int inner = 1;
+    for (int i = axis + 1; i < 4; ++i) inner *= output_shape[i];
+    int outer = 1;
+    for (int i = 0; i < axis; ++i) outer *= output_shape[i];
+
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    std::vector<TensorHandle> sources;
+    for (int count : counts) {
+      const BHWC source_shape(1, 1, 1, words(count));
+      sources.push_back(builder.AddTensor(source_shape, DataType::kInt32));
+      graph->inputs.push_back(sources.back().id);
+      graph->input_ports.push_back({source_shape, DataType::kInt32});
+    }
+    const auto combine = [&](const std::vector<TensorHandle> &ports,
+                             int left_axis, int right_axis) {
+      const int axis_total = left_axis + right_axis;
+      const int result_elements = outer * axis_total * inner;
+      const BHWC result_shape(1, 1, 1, words(result_elements));
+      const auto result = builder.AddTensor(result_shape, DataType::kInt32);
+      const int slices = (result_shape.c + 3) / 4;
+      const int grid_x = std::min(slices, 1024);
+      const int rows = (slices + grid_x - 1) / grid_x;
+      const int grid_y = std::min(rows, 1024);
+      auto op = std::make_unique<FixedGridOperation>(
+          int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
+      op->AddSrcTensor("src0", ports[0].tensor_desc);
+      if (ports.size() == 2) op->AddSrcTensor("src1", ports[1].tensor_desc);
+      op->AddDstTensor("dst", result.tensor_desc);
+      op->args_.AddInt("grid_x", grid_x);
+      op->args_.AddInt("grid_y", grid_y);
+      op->args_.AddInt("elements", result_elements);
+      op->args_.AddInt("inner", inner);
+      op->args_.AddInt("axis_total", axis_total);
+      op->args_.AddInt("left_axis", left_axis);
+      op->args_.AddInt("right_axis", right_axis);
+      op->args_.AddInt("parts", std::max(1, 4 / element_bytes));
+      op->args_.AddInt("words_per_element", std::max(1, element_bytes / 4));
+      op->args_.AddInt("element_bits", element_bytes * 8);
+      op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.dst.Slices()) return;
+  int4 result_words = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = 4 * slice + lane;
+    if (word >= args.dst.Channels()) continue;
+    uint bits = 0u;
+    for (int part = 0; part < args.parts; ++part) {
+      int element = word / args.words_per_element * args.parts + part;
+      if (element >= args.elements) continue;
+      int coordinate = (element / args.inner) % args.axis_total;
+      int batch = element / (args.axis_total * args.inner);
+      int offset = element % args.inner;
+      int source_index;
+      int source_bits;
+)";
+      const auto read = [element_bytes](const char *name) {
+        std::string code;
+        if (element_bytes < 4) {
+          code = "      int source_word = source_index / args.parts;\n";
+        } else {
+          code = "      int source_word = source_index * args.words_per_element + word % args.words_per_element;\n";
+        }
+        code += std::string("      source_bits = args.") + name +
+                ".Read(0, 0, source_word / 4)[source_word % 4];\n";
+        return code;
+      };
+      if (ports.size() == 2) op->code_ += "      if (coordinate < args.left_axis) {\n";
+      op->code_ += R"(
+      source_index = (batch * args.left_axis + coordinate) * args.inner + offset;
+)";
+      op->code_ += read("src0");
+      if (ports.size() == 2) {
+        op->code_ += R"(
+      } else {
+      source_index = (batch * args.right_axis + coordinate - args.left_axis) * args.inner + offset;
+)";
+        op->code_ += read("src1");
+        op->code_ += "      }\n";
+      }
+      if (element_bytes < 4) {
+        op->code_ += R"(
+      uint width = ucl::Convert<uint>(args.element_bits);
+      uint shift = ucl::Convert<uint>(source_index % args.parts) * width;
+      uint mask = (1u << width) - 1u;
+      uint value = (ucl::Reinterpret<int, uint>(source_bits) >> shift) & mask;
+      bits |= value << (ucl::Convert<uint>(part) * width);
+)";
+      } else {
+        op->code_ += "      bits = ucl::Reinterpret<int, uint>(source_bits);\n";
+      }
+      op->code_ += R"(
+    }
+    result_words[lane] = ucl::Reinterpret<uint, int>(bits);
+  }
+  args.dst.Write(result_words, 0, 0, slice);
+}
+)";
+      builder.AddGpuOperation(ports, result, std::move(op), "onnx_word_concat");
+      return result;
+    };
+
+    auto result = sources[0];
+    int accumulated_axis = shapes[axis];
+    if (sources.size() == 1) {
+      result = combine({result}, accumulated_axis, 0);
+    } else {
+      for (size_t i = 1; i < sources.size(); ++i) {
+        const int next_axis = shapes[i * 4 + axis];
+        result = combine({result, sources[i]}, accumulated_axis, next_axis);
+        accumulated_axis += next_axis;
+      }
+    }
+    const BHWC output(1, 1, 1, words(elements));
+    graph->outputs = {result.id};
+    graph->output_ports = {{output, DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift word Concat",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
 static NxrtDriftGraph *
 CompileWordIndexing(const int32_t *extents, const int32_t *steps, size_t rank,
                     int32_t input_elements, int32_t elements, int32_t element_bytes,

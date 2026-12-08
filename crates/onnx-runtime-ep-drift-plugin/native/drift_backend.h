@@ -463,6 +463,13 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
                           int32_t axis, char *error, size_t error_size);
 
+// Bit-preserving Concat of positive BHWC input shapes with 1-, 2-, 4-,
+// 8-, or 16-byte elements. Inputs and output use densely packed word ports.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_word_concat(const int32_t *shapes, size_t input_count,
+                               int32_t axis, int32_t element_bytes,
+                               char *error, size_t error_size);
+
 // Trilu preserves fixed-width element bits. The second input is an INT32
 // scalar diagonal normalized to [-rows, columns] before submission.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

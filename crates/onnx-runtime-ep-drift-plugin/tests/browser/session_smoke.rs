@@ -740,6 +740,69 @@ fn run_word_expand(
     Ok(())
 }
 
+fn run_word_concat(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let dtype = DataType::Float16;
+    let a = graph.create_named_value("a", dtype, static_shape([2, 3]));
+    let b = graph.create_named_value("b", dtype, static_shape([2, 1]));
+    let c = graph.create_named_value("c", dtype, static_shape([2, 2]));
+    let y = graph.create_named_value("y", dtype, static_shape([2, 6]));
+    for input in [a, b, c] {
+        graph.add_input(input);
+    }
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(a), Some(b), Some(c)],
+        vec![y],
+    );
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(provider)
+        .build()?;
+    if session.graph().nodes.len() != 1
+        || !session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused")
+    {
+        return Err("expected one strict browser FP16 Concat partition".into());
+    }
+    let encode = |values: &[u16]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let a = Tensor::from_raw(
+        dtype,
+        vec![2, 3],
+        &encode(&[0x8000, 0x7d01, 0x0001, 0xfc00, 0x3555, 0x7e02]),
+    )?;
+    let b = Tensor::from_raw(dtype, vec![2, 1], &encode(&[0x3c00, 0xbc00]))?;
+    let c = Tensor::from_raw(dtype, vec![2, 2], &encode(&[0, 0xffff, 0x7c00, 0x8001]))?;
+    let output = &session.run(&[("a", &a), ("b", &b), ("c", &c)])?[0];
+    if output.dtype != dtype
+        || output.shape != [2, 6]
+        || output.as_bytes()
+            != encode(&[
+                0x8000, 0x7d01, 0x0001, 0x3c00, 0, 0xffff, 0xfc00, 0x3555, 0x7e02, 0xbc00, 0x7c00,
+                0x8001,
+            ])
+    {
+        return Err("strict browser FP16 Concat changed element bits or order".into());
+    }
+    println!("PASS strict browser fixed-width Concat preserves element bits");
+    Ok(())
+}
+
 fn run_fp16_matmul(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1000,6 +1063,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_packed_sqrt(provider.clone())?;
     run_word_fill(provider.clone())?;
     run_word_expand(provider.clone())?;
+    run_word_concat(provider.clone())?;
     run_fp16_matmul(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
