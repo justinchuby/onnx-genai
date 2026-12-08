@@ -596,3 +596,30 @@ cache allocates no program slots. The encoded-payload cache byte setting does
 not account for this metadata or certify total RSS/device residency. No new
 per-expert quota, runtime lock or dependency is introduced. This establishes a
 complexity change, not a measured end-to-end latency gain.
+
+
+## Fixed mapped initializers keep original source ownership
+
+Cached expert slices retain their original SourceLease and expose exact mapped
+byte-range metadata through TensorBytes. ExternalMmapRegion has one canonical
+IR definition; EP views use that same type. The metadata is a lookup hint,
+not proof of ownership, pointer validity, access rights or funding. Transformed
+ordinary bytes provide no mapped provenance by default.
+
+For complete tensor bodies, the plugin bridge separates the public caller
+boundary from the plugin's fixed input slots. A mapped numeric initializer stays
+in the Compile/fused boundary, while the host binds its retained read-only
+OrtValue internally during Compute. Callers still supply only the declared
+runtime inputs. Original absolute mapping offsets are used once, with a zero
+view byte_offset. The existing same-domain source catalogue must validate the
+actual pointer, span and original admission before a plugin can retain/import it.
+The host keeps source owners through state/info release and rejects mutable
+access to fixed storage. Overridable and runtime-rebound weights remain caller
+inputs. Strict whole-body claim requirements remain unchanged.
+
+Inline constants, shape literals and strings keep Compile-only handling, which
+also preserves existing same-scope initializer sharing. Plugins without an
+applicable immutable import still use their existing copy behavior. No C ABI
+extension or new source allocation/grant is introduced. This enables the
+existing MLX source-import path; it does not guarantee physical GPU residency,
+absence of every device copy, selective paging or asynchronous overlap.

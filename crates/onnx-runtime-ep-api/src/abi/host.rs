@@ -394,13 +394,107 @@ impl Drop for HostScratch<'_> {
     }
 }
 
+pub(super) enum ComputeInputBinding {
+    Caller(usize),
+    Fixed(HostFixedInput),
+}
+pub(super) struct HostFixedInput {
+    owner: Arc<HostInitializer>,
+    dtype: DataType,
+    shape: Vec<usize>,
+    strides: Vec<i64>,
+    region: onnx_runtime_ir::ExternalMmapRegion,
+}
+impl HostFixedInput {
+    fn from_owner(owner: Arc<HostInitializer>) -> Result<Option<Self>> {
+        let HostOrtValueStorage::Retained(bytes) = &owner.storage else {
+            return Ok(None);
+        };
+        let Some(region) = bytes.external_mmap_region() else {
+            return Ok(None);
+        };
+        if region.len != bytes.len() || region.offset.checked_add(region.len).is_none() {
+            return Err(EpError::KernelFailed("fixed plugin initializer mapping hint must cover the complete retained byte array with an addressable offset/length; preserve the real mapped source extent".into()));
+        }
+
+        let dtype = DataType::from_onnx(owner.tensor.dtype as i32).ok_or_else(|| EpError::KernelFailed("fixed plugin initializer has unsupported tensor dtype; preserve its Compile-only input".into()))?;
+        let shape = owner
+            .tensor
+            .dims
+            .as_ref()
+            .ok_or_else(|| {
+                EpError::KernelFailed("fixed plugin initializer requires a concrete shape".into())
+            })?
+            .iter()
+            .map(|&d| {
+                usize::try_from(d).map_err(|_| {
+                    EpError::KernelFailed(
+                        "fixed plugin initializer has a negative or unaddressable extent".into(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let required = onnx_runtime_ir::checked_expected_bytes(dtype, &shape).ok_or_else(|| EpError::KernelFailed("fixed plugin initializer logical byte count overflows; preserve an addressable tensor shape".into()))?;
+        if required > region.len {
+            return Err(EpError::KernelFailed("fixed plugin initializer logical bytes exceed its retained mapped extent; bind the complete original source storage".into()));
+        }
+        let strides = onnx_runtime_ir::compute_contiguous_strides(&shape)
+            .map_err(|e| EpError::KernelFailed(format!("fixed plugin initializer layout: {e}")))?;
+        Ok(Some(Self {
+            owner,
+            dtype,
+            shape,
+            strides,
+            region,
+        }))
+    }
+    fn view(&self) -> TensorView<'_> {
+        TensorView::new(
+            crate::DevicePtr(self.owner.data_ptr()),
+            self.dtype,
+            &self.shape,
+            &self.strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        )
+        .with_backing(crate::TensorBacking::ExternalMmap(self.region))
+    }
+}
+pub(super) enum InputViews<'a> {
+    Borrowed(&'a [TensorView<'a>]),
+    Bound {
+        callers: &'a [TensorView<'a>],
+        bindings: &'a [ComputeInputBinding],
+    },
+}
+impl<'a> InputViews<'a> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(inputs) => inputs.len(),
+            Self::Bound { bindings, .. } => bindings.len(),
+        }
+    }
+    pub(super) fn get(&self, index: usize) -> Option<TensorView<'a>> {
+        match self {
+            Self::Borrowed(inputs) => inputs.get(index).copied(),
+            Self::Bound { callers, bindings } => {
+                let binding: &'a ComputeInputBinding = bindings.get(index)?;
+                match binding {
+                    ComputeInputBinding::Caller(index) => callers.get(*index).copied(),
+                    ComputeInputBinding::Fixed(fixed) => Some(fixed.view()),
+                }
+            }
+        }
+    }
+}
+
 #[repr(C)]
 pub(super) struct HostKernelContext<'a> {
     pub(super) native_code: Option<&'a Arc<super::code::NativeCodeImage>>,
     pub(super) resources: Option<&'a crate::resources::ExecutionResources>,
-    // Borrow original descriptors through this Compute only. No Arc/source
-    // owner or metadata allocation per input; provenance is not an owner proof.
-    pub(super) input_views: &'a [TensorView<'a>],
+    // Both paths borrow original descriptors and cold bindings. Resolve one
+    // thin view on demand without storing or copying a woven descriptor array.
+    // Provenance remains a hint, never an owner or funding proof.
+    pub(super) input_views: InputViews<'a>,
     inputs: Vec<Option<HostOrtValue>>,
     outputs: Vec<HostOrtValue>,
     requested_outputs: Option<Vec<bool>>,
@@ -409,34 +503,56 @@ pub(super) struct HostKernelContext<'a> {
 
 impl<'a> HostKernelContext<'a> {
     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
-        let input_views = inputs;
-        let inputs = inputs
-            .iter()
-            .map(|input| {
-                if input.is_absent() {
-                    return Ok(None);
-                }
-                if !input.device.is_host_accessible() {
-                    return Err(EpError::KernelFailed(format!(
-                        "plugin fused-subgraph input is on non-host-accessible device {:?}; fix by inserting a host/device copy boundary before plugin dispatch",
-                        input.device
-                    )));
-                }
-                if !onnx_runtime_ir::is_contiguous(input.shape, input.strides) {
-                    return Err(EpError::KernelFailed(
+        Self::new_with_bindings(inputs, outputs, &[])
+    }
+    pub(super) fn new_with_bindings(
+        inputs: &'a [TensorView<'a>],
+        outputs: &mut [TensorMut<'_>],
+        bindings: &'a [ComputeInputBinding],
+    ) -> Result<Self> {
+        let caller = |input: &TensorView<'a>| -> Result<Option<HostOrtValue>> {
+            if input.is_absent() {
+                return Ok(None);
+            }
+            if !input.device.is_host_accessible() {
+                return Err(EpError::KernelFailed(format!(
+                    "plugin fused-subgraph input is on non-host-accessible device {:?}; fix by inserting a host/device copy boundary before plugin dispatch",
+                    input.device
+                )));
+            }
+            if !onnx_runtime_ir::is_contiguous(input.shape, input.strides) {
+                return Err(EpError::KernelFailed(
                         "plugin fused-subgraph input is strided; fix by materializing it before plugin dispatch".into(),
                     ));
-                }
-                let ptr = (input.data.0 as *mut u8).wrapping_add(input.byte_offset).cast::<c_void>();
-                Ok(Some(HostOrtValue {
-                    tensor: HostTensorTypeAndShapeInfo::concrete(input.dtype, input.shape).map_err(EpError::KernelFailed)?,
-                    storage: HostOrtValueStorage::Borrowed {
-                        ptr,
-                        len: input.byte_size(),
-                    },
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            }
+            let ptr = (input.data.0 as *mut u8)
+                .wrapping_add(input.byte_offset)
+                .cast::<c_void>();
+            Ok(Some(HostOrtValue {
+                tensor: HostTensorTypeAndShapeInfo::concrete(input.dtype, input.shape)
+                    .map_err(EpError::KernelFailed)?,
+                storage: HostOrtValueStorage::Borrowed {
+                    ptr,
+                    len: input.byte_size(),
+                },
+            }))
+        };
+        let input_views = if bindings.is_empty() {
+            InputViews::Borrowed(inputs)
+        } else {
+            let expected = bindings
+                .iter()
+                .filter(|binding| matches!(binding, ComputeInputBinding::Caller(_)))
+                .count();
+            if inputs.len() != expected || bindings.iter().any(|binding| matches!(binding, ComputeInputBinding::Caller(index) if *index >= inputs.len())) {
+                return Err(EpError::KernelFailed(format!("plugin Compute expected {expected} positional caller inputs, got {}; preserve the compiled input boundary", inputs.len())));
+            }
+            InputViews::Bound {
+                callers: inputs,
+                bindings,
+            }
+        };
+        let inputs = inputs.iter().map(caller).collect::<Result<Vec<_>>>()?;
         let outputs = outputs
             .iter_mut()
             .map(|output| {
@@ -477,6 +593,14 @@ impl<'a> HostKernelContext<'a> {
         dtypes: &[DataType],
         requested: &[bool],
     ) -> Result<Self> {
+        Self::dynamic_with_bindings(inputs, dtypes, requested, &[])
+    }
+    pub(super) fn dynamic_with_bindings(
+        inputs: &'a [TensorView<'a>],
+        dtypes: &[DataType],
+        requested: &[bool],
+        bindings: &'a [ComputeInputBinding],
+    ) -> Result<Self> {
         if dtypes.len() != requested.len() {
             return Err(EpError::KernelFailed(format!(
                 "plugin dynamic output count mismatch: {} declared, {} requested",
@@ -484,7 +608,7 @@ impl<'a> HostKernelContext<'a> {
                 requested.len()
             )));
         }
-        let mut context = Self::new(inputs, &mut [])?;
+        let mut context = Self::new_with_bindings(inputs, &mut [], bindings)?;
         context.outputs = dtypes
             .iter()
             .map(|&dtype| HostOrtValue {
@@ -538,10 +662,19 @@ impl<'a> HostKernelContext<'a> {
         Ok(())
     }
 
+    fn input_value(&self, index: usize) -> Option<&HostOrtValue> {
+        match &self.input_views {
+            InputViews::Borrowed(_) => self.inputs.get(index)?.as_ref(),
+            InputViews::Bound { bindings, .. } => match bindings.get(index)? {
+                ComputeInputBinding::Caller(index) => self.inputs.get(*index)?.as_ref(),
+                ComputeInputBinding::Fixed(fixed) => Some(&fixed.owner),
+            },
+        }
+    }
+
     pub(super) fn byte_size(&self) -> usize {
-        self.inputs
-            .iter()
-            .flatten()
+        (0..self.input_views.len())
+            .filter_map(|index| self.input_value(index))
             .map(HostOrtValue::byte_len)
             .chain(self.outputs.iter().map(HostOrtValue::byte_len))
             .sum()
@@ -749,6 +882,53 @@ fn projected_value_names<'a>(
 impl HostGraph {
     /// Byte and OrtValue owners outlive every compiled state/info callback.
     /// Payloads were restricted to this projection's actual closed dependencies.
+    pub(super) fn fixed_compute_input(&self, value: ValueId) -> Result<Option<HostFixedInput>> {
+        self.values
+            .get(&value)
+            .and_then(|value| value.initializer.clone())
+            .map(HostFixedInput::from_owner)
+            .transpose()
+            .map(Option::flatten)
+    }
+    pub(super) fn bind_complete_claim(
+        &mut self,
+        graph: &Graph,
+        claim: &mut SubgraphClaim,
+    ) -> Result<(SubgraphClaim, Vec<ComputeInputBinding>)> {
+        let mut compiled = claim.clone();
+        let mut bindings = Vec::new();
+        let mut caller = 0;
+        let mut inputs = Vec::new();
+        for &value in &claim.input_values {
+            if graph.is_constant_initializer(value) {
+                if let Some(fixed) = self.fixed_compute_input(value)? {
+                    inputs.push(value);
+                    bindings.push(ComputeInputBinding::Fixed(fixed));
+                }
+            } else {
+                inputs.push(value);
+                bindings.push(ComputeInputBinding::Caller(caller));
+                caller += 1;
+            }
+        }
+        compiled.input_values = inputs;
+        self.inputs = compiled
+            .input_values
+            .iter()
+            .map(|id| value_ptr(&self.values[id]))
+            .collect();
+        claim
+            .input_values
+            .retain(|value| !graph.is_constant_initializer(*value));
+        if !bindings
+            .iter()
+            .any(|binding| matches!(binding, ComputeInputBinding::Fixed(_)))
+        {
+            bindings.clear();
+        }
+        Ok((compiled, bindings))
+    }
+
     pub(super) fn retain_initializer_owners(&self, out: &mut Vec<Arc<HostInitializer>>) {
         out.extend(
             self.values
@@ -2792,13 +2972,13 @@ unsafe extern "C" fn host_kernel_context_get_input(
         );
     }
     let context = unsafe { &*(context.cast::<HostKernelContext>()) };
-    let Some(value) = context.inputs.get(index) else {
+    if index >= context.input_views.len() {
         return status_error(
             "KernelContext_GetInput failed: input index is out of range; fix the plugin compiled plan boundary",
         );
-    };
+    }
     unsafe {
-        *out = value.as_ref().map_or(ptr::null(), |value| {
+        *out = context.input_value(index).map_or(ptr::null(), |value| {
             (value as *const HostOrtValue).cast::<ort::OrtValue>()
         });
     }
@@ -3204,6 +3384,238 @@ mod tests {
         unsafe { api.ReleaseStatus.unwrap()(status) };
     }
 
+    #[test]
+    fn mapped_fixed_compute_slots_preserve_compile_order_readonly_storage_and_owner() {
+        #[derive(Debug)]
+        struct CandidateBytes {
+            bytes: Vec<u8>,
+            region: onnx_runtime_ir::ExternalMmapRegion,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl onnx_runtime_ir::TensorByteStorage for CandidateBytes {
+            fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+            fn external_mmap_region(&self) -> Option<onnx_runtime_ir::ExternalMmapRegion> {
+                Some(self.region)
+            }
+        }
+        impl Drop for CandidateBytes {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let inline = HostInitializer::numeric(
+            HostTensorTypeAndShapeInfo::concrete(DataType::Uint8, &[4]).unwrap(),
+            vec![1u8, 2, 3, 4].into(),
+        );
+        assert!(HostFixedInput::from_owner(inline).unwrap().is_none());
+        let strings = HostInitializer::strings(
+            HostTensorTypeAndShapeInfo::concrete(DataType::String, &[1]).unwrap(),
+            vec![b"text".to_vec()],
+        );
+        assert!(HostFixedInput::from_owner(strings).unwrap().is_none());
+        for (offset, len, shape) in [(64, 3, 4), (usize::MAX, 4, 4), (64, 4, 5)] {
+            let owner = HostInitializer::numeric(
+                HostTensorTypeAndShapeInfo::concrete(DataType::Uint8, &[shape]).unwrap(),
+                onnx_runtime_ir::TensorBytes::from_storage(CandidateBytes {
+                    bytes: vec![1, 2, 3, 4],
+                    region: onnx_runtime_ir::ExternalMmapRegion {
+                        mapping_id: 17,
+                        offset,
+                        len,
+                    },
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                }),
+            );
+            assert!(
+                HostFixedInput::from_owner(owner).is_err(),
+                "invalid region/shape {offset}/{len}/{shape}"
+            );
+        }
+        for (shape, bytes) in [
+            (vec![2], vec![1u8, 2, 99, 99]),
+            (vec![i64::MAX as usize, 3, 0], Vec::new()),
+        ] {
+            let len = bytes.len();
+            let owner = HostInitializer::numeric(
+                HostTensorTypeAndShapeInfo::concrete(DataType::Uint8, &shape).unwrap(),
+                onnx_runtime_ir::TensorBytes::from_storage(CandidateBytes {
+                    bytes,
+                    region: onnx_runtime_ir::ExternalMmapRegion {
+                        mapping_id: 17,
+                        offset: 64,
+                        len,
+                    },
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                }),
+            );
+            let fixed = HostFixedInput::from_owner(owner)
+                .unwrap()
+                .expect("padding and empty logical views preserve mapped fixed binding");
+            assert_eq!(fixed.view().shape, shape);
+            assert!(fixed.view().byte_size() <= len);
+            assert_eq!(fixed.region.len, len);
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        // This descriptor tests only candidate transport. It grants no source
+        // authority; actual SourceCatalog certification remains a separate API.
+        let region = onnx_runtime_ir::ExternalMmapRegion {
+            mapping_id: 17,
+            offset: 64,
+            len: 4,
+        };
+        let bytes = onnx_runtime_ir::TensorBytes::from_storage(CandidateBytes {
+            bytes: 2f32.to_le_bytes().to_vec(),
+            region,
+            dropped: dropped.clone(),
+        });
+        let original = bytes.as_ptr();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
+        let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1)]);
+        graph.add_input(x);
+        graph.add_input(y);
+        let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(1)]);
+        graph.set_initializer(
+            w,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+                name: None,
+                dtype: DataType::Float32,
+                dims: vec![1],
+                data: bytes,
+                strings: Arc::new(Vec::new()),
+            })),
+        );
+        let inline = graph.create_named_value("inline", DataType::Float32, vec![Dim::Static(1)]);
+        graph.set_initializer(
+            inline,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                4f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        let a = graph.create_value(DataType::Float32, vec![Dim::Static(1)]);
+        let b = graph.create_value(DataType::Float32, vec![Dim::Static(1)]);
+        let out = graph.create_value(DataType::Float32, vec![Dim::Static(1)]);
+        let nodes = vec![
+            graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![a])),
+            graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(y)], vec![b])),
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(b), Some(inline)],
+                vec![out],
+            )),
+        ];
+        graph.add_output(out);
+        let mut claim = SubgraphClaim {
+            ep_id: EpId(0),
+            node_ids: nodes,
+            input_values: vec![x, inline, w, y],
+            output_values: vec![out],
+            meta_def: None,
+        };
+        let mut host = HostGraph::new_for_claim(&graph, &claim, None, None).unwrap();
+        let (compiled, bindings) = host.bind_complete_claim(&graph, &mut claim).unwrap();
+        assert_eq!(claim.input_values, vec![x, y]);
+        assert_eq!(compiled.input_values, vec![x, w, y]);
+        let fused = HostNode::fused(&graph, &compiled, 0).unwrap();
+        assert_eq!(fused.inputs.len(), 3);
+        let ComputeInputBinding::Fixed(fixed) = &bindings[1] else {
+            panic!("fixed source slot lost")
+        };
+        let weak = Arc::downgrade(&fixed.owner);
+        assert_eq!(fixed.view().data.0.cast::<u8>(), original);
+        assert_eq!(fixed.view().byte_offset, 0);
+        assert_eq!(
+            fixed.view().backing,
+            crate::TensorBacking::ExternalMmap(region)
+        );
+        drop(fused);
+        drop(host);
+        drop(graph);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        let x = [1f32];
+        let y = [3f32];
+        let shape = [1];
+        let strides = [1];
+        let caller = [
+            TensorView::new(
+                crate::DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            ),
+            TensorView::new(
+                crate::DevicePtr(y.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            ),
+        ];
+        for dynamic in [false, true] {
+            let context = if dynamic {
+                HostKernelContext::dynamic_with_bindings(
+                    &caller,
+                    &[DataType::Float32],
+                    &[true],
+                    &bindings,
+                )
+                .unwrap()
+            } else {
+                HostKernelContext::new_with_bindings(&caller, &mut [], &bindings).unwrap()
+            };
+            assert_eq!(context.input_views.len(), 3);
+            assert_eq!(
+                context.inputs.len(),
+                2,
+                "fixed slots borrow cold OrtValues instead of adding per-Compute Host values"
+            );
+            assert_eq!(
+                context.input_views.get(1).unwrap().data.0.cast::<u8>(),
+                original
+            );
+            assert!(context.input_views.get(3).is_none());
+            for (index, expected) in [1f32, 2f32, 3f32].into_iter().enumerate() {
+                let mut input = ptr::null();
+                assert!(
+                    unsafe {
+                        host_kernel_context_get_input(
+                            (&context as *const HostKernelContext).cast(),
+                            index,
+                            &mut input,
+                        )
+                    }
+                    .is_null()
+                );
+                let value = ort_value_from_ptr(input);
+                assert_eq!(
+                    unsafe { value.data_ptr().cast::<f32>().read_unaligned() },
+                    expected
+                );
+                if index == 1 {
+                    assert!(matches!(value.storage, HostOrtValueStorage::Retained(_)));
+                    let mut mutable = std::ptr::dangling_mut::<u8>().cast();
+                    let status =
+                        unsafe { host_get_tensor_mutable_data(input.cast_mut(), &mut mutable) };
+                    assert!(!status.is_null());
+                    assert!(mutable.is_null());
+                    release_status(status);
+                }
+            }
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        }
+        assert!(weak.upgrade().is_some());
+        drop(bindings);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
     struct ColdResolver(Arc<onnx_runtime_loader::WeightStore>);
     impl onnx_runtime_ir::graph_rewrite::InitializerResolver for ColdResolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
@@ -3462,6 +3874,7 @@ mod tests {
                         host_provider: provider.clone(),
                         resource_domain: None,
                         scratch_peak: Arc::new(AtomicUsize::new(0)),
+                        input_bindings: Vec::new(),
                     })
                 })
                 .collect();
@@ -3622,13 +4035,16 @@ mod tests {
         )
         .with_byte_offset(3)];
         let mut context = HostKernelContext::new(&inputs, &mut outputs).unwrap();
+        let InputViews::Borrowed(original) = &context.input_views else {
+            panic!("ordinary inputs must borrow their original descriptor slice");
+        };
         assert_eq!(
-            context.input_views.as_ptr(),
+            original.as_ptr(),
             inputs.as_ptr(),
             "no extra per-input provenance allocation/copy"
         );
-        assert_eq!(context.input_views[0].backing, tag);
-        assert_eq!(context.input_views[0].byte_offset, 1);
+        assert_eq!(context.input_views.get(0).unwrap().backing, tag);
+        assert_eq!(context.input_views.get(0).unwrap().byte_offset, 1);
         let api = unsafe { &*ort_api() };
         let raw = (&mut context as *mut HostKernelContext).cast();
         unsafe {

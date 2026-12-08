@@ -52,6 +52,22 @@ impl TensorByteStorage for ExpertBytes {
     fn as_bytes(&self) -> &[u8] {
         &self.owner.bytes()[self.offset..self.offset + self.len]
     }
+    fn external_mmap_region(&self) -> Option<onnx_runtime_ir::ExternalMmapRegion> {
+        let BankOwner::Mapped(lease) = &self.owner else {
+            // Inline bytes are not automatically proof of a live mapped lease.
+            return None;
+        };
+        if self.offset.checked_add(self.len)? > lease.bytes().len() {
+            return None;
+        }
+        let offset = lease.offset().checked_add(self.offset)?;
+        offset.checked_add(self.len)?;
+        Some(onnx_runtime_ir::ExternalMmapRegion {
+            mapping_id: lease.identity(),
+            offset,
+            len: self.len,
+        })
+    }
 }
 struct Entry {
     kernel: Box<dyn Kernel>,
@@ -415,6 +431,126 @@ mod tests {
                 expected.iter().any(|entry| entry.0 == expert)
             );
         }
+    }
+    #[test]
+    fn mapped_expert_bytes_preserve_absolute_source_range_and_owner() {
+        use onnx_runtime_ep_api::{
+            DevicePtr, ExternalMmapRegion, TensorBacking,
+            resources::{ExecutionResources, KernelExecutionContext, ResourceDomain},
+            sources::ResourceMappingAdmission,
+        };
+        use onnx_runtime_ir::{DataType, DeviceId};
+        use onnx_runtime_loader::WeightStore;
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::new().unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let authority = manager
+            .register_authority(
+                DeviceKey::HOST,
+                "original source",
+                Arc::new(()),
+                books.clone(),
+            )
+            .unwrap();
+        let domain = ResourceDomain::new(&manager);
+        let funding = domain
+            .register_funding(authority, "mapped expert fixture")
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "nxrt-expert-subrange-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::write(&path, (0u8..64).collect::<Vec<_>>()).unwrap();
+        let mut store = WeightStore::with_mapping_admission(Arc::new(
+            ResourceMappingAdmission::new(funding).unwrap(),
+        ));
+        store.map_external(&path).unwrap();
+        let mapping = store.retained_external_mappings().next().unwrap();
+        let id = mapping.identity();
+        let base = mapping.bytes().as_ptr();
+        drop(mapping);
+        let resources = ExecutionResources::new(domain, vec![])
+            .unwrap()
+            .with_initializer_sources(store.retained_external_mappings())
+            .unwrap();
+        let shape = [24];
+        let strides = [1];
+        let input = TensorView::new(
+            DevicePtr(base.wrapping_add(7).cast()),
+            DataType::Uint8,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(3)
+        .with_backing(TensorBacking::ExternalMmap(ExternalMmapRegion {
+            mapping_id: id,
+            offset: 7,
+            len: 27,
+        }));
+        let lease = KernelExecutionContext::new(None, Some(&resources))
+            .input_source(&input)
+            .unwrap()
+            .unwrap()
+            .retain();
+        let bytes = TensorBytes::from_storage(ExpertBytes {
+            owner: BankOwner::Mapped(lease.clone()),
+            offset: 8,
+            len: 8,
+        });
+        assert_eq!(
+            bytes.external_mmap_region(),
+            Some(ExternalMmapRegion {
+                mapping_id: id,
+                offset: 18,
+                len: 8,
+            })
+        );
+        assert_eq!(bytes.as_ptr(), base.wrapping_add(18));
+        assert_eq!(bytes.as_slice(), &[18, 19, 20, 21, 22, 23, 24, 25]);
+        let invalid = ExpertBytes {
+            owner: BankOwner::Mapped(lease.clone()),
+            offset: usize::MAX,
+            len: 8,
+        };
+        assert_eq!(invalid.external_mmap_region(), None);
+        assert_eq!(
+            ExpertBytes {
+                owner: BankOwner::Inline(vec![1u8; 8].into()),
+                offset: 0,
+                len: 8,
+            }
+            .external_mmap_region(),
+            None
+        );
+        drop(invalid);
+        drop(lease);
+        drop(resources);
+        drop(store);
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes.as_slice(), &[18, 19, 20, 21, 22, 23, 24, 25]);
+        assert_eq!(
+            books.used(Tier::Host),
+            64,
+            "original mapping admission stays owned"
+        );
+        drop(bytes);
+        assert_eq!(books.used(Tier::Host), 0);
+        #[cfg(not(unix))]
+        std::fs::remove_file(&path).unwrap();
     }
     #[test]
     fn empty_program_index_needs_no_slots_and_single_entry_reuses_its_kernel() {

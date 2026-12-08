@@ -207,6 +207,7 @@ pub(super) struct PluginKernelShared {
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
+    pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
 }
 
 unsafe impl Send for PluginKernelShared {}
@@ -362,7 +363,11 @@ impl PluginCompiledKernel {
 impl Kernel for PluginCompiledKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.compute(
-            HostKernelContext::new(inputs, outputs)?,
+            if self.shared.input_bindings.is_empty() {
+                HostKernelContext::new(inputs, outputs)?
+            } else {
+                HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
+            },
             crate::resources::KernelExecutionContext::new(None, None),
         )
         .map(|_| ())
@@ -375,7 +380,11 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         self.compute(
-            HostKernelContext::new(inputs, outputs)?,
+            if self.shared.input_bindings.is_empty() {
+                HostKernelContext::new(inputs, outputs)?
+            } else {
+                HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
+            },
             kernel_execution_context,
         )
         .map(|_| ())
@@ -396,7 +405,16 @@ impl Kernel for PluginCompiledKernel {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
         self.compute(
-            HostKernelContext::dynamic(inputs, dtypes, requested)?,
+            if self.shared.input_bindings.is_empty() {
+                HostKernelContext::dynamic(inputs, dtypes, requested)?
+            } else {
+                HostKernelContext::dynamic_with_bindings(
+                    inputs,
+                    dtypes,
+                    requested,
+                    &self.shared.input_bindings,
+                )?
+            },
             kernel_execution_context,
         )?
         .into_dynamic_outputs()

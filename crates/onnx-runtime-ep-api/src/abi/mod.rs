@@ -485,17 +485,6 @@ impl PluginExecutionPlan {
             }
         }
 
-        if requirement == PluginClaimRequirement::CompleteTensorBody {
-            // Fixed initializers are exposed by the claim graph at Compile,
-            // rather than occupying caller-supplied Compute input slots.
-            // Runtime-rebound expert banks were stripped by request isolation.
-            for claim in &mut claims {
-                claim
-                    .input_values
-                    .retain(|value| !graph.is_constant_initializer(*value));
-            }
-        }
-
         // Decide allocation from the actual boundary before Compile creates
         // native compute infos. The ordinary ORT GetOutput callback already
         // supports concrete dimensions supplied by Compute.
@@ -513,25 +502,37 @@ impl PluginExecutionPlan {
 
         let mut subgraphs = Vec::with_capacity(claims.len());
         let mut fused_nodes = Vec::with_capacity(claims.len());
-        for (index, claim) in claims.iter().enumerate() {
-            subgraphs.push(
-                HostGraph::new_for_claim(
-                    graph,
-                    claim,
-                    host.resource_domain.clone(),
-                    initializer_resolver,
-                )
-                .map_err(|reason| EpError::EpLoadFailed {
-                    path: library_path.to_path_buf(),
-                    reason,
+        let mut input_bindings = Vec::with_capacity(claims.len());
+        for (index, claim) in claims.iter_mut().enumerate() {
+            let mut compile_claim = claim.clone();
+            let mut subgraph = HostGraph::new_for_claim(
+                graph,
+                claim,
+                host.resource_domain.clone(),
+                initializer_resolver,
+            )
+            .map_err(|reason| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason,
+            })?;
+            let bindings = if requirement == PluginClaimRequirement::CompleteTensorBody {
+                let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
+                compile_claim = compiled;
+                bindings
+            } else {
+                Vec::new()
+            };
+            input_bindings.push(bindings);
+            subgraphs.push(subgraph);
+
+            fused_nodes.push(
+                HostNode::fused(graph, &compile_claim, index).map_err(|reason| {
+                    EpError::EpLoadFailed {
+                        path: library_path.to_path_buf(),
+                        reason,
+                    }
                 })?,
             );
-            fused_nodes.push(HostNode::fused(graph, claim, index).map_err(|reason| {
-                EpError::EpLoadFailed {
-                    path: library_path.to_path_buf(),
-                    reason,
-                }
-            })?);
         }
         // Install before Compile, including its failure/partial-info cleanup.
         // No source owner holds a Runtime/Plan back-reference.
@@ -594,6 +595,7 @@ impl PluginExecutionPlan {
                 host_provider: host_provider.clone(),
                 resource_domain: host.resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                input_bindings: std::mem::take(&mut input_bindings[index]),
                 info,
                 // SAFETY: info is this pinned image's live, non-null Compile result.
                 semantic_state: unsafe { semantic_state::query(&semantic_api, info) },
