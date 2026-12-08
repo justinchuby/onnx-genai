@@ -432,6 +432,15 @@ mod tests {
         );
         assert_eq!(probe.idle_profiles(), [(1, 0), (1, 1), (1, 2)]);
 
+        let mut longer = request.clone();
+        longer.options.max_new_tokens = 5;
+        assert_eq!(engine.generate(longer)?.token_ids, vec![1; 5]);
+        assert_eq!(
+            probe.idle_profiles().len(),
+            3,
+            "five profiles must leave at most the configured three idle"
+        );
+
         let (device, _, axes) = decoder_parts();
         let unsupported = Engine::from_dir(
             package.path(),
@@ -470,7 +479,9 @@ mod tests {
         assert_eq!(second.token_ids, result.token_ids);
         assert_eq!(
             *cache_lengths.lock().unwrap(),
-            [1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3]
+            [
+                1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+            ]
         );
         assert_eq!(engine.scheduler.running_count(), 0);
         Ok(())
@@ -692,7 +703,7 @@ mod tests {
             host_arenas: None,
         };
         let mut external = if shared_backend.is_some() {
-            Some(NativeExternalKvDecoder::new(
+            Some(NativeExternalKvDecoder::<SharedTensor>::new(
                 model.clone().into(),
                 template.clone(),
                 abi.clone(),
@@ -756,6 +767,17 @@ mod tests {
                 external.as_mut().zip(shared_backend.as_ref())
             {
                 if stage == "decode 1" {
+                    let previous_buffers = cursor
+                        .cached_buffers()
+                        .map(|(name, tensor)| {
+                            (
+                                name.to_owned(),
+                                tensor.as_ptr(),
+                                tensor.byte_len(),
+                                tensor.transfers(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
                     let previous_graph = std::ptr::from_ref(
                         cursor
                             .compiled_graph()
@@ -778,7 +800,21 @@ mod tests {
                         Some(previous_graph)
                     );
                     assert_eq!(
-                        cursor.cached_buffers().count(),
+                        cursor
+                            .cached_buffers()
+                            .map(|(name, tensor)| {
+                                (
+                                    name.to_owned(),
+                                    tensor.as_ptr(),
+                                    tensor.byte_len(),
+                                    tensor.transfers(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        previous_buffers,
+                    );
+                    assert_eq!(
+                        previous_buffers.len(),
                         abi.kv_inputs.as_ref().unwrap().len()
                     );
                 }
@@ -862,6 +898,11 @@ mod tests {
             println!(
                 "Drift {backend} {stage}: one partition, greedy token {token}, max logit error {max_error}"
             );
+            if stage == "decode 1" && shared_backend.is_some() {
+                println!(
+                    "Drift Metal recovery: committed KV survived allocation failure and retry"
+                );
+            }
             past += query.len();
             let token = u32::try_from(token)?;
             selected_tokens.push(token);

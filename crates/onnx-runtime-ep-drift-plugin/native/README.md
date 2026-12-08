@@ -161,11 +161,98 @@ Metal shared-buffer interop also needs verification of layout, alignment,
 offset, allocator ownership, and command completion before bypassing host
 staging. An nxrt partition may currently contain multiple Drift submissions.
 
+## Desktop artifact installation and device qualification
+
+The Drift workflow records `BUILD-METADATA.txt` and `SHA256SUMS` in each
+platform artifact. Desktop artifacts also package `installation`,
+`strict_session`, and `ml_drift_decoder` executables with the plugin and backend. Fresh-host jobs
+verify the checksums and exercise
+missing-plugin, missing-backend, and incompatible-backend Session errors.
+The Linux fresh-host job also runs the packaged strict Session with Mesa
+software OpenGL ES. Hosted-runner or Windows ARM64 emulation results are not
+physical-GPU qualification.
+
+These are CI artifacts, not versioned releases. They include the principal
+project licenses and existing notices; a complete transitive dependency notice
+inventory is still required before publishing a release.
+
+For the decoder commands below, prepare the pinned FP32 SmolLM2 model as
+described in [decoder validation](decoder-validation.md#trained-smollm2).
+The decoder checks one strict EP partition, CPU logit and KV parity, and two
+cached decode steps.
+
+On a physical macOS Metal device, unpack the `drift-macos-15` artifact and run:
+
+```sh
+cd /path/to/drift-macos-15
+shasum -a 256 -c SHA256SUMS
+chmod +x installation strict_session ml_drift_decoder
+export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/libonnx_runtime_ep_drift_plugin.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib"
+export NXRT_ML_DRIFT_TEST_DEVICE=metal
+./installation --exact packaged_installation --ignored --nocapture
+./strict_session strict_session --exact --ignored --nocapture
+NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_SHARED_KV=1 NXRT_DRIFT_DECODE_STEPS=2 \
+  ./ml_drift_decoder /path/to/model-inferred.onnx "$NXRT_ML_DRIFT_TEST_PLUGIN" \
+  1,42,314,209,15,7,91,12 1 metal
+```
+
+On a physical Linux GPU with an installed OpenCL driver, unpack
+`drift-ubuntu-24.04` and run:
+
+```sh
+cd /path/to/drift-ubuntu-24.04
+sha256sum -c SHA256SUMS
+chmod +x installation strict_session ml_drift_decoder
+export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/libonnx_runtime_ep_drift_plugin.so"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_opencl.so"
+export NXRT_ML_DRIFT_TEST_DEVICE=opencl
+./installation --exact packaged_installation --ignored --nocapture
+./strict_session strict_session --exact --ignored --nocapture
+NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_DECODE_STEPS=2 \
+  ./ml_drift_decoder /path/to/model-inferred.onnx "$NXRT_ML_DRIFT_TEST_PLUGIN" \
+  1,42,314,209,15,7,91,12 1 opencl
+```
+
+For Linux OpenGL ES, repeat with `NXRT_ML_DRIFT_TEST_DEVICE=opengl_es`,
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` set to the packaged
+`libnxrt_drift_opengl_es.so`, and `opengl_es` as the decoder's final argument.
+Configure EGL for the device's display or headless environment.
+
+On a physical Windows GPU with an installed OpenCL driver, unpack
+`drift-windows-2025` and run in PowerShell:
+
+```powershell
+cd C:\path\to\drift-windows-2025
+Get-Content SHA256SUMS | ForEach-Object {
+  $expected, $name = $_ -split '  ', 2
+  if ((Get-FileHash -Algorithm SHA256 $name).Hash -ine $expected) {
+    throw "SHA-256 mismatch for $name"
+  }
+}
+$env:NXRT_ML_DRIFT_TEST_PLUGIN = Join-Path $PWD 'onnx_runtime_ep_drift_plugin.dll'
+$env:NXRT_ML_DRIFT_BACKEND_LIBRARY = Join-Path $PWD 'nxrt_drift_opencl.dll'
+$env:NXRT_ML_DRIFT_TEST_DEVICE = 'opencl'
+.\installation.exe --exact packaged_installation --ignored --nocapture
+.\strict_session.exe strict_session --exact --ignored --nocapture
+$env:NXRT_DECODER_REQUIRE_FULL_EP = '1'
+$env:NXRT_DRIFT_DECODE_STEPS = '2'
+.\ml_drift_decoder.exe C:\path\to\model-inferred.onnx $env:NXRT_ML_DRIFT_TEST_PLUGIN `
+  '1,42,314,209,15,7,91,12' 1 opencl
+```
+
+Each test executable must select exactly one test and report `1 passed; 0
+failed`. The decoder must report one executed EP partition, zero host nodes,
+and matching CPU outputs for all three phases. These checks do not replace
+the recovery or performance work needed for qualification.
+
 ## iOS cross-build
 
 The Drift EP workflow builds the device-target Metal library, Rust plugin and
 strict Session executable for the `drift-ios-arm64` artifact. Install and sign
-the libraries as part of the device application.
+the libraries as part of the device application. A signed device-app test
+host is not yet packaged, so the standalone test executable alone is not a
+physical-device deployment procedure.
 
 With the Xcode iOS SDK and the Rust `aarch64-apple-ios` target installed:
 
@@ -200,7 +287,7 @@ SIMCTL_CHILD_NXRT_ML_DRIFT_BACKEND_LIBRARY=/absolute/path/libnxrt_drift_metal_si
 ## Android strict Session deployment
 
 The Drift EP workflow's `drift-android-arm64` artifact contains both native
-backends, the nxrt plugin, the strict Session executable and the NDK C++
+backends, the nxrt plugin, the strict Session and decoder executables, and the NDK C++
 runtime required by the plugin. Use the backend supported by the device's
 driver. The command below selects OpenCL. For OpenGL ES 3.1+, set the test
 device to `opengl_es` and use `libnxrt_drift_opengl_es.so`.
@@ -208,10 +295,17 @@ device to `opengl_es` and use `libnxrt_drift_opengl_es.so`.
 ```sh
 adb shell mkdir -p /data/local/tmp/nxrt-drift
 adb push /path/to/drift-android-arm64/. /data/local/tmp/nxrt-drift/
+adb push /path/to/model-inferred.onnx /data/local/tmp/nxrt-drift/model-inferred.onnx
 adb shell 'cd /data/local/tmp/nxrt-drift && chmod +x strict_session && \
   LD_LIBRARY_PATH="$PWD" \
   NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_opencl.so" \
   NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/libonnx_runtime_ep_drift_plugin.so" \
   NXRT_ML_DRIFT_TEST_DEVICE=opencl \
   ./strict_session strict_session --exact --ignored --nocapture'
+adb shell 'cd /data/local/tmp/nxrt-drift && chmod +x ml_drift_decoder && \
+  LD_LIBRARY_PATH="$PWD" \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_opencl.so" \
+  NXRT_DECODER_REQUIRE_FULL_EP=1 NXRT_DRIFT_DECODE_STEPS=2 \
+  ./ml_drift_decoder "$PWD/model-inferred.onnx" \
+  "$PWD/libonnx_runtime_ep_drift_plugin.so" 1,42,314,209,15,7,91,12 1 opencl'
 ```

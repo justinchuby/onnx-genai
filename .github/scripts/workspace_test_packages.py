@@ -84,6 +84,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Drift Android ARM64 (cross-build)",
         "Drift browser WebGPU (package)",
         "Drift desktop (${{ matrix.os }})",
+        "Drift fresh install (${{ matrix.os }})",
         "Drift iOS ARM64 (cross-build)",
     ),
     "fuzz.yml": (

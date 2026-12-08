@@ -115,6 +115,14 @@ cache tensors, and greedy token IDs against standalone nxrt CPU. Pass
 with MLX. Use the same build profile, model, tokens, and repeat count for
 a direct comparison.
 
+The benchmark prints the first traced Session-call duration and the ordered,
+untraced warm samples for each phase. `NXRT_DECODER_COLD_ONLY=1` requires
+strict placement and runs one prefill without a CPU oracle or warm repeats.
+It reports model-load time, Session construction, the first traced call, and
+elapsed time from entry to `main` through that call's return. This is a fresh
+process measurement, not a cold disk-cache measurement; run the normal path
+separately to check CPU parity.
+
 Bounded constant evaluation resolves integer shape and mask construction.
 When constant indices prove that a ScatterND overwrites every element
 with the corresponding update, optimization bypasses the scatter.
