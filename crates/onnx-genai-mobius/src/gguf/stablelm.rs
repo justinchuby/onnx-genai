@@ -150,9 +150,19 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Re
         let kn = format!("{stem}.attn_k_norm.weight");
         let query_key_norm = match (tensors.contains_key(&qn), tensors.contains_key(&kn)) {
             (false, false) => QueryKeyNorm::None,
-            (query, key) => QueryKeyNorm::PerHeadLayer {
-                query: query.then_some(qn),
-                key: key.then_some(kn),
+            (true, true) => QueryKeyNorm::PerHeadLayer {
+                query: qn,
+                key: kn,
+                epsilon,
+            },
+            (true, false) => QueryKeyNorm::PerHeadLayerSingle {
+                side: dense::QueryKeySide::Query,
+                scale: qn,
+                epsilon,
+            },
+            (false, true) => QueryKeyNorm::PerHeadLayerSingle {
+                side: dense::QueryKeySide::Key,
+                scale: kn,
                 epsilon,
             },
         };
