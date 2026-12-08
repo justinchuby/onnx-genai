@@ -75,6 +75,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                 ActivationArithmetic::Float32,
                 ActivationArithmetic::Q8_0,
                 ActivationArithmetic::GgmlQ8_0,
+                ActivationArithmetic::AutoGgmlQ8_0,
             ] {
                 let kernel = BlockQuantizedMatMulKernel {
                     backend: crate::backend::CpuBackend::from_env().unwrap(),
@@ -106,7 +107,9 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                         ActivationArithmetic::Float32 => {
                             assert_eq!(values, [2f32.powi(-10), 2f32.powi(-11)])
                         }
-                        ActivationArithmetic::Q8_0 | ActivationArithmetic::GgmlQ8_0 => {
+                        ActivationArithmetic::Q8_0
+                        | ActivationArithmetic::GgmlQ8_0
+                        | ActivationArithmetic::AutoGgmlQ8_0 => {
                             assert_eq!(values[0], 0.);
                             assert!(values[1] > 0.);
                             assert_eq!(kernel.node_state.cache.activity(), (0, 0));
@@ -114,6 +117,73 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn automatic_ggml_q8_uses_the_packed_float_projection_for_finite_scale_overflow() {
+    let mut x = [0.; 64];
+    x[0] = 9_000_000.;
+    x[1] = 0.5;
+    x[32] = 127.;
+    x[33] = 0.5;
+    let mut w = [0; 68];
+    w[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    w[2] = 1;
+    w[34..36].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    w[37] = 1;
+    let b = Owned::u8(&[2, 1, 34], &w);
+    let a = Owned::f32(&[2, 32], &x);
+    let factory = BlockQuantizedMatMulFactory::new(
+        Default::default(),
+        0,
+        crate::backend::CpuBackend::from_env().unwrap(),
+    );
+    for arithmetic in [
+        ActivationArithmetic::AutoGgmlQ8_0,
+        ActivationArithmetic::GgmlQ8_0,
+        ActivationArithmetic::Q8_0,
+    ] {
+        let mut node = node("gguf:q8_0");
+        node.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(arithmetic.name().as_bytes().to_vec()),
+        );
+        node.attributes.insert(
+            "block_layout_version".into(),
+            Attribute::Int(arithmetic.layout_version()),
+        );
+        assert!(factory.unsupported_reason(&node, 1, &[], &[]).is_none());
+        let kernel = factory.create(&node, &[]).unwrap();
+        let mut y = Owned::f32(&[2, 2], &[37.; 4]);
+        let result = kernel.execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()]);
+        if arithmetic == ActivationArithmetic::AutoGgmlQ8_0 {
+            result.unwrap();
+            assert_eq!(y.to_f32(), [9_000_000., 0.5, 127., 0.5]);
+
+            x[63] = f32::NAN;
+            let bad = Owned::f32(&[2, 32], &x);
+            let error = kernel
+                .execute_prepared(&[bad.view(), b.view()], &mut [y.view_mut()])
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("row 1 block 0 contains non-finite")
+            );
+            assert_eq!(y.to_f32(), [9_000_000., 0.5, 127., 0.5]);
+
+            x[0] = 127.;
+            x[63] = 0.;
+            let normal = Owned::f32(&[2, 32], &x);
+            kernel
+                .execute_prepared(&[normal.view(), b.view()], &mut [y.view_mut()])
+                .unwrap();
+            assert_eq!(y.to_f32(), [127., 0., 127., 0.]);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("cannot be stored"));
+            assert_eq!(y.to_f32(), [37.; 4]);
         }
     }
 }

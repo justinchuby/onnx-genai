@@ -15,6 +15,7 @@ pub(super) enum PackedProjectionPlan {
     Float32(DecodedProjectionPlan),
     Q8_0,
     GgmlQ8_0,
+    AutoGgmlQ8_0(DecodedProjectionPlan),
 }
 impl PackedProjectionPlan {
     pub(super) fn for_current_pool(arithmetic: ActivationArithmetic) -> Self {
@@ -22,13 +23,20 @@ impl PackedProjectionPlan {
             ActivationArithmetic::Float32 => Self::Float32(projection_plan()),
             ActivationArithmetic::Q8_0 => Self::Q8_0,
             ActivationArithmetic::GgmlQ8_0 => Self::GgmlQ8_0,
+            ActivationArithmetic::AutoGgmlQ8_0 => Self::AutoGgmlQ8_0(projection_plan()),
         }
     }
     pub(super) fn layout(self, rows: usize, k: usize, n: usize) -> Result<WorkspaceLayout<2>> {
         match self {
             Self::Float32(plan) => plan.layout(rows, k, n),
-            Self::Q8_0 | Self::GgmlQ8_0 => {
+            Self::Q8_0 | Self::GgmlQ8_0 | Self::AutoGgmlQ8_0(_) => {
                 let (columns, bytes) = q8_geometry(rows, k, n)?;
+                let mut packed_or_decoded = bytes.div_ceil(4);
+                if let Self::AutoGgmlQ8_0(plan) = self {
+                    let [decoded_columns, decoded] = plan.workspace_elements(rows, k, n)?;
+                    debug_assert_eq!(columns, decoded_columns);
+                    packed_or_decoded = packed_or_decoded.max(decoded);
+                }
                 let invalid = || {
                     error(format!(
                         "q8_0 projection workspace exceeds addressable capacity for rows={rows} K={k} N={n}; reduce projection dimensions"
@@ -36,7 +44,7 @@ impl PackedProjectionPlan {
                 };
                 WorkspaceLayout::new([
                     std::alloc::Layout::array::<f32>(columns).map_err(|_| invalid())?,
-                    std::alloc::Layout::array::<f32>(bytes.div_ceil(4)).map_err(|_| invalid())?,
+                    std::alloc::Layout::array::<f32>(packed_or_decoded).map_err(|_| invalid())?,
                 ])
             }
         }
@@ -48,7 +56,7 @@ impl PackedProjectionPlan {
     ) -> Result<std::alloc::Layout> {
         match self {
             Self::Float32(plan) => plan.maximum_layout(rows, projections),
-            Self::Q8_0 | Self::GgmlQ8_0 => {
+            Self::Q8_0 | Self::GgmlQ8_0 | Self::AutoGgmlQ8_0(_) => {
                 let mut bytes = 0;
                 let mut alignment = 1;
                 for (k, n) in projections {
@@ -77,18 +85,25 @@ impl PackedProjectionPlan {
             Self::Float32(plan) => linear_packed_prepared(
                 format, packed, input, rows, k, n, bias, plan, scratch, output,
             ),
-            Self::Q8_0 | Self::GgmlQ8_0 => project_q8(
-                matches!(self, Self::GgmlQ8_0),
-                format,
-                packed,
-                input,
-                rows,
-                k,
-                n,
-                bias,
-                scratch,
-                output,
-            ),
+            Self::Q8_0 | Self::GgmlQ8_0 | Self::AutoGgmlQ8_0(_) => {
+                let fallback = match self {
+                    Self::AutoGgmlQ8_0(plan) => Some(plan),
+                    _ => None,
+                };
+                project_q8(
+                    !matches!(self, Self::Q8_0),
+                    fallback,
+                    format,
+                    packed,
+                    input,
+                    rows,
+                    k,
+                    n,
+                    bias,
+                    scratch,
+                    output,
+                )
+            }
         }
     }
 }
@@ -139,14 +154,15 @@ pub(super) fn validate_format(arithmetic: ActivationArithmetic, format: BlockFor
         ActivationArithmetic::Q8_0 => {
             DotFormat::from_format(format)?;
         }
-        ActivationArithmetic::GgmlQ8_0 => {
+        ActivationArithmetic::GgmlQ8_0 | ActivationArithmetic::AutoGgmlQ8_0 => {
             if !matches!(
                 format,
                 BlockFormat::Q8_0
                     | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
             ) {
                 return Err(error(format!(
-                    "activation_arithmetic='ggml_q8_0' requires gguf:q8_0 weights, got {format:?}; use the GGUF layout or select 'float32' with block_layout_version=1"
+                    "activation_arithmetic='{}' requires gguf:q8_0 weights, got {format:?}; use the GGUF layout or select 'float32' with block_layout_version=1",
+                    arithmetic.name()
                 )));
             }
         }
@@ -175,15 +191,18 @@ fn q8_geometry(rows: usize, k: usize, n: usize) -> Result<(usize, usize)> {
 }
 
 /// Publishes a packed view only after every activation block was overwritten,
-/// including partial-K padding. Failures leave scratch private to this call.
+/// including partial-K padding. `None` requests the planned Float32 path
+/// after validating the input is finite, without publishing partial scratch.
 fn prepare_activations<'a>(
     ggml: bool,
+    allow_fallback: bool,
     input: &[f32],
     rows: usize,
     k: usize,
     bytes: &'a mut [u8],
-) -> Result<&'a [u8]> {
+) -> Result<Option<&'a [u8]>> {
     let blocks = k.div_ceil(QK);
+    let mut overflow = false;
     for row in 0..rows {
         for block in 0..blocks {
             let start = row * k + block * QK;
@@ -197,8 +216,15 @@ fn prepare_activations<'a>(
                 }
                 maximum = maximum.max(value.abs());
             }
+            if overflow {
+                continue;
+            }
             let scale = maximum / 127.;
             let stored = half::f16::from_f32(scale);
+            if allow_fallback && !stored.is_finite() {
+                overflow = true;
+                continue;
+            }
             if !stored.is_finite() || (!ggml && maximum != 0. && stored == half::f16::ZERO) {
                 return Err(error(format!(
                     "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
@@ -227,12 +253,13 @@ fn prepare_activations<'a>(
             ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
         }
     }
-    Ok(bytes)
+    Ok((!overflow).then_some(bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn project_q8(
     ggml: bool,
+    fallback: Option<DecodedProjectionPlan>,
     format: BlockFormat,
     packed: &[u8],
     input: &[f32],
@@ -243,10 +270,10 @@ fn project_q8(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
-    let format = DotFormat::from_format(format)?;
+    let dot_format = DotFormat::from_format(format)?;
     let blocks = k.div_ceil(QK);
     let stride = blocks
-        .checked_mul(format.bytes())
+        .checked_mul(dot_format.bytes())
         .ok_or_else(|| error("q8_0 packed weight row byte count overflows; reduce K"))?;
     if rows.checked_mul(k) != Some(input.len())
         || n.checked_mul(stride) != Some(packed.len())
@@ -263,7 +290,18 @@ fn project_q8(
     if output.is_empty() {
         return Ok(());
     }
-    let activations = prepare_activations(ggml, input, rows, k, activation_storage)?;
+    let Some(activations) =
+        prepare_activations(ggml, fallback.is_some(), input, rows, k, activation_storage)?
+    else {
+        let plan = fallback.expect("only automatic arithmetic can request fallback");
+        onnx_runtime_ep_api::record_kernel_variant!(
+            "packed_projection.q8_0_scale_overflow",
+            "finite activation scale exceeds f16; using Float32 packed projection"
+        );
+        return linear_packed_prepared(
+            format, packed, input, rows, k, n, bias, plan, scratch, output,
+        );
+    };
     let transpose = rows > 1 && n > 1;
     let columns = if transpose {
         &mut *column_major
@@ -276,8 +314,8 @@ fn project_q8(
             for (row, value) in values.iter_mut().enumerate() {
                 let mut sum = 0.;
                 for block in 0..blocks {
-                    let weight = &packed[feature * stride + block * format.bytes()
-                        ..feature * stride + (block + 1) * format.bytes()];
+                    let weight = &packed[feature * stride + block * dot_format.bytes()
+                        ..feature * stride + (block + 1) * dot_format.bytes()];
                     let activation = &activations[(row * blocks + block) * ACTIVATION_BYTES
                         ..(row * blocks + block + 1) * ACTIVATION_BYTES];
                     let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
@@ -288,7 +326,7 @@ fn project_q8(
                     }
                     let activation_scale =
                         half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-                    sum += format.dot(weight, activation) as f32 * (scale * activation_scale);
+                    sum += dot_format.dot(weight, activation) as f32 * (scale * activation_scale);
                 }
                 *value = sum + bias.map_or(0., |bias| bias[feature]);
             }

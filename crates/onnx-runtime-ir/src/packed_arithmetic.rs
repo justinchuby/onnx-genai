@@ -15,6 +15,8 @@ pub enum ActivationArithmetic {
     /// GGML SIMD-style Q8_0 quantization: reciprocal multiplication,
     /// nearest-even codes, f16 stored scale and scaled integer block dots.
     GgmlQ8_0,
+    /// GGML Q8_0 when activation scales fit f16; otherwise a Float32 projection.
+    AutoGgmlQ8_0,
 }
 impl ActivationArithmetic {
     pub fn from_node(node: &Node) -> Result<Self, String> {
@@ -24,9 +26,10 @@ impl ActivationArithmetic {
                 Some("float32") => Self::Float32,
                 Some("q8_0") => Self::Q8_0,
                 Some("ggml_q8_0") => Self::GgmlQ8_0,
+                Some("auto_ggml_q8_0") => Self::AutoGgmlQ8_0,
                 _ => {
                     return Err(format!(
-                        "{}: {ATTRIBUTE} must be the UTF-8 string 'float32', 'q8_0', or 'ggml_q8_0', got {value:?}; select supported arithmetic independently of weight format",
+                        "{}: {ATTRIBUTE} must be the UTF-8 string 'float32', 'q8_0', 'ggml_q8_0', or 'auto_ggml_q8_0', got {value:?}; select supported arithmetic independently of weight format",
                         node.op_type
                     ));
                 }
@@ -54,6 +57,7 @@ impl ActivationArithmetic {
             Self::Float32 => 1,
             Self::Q8_0 => 2,
             Self::GgmlQ8_0 => 3,
+            Self::AutoGgmlQ8_0 => 4,
         }
     }
 
@@ -62,6 +66,7 @@ impl ActivationArithmetic {
             Self::Float32 => "float32",
             Self::Q8_0 => "q8_0",
             Self::GgmlQ8_0 => "ggml_q8_0",
+            Self::AutoGgmlQ8_0 => "auto_ggml_q8_0",
         }
     }
 }
@@ -83,6 +88,7 @@ mod tests {
             ("float32", ActivationArithmetic::Float32),
             ("q8_0", ActivationArithmetic::Q8_0),
             ("ggml_q8_0", ActivationArithmetic::GgmlQ8_0),
+            ("auto_ggml_q8_0", ActivationArithmetic::AutoGgmlQ8_0),
         ] {
             node.attributes.insert(
                 ATTRIBUTE.into(),

@@ -85,7 +85,10 @@ logits but did not close the gap.
 For direct Native CPU execution of bare GGUF, dense packed Q8_0 projections
 now default to GGML-style Q8_0 activations: per-block reciprocal
 quantization, nearest-even integer codes, FP16 scales and scaled integer
-dot products over the original weight bytes. This does not change regular
+dot products over the original weight bytes. If a finite activation block
+would overflow its FP16 scale, the automatic mode uses a streamed F32
+projection for that call. Explicit quantized modes still reject overflow.
+This does not change regular
 ONNX `DequantizePacked`/`MatMul` semantics, expert-bank arithmetic, other
 devices, or the existing F32 base contract for imported parameter overlays.
 The block reduction order can differ from llama.cpp's ISA-specific kernels;

@@ -17,8 +17,13 @@ pub struct AffineMatMulFusion {
     pub single_row_only: bool,
     pub max_columns: usize,
     pub gguf_layout: fn(&str) -> Option<(usize, usize)>,
-    /// Explicit source/provider policy; ONNX MatMul retains Float32 arithmetic.
-    pub packed_activation: fn(&str) -> ActivationArithmetic,
+}
+
+type PackedActivation = fn(&str) -> ActivationArithmetic;
+
+struct AffineMatMulWithPackedActivation {
+    fusion: AffineMatMulFusion,
+    packed_activation: PackedActivation,
 }
 
 impl OptimizationPass for AffineMatMulFusion {
@@ -27,6 +32,39 @@ impl OptimizationPass for AffineMatMulFusion {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        self.run_with_policy(graph, ctx, |_| ActivationArithmetic::Float32)
+    }
+}
+
+impl OptimizationPass for AffineMatMulWithPackedActivation {
+    fn name(&self) -> &str {
+        self.fusion.name()
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        self.fusion
+            .run_with_policy(graph, ctx, self.packed_activation)
+    }
+}
+
+impl AffineMatMulFusion {
+    /// Select arithmetic for lowered packed weights without changing ordinary affine MatMul.
+    pub fn with_packed_activation(
+        self,
+        packed_activation: fn(&str) -> ActivationArithmetic,
+    ) -> impl OptimizationPass {
+        AffineMatMulWithPackedActivation {
+            fusion: self,
+            packed_activation,
+        }
+    }
+
+    fn run_with_policy(
+        &self,
+        graph: &mut Graph,
+        ctx: &PassContext,
+        packed_activation: PackedActivation,
+    ) -> Result<()> {
         let candidates: Vec<_> = graph
             .nodes
             .iter()
@@ -45,7 +83,7 @@ impl OptimizationPass for AffineMatMulFusion {
                     PackedMatMul::recognize(graph, graph.node(id), &captured, self.gguf_layout)
                     && self.accepts(packed.k, packed.n, packed.single_row)
                 {
-                    let arithmetic = (self.packed_activation)(&packed.format);
+                    let arithmetic = packed_activation(&packed.format);
                     lower_gguf(graph, id, packed, arithmetic, ctx, &captured);
                 }
                 continue;
@@ -103,9 +141,7 @@ impl OptimizationPass for AffineMatMulFusion {
         }
         Ok(())
     }
-}
 
-impl AffineMatMulFusion {
     fn accepts(&self, k: usize, n: usize, single_row: bool) -> bool {
         n <= self.max_columns
             && (!self.single_row_only
@@ -407,7 +443,6 @@ mod ownership_tests {
             gguf_layout: |name| {
                 onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
             },
-            packed_activation: |_| ActivationArithmetic::Float32,
         }
         .run(&mut graph, &PassContext::new())
         .unwrap();

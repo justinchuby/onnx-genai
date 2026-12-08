@@ -93,6 +93,7 @@ fn ggml_q8_projection_rounds_halfway_codes_to_even() {
     weight[3..7].copy_from_slice(&[2, 0, 2, 1]);
     for (mode, expected) in [
         (ActivationArithmetic::GgmlQ8_0, 2.),
+        (ActivationArithmetic::AutoGgmlQ8_0, 2.),
         (ActivationArithmetic::Q8_0, 4.),
         (ActivationArithmetic::Float32, 2.5),
     ] {
@@ -121,9 +122,11 @@ fn ggml_q8_projection_keeps_zero_for_underflowed_activation_scale() {
     let mut x = [0.; 32];
     x[0] = 1e-8;
     let mut bytes = [0xff; 34];
-    let activations = prepare_activations(true, &x, 1, 32, &mut bytes).unwrap();
+    let activations = prepare_activations(true, false, &x, 1, 32, &mut bytes)
+        .unwrap()
+        .unwrap();
     assert!(activations.iter().all(|&byte| byte == 0));
-    assert!(prepare_activations(false, &x, 1, 32, &mut bytes).is_err());
+    assert!(prepare_activations(false, false, &x, 1, 32, &mut bytes).is_err());
 }
 
 #[test]

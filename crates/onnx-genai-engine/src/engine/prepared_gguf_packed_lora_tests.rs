@@ -325,7 +325,7 @@ fn bare_q8_0_gguf_defaults_to_ggml_arithmetic_on_native_cpu() {
         .expect("the original Q8_0 projection must stay packed");
     assert_eq!(
         ActivationArithmetic::from_node(packed).unwrap(),
-        ActivationArithmetic::GgmlQ8_0
+        ActivationArithmetic::AutoGgmlQ8_0
     );
     assert!(
         !graph

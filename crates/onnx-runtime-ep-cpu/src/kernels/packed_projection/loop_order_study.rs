@@ -14,7 +14,7 @@ fn project_q8(
     output: &mut [f32],
 ) -> Result<()> {
     super::project_q8(
-        false, format, packed, input, rows, k, n, bias, scratch, output,
+        false, None, format, packed, input, rows, k, n, bias, scratch, output,
     )
 }
 #[cfg(target_os = "macos")]
@@ -54,7 +54,8 @@ fn block_first(
     if output.is_empty() {
         return Ok(());
     }
-    let activations = prepare_activations(false, input, rows, k, activation_storage)?;
+    let activations = prepare_activations(false, false, input, rows, k, activation_storage)?
+        .expect("explicit Q8 never falls back");
     let transpose = rows > 1 && n > 1;
     let columns = if transpose {
         &mut *column_major
