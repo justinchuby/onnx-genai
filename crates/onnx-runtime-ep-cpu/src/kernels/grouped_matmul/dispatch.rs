@@ -215,7 +215,7 @@ impl Dispatched {
             ScratchPlans::prepare(&self.scratch, &self.workspace_context, tile, |rows| {
                 let x = [rows, l.k];
                 let y = [rows, l.n];
-                let mut inputs: smallvec::SmallVec<[_; 2]> =
+                let mut inputs: smallvec::SmallVec<[_; 8]> =
                     smallvec::smallvec![TensorMetadata::new(DataType::Float32, &x, true)];
                 for op in self.source.operands() {
                     inputs.push(TensorMetadata::new(op.dtype(), op.body_shape(), true));
@@ -419,8 +419,7 @@ impl Dispatched {
         let stride_x = [l.k as i64, 1];
         let shape_y = [count, l.n];
         let stride_y = [l.n as i64, 1];
-        let mut operand_strides = Vec::new();
-        let mut views: smallvec::SmallVec<[_; 2]> = smallvec::smallvec![TensorView::new(
+        let mut views: smallvec::SmallVec<[_; 8]> = smallvec::smallvec![TensorView::new(
             DevicePtr(x.as_ptr().cast()),
             DataType::Float32,
             &shape_x,
@@ -440,29 +439,15 @@ impl Dispatched {
                     .checked_mul(operand.expert_bytes())
                     .and_then(|n| n.checked_add(source.byte_offset))
                     .ok_or_else(|| error("expert source offset overflows"))?;
-                let mut stride = 1usize;
-                let mut strides = vec![0i64; operand.body_shape().len()];
-                for (index, &d) in operand.body_shape().iter().enumerate().rev() {
-                    strides[index] =
-                        i64::try_from(stride).map_err(|_| error("expert stride exceeds INT64"))?;
-                    stride = stride
-                        .checked_mul(d)
-                        .ok_or_else(|| error("expert stride overflows"))?;
-                }
-                operand_strides.push((source, offset, strides));
-            }
-            for (operand, (source, offset, strides)) in
-                self.source.operands().iter().zip(&operand_strides)
-            {
                 views.push(
                     TensorView::new(
                         source.data,
                         operand.dtype(),
                         operand.body_shape(),
-                        strides,
+                        operand.body_strides(),
                         source.device,
                     )
-                    .with_byte_offset(*offset)
+                    .with_byte_offset(offset)
                     .with_backing(source.backing)
                     .with_retained_backing(source.retained_backing()),
                 );
@@ -475,7 +460,7 @@ impl Dispatched {
             &stride_y,
             DeviceId::cpu(),
         )];
-        let metadata: smallvec::SmallVec<[_; 2]> = views
+        let metadata: smallvec::SmallVec<[_; 8]> = views
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();

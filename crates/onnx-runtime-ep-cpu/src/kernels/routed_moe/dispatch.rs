@@ -73,19 +73,6 @@ impl ExpertProgramBuilder for Builder {
         for &id in eligible_experts {
             eligible[id] = true;
         }
-        let mut strides = Vec::new();
-        for operand in self.source.operands() {
-            let mut stride = 1usize;
-            let mut current = vec![0; operand.body_shape().len()];
-            for (axis, &dim) in operand.body_shape().iter().enumerate().rev() {
-                current[axis] = i64::try_from(stride)
-                    .map_err(|_| error("expert operand stride exceeds INT64"))?;
-                stride = stride
-                    .checked_mul(dim)
-                    .ok_or_else(|| error("expert operand stride overflows"))?;
-            }
-            strides.push(current);
-        }
         let cache = match placement {
             ExpertPlacementPolicy::Cached(policy) => Some(RefCell::new(
                 super::cache::ExpertCache::new(policy, self.source.program(), self.cold_sources)?,
@@ -98,7 +85,6 @@ impl ExpertProgramBuilder for Builder {
             body,
             eligible,
             placement,
-            strides,
             scratch: RefCell::new(ScratchPlans::default()),
             context: target.workspace_preparation_context(),
             cache,
@@ -115,7 +101,6 @@ struct Dispatched {
     placement: ExpertPlacementPolicy,
     cache: Option<RefCell<super::cache::ExpertCache>>,
     compile_context: onnx_runtime_ep_api::ExpertProgramContext,
-    strides: Vec<Vec<i64>>,
     scratch: RefCell<ScratchPlans>,
     context: WorkspaceContextReader,
     _target: Arc<dyn ExecutionProvider>,
@@ -546,44 +531,44 @@ impl Dispatched {
             &strides,
             DeviceId::cpu()
         )];
-        for (operand, stride) in self.source.operands().iter().zip(&self.strides) {
-            let source = &inputs[operand.source().get()];
-            // Whole source extent and contiguous expert-major layout were
-            // validated before reads. No pointer arithmetic or weight copy.
-            let offset = source.byte_offset + group.expert() * operand.expert_bytes();
-            views.push(
-                TensorView::new(
-                    source.data,
-                    operand.dtype(),
-                    operand.body_shape(),
-                    stride,
-                    source.device,
-                )
-                .with_byte_offset(offset)
-                // Preserve the original bank range; byte_offset already
-                // includes the expert slice. A source catalog must validate
-                // this provenance before granting an owned immutable import.
-                .with_backing(source.backing)
-                .with_retained_backing(source.retained_backing()),
-            );
-        }
         let mut cache = self
             .cache
             .as_ref()
             .filter(|_| use_cache)
             .map(|cache| cache.borrow_mut());
         let body: &dyn Kernel = if let Some(cache) = cache.as_mut() {
-            let body = cache.program(
+            cache.program(
                 self.source.program(),
                 group.expert(),
                 self._target.as_ref(),
                 &self.compile_context,
-            )?;
-            views.truncate(1);
-            body
+            )?
         } else {
             self.body.as_ref()
         };
+        if !use_cache {
+            for operand in self.source.operands() {
+                let source = &inputs[operand.source().get()];
+                // Whole source extent and contiguous expert-major layout were
+                // validated before reads. No pointer arithmetic or weight copy.
+                let offset = source.byte_offset + group.expert() * operand.expert_bytes();
+                views.push(
+                    TensorView::new(
+                        source.data,
+                        operand.dtype(),
+                        operand.body_shape(),
+                        operand.body_strides(),
+                        source.device,
+                    )
+                    .with_byte_offset(offset)
+                    // Preserve the original bank range; byte_offset already
+                    // includes the expert slice. A source catalog must validate
+                    // this provenance before granting an owned immutable import.
+                    .with_backing(source.backing)
+                    .with_retained_backing(source.retained_backing()),
+                );
+            }
+        }
         let destination = TensorMut::new(
             DevicePtrMut(output.as_mut_ptr().cast()),
             DataType::Float32,

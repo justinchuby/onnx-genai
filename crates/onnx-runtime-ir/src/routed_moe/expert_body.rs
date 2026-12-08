@@ -21,10 +21,57 @@ pub struct ExpertOperand {
     value: ValueId,
     source_shape: Vec<usize>,
     body_shape: Vec<usize>,
+    body_strides: Vec<i64>,
     bytes: usize,
     dtype: DataType,
 }
 impl ExpertOperand {
+    fn new(
+        source: SourceInputSlot,
+        value: ValueId,
+        source_shape: Vec<usize>,
+        body_shape: Vec<usize>,
+        dtype: DataType,
+        experts: usize,
+    ) -> Result<Self, String> {
+        let fail = |detail: &str| {
+            format!(
+                "expert operand source input {}: {detail}; preserve exact addressable expert-major storage (source {source_shape:?}, body {body_shape:?}, dtype {dtype:?}, experts {experts})",
+                source.get(),
+            )
+        };
+        if experts == 0 {
+            return Err(fail("expert count must be positive"));
+        }
+        let storage = |shape: &[usize]| {
+            shape
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .and_then(|elements| dtype.checked_storage_bytes(elements))
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+        };
+        let bytes = storage(&body_shape)
+            .ok_or_else(|| fail("body storage overflows or is unaddressable"))?;
+        let source_bytes = storage(&source_shape)
+            .ok_or_else(|| fail("source storage overflows or is unaddressable"))?;
+        if bytes.checked_mul(experts) != Some(source_bytes) {
+            return Err(fail(
+                "expert byte slices do not exactly partition source storage",
+            ));
+        }
+        let body_strides = crate::compute_contiguous_strides(&body_shape)
+            .map_err(|error| fail(&format!("canonical body layout is invalid: {error}")))?;
+        Ok(Self {
+            source,
+            value,
+            source_shape,
+            body_shape,
+            body_strides,
+            bytes,
+            dtype,
+        })
+    }
+
     pub fn source(&self) -> SourceInputSlot {
         self.source
     }
@@ -36,6 +83,9 @@ impl ExpertOperand {
     }
     pub fn body_shape(&self) -> &[usize] {
         &self.body_shape
+    }
+    pub fn body_strides(&self) -> &[i64] {
+        &self.body_strides
     }
     pub fn expert_bytes(&self) -> usize {
         self.bytes
@@ -129,32 +179,23 @@ fn append_affine_projection(
                 "source codes/scales/zero geometry is incompatible with the exact row/block/nibble layout",
             ));
         }
-        let elements = body_dims
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .ok_or_else(|| fail("expert extent overflow"))?;
-        let bytes = dtype
-            .checked_storage_bytes(elements)
-            .filter(|&v| v <= isize::MAX as usize)
-            .ok_or_else(|| fail("expert storage is unaddressable"))?;
-        bytes
-            .checked_mul(experts)
-            .filter(|&v| v <= isize::MAX as usize)
-            .ok_or_else(|| fail("bank storage is unaddressable"))?;
         let value = graph.create_named_value(
             format!("source_input_{slot}"),
             dtype,
             static_shape(body_dims.iter().copied()),
         );
         graph.add_input(value);
-        operands.push(ExpertOperand {
-            source: SourceInputSlot(slot),
-            value,
-            source_shape: source_dims,
-            body_shape: body_dims,
-            bytes,
-            dtype,
-        });
+        operands.push(
+            ExpertOperand::new(
+                SourceInputSlot(slot),
+                value,
+                source_dims,
+                body_dims,
+                dtype,
+                experts,
+            )
+            .map_err(|detail| fail(&detail))?,
+        );
         inputs.push(Some(value));
     }
     let output = graph.create_value(DataType::Float32, vec![rows, Dim::Static(width)]);
@@ -507,14 +548,17 @@ impl ExpertTensorProgram {
             graph,
             activation,
             experts: *experts,
-            operands: vec![ExpertOperand {
-                source: SourceInputSlot(1),
-                value: encoded,
-                source_shape,
-                body_shape: vec![bytes],
-                bytes,
-                dtype: DataType::Uint8,
-            }],
+            operands: vec![
+                ExpertOperand::new(
+                    SourceInputSlot(1),
+                    encoded,
+                    source_shape,
+                    vec![bytes],
+                    DataType::Uint8,
+                    *experts,
+                )
+                .map_err(|detail| fail(&detail))?,
+            ],
         })
     }
 }
@@ -713,14 +757,17 @@ impl SelectedExpertBody {
                     static_shape([bytes]),
                 );
                 graph.add_input(encoded);
-                operands.push(ExpertOperand {
-                    source: SourceInputSlot(start),
-                    value: encoded,
-                    source_shape: source_dims,
-                    body_shape: vec![bytes],
-                    bytes,
-                    dtype: DataType::Uint8,
-                });
+                operands.push(
+                    ExpertOperand::new(
+                        SourceInputSlot(start),
+                        encoded,
+                        source_dims,
+                        vec![bytes],
+                        DataType::Uint8,
+                        *experts,
+                    )
+                    .map_err(|detail| fail(&detail))?,
+                );
                 let decoded = graph.create_value(DataType::Float32, static_shape([width, depth]));
                 decode.inputs = vec![Some(encoded)];
                 decode.outputs = vec![Some(decoded)];
@@ -882,6 +929,30 @@ impl SelectedExpertBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expert_operand_rejects_inexact_partitions_and_unaddressable_storage() {
+        let make = |source_shape, body_shape, dtype, experts| {
+            ExpertOperand::new(
+                SourceInputSlot(3),
+                ValueId(0),
+                source_shape,
+                body_shape,
+                dtype,
+                experts,
+            )
+        };
+        assert!(make(vec![3, 5, 3], vec![5, 2], DataType::Float32, 3).is_err());
+        assert!(make(vec![3, 5, 3], vec![5, 3], DataType::Float32, 0).is_err());
+        assert!(make(vec![usize::MAX], vec![usize::MAX], DataType::Float32, 1).is_err());
+        assert!(make(vec![usize::MAX, 2], vec![1], DataType::Uint8, 1).is_err());
+        let repaired = make(vec![3, 5, 3], vec![5, 3], DataType::Float32, 3).unwrap();
+        assert_eq!(repaired.expert_bytes(), 60);
+        assert_eq!(repaired.body_strides(), &[3, 1]);
+        // Coordinates reach the last in-slice scalar, not the next expert.
+        let last = 4 * repaired.body_strides()[0] + 2 * repaired.body_strides()[1];
+        assert_eq!((last as usize + 1) * 4, repaired.expert_bytes());
+    }
+
     fn affine_projection(explicit_zero: bool) -> (Graph, NodeId) {
         let mut graph = Graph::new();
         graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
@@ -932,9 +1003,12 @@ mod tests {
                 expected
             );
             assert_eq!(program.operands()[0].body_shape(), &[5, 3, 8]);
+            assert_eq!(program.operands()[0].body_strides(), &[24, 8, 1]);
+            assert_eq!(program.operands()[1].body_strides(), &[3, 1]);
             assert_eq!(program.operands()[1].body_shape(), &[5, 3]);
             if explicit_zero {
                 assert_eq!(program.operands()[2].body_shape(), &[5, 2]);
+                assert_eq!(program.operands()[2].body_strides(), &[2, 1]);
             }
             let order = program.graph().topological_order().unwrap();
             assert_eq!(order.len(), 1);
@@ -1093,6 +1167,7 @@ mod tests {
             let expert_bytes = 5 * 2 * format.block().1;
             assert_eq!(operand.expert_bytes(), expert_bytes);
             assert_eq!(operand.body_shape(), &[expert_bytes]);
+            assert_eq!(operand.body_strides(), &[1]);
             assert_eq!(operand.source_shape(), &[3 * expert_bytes]);
             assert_eq!(operand.dtype(), DataType::Uint8);
             let order = program.graph().topological_order().unwrap();
