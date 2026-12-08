@@ -237,14 +237,7 @@ impl Module for NGramLookup {
             &blocks.iter().map(Input::from).collect::<Vec<_>>(),
             &[("axis", Attribute::Int(-1))],
         )?;
-        // Standard DQ -> Gather permits canonical DequantizePackedGather fusion;
-        // modeling does not select a provider-specific fused operator or copy a table.
-        let table = read_parameter(op, &self.table, self.dtype)?;
-        let rows = op.onnx(
-            "Gather",
-            &[(&table).into(), (&indices).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
+        let rows = super::read_parameter_rows(op, &self.table, &indices, self.dtype)?;
         let rows = match &self.scale {
             None => rows,
             Some(scale) => {

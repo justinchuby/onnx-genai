@@ -51,11 +51,17 @@ Native complete logits gives maximum absolute differences of 0.451 and
 0.547, with 18 of 20 top IDs shared at each position. A second llama.cpp
 run reused the two-token prefix (`cache_n=2`) and produced the same
 differences for cached decode. These observations do **not** establish
-numerical parity; the differences remain undiagnosed. Load averages at
-Native startup were approximately 3.59/4.54/5.83.
+numerical parity. Subtracting the shared top token from each implementation's
+values removes any softmax normalizer from the comparison: the maximum
+absolute pairwise logit-gap differences are 0.481 and 0.578. The explicit
+token IDs and this result rule out tokenization and a softmax offset; runtime
+settings and the first divergent operation still need controls. Load
+averages at Native startup were approximately 3.59/4.54/5.83.
 
-At that upstream revision GGML additionally declares F8_E4M3 tensor type 43,
-which the GGUF loader does not admit. The existing GGUF packed format
+GGML tensor type 43 (`F8_E4M3`) is scalar OCP E4M3, mapped to
+`Float8E4M3FN` one byte per element. Mobius gathers token or n-gram rows
+before widening them; it does not admit a whole-table cast for a tied
+output head or other FP8 projection. The existing GGUF block format
 declarations cover Q4_0/Q4_1, Q5_0/Q5_1, Q8_0/Q8_1, Q2_K through Q8_K,
 IQ1/IQ2/IQ3/IQ4 variants, TQ1_0/TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0.
 Format recognition and CPU kernels are not proof that every format, tensor

@@ -255,6 +255,11 @@ measure weight storage independently of the KV dtype tests. They check original
 storage bytes and mappings as well as full logits, hidden states and cached K/V.
 This is small-fixture CPU evidence, not arbitrary real-weight/device parity.
 
+GGUF `F8_E4M3` (type 43) is supported for selected-row embedding lookups.
+The table stays in its original one-byte-per-element storage; only selected
+rows are converted to the compute dtype. FP8 projection weights, including
+a tied FP8 output head, are not supported.
+
 Gemma has independent full-output scalar/Q4 controls, a same-original-GGUF
 Python/NumPy golden and public Engine owner/cancellation/no-Disk tests. The
 [provenance](tests/fixtures/GEMMA_PROVENANCE.md) scopes the actual Python fixture
