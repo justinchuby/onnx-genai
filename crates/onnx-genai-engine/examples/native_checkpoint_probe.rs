@@ -333,8 +333,25 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ProcessUsage {
+    cpu_seconds: f64,
+    minor_page_faults: u64,
+    major_page_faults: u64,
+}
+
+impl ProcessUsage {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            cpu_seconds: self.cpu_seconds - earlier.cpu_seconds,
+            minor_page_faults: self.minor_page_faults - earlier.minor_page_faults,
+            major_page_faults: self.major_page_faults - earlier.major_page_faults,
+        }
+    }
+}
+
 #[cfg(unix)]
-fn process_cpu_seconds() -> Option<f64> {
+fn process_usage() -> Option<ProcessUsage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage initializes this correctly sized output on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
@@ -342,14 +359,16 @@ fn process_cpu_seconds() -> Option<f64> {
     }
     // SAFETY: getrusage succeeded and initialized usage.
     let usage = unsafe { usage.assume_init() };
-    Some(
-        usage.ru_utime.tv_sec as f64
+    Some(ProcessUsage {
+        cpu_seconds: usage.ru_utime.tv_sec as f64
             + usage.ru_stime.tv_sec as f64
             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1e6,
-    )
+        minor_page_faults: u64::try_from(usage.ru_minflt).ok()?,
+        major_page_faults: u64::try_from(usage.ru_majflt).ok()?,
+    })
 }
 #[cfg(not(unix))]
-fn process_cpu_seconds() -> Option<f64> {
+fn process_usage() -> Option<ProcessUsage> {
     None
 }
 
@@ -372,14 +391,16 @@ fn benchmark_forward(
             } else {
                 std::slice::from_ref(&teacher)
             };
-            let cpu = process_cpu_seconds();
+            let usage_before = process_usage();
             let begin = std::time::Instant::now();
             // Stops at synchronous Host logits, before validation and file I/O.
             let logits = native
                 .decode(tokens, past)
                 .with_context(|| format!("benchmark run {run} forward {step}"))?;
             let wall_s = begin.elapsed().as_secs_f64();
-            let cpu_s = cpu.zip(process_cpu_seconds()).map(|(a, b)| b - a);
+            let usage = usage_before
+                .zip(process_usage())
+                .map(|(before, after)| after.since(before));
             past += tokens.len();
             ensure!(
                 native.current_len() == past,
@@ -431,7 +452,7 @@ fn benchmark_forward(
             file.flush()?;
             println!(
                 "{}",
-                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":cpu_s,"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
             );
         }
     }
