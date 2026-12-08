@@ -422,6 +422,97 @@ fn run_packed_trilu(
     Ok(())
 }
 
+fn run_packed_binary(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cases: &[(DataType, &str, &[u16], u16, &[u16])] = &[
+        (
+            DataType::Float16,
+            "Mul",
+            &[0x0001, 0x0003, 0x0400, 0x3c00, 0x7bff],
+            0x3800,
+            &[0x0000, 0x0002, 0x0200, 0x3800, 0x77ff],
+        ),
+        (
+            DataType::Float16,
+            "Pow",
+            &[0x0000, 0x3800, 0x3c00, 0x4000, 0xbc00],
+            0x4000,
+            &[0x0000, 0x3400, 0x3c00, 0x4400, 0x3c00],
+        ),
+        (
+            DataType::BFloat16,
+            "Add",
+            &[0x0001, 0x007f, 0x0080, 0x3f80, 0x7f7f],
+            0x0000,
+            &[0x0001, 0x007f, 0x0080, 0x3f80, 0x7f7f],
+        ),
+        (
+            DataType::BFloat16,
+            "Sub",
+            &[0x0001, 0x007f, 0x0080, 0x3f80, 0x7f7f],
+            0x0000,
+            &[0x0001, 0x007f, 0x0080, 0x3f80, 0x7f7f],
+        ),
+        (
+            DataType::BFloat16,
+            "Mul",
+            &[0x0001, 0x0003, 0x0080, 0x3f80, 0x7f7f],
+            0x3f00,
+            &[0x0000, 0x0002, 0x0040, 0x3f00, 0x7eff],
+        ),
+        (
+            DataType::BFloat16,
+            "Div",
+            &[0x0001, 0x0003, 0x0080, 0x3f80, 0x7f7f],
+            0x4000,
+            &[0x0000, 0x0002, 0x0040, 0x3f00, 0x7eff],
+        ),
+    ];
+    for &(dtype, op, left, right, expected) in cases {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 19);
+        let a = graph.create_named_value("a", dtype, static_shape([left.len()]));
+        let b = graph.create_named_value("b", dtype, static_shape([]));
+        let y = graph.create_named_value("y", dtype, static_shape([left.len()]));
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()?;
+        if session.graph().nodes.len() != 1
+            || !session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused")
+        {
+            return Err(format!("expected one strict browser {dtype:?} {op} partition").into());
+        }
+        let left_bytes: Vec<_> = left.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let expected_bytes: Vec<_> = expected
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let a = Tensor::from_raw(dtype, vec![left.len()], &left_bytes)?;
+        let b = Tensor::from_raw(dtype, vec![], &right.to_le_bytes())?;
+        let output = &session.run(&[("a", &a), ("b", &b)])?[0];
+        if output.dtype != dtype
+            || output.shape != [left.len()]
+            || output.as_bytes() != expected_bytes
+        {
+            return Err(
+                format!("strict browser {dtype:?} {op} changed narrow boundary values").into(),
+            );
+        }
+    }
+    println!("PASS strict browser FP16/BF16 binary arithmetic and subnormal rounding");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -619,6 +710,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_onnax_attention_dv(provider.clone())?;
     run_packed_top_k(provider.clone())?;
     run_packed_trilu(provider.clone())?;
+    run_packed_binary(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)

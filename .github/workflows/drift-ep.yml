@@ -145,6 +145,41 @@ jobs:
             --exact --ignored --nocapture | tee drift-artifacts/trilu-dtypes.log
           grep -F 'test trilu_preserves_fixed_width_bits_and_runtime_diagonals ... ok' drift-artifacts/trilu-dtypes.log
           grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/trilu-dtypes.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_binary_matches_cpu_for_broadcasts_and_special_values \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-binary-dtypes.log
+          grep -F 'test packed_binary_matches_cpu_for_broadcasts_and_special_values ... ok' drift-artifacts/packed-binary-dtypes.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-binary-dtypes.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_binary_preserves_narrow_identity_values \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-binary-boundaries.log
+          grep -F 'test packed_binary_preserves_narrow_identity_values ... ok' drift-artifacts/packed-binary-boundaries.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-binary-boundaries.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_binary_rounds_narrow_boundaries \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-binary-rounding.log
+          grep -F 'test packed_binary_rounds_narrow_boundaries ... ok' drift-artifacts/packed-binary-rounding.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-binary-rounding.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_binary_bf16_extreme_factors \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-binary-bf16-factors.log
+          grep -F 'test packed_binary_bf16_extreme_factors ... ok' drift-artifacts/packed-binary-bf16-factors.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-binary-bf16-factors.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_fp16_pow_extreme_exponents \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-fp16-pow-exponents.log
+          grep -F 'test packed_fp16_pow_extreme_exponents ... ok' drift-artifacts/packed-fp16-pow-exponents.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-fp16-pow-exponents.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- packed_binary_rejects_invalid_descriptors \
+            --exact --ignored --nocapture | tee drift-artifacts/packed-binary-invalid.log
+          grep -F 'test packed_binary_rejects_invalid_descriptors ... ok' drift-artifacts/packed-binary-invalid.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/packed-binary-invalid.log
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test packed_binary_dtypes -- rejects_bf16_pow_without_cpu_fallback \
+            --exact --ignored --nocapture | tee drift-artifacts/bf16-pow-rejection.log
+          grep -F 'test rejects_bf16_pow_without_cpu_fallback ... ok' drift-artifacts/bf16-pow-rejection.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/bf16-pow-rejection.log
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib

@@ -294,6 +294,11 @@ with optional per-batch INT64 write positions, preserving 32-, 64-, and 128-bit 
 
 Drift also runs FP32 Gemm with transpose flags and broadcast bias, broadcast
 Sum/Mean/Max/Min and Clip, ordered FP32 comparisons, and boolean And/Or/Xor/Not.
+Add, Sub, Mul and Div also accept homogeneous FP16 or BF16, and Pow accepts
+homogeneous FP16. These narrow paths round GPU results to the input dtype and
+preserve BF16 subnormal arithmetic even on devices that flush FP32 subnormals.
+They support broadcast shapes through rank four and equal shapes at higher
+ranks. BF16 Pow is declined; use FP16/FP32 or permit CPU fallback.
 BitwiseAnd, BitwiseOr, BitwiseXor and BitwiseNot preserve signed and unsigned
 8-, 16-, 32- and 64-bit integer values. Binary forms support multidirectional
 broadcasting on static shapes up to rank four.

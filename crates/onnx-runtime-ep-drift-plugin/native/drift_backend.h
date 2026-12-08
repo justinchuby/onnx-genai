@@ -180,6 +180,13 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
                             const int32_t right[4], char *error,
                             size_t error_size);
 
+// FP16/BF16 inputs and output use densely packed pairs of 16-bit values.
+// Storage is 1 for FP16 and 2 for BF16.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_binary(uint32_t op, const int32_t left[4],
+                                 const int32_t right[4], int32_t storage,
+                                 char *error, size_t error_size);
+
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
   NXRT_DRIFT_SOFTMAX_LAST = 1,

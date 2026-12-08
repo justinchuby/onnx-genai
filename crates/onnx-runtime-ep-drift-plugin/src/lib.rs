@@ -60,6 +60,7 @@ mod nonzero;
 mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
+mod packed_binary;
 mod packed_codecs;
 mod packed_decode_inventory;
 mod packed_gather;
@@ -236,6 +237,7 @@ struct Backend {
     compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
+    compile_packed_binary: packed_binary::Compile,
     compile_layout: CompileLayout,
     compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
@@ -522,6 +524,9 @@ impl Backend {
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
                     .map_err(symbol_error)?,
+                compile_packed_binary: *library
+                    .get(b"nxrt_drift_compile_packed_binary")
+                    .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")
                     .map_err(symbol_error)?,
@@ -592,6 +597,9 @@ impl Lowering {
 }
 
 const ADD_CODE: u32 = 0;
+const MUL_CODE: u32 = 1;
+const DIV_CODE: u32 = 2;
+const POW_CODE: u32 = 3;
 const SUB_CODE: u32 = 29;
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
@@ -603,9 +611,27 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             7,
         ),
-        "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
-        "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
-        "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),
+        "Mul" => (
+            Lowering::Elementwise {
+                code: MUL_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
+        "Div" => (
+            Lowering::Elementwise {
+                code: DIV_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
+        "Pow" => (
+            Lowering::Elementwise {
+                code: POW_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
         "Cos" => (Lowering::Elementwise { code: 4, inputs: 1 }, 7),
         "Sin" => (Lowering::Elementwise { code: 5, inputs: 1 }, 7),
         "Neg" => (Lowering::Elementwise { code: 6, inputs: 1 }, 6),
@@ -2255,15 +2281,28 @@ impl ExecutionProvider for DriftProvider {
                 Some(Lowering::Layout(op)) => {
                     float_inputs && layout_shape(op, node, opset, shapes).is_some()
                 }
-                Some(Lowering::Elementwise { inputs, .. }) => {
-                    float_inputs
+                Some(Lowering::Elementwise { code, inputs }) => {
+                    (float_inputs
                         && (drift_shape(shapes).is_some()
-                            || (inputs == 2 && broadcast_shape(shapes).is_some()))
+                            || (inputs == 2 && broadcast_shape(shapes).is_some())))
+                        || (inputs == 2 && packed_binary::supports(code, shapes, dtypes))
                 }
                 None => false,
             }
         });
         if !supported {
+            if matches!(
+                opcode(node, opset),
+                Some(Lowering::Elementwise {
+                    code: POW_CODE,
+                    inputs: 2
+                })
+            ) && dtypes == [DataType::BFloat16, DataType::BFloat16]
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift BF16 Pow cannot yet preserve subnormals on all GPUs; use FP16/FP32 or permit CPU fallback",
+                );
+            }
             return KernelMatch::unsupported(
                 "ML Drift needs a supported dtype and representable static input shapes",
             );
@@ -2876,13 +2915,19 @@ impl ExecutionProvider for DriftProvider {
                     error.len(),
                 )
             };
-            return Ok(Box::new(DriftKernel {
+            let kernel = Box::new(DriftKernel {
                 handle: NonNull::new(handle)
                     .ok_or_else(|| diagnostic("compile broadcast", &error))?,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
-            }));
+            });
+            return Ok(packed_binary::prepare(
+                code,
+                shapes,
+                Arc::clone(&self.backend),
+                kernel,
+            ));
         }
         let shape = drift_shape(shapes).ok_or_else(|| {
             EpError::KernelFailed(format!(
@@ -2911,12 +2956,22 @@ impl ExecutionProvider for DriftProvider {
                 error.len(),
             )
         };
-        Ok(Box::new(DriftKernel {
+        let kernel = Box::new(DriftKernel {
             handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
             output_shapes: vec![Some(shapes[0].clone())],
             input_shapes: shapes.to_vec(),
             backend: Arc::clone(&self.backend),
-        }))
+        });
+        if inputs == 2 {
+            Ok(packed_binary::prepare(
+                code,
+                shapes,
+                Arc::clone(&self.backend),
+                kernel,
+            ))
+        } else {
+            Ok(kernel)
+        }
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {

@@ -468,7 +468,8 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
 
 enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
   kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
+  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow,
+  kBfloatAdd, kBfloatSub, kBfloatMul, kBfloatDiv
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -537,6 +538,100 @@ MAIN_FUNCTION($0) {
       op->code_ += "  if (" + b + " > 0.0f) {\n    " + result_lane +
                    " = ucl::Reinterpret<uint, float>(0x7f800000u | "
                    "(ucl::Convert<uint>(" + b + ") << 22u));\n  }\n";
+    } else if (action == FloatBinaryAction::kBfloatAdd ||
+               action == FloatBinaryAction::kBfloatSub ||
+               action == FloatBinaryAction::kBfloatMul ||
+               action == FloatBinaryAction::kBfloatDiv) {
+      // BF16 subnormals are FP32 subnormals. Carry normal mantissas and
+      // exponents separately so arithmetic cannot flush their values.
+      op->code_ += "  { float a = " + a + "; float b = " + b + ";\n";
+      op->code_ += R"(
+    uint2 bits = ucl::Init<uint2>(0u);
+    bits.x = ucl::Reinterpret<float, uint>(a);
+    bits.y = ucl::Reinterpret<float, uint>(b);
+    float2 mantissas = ucl::Init<float2>(0.0f);
+    int2 powers = ucl::Init<int2>(0);
+    bool nonfinite = false;
+    for (int i = 0; i < 2; ++i) {
+      uint raw = bits[i];
+      uint sign = raw & 0x80000000u;
+      uint exponent = (raw >> 23u) & 255u;
+      uint fraction = raw & 0x007fffffu;
+      if (exponent == 255u) {
+        nonfinite = true;
+        mantissas[i] = ucl::Reinterpret<uint, float>(raw);
+      } else if (exponent == 0u && fraction == 0u) {
+        mantissas[i] = ucl::Reinterpret<uint, float>(sign);
+        powers[i] = -512;
+      } else {
+        int power = ucl::Convert<int>(max(exponent, 1u)) - 127;
+        if (exponent == 0u) {
+          while ((fraction & 0x00800000u) == 0u) {
+            fraction <<= 1u;
+            power -= 1;
+          }
+        }
+        mantissas[i] = ucl::Reinterpret<uint, float>(
+            sign | 0x3f800000u | (fraction & 0x007fffffu));
+        powers[i] = power;
+      }
+    }
+    float combined;
+    int power = 0;
+)";
+      const bool add = action == FloatBinaryAction::kBfloatAdd ||
+                       action == FloatBinaryAction::kBfloatSub;
+      const char *binary = action == FloatBinaryAction::kBfloatAdd ? "+" :
+                           action == FloatBinaryAction::kBfloatSub ? "-" :
+                           action == FloatBinaryAction::kBfloatMul ? "*" : "/";
+      if (add) {
+        op->code_ += R"(
+    if (!nonfinite) {
+      power = max(powers.x, powers.y);
+      int left_shift = max(powers.x - power, -100);
+      int right_shift = max(powers.y - power, -100);
+      float left_scale = ucl::Reinterpret<uint, float>(
+          ucl::Convert<uint>(left_shift + 127) << 23u);
+      float right_scale = ucl::Reinterpret<uint, float>(
+          ucl::Convert<uint>(right_shift + 127) << 23u);
+      mantissas.x *= left_scale;
+      mantissas.y *= right_scale;
+    }
+)";
+      } else {
+        const char *power_op = action == FloatBinaryAction::kBfloatMul ? "+" : "-";
+        op->code_ += "    if (!nonfinite && powers.x != -512 && powers.y != -512) "
+                     "{ power = powers.x " + std::string(power_op) + " powers.y; }\n";
+      }
+      op->code_ += "    combined = mantissas.x " + std::string(binary) + " mantissas.y;\n";
+      op->code_ += R"(
+    uint result_bits = ucl::Reinterpret<float, uint>(combined);
+    uint sign = result_bits & 0x80000000u;
+    uint exponent = (result_bits >> 23u) & 255u;
+    uint fraction = result_bits & 0x007fffffu;
+    if (!nonfinite && exponent != 0u && exponent != 255u) {
+      int e = ucl::Convert<int>(exponent) - 127 + power;
+      if (e > 127) {
+        result_bits = sign | 0x7f800000u;
+      } else if (e >= -126) {
+        result_bits = sign | (ucl::Convert<uint>(e + 127) << 23u) | fraction;
+      } else {
+        result_bits = sign;
+        if (e >= -134) {
+          uint shift = ucl::Convert<uint>(16 - 126 - e);
+          uint significand = fraction | 0x00800000u;
+          uint midpoint = 1u << (shift - 1u);
+          uint truncated = significand >> shift;
+          uint remainder = significand & ((1u << shift) - 1u);
+          if (remainder > midpoint || (remainder == midpoint && (truncated & 1u) != 0u)) {
+            truncated += 1u;
+          }
+          result_bits |= truncated << 16u;
+        }
+      }
+    }
+)";
+      op->code_ += "    " + result_lane + " = ucl::Reinterpret<uint, float>(result_bits);\n  }\n";
     } else if (action == FloatBinaryAction::kPow) {
       // WGSL pow has an undefined result for negative bases. Handle the
       // sign and exceptional values before evaluating the positive magnitude.
@@ -718,13 +813,15 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-int Channels(const int32_t *shape, size_t rank) {
+int Channels(const int32_t *shape, size_t rank,
+             const char *description = "FP32 tensor") {
   int channels = 1;
   for (size_t i = 0; i < rank; ++i) {
     if (shape[i] <= 0 ||
         channels > (std::numeric_limits<int>::max() - 3) / shape[i]) {
-      throw std::invalid_argument("ML Drift requires a nonempty FP32 tensor "
-                                  "with a representable element count");
+      throw std::invalid_argument(std::string("ML Drift requires a nonempty ") +
+                                  description +
+                                  " with a representable element count");
     }
     channels *= shape[i];
   }
@@ -8141,6 +8238,83 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 }
 
 } // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_binary(uint32_t op, const int32_t left[4],
+                                 const int32_t right[4], int32_t storage,
+                                 char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!left || !right || (storage != 1 && storage != 2) ||
+        (op != NXRT_DRIFT_ADD && op != NXRT_DRIFT_SUB &&
+         op != NXRT_DRIFT_MUL && op != NXRT_DRIFT_DIV &&
+         op != NXRT_DRIFT_POW)) {
+      throw std::invalid_argument(
+          "ML Drift packed binary requires FP16/BF16 storage, supported operation and shapes");
+    }
+    if (storage == 2 && op == NXRT_DRIFT_POW) {
+      throw std::invalid_argument(
+          "ML Drift BF16 Pow cannot yet preserve subnormals; use FP16/FP32 or CPU fallback");
+    }
+    const int left_count = Channels(left, 4, "packed binary left input");
+    const int right_count = Channels(right, 4, "packed binary right input");
+    int32_t output[4];
+    for (size_t i = 0; i < 4; ++i) {
+      if (left[i] != right[i] && left[i] != 1 && right[i] != 1) {
+        throw std::invalid_argument(
+            "ML Drift packed binary inputs cannot be broadcast; use equal or singleton dimensions");
+      }
+      output[i] = std::max(left[i], right[i]);
+    }
+    const int output_count = Channels(output, 4, "packed binary output");
+    const int limit = (std::numeric_limits<int32_t>::max() - 3) / 4;
+    if (left_count > limit || right_count > limit || output_count > limit) {
+      throw std::invalid_argument(
+          "ML Drift packed binary exceeds GPU indexing limits; use smaller tensors");
+    }
+    const BHWC left_shape(left[0], left[1], left[2], left[3]);
+    const BHWC right_shape(right[0], right[1], right[2], right[3]);
+    const BHWC output_shape(output[0], output[1], output[2], output[3]);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](int count, BHWC shape) {
+      const BHWC packed_shape(1, 1, 1, (count + 1) / 2);
+      const auto input = builder.AddTensor(packed_shape, DataType::kInt32);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({packed_shape, DataType::kInt32});
+      return builder.Reshape(UnpackFloat16Words(builder, input, count, storage == 2),
+                             shape);
+    };
+    const auto a = bind(left_count, left_shape);
+    const auto b = bind(right_count, right_shape);
+    const auto expanded = left_shape == output_shape ? a : builder.Tile(a, output_shape);
+    const auto result = storage == 1 ? LowerBinary(builder, expanded, b, op) :
+        FloatBinary(builder, expanded, b,
+                    op == NXRT_DRIFT_ADD ? FloatBinaryAction::kBfloatAdd :
+                    op == NXRT_DRIFT_SUB ? FloatBinaryAction::kBfloatSub :
+                    op == NXRT_DRIFT_MUL ? FloatBinaryAction::kBfloatMul :
+                                           FloatBinaryAction::kBfloatDiv);
+    if (result.tensor_desc.GetBHWCShape() != output_shape) {
+      throw std::invalid_argument("ML Drift packed binary produced an unexpected output shape");
+    }
+    const auto flat = builder.Reshape(result, BHWC(1, 1, 1, output_count));
+    const auto packed = PackFloat16Words(builder, flat, output_count, storage == 2);
+    graph->outputs = {packed.id};
+    graph->output_ports = {{packed.tensor_desc.GetBHWCShape(), DataType::kInt32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift packed binary",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
 
 namespace {
 
