@@ -42,6 +42,13 @@ qualifies immutable encoded initializers with the existing coarse resource
 scopes. Its runtime bank-wrap reduction does not establish physical residency,
 whole-layer capacity or elimination of internal host reads.
 
+A [shared TopK reflection proof](../validation/topk-reflection-capture-20261208/README.md)
+now qualifies both packed projections inside internal captures in a local MLX
+candidate. Its score shape and immutable reflection constant must establish the
+live expert range within the actual compiled scope. The consumer patch is
+archived pending upstream repository recovery; existing released plugin binaries
+do not acquire this behavior from the shared IR update alone.
+
 ## Configuration
 
 Configure and initialize the Host CPU provider with the session's resources and
