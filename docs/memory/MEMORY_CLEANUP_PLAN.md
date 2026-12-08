@@ -4888,3 +4888,18 @@ behavior. Only cold victim search scans retained entries. The index is cold
 O(E) metadata (absent at capacity zero), not a new resource account or a hard
 process/device memory ceiling. Ordinary source ownership validation is unchanged.
 Validation: `docs/validation/expert-cache-index-20261208.md`.
+
+
+### Preserve original mapped owners through fixed plugin initializers
+
+Expert slice storage now retains exact mapped provenance alongside the original
+SourceLease. The complete-body bridge keeps mapped immutable initializers in
+internal Compile/Compute slots while the public tensor-body input boundary stays
+runtime-only. Existing resource source lookup certifies their real pointer/range,
+same-domain admission and retained owner; provenance metadata itself grants
+nothing. Ordinary inline literals and strings keep Compile-only sharing, and
+mutable/runtime-rebound banks retain original input behavior. No new ticket,
+resource context or plugin C ABI is added. MLX source tracing validates import
+and lifetime separately from mere compiled-program retention. Global device
+residency, selective paging and async overlap remain open work.
+Validation: `docs/validation/fixed-initializer-source-20261208.md`.

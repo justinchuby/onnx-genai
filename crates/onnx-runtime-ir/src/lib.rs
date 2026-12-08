@@ -157,7 +157,8 @@ pub use shape::{
     Dim, Shape, SymbolConstraints, SymbolId, as_static_shape, is_fully_static, static_shape,
 };
 pub use tensor::{
-    FromLeBytes, RawBytesError, SparseTensorData, TensorByteStorage, TensorBytes, TensorData,
-    TypeProto, WeightRef, checked_expected_bytes, checked_numel, read_scalar_le, read_vec_le,
+    ExternalMmapRegion, FromLeBytes, RawBytesError, SparseTensorData, TensorByteStorage,
+    TensorBytes, TensorData, TypeProto, WeightRef, checked_expected_bytes, checked_numel,
+    read_scalar_le, read_vec_le,
 };
 pub use value::{Consumers, Usage, Value, ValueId};
