@@ -1773,6 +1773,33 @@ fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
 }
 
 #[test]
+fn packed_matmul_infers_dynamic_rows_and_checks_reduction() {
+    let mut n = with_domain(node("PackedMatMul", 2, 1), "pkg.nxrt._private");
+    n.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    n.attributes
+        .insert("shape".into(), Attribute::Ints(vec![128, 256]));
+    let inputs = vec![
+        tin(DataType::Float32, vec![c(1), sym(0), c(256)]),
+        tin(DataType::Uint8, vec![c(34816)]),
+    ];
+    let outs = run(&n, inputs, 1);
+    assert_eq!(out_shape(&outs), vec![c(1), sym(0), c(128)]);
+    assert_eq!(out_dtype(&outs), DataType::Float32);
+
+    let error = try_run(
+        &n,
+        vec![
+            tin(DataType::Float32, vec![c(1), c(128)]),
+            tin(DataType::Uint8, vec![c(34816)]),
+        ],
+        1,
+    )
+    .unwrap_err();
+    assert_invalid(error, "PackedMatMul", "activation K");
+}
+
+#[test]
 fn packed_activation_arithmetic_validates_the_explicit_abi_before_shape_work() {
     for op in ["BlockQuantizedMatMul", "BlockQuantizedMoE"] {
         for (mode, version, detail) in [
@@ -8746,6 +8773,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "IndexShare", 1),
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
+    ("pkg.nxrt._private", "PackedMatMul", 1),
     ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
     ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),

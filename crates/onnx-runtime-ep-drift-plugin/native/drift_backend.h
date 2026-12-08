@@ -267,8 +267,20 @@ nxrt_drift_compile_resident_gather_block_quantized(
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size);
 
+// Geometry: selected rows, elements per row, GGUF format, elements and bytes
+// per block, and output storage. Each input is one selected packed row.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_gather(const int32_t geometry[6], char *error, size_t error_size);
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_grouped_matmul(const int32_t geometry[8], char *error, size_t error_size);
+
+// Geometry: K, N, expert count, routes per token, route count, GGUF format,
+// elements per block and packed bytes per block. Inputs are routes, FP32
+// activations and packed UINT8 weights in word ports; output is FP32.
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_packed_grouped_matmul(const int32_t geometry[8], char *error,
+                                         size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_packing(const int32_t *geometry, char *error, size_t error_size);

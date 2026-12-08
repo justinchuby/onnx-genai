@@ -13,6 +13,7 @@ use onnx_runtime_ir::{
 };
 
 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
+use onnx_runtime_optimizer::dequantize_packed_gather as packed_gather_fusion;
 use onnx_runtime_tracer::{Args, annotate_current_span_with};
 
 /// Synthetic op type used after a plugin EP compiles and replaces a claimed subgraph.
@@ -106,13 +107,27 @@ struct PluginArtifact {
     provider: Arc<PluginIdentity>,
     shape_graph: Arc<Graph>,
 }
-/// Shape replay is runtime metadata bound to the same actual compiled kernel,
-/// never a model-supplied executable Graph attribute.
-pub(crate) fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
+/// Return the shape-replay graph retained by an actual compiled plugin node.
+///
+/// This graph describes the claimed source nodes for diagnostics and shape
+/// inference; it is not evidence that the plugin executed a particular kernel.
+/// Model-supplied graph attributes cannot supply this runtime metadata.
+pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
     Some(
         node.runtime_artifact::<PluginArtifact>()?
             .shape_graph
             .as_ref(),
+    )
+}
+
+/// Return the optional inventory queried from the actual compiled plugin plan.
+pub fn plugin_packed_decode_inventory(
+    node: &Node,
+) -> Option<&onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .packed_decode_inventory(),
     )
 }
 
@@ -646,6 +661,13 @@ struct ClaimDecisionAudit {
     reason: String,
 }
 
+enum ClaimAdmission {
+    Empty,
+    Unverified,
+    BelowThreshold(ClaimCostEstimate),
+    Accepted(ClaimCostEstimate),
+}
+
 struct PluginFusionCostModel {
     plugin_device: DeviceType,
 }
@@ -817,6 +839,97 @@ fn attach_model_function_specializations(
     }
 }
 
+impl PluginFusionPass {
+    fn projected_plugin_graph(&self, graph: &Graph) -> Option<Graph> {
+        let matcher = self.function_matcher.as_ref()?;
+        if !has_model_function_catalog(graph) {
+            return None;
+        }
+        let mut projection = graph.clone();
+        attach_model_function_specializations(graph, graph, &mut projection, matcher);
+        Some(projection)
+    }
+
+    fn classify_claim(
+        &self,
+        graph: &Graph,
+        claim: &onnx_runtime_ep_api::SubgraphClaim,
+        cost_model: &PluginFusionCostModel,
+        min_net_score: i64,
+    ) -> ClaimAdmission {
+        if claim.node_ids.is_empty() {
+            return ClaimAdmission::Empty;
+        }
+        if claim
+            .node_ids
+            .iter()
+            .any(|&id| !verified_model_functions(graph, graph, id, self.function_matcher.as_ref()))
+        {
+            return ClaimAdmission::Unverified;
+        }
+        let estimate = cost_model.estimate(graph, claim);
+        if self.allow_cpu_fallback && estimate.net_score < min_net_score {
+            ClaimAdmission::BelowThreshold(estimate)
+        } else {
+            ClaimAdmission::Accepted(estimate)
+        }
+    }
+
+    /// Preserve packed rows on the host unless both operations belong to the
+    /// same accepted plugin partition. Otherwise the partition boundary would
+    /// materialize the complete decoded table.
+    fn keep_split_packed_gathers_on_host(
+        &self,
+        graph: &mut Graph,
+        ctx: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let cost_model = PluginFusionCostModel::for_device_label(&self.device_label);
+        let min_net_score = onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score;
+        loop {
+            let candidates = packed_gather_fusion::candidates(graph)?;
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            let projected = self.projected_plugin_graph(graph);
+            let claims = PluginExecutionPlan::query_claims(
+                projected.as_ref().unwrap_or(graph),
+                ctx.initializer_resolver(),
+                self.identity
+                    .library()
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?,
+                self.identity.registration.as_deref(),
+                self.cpu.as_ref(),
+            )
+            .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
+            let accepted: Vec<_> = claims
+                .iter()
+                .filter(|claim| {
+                    matches!(
+                        self.classify_claim(graph, claim, &cost_model, min_net_score),
+                        ClaimAdmission::Accepted(_)
+                    )
+                })
+                .collect();
+            if !fuse_split_packed_gathers(graph, candidates, &accepted) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn fuse_split_packed_gathers(
+    graph: &mut Graph,
+    candidates: Vec<packed_gather_fusion::Candidate>,
+    accepted: &[&onnx_runtime_ep_api::SubgraphClaim],
+) -> bool {
+    packed_gather_fusion::fuse_selected(graph, candidates, |candidate| {
+        !accepted.iter().any(|claim| {
+            claim.node_ids.contains(&candidate.dequantize)
+                && claim.node_ids.contains(&candidate.gather)
+        })
+    })
+}
+
 impl OptimizationPass for PluginFusionPass {
     fn name(&self) -> &str {
         "plugin_ep_fusion"
@@ -834,6 +947,9 @@ impl OptimizationPass for PluginFusionPass {
             artifact_kernel(node, &self.identity)
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
+        if self.allow_cpu_fallback {
+            self.keep_split_packed_gathers_on_host(graph, ctx)?;
+        }
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
         let requirement =
             if self.allow_cpu_fallback && crate::hetero::contains_model_function_calls(graph) {
@@ -841,19 +957,8 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 PluginClaimRequirement::AtLeastOneNode
             };
-        let projected;
-        let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
-            && has_model_function_catalog(graph)
-        {
-            projected = {
-                let mut projection = graph.clone();
-                attach_model_function_specializations(graph, graph, &mut projection, matcher);
-                projection
-            };
-            &projected
-        } else {
-            &*graph
-        };
+        let projected = self.projected_plugin_graph(graph);
+        let plugin_graph = projected.as_ref().unwrap_or(graph);
         let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
             plugin_graph,
             ctx.initializer_resolver(),
@@ -873,29 +978,27 @@ impl OptimizationPass for PluginFusionPass {
         let mut accepted = Vec::new();
         let mut declined = Vec::new();
         for (index, claim) in claims.iter().enumerate() {
-            if claim.node_ids.is_empty() {
-                declined.push(ClaimDecisionAudit {
-                    estimate: ClaimCostEstimate::empty(),
-                    reason: "empty plugin claim".to_string(),
-                });
-                continue;
-            }
-            if claim.node_ids.iter().any(|&id| {
-                !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
-            }) {
-                continue;
-            }
-            let estimate = cost_model.estimate(graph, claim);
-            if self.allow_cpu_fallback && estimate.net_score < min_net_score {
-                declined.push(ClaimDecisionAudit {
-                    estimate: estimate.clone(),
-                    reason: format!(
-                        "estimated net score {} is below ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE={}",
-                        estimate.net_score, min_net_score
-                    ),
-                });
-                continue;
-            }
+            let estimate = match self.classify_claim(graph, claim, &cost_model, min_net_score) {
+                ClaimAdmission::Empty => {
+                    declined.push(ClaimDecisionAudit {
+                        estimate: ClaimCostEstimate::empty(),
+                        reason: "empty plugin claim".to_string(),
+                    });
+                    continue;
+                }
+                ClaimAdmission::Unverified => continue,
+                ClaimAdmission::BelowThreshold(estimate) => {
+                    declined.push(ClaimDecisionAudit {
+                        reason: format!(
+                            "estimated net score {} is below ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE={}",
+                            estimate.net_score, min_net_score
+                        ),
+                        estimate,
+                    });
+                    continue;
+                }
+                ClaimAdmission::Accepted(estimate) => estimate,
+            };
             let shape_graph = shape_graph_for_claim(graph, claim)?;
             let mut node = Node::new(
                 NodeId(0),
@@ -1130,7 +1233,134 @@ fn is_plugin_fused(node: &Node) -> bool {
 mod domain_tests {
     use super::*;
     use onnx_runtime_ep_api::{EpId, SubgraphClaim};
-    use onnx_runtime_ir::{DataType, ValueId, static_shape};
+    use onnx_runtime_ir::{DataType, ValueId, dequantize_packed_gather, static_shape};
+
+    fn packed_gather_graph() -> Graph {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        // Two q8_0 rows of 32 elements: 34 bytes per block.
+        let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([68]));
+        let indices = graph.create_named_value("indices", DataType::Int64, static_shape([1]));
+        let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 32]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 32]));
+        graph.add_input(packed);
+        graph.add_input(indices);
+        let mut dq = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(packed)],
+            vec![decoded],
+        );
+        dq.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        dq.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+        graph.insert_node(dq);
+        let mut gather = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(decoded), Some(indices)],
+            vec![output],
+        );
+        gather.attributes.insert("axis".into(), Attribute::Int(0));
+        graph.insert_node(gather);
+        graph.add_output(output);
+        graph
+    }
+
+    fn op_types(graph: &Graph) -> Vec<String> {
+        let mut ops: Vec<_> = graph
+            .nodes
+            .values()
+            .map(|node| node.op_type.clone())
+            .collect();
+        ops.sort();
+        ops
+    }
+
+    #[test]
+    fn split_packed_gathers_stay_on_the_host() {
+        for groups in [
+            vec![],
+            vec![vec![0]],
+            vec![vec![1]],
+            vec![vec![0], vec![1]],
+            vec![vec![0, 1]],
+        ] {
+            let mut graph = packed_gather_graph();
+            let candidates = packed_gather_fusion::candidates(&graph).unwrap();
+            assert_eq!(candidates.len(), 1);
+            let candidate = &candidates[0];
+            let ids = [candidate.dequantize, candidate.gather];
+            let claims: Vec<_> = groups
+                .iter()
+                .map(|group| SubgraphClaim {
+                    ep_id: EpId(0),
+                    node_ids: group.iter().map(|&index| ids[index]).collect(),
+                    input_values: Vec::new(),
+                    output_values: Vec::new(),
+                    meta_def: None,
+                })
+                .collect();
+            let accepted: Vec<_> = claims.iter().collect();
+            let together = groups.iter().any(|group| group.len() == 2);
+            let changed = fuse_split_packed_gathers(&mut graph, candidates, &accepted);
+            assert_eq!(changed, !together, "{groups:?}");
+            if together {
+                assert_eq!(op_types(&graph), ["DequantizePacked", "Gather"]);
+            } else {
+                assert_eq!(op_types(&graph), [dequantize_packed_gather::OP]);
+                assert!(
+                    graph
+                        .opset_imports
+                        .contains_key(onnx_runtime_ir::RUNTIME_DOMAIN)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cost_rejected_packed_partition_stays_on_the_host() {
+        let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap());
+        let pass = PluginFusionPass {
+            allow_cpu_fallback: true,
+            cpu,
+            device_label: "metal".into(),
+            identity: Arc::new(PluginIdentity {
+                path: PathBuf::new(),
+                registration: None,
+                image: OnceLock::new(),
+            }),
+            function_matcher: None,
+        };
+        let mut graph = packed_gather_graph();
+        let candidates = packed_gather_fusion::candidates(&graph).unwrap();
+        let candidate = &candidates[0];
+        let claim = SubgraphClaim {
+            ep_id: EpId(0),
+            node_ids: vec![candidate.dequantize, candidate.gather],
+            input_values: graph.inputs.clone(),
+            output_values: graph.outputs.clone(),
+            meta_def: None,
+        };
+        let model = PluginFusionCostModel::for_device_label("metal");
+        assert!(matches!(
+            pass.classify_claim(&graph, &claim, &model, i64::MIN),
+            ClaimAdmission::Accepted(_)
+        ));
+        let accepted: Vec<_> = [&claim]
+            .into_iter()
+            .filter(|claim| {
+                matches!(
+                    pass.classify_claim(&graph, claim, &model, i64::MAX),
+                    ClaimAdmission::Accepted(_)
+                )
+            })
+            .collect();
+        assert!(accepted.is_empty());
+        assert!(fuse_split_packed_gathers(&mut graph, candidates, &accepted));
+        assert_eq!(op_types(&graph), [dequantize_packed_gather::OP]);
+    }
 
     #[test]
     fn model_attributes_and_foreign_provider_identity_cannot_authorize_a_kernel() {

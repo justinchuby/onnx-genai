@@ -179,6 +179,7 @@ pub(super) struct PluginKernelShared {
     pub(super) runtime: Arc<PluginRuntime>,
     pub(super) info: *mut ort::OrtNodeComputeInfo,
     pub(super) semantic_state: super::semantic_state::Declaration,
+    pub(super) packed_decode_inventory: super::packed_decode_inventory::PackedDecodeInventory,
     pub(super) create_state: unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
         *mut ort::OrtNodeComputeContext,
@@ -249,6 +250,14 @@ impl PluginCompiledKernel {
     pub fn require_stateless_semantic_inventory(&self) -> Result<()> {
         self.shared.semantic_state.require_stateless()
     }
+
+    /// Full packed-decode outputs declared by this actual compiled plugin plan.
+    pub fn packed_decode_inventory(
+        &self,
+    ) -> &super::packed_decode_inventory::PackedDecodeInventory {
+        &self.shared.packed_decode_inventory
+    }
+
     fn compute<'a>(
         &'a self,
         mut context: HostKernelContext<'a>,

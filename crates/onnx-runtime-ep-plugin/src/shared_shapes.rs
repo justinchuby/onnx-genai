@@ -209,6 +209,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                     | onnx_runtime_ir::quantized_grouped::OP
                     | onnx_runtime_ir::dequantize_packed_gather::OP
                     | onnx_runtime_ir::quantized_grouped::PACKED_OP
+                    | onnx_runtime_ir::packed_matmul::OP
                     | onnx_runtime_ir::routed_moe::OP
                     | onnx_runtime_ir::routed_moe::softmax_first::OP
             ))
@@ -498,6 +499,29 @@ mod tests {
                 matches!(infer_shared_node(&node, &[activation]), SharedShapeResult::Rejected(message) if message.contains("activation_arithmetic"))
             );
         }
+    }
+
+    #[test]
+    fn packed_matmul_shape_reads_metadata_not_weight_bytes() {
+        use onnx_runtime_ir::Attribute;
+        let mut node = node_at(onnx_runtime_ir::packed_matmul::OP, 2, Some(1));
+        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![7, 32]));
+        assert_eq!(native_shape_operands(&node), Some(&[][..]));
+        let activation = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 32],
+            &[32, 1],
+            DeviceId::cpu(),
+        );
+        assert_eq!(
+            infer_shared_node(&node, &[activation]),
+            SharedShapeResult::Resolved(vec![vec![2, 7]])
+        );
     }
 
     #[test]

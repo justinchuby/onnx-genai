@@ -31,6 +31,7 @@ pub mod input_backing;
 pub mod model_function;
 pub mod native_arena;
 mod output_allocation;
+pub mod packed_decode_inventory;
 pub mod resources;
 mod runtime;
 mod semantic_state;
@@ -401,6 +402,34 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
+    /// Return the plugin's `GetCapability` subgraphs without compiling them.
+    /// Callers may adjust the graph before [`Self::compile_with_device_label`]
+    /// commits to a partition. Pass the same pinned library and registration
+    /// to both calls.
+    pub fn query_claims(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        host_provider: &dyn ExecutionProvider,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let library_path = &library.path;
+        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        let host = HostGraph::new(
+            graph,
+            host_provider.resource_domain().cloned(),
+            initializer_resolver,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: library_path.to_path_buf(),
+            reason,
+        })?;
+        let mut support = HostSupportInfo::default();
+        get_capability(&runtime, &host, library_path, &mut support)?;
+        support.exclude_runtime_artifacts(graph)?;
+        Ok(support.into_claims(graph, EpId(0)))
+    }
+
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
@@ -430,20 +459,7 @@ impl PluginExecutionPlan {
             reason,
         })?;
 
-        // SAFETY: The EP pointer and graph projection are valid for the duration
-        // of the call. The plugin fills only the support-info object we pass.
-        let status = unsafe {
-            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEp.GetCapability is null; fix by using a plugin EP that implements capability discovery".into(),
-            })?;
-            get_capability(
-                runtime.ep,
-                host.as_ort_graph(),
-                &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
-            )
-        };
-        check_status(library_path, "OrtEp.GetCapability", status)?;
+        get_capability(&runtime, &host, library_path, &mut support)?;
         support.exclude_runtime_artifacts(graph)?;
         let mut claims = support.into_claims(graph, EpId(0));
         if claims.is_empty() {
@@ -575,6 +591,7 @@ impl PluginExecutionPlan {
         }
         let inner = Arc::new(runtime);
         let semantic_api = semantic_state::load(inner.lib.as_ref());
+        let packed_decode_api = packed_decode_inventory::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
         for (index, info) in infos.into_iter().enumerate() {
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {
@@ -597,6 +614,10 @@ impl PluginExecutionPlan {
                 info,
                 // SAFETY: info is this pinned image's live, non-null Compile result.
                 semantic_state: unsafe { semantic_state::query(&semantic_api, info) },
+                // SAFETY: info is this pinned image's live, non-null Compile result.
+                packed_decode_inventory: unsafe {
+                    packed_decode_inventory::query(&packed_decode_api, info)
+                },
                 create_state,
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
@@ -1049,4 +1070,26 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
 
         result
     }
+}
+
+fn get_capability(
+    runtime: &PluginRuntime,
+    host: &HostGraph,
+    library_path: &Path,
+    support: &mut HostSupportInfo,
+) -> Result<()> {
+    // SAFETY: The EP pointer and graph projection are valid for the duration
+    // of the call. The plugin fills only the support-info object we pass.
+    let status = unsafe {
+        let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
+            path: library_path.to_path_buf(),
+            reason: "OrtEp.GetCapability is null; fix by using a plugin EP that implements capability discovery".into(),
+        })?;
+        get_capability(
+            runtime.ep,
+            host.as_ort_graph(),
+            support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
+        )
+    };
+    check_status(library_path, "OrtEp.GetCapability", status)
 }

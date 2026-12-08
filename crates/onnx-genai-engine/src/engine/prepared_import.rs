@@ -525,9 +525,11 @@ impl PreparedImport {
         ensure!(
             matches!(
                 device,
-                crate::NativeDecodeDevice::Cpu | crate::NativeDecodeDevice::HybridExperts { .. }
+                crate::NativeDecodeDevice::Cpu
+                    | crate::NativeDecodeDevice::HybridExperts { .. }
+                    | crate::NativeDecodeDevice::Plugin { .. }
             ),
-            "bare GGUF graph import requires a CPU primary executor, but the requested or automatically resolved device is {device:?}; select Native CPU or HybridExperts, or use a package supporting that device; no CPU fallback was performed"
+            "bare GGUF graph import requires a Host-executed graph (Native CPU, HybridExperts, or a plugin over the CPU Host executor), but the requested or automatically resolved device is {device:?}; select one of those devices, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),

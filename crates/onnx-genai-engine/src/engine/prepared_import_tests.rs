@@ -1055,6 +1055,41 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
 }
 
 #[test]
+fn bare_gguf_admits_plugin_placement_over_the_cpu_host() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("plugin-device.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+    let library = root.path().join("missing-plugin.dylib");
+    let mut policy = config();
+    policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
+        library: library.clone(),
+        registration_name: None,
+        provider_name: "missing".into(),
+        require_full_graph: false,
+        dimension_overrides: Vec::new(),
+        host_arenas: None,
+    });
+    let error = match Engine::from_dir_with_session_options(
+        &path,
+        policy,
+        SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu")),
+    ) {
+        Ok(_) => panic!("a missing plugin library cannot build a session"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        !message.contains("bare GGUF graph import requires"),
+        "plugin placement must pass bare GGUF device admission: {message}"
+    );
+    assert!(message.contains("missing-plugin"), "{message}");
+}
+
+#[test]
 fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backing_drops() {
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");

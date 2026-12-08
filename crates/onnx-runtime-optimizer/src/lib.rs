@@ -40,6 +40,7 @@ mod constant_folding;
 mod dead_node;
 pub mod dequantize_packed_gather;
 mod fusion;
+pub mod packed_matmul;
 mod pass;
 pub mod quantized_grouped;
 pub mod quantized_matmul;

@@ -7998,16 +7998,16 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 
 namespace {
 
-std::string PackedByte(const std::string &position) {
+std::string PackedByte(const std::string &position, const std::string &source = "src") {
   const std::string word = "((" + position + ") / 4)";
-  return "((ucl::Reinterpret<int, uint>(args.src.Read(0, 0, " + word +
+  return "((ucl::Reinterpret<int, uint>(args." + source + ".Read(0, 0, " + word +
       " / 4)[" + word + " % 4]) >> ucl::Convert<uint>(8 * ((" + position +
       ") % 4))) & 255u)";
 }
 
-std::string GgufHalf(const std::string &name, int offset) {
-  return "uint " + name + "_bits = " + PackedByte("base + " + std::to_string(offset)) +
-      " | (" + PackedByte("base + " + std::to_string(offset + 1)) + " << 8u);\n" + R"(
+std::string GgufHalf(const std::string &name, int offset, const std::string &source) {
+  return "uint " + name + "_bits = " + PackedByte("base + " + std::to_string(offset), source) +
+      " | (" + PackedByte("base + " + std::to_string(offset + 1), source) + " << 8u);\n" + R"(
   {
     uint fraction = BITS & 1023u;
     uint sign = (BITS & 0x8000u) << 16u;
@@ -8030,13 +8030,13 @@ std::string GgufHalf(const std::string &name, int offset) {
 )";
 }
 
-std::string GgufDecodeProgram(int format) {
+std::string GgufDecodeProgram(int format, const std::string &source = "src") {
   std::string code;
   const auto read = [&](const std::string &name, const std::string &offset) {
-    code += "    uint " + name + " = " + PackedByte("base + (" + offset + ")") + ";\n";
+    code += "    uint " + name + " = " + PackedByte("base + (" + offset + ")", source) + ";\n";
   };
   const auto half = [&](const std::string &name, int offset) {
-    auto expression = GgufHalf(name, offset);
+    auto expression = GgufHalf(name, offset, source);
     for (const auto &[token, value] : {std::pair{std::string("BITS"), name + "_bits"},
                                         std::pair{std::string("VALUE"), name}}) {
       for (size_t at = expression.find(token); at != std::string::npos;
@@ -8046,7 +8046,19 @@ std::string GgufDecodeProgram(int format) {
     }
     code += "    float " + name + " = 0.0f;\n" + expression;
   };
-  if (format <= 9) {
+  if (format == 20) {
+    half("delta", 0);
+    read("packed", "2 + i % 16");
+    code += R"(
+    uint q = (packed >> ucl::Convert<uint>(4 * (i / 16))) & 15u;
+    int quant = q == 0u ? -127 : q == 1u ? -104 : q == 2u ? -83 :
+                q == 3u ? -65 : q == 4u ? -49 : q == 5u ? -35 :
+                q == 6u ? -22 : q == 7u ? -10 : q == 8u ? 1 :
+                q == 9u ? 13 : q == 10u ? 25 : q == 11u ? 38 :
+                q == 12u ? 53 : q == 13u ? 69 : q == 14u ? 89 : 113;
+    result[lane] = delta * ucl::Convert<float>(quant);
+)";
+  } else if (format <= 9) {
     const bool affine = format == 3 || format == 7;
     half("delta", 0);
     if (format >= 8) {
@@ -8136,6 +8148,24 @@ std::string GgufDecodeProgram(int format) {
   return code;
 }
 
+std::pair<int, int> GgufBlockLayout(int format) {
+  switch (format) {
+    case 2: return {32, 18};
+    case 3: return {32, 20};
+    case 6: return {32, 22};
+    case 7: return {32, 24};
+    case 8: return {32, 34};
+    case 9: return {32, 36};
+    case 10: return {256, 84};
+    case 11: return {256, 110};
+    case 12: return {256, 144};
+    case 13: return {256, 176};
+    case 14: return {256, 210};
+    case 20: return {32, 18};
+    default: return {0, 0};
+  }
+}
+
 } // namespace
 
 extern "C" NxrtDriftGraph *
@@ -8145,21 +8175,8 @@ nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_
     if (!geometry) throw std::invalid_argument("missing DequantizePacked geometry");
     const int count = geometry[0], format = geometry[1], block = geometry[2];
     const int bytes = geometry[3], storage = geometry[4];
-    int expected_bytes = 0;
-    switch (format) {
-      case 2: expected_bytes = 18; break;
-      case 3: expected_bytes = 20; break;
-      case 6: expected_bytes = 22; break;
-      case 7: expected_bytes = 24; break;
-      case 8: expected_bytes = 34; break;
-      case 9: expected_bytes = 36; break;
-      case 10: expected_bytes = 84; break;
-      case 11: expected_bytes = 110; break;
-      case 12: expected_bytes = 144; break;
-      case 13: expected_bytes = 176; break;
-      case 14: expected_bytes = 210; break;
-    }
-    if (!expected_bytes || bytes != expected_bytes || block != (format < 10 ? 32 : 256) ||
+    const auto [expected_block, expected_bytes] = GgufBlockLayout(format);
+    if (!expected_bytes || bytes != expected_bytes || block != expected_block ||
         count <= 0 || count > INT32_MAX - 3 || count % block || storage < 0 || storage > 2 ||
         int64_t(count / block) * bytes > INT32_MAX - 3) {
       throw std::invalid_argument("invalid DequantizePacked geometry");
@@ -8200,6 +8217,101 @@ nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_gather(const int32_t *geometry, char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!geometry) throw std::invalid_argument("missing packed Gather geometry");
+    const int rows = geometry[0], row_elements = geometry[1], format = geometry[2],
+              block = geometry[3], bytes = geometry[4], storage = geometry[5];
+    const auto [expected_block, expected_bytes] = GgufBlockLayout(format);
+    if (rows <= 0 || rows > 8 || row_elements <= 0 || !expected_bytes ||
+        block != expected_block || bytes != expected_bytes || row_elements % block ||
+        storage < 0 || storage > 2 ||
+        int64_t(rows) * row_elements > INT32_MAX - 3 ||
+        int64_t(row_elements / block) * bytes > INT32_MAX - 3) {
+      throw std::invalid_argument("invalid packed Gather geometry; use complete supported GGUF rows");
+    }
+    const int row_bytes = row_elements / block * bytes;
+    const int count = rows * row_elements;
+    const BHWC source_shape(1, 1, 1, (row_bytes + 3) / 4);
+    const BHWC output_shape(1, 1, 1, count);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    std::vector<TensorHandle> sources;
+    for (int row = 0; row < rows; ++row) {
+      auto source = builder.AddTensor(source_shape, DataType::kInt32);
+      graph->inputs.push_back(source.id);
+      graph->input_ports.push_back({source_shape, DataType::kInt32});
+      sources.push_back(source);
+    }
+    auto result = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto kernel = FlatOutputProgram(result);
+    for (int row = 0; row < rows; ++row) {
+      kernel->AddSrcTensor("src" + std::to_string(row), sources[row].tensor_desc);
+    }
+    kernel->args_.AddInt("row_elements", row_elements);
+    kernel->args_.AddInt("block", block);
+    kernel->args_.AddInt("bytes", bytes);
+    kernel->code_ += R"(
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int row = index / args.row_elements;
+    int position = index % args.row_elements;
+    int i = position % args.block;
+    int base = (position / args.block) * args.bytes;
+)";
+    for (int row = 0; row < rows; ++row) {
+      kernel->code_ += "    if (row == " + std::to_string(row) + ") {\n" +
+                       GgufDecodeProgram(format, "src" + std::to_string(row)) + "    }\n";
+    }
+    kernel->code_ += R"(
+  }
+  args.dst.Write(result, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation(sources, result, std::move(kernel), "nxrt_packed_gather");
+    const auto decoded_rows_id = result.id;
+    if (storage) result = PackFloat16Words(builder, result, count, storage == 2);
+    graph->outputs = {result.id};
+    graph->output_ports = {{result.tensor_desc.GetBHWCShape(),
+                            storage ? DataType::kInt32 : DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift packed Gather",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    if (model.nodes.size() != (storage ? 2 : 1) ||
+        !model.const_tensors.empty() || !model.subgraphs.empty()) {
+      throw std::runtime_error("ML Drift packed Gather introduced an unexpected GPU operation");
+    }
+    for (const auto &entry : model.tensors) {
+      const auto tensor_id = entry.first;
+      const bool input = std::any_of(sources.begin(), sources.end(), [&](const auto &source) {
+        return source.id == tensor_id;
+      });
+      if (!input && tensor_id != decoded_rows_id && tensor_id != result.id) {
+        throw std::runtime_error(
+            "ML Drift packed Gather introduced an intermediate beyond the selected rows");
+      }
+    }
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    for (size_t row = 0; row < sources.size(); ++row) {
+      graph->input_ports[row].borrowed_host_input =
+          graph->backend->ConfigureBorrowedHostInput(options, sources[row].id,
+                                                      sources[row].tensor_desc);
+    }
     graph->backend->Compile(options, model);
     return graph.release();
   } catch (const std::exception &failure) {
@@ -9009,6 +9121,114 @@ nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
     options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_packed_grouped_matmul(const int32_t g[8], char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!g || g[0] <= 0 || g[1] <= 0 || g[2] <= 0 || g[3] <= 0 ||
+        g[4] <= 0 || g[4] % g[3] != 0) {
+      throw std::invalid_argument("ML Drift packed GroupedMatMul requires valid routed geometry");
+    }
+    const int reduction = g[0], width = g[1], groups = g[2], selections = g[3],
+              routes = g[4], format = g[5], block = g[6], bytes = g[7];
+    const auto [expected_block, expected_bytes] = GgufBlockLayout(format);
+    if (!expected_bytes || bytes != expected_bytes ||
+        block != expected_block || reduction % block ||
+        int64_t(groups) * width > (INT32_MAX - 3) / reduction) {
+      throw std::invalid_argument("ML Drift packed GroupedMatMul has unsupported format or size");
+    }
+    const int64_t elements = int64_t(groups) * width * reduction;
+    if (
+        elements / block * bytes > INT32_MAX - 3 ||
+        int64_t(routes / selections) * reduction > INT32_MAX - 3 ||
+        int64_t(routes) * width > INT32_MAX - 3) {
+      throw std::invalid_argument("ML Drift packed GroupedMatMul has unsupported format or size");
+    }
+    const int packed_bytes = static_cast<int>(elements / block * bytes);
+    const int32_t output_dims[] = {routes, width};
+    const int lanes = Channels(output_dims, 2);
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto bind = [&](int count, DataType type) {
+      const BHWC shape(1, 1, 1, count);
+      const auto input = builder.AddTensor(shape, type);
+      graph->inputs.push_back(input.id);
+      graph->input_ports.push_back({shape, type});
+      return input;
+    };
+    const auto indices = bind(routes, DataType::kInt32);
+    const auto activation = bind((routes / selections) * reduction, DataType::kFloat32);
+    const auto weights = bind((packed_bytes + 3) / 4, DataType::kInt32);
+    const BHWC output_shape(1, 1, 1, lanes);
+    const auto output = builder.AddTensor(output_shape, DataType::kFloat32);
+    auto dot = FlatOutputProgram(output);
+    dot->AddSrcTensor("indices", indices.tensor_desc);
+    dot->AddSrcTensor("x", activation.tensor_desc);
+    dot->AddSrcTensor("src", weights.tensor_desc);
+    dot->args_.AddInt("selections", selections);
+    dot->args_.AddInt("width", width);
+    dot->args_.AddInt("reduction", reduction);
+    dot->args_.AddInt("block", block);
+    dot->args_.AddInt("bytes", bytes);
+    dot->code_ += R"(
+  float4 value = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int route = index / args.width;
+    int column = index % args.width;
+    int token = route / args.selections;
+    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int weight_base = (group * args.width + column) * args.reduction;
+    float sum = 0.0f;
+    for (int k = 0; k < args.reduction; ++k) {
+      int x_index = token * args.reduction + k;
+      int weight_index = weight_base + k;
+      int i = weight_index % args.block;
+      int base = (weight_index / args.block) * args.bytes;
+      float4 result = ucl::Init<float4>(0.0f);
+)" + GgufDecodeProgram(format) + R"(
+      float x = args.x.Read(0, 0, x_index / 4)[x_index % 4];
+      sum += x * result[lane];
+    }
+    value[lane] = sum;
+  }
+  args.dst.Write(value, 0, 0, slice);
+}
+)";
+    builder.AddGpuOperation({indices, activation, weights}, output, std::move(dot),
+                            "nxrt_packed_grouped_matmul");
+    graph->outputs = {output.id};
+    graph->output_ports = {{output_shape, DataType::kFloat32}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift packed GroupedMatMul",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    if (model.nodes.size() != 1 || !model.const_tensors.empty() ||
+        !model.subgraphs.empty()) {
+      throw std::runtime_error(
+          "ML Drift packed GroupedMatMul must contain one direct GPU operation without weight intermediates");
+    }
+    for (const auto &entry : model.tensors) {
+      const auto id = entry.first;
+      if (id != indices.id && id != activation.id && id != weights.id && id != output.id) {
+        throw std::runtime_error(
+            "ML Drift packed GroupedMatMul introduced an intermediate tensor; keep weights packed");
+      }
+    }
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->input_ports.back().borrowed_host_input =
+        graph->backend->ConfigureBorrowedHostInput(options, weights.id, weights.tensor_desc);
     graph->backend->Compile(options, model);
     return graph.release();
   } catch (const std::exception &failure) {

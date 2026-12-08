@@ -60,6 +60,9 @@ mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
 mod packed_codecs;
+mod packed_decode_inventory;
+mod packed_gather;
+mod packed_matmul;
 mod packed_ssm;
 mod paged_attention;
 mod qmoe;
@@ -157,6 +160,8 @@ struct Backend {
     compile_dequantize_packed: packed_codecs::CompileDequantize,
     compile_packing: packed_codecs::CompilePacking,
     compile_grouped_matmul: grouped_matmul::Compile,
+    compile_packed_grouped_matmul: grouped_matmul::Compile,
+    compile_packed_gather: packed_gather::Compile,
     compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
@@ -300,6 +305,12 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_grouped_matmul: *library
                     .get(b"nxrt_drift_compile_grouped_matmul")
+                    .map_err(symbol_error)?,
+                compile_packed_grouped_matmul: *library
+                    .get(b"nxrt_drift_compile_packed_grouped_matmul")
+                    .map_err(symbol_error)?,
+                compile_packed_gather: *library
+                    .get(b"nxrt_drift_compile_packed_gather")
                     .map_err(symbol_error)?,
                 compile_packing: *library
                     .get(b"nxrt_drift_compile_packing")
@@ -1267,7 +1278,24 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        vec![Box::new(region::FuseRegions)]
+        vec![
+            Box::new(
+                onnx_runtime_optimizer::packed_matmul::PackedMatMulFusion::selecting(
+                    packed_matmul::accepts_rewrite,
+                ),
+            ),
+            Box::new(
+                onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
+                    grouped_matmul::accepts_packed_rewrite,
+                ),
+            ),
+            Box::new(
+                onnx_runtime_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion::selecting(
+                    packed_gather::accepts_rewrite,
+                ),
+            ),
+            Box::new(region::FuseRegions),
+        ]
     }
 
     fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
@@ -1566,6 +1594,39 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) {
             if let Err(error) = loss::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if packed_gather::matches(node) {
+            if let Err(error) = packed_gather::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if packed_matmul::matches(node) {
+            if let Err(error) = packed_matmul::admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            };
+        }
+        if grouped_matmul::matches_packed(node) {
+            if let Err(error) = grouped_matmul::admit_packed(node, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {
@@ -2279,6 +2340,15 @@ impl ExecutionProvider for DriftProvider {
         }
         if onnx_runtime_ep_api::negative_log_likelihood_loss::is_loss(node) && opset >= 12 {
             return loss::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if packed_gather::matches(node) {
+            return packed_gather::prepare(node, Arc::clone(&self.backend));
+        }
+        if packed_matmul::matches(node) {
+            return packed_matmul::prepare(node, Arc::clone(&self.backend));
+        }
+        if grouped_matmul::matches_packed(node) {
+            return grouped_matmul::prepare_packed(node, Arc::clone(&self.backend));
         }
         if grouped_matmul::matches(node) {
             return grouped_matmul::prepare(node, opset, Arc::clone(&self.backend));

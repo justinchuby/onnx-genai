@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_shape};
 
+pub const OP: &str = "PackedMatMul";
+
 pub struct PackedMatMul {
     pub activation: ValueId,
     pub weight: ValueId,
@@ -22,6 +24,26 @@ impl PackedMatMul {
         matmul: &Node,
         captured: &HashSet<ValueId>,
         block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+    ) -> Result<Self, &'static str> {
+        Self::recognize_impl(graph, matmul, captured, block_layout, true)
+    }
+
+    /// Recognize the same closed region when the packed weight is a runtime input.
+    pub fn recognize_dynamic(
+        graph: &Graph,
+        matmul: &Node,
+        captured: &HashSet<ValueId>,
+        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+    ) -> Result<Self, &'static str> {
+        Self::recognize_impl(graph, matmul, captured, block_layout, false)
+    }
+
+    fn recognize_impl(
+        graph: &Graph,
+        matmul: &Node,
+        captured: &HashSet<ValueId>,
+        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+        require_initializer: bool,
     ) -> Result<Self, &'static str> {
         let [Some(activation), Some(rhs)] = matmul.inputs.as_slice() else {
             return Err("MatMul requires two inputs");
@@ -125,10 +147,10 @@ impl PackedMatMul {
             || graph.value(*weight).dtype != DataType::Uint8
             || as_static_shape(&graph.value(*weight).shape).as_deref()
                 != Some(&[metadata.packed_bytes()])
-            || !graph.is_constant_initializer(*weight)
+            || require_initializer && !graph.is_constant_initializer(*weight)
         {
             return Err(
-                "packed GGUF weights must be immutable UINT8, with complete blocks along K",
+                "packed GGUF weights must be UINT8 with complete blocks along K and, when required, an immutable initializer",
             );
         }
         let a = graph.value(*activation);

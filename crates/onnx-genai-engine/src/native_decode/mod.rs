@@ -729,6 +729,15 @@ impl NativeDecodeSession {
         self.session.graph()
     }
 
+    /// Full-file capacity of the live external initializer maps, counted once
+    /// per mapping. This is not the resident size or a process-memory total.
+    pub fn mapped_weight_capacity_bytes(&self) -> anyhow::Result<u64> {
+        self.session
+            .initializer_store()
+            .checked_mapped_external_bytes()
+            .context("measure the retained external weight mapping capacity")
+    }
+
     pub(crate) fn inference_session(&self) -> &InferenceSession {
         &self.session
     }

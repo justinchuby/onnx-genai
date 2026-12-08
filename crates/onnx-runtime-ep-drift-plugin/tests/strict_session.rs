@@ -35,6 +35,1133 @@ fn graph(channels: usize, second_op: &str) -> Graph {
     graph
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn claim_query_uses_the_retained_plugin_image() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::PluginExecutionPlan;
+    use onnx_runtime_ep_api::abi::PluginLibrary;
+
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let path = std::env::temp_dir().join(format!(
+        "nxrt-drift-claim-{}-{}.dylib",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::copy(plugin, &path)?;
+    // SAFETY: this copy is the explicitly selected, trusted test plugin.
+    let library = unsafe { PluginLibrary::open(&path) };
+    std::fs::remove_file(&path)?;
+    let library = library?;
+    let graph = graph(3, "Mul");
+    let registration = std::ffi::CString::new(format!("ml_drift:{device}"))?;
+    let cpu = CpuExecutionProvider::new()?;
+    let claims =
+        PluginExecutionPlan::query_claims(&graph, None, &library, Some(&registration), &cpu)?;
+    anyhow::ensure!(
+        graph
+            .nodes
+            .keys()
+            .all(|node| claims.iter().any(|claim| claim.node_ids.contains(&node))),
+        "claim query did not use the retained plugin image: {claims:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn split_packed_gathers_do_not_materialize_the_table() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let mut iq4 = vec![0u8; 36];
+    iq4[1] = 0x3c;
+    iq4[19] = 0x40;
+    for i in 0..16 {
+        iq4[2 + i] = i as u8 | ((15 - i) as u8) << 4;
+        iq4[20 + i] = (15 - i) as u8 | (i as u8) << 4;
+    }
+    check_split_packed_gather(&path, &device, "gguf:iq4_nl", &iq4, 32, true)?;
+    let mut q8 = vec![0u8; 68];
+    q8[1] = 0x3c;
+    q8[35] = 0x40;
+    for i in 0..32 {
+        q8[2 + i] = i as u8;
+        q8[36 + i] = (31 - i) as u8;
+    }
+    check_split_packed_gather(&path, &device, "gguf:q8_0", &q8, 32, true)?;
+    let mut iq4_xs = vec![0u8; 272];
+    iq4_xs[1] = 0x3c;
+    iq4_xs[137] = 0x40;
+    for (i, byte) in iq4_xs.iter_mut().enumerate() {
+        if i != 0 && i != 1 && i != 136 && i != 137 {
+            *byte = (i * 13) as u8;
+        }
+    }
+    check_split_packed_gather(&path, &device, "gguf:iq4_xs", &iq4_xs, 256, false)
+}
+
+fn check_split_packed_gather(
+    path: &std::path::Path,
+    device: &str,
+    format: &str,
+    bytes: &[u8],
+    row_elements: usize,
+    device_gather: bool,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::PluginExecutionPlan;
+    use onnx_runtime_ep_api::abi::PluginLibrary;
+
+    let registration = std::ffi::CString::new(format!("ml_drift:{device}"))?;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let count = Dim::Symbolic(graph.intern_symbol("count"));
+    let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([bytes.len()]));
+    let indices = graph.create_named_value("indices", DataType::Int64, vec![count]);
+    let decoded = graph.create_named_value(
+        "decoded",
+        DataType::Float32,
+        static_shape([2, row_elements]),
+    );
+    let gathered = graph.create_named_value(
+        "gathered",
+        DataType::Float32,
+        vec![count, Dim::Static(row_elements)],
+    );
+    let left = graph.create_named_value("left", DataType::Float32, static_shape([2]));
+    let right = graph.create_named_value("right", DataType::Float32, static_shape([2]));
+    for input in [packed, indices, left, right] {
+        graph.add_input(input);
+    }
+    let mut dq = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(packed)],
+        vec![decoded],
+    );
+    dq.attributes.insert(
+        "format".into(),
+        Attribute::String(format.as_bytes().to_vec()),
+    );
+    dq.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![2, row_elements as i64]),
+    );
+    let dq = graph.insert_node(dq);
+    let gather = graph.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(decoded), Some(indices)],
+        vec![gathered],
+    ));
+    graph.add_output(gathered);
+    let mut sum = left;
+    let mut adds = Vec::new();
+    for i in 0..3 {
+        let output =
+            graph.create_named_value(&format!("sum_{i}"), DataType::Float32, static_shape([2]));
+        adds.push(graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(sum), Some(right)],
+            vec![output],
+        )));
+        sum = output;
+    }
+    graph.add_output(sum);
+
+    // SAFETY: this is the explicitly selected, trusted test plugin.
+    let library = unsafe { PluginLibrary::open(path) }?;
+    let claims = PluginExecutionPlan::query_claims(
+        &graph,
+        None,
+        &library,
+        Some(&registration),
+        cpu.as_ref(),
+    )?;
+    if device_gather {
+        anyhow::ensure!(
+            claims
+                .iter()
+                .any(|claim| { claim.node_ids.contains(&dq) && claim.node_ids.contains(&gather) }),
+            "{format}: the plugin must claim the source pair for its shared rewrite: {claims:?}"
+        );
+    } else {
+        anyhow::ensure!(
+            claims
+                .iter()
+                .all(|claim| !claim.node_ids.contains(&dq) && !claim.node_ids.contains(&gather)),
+            "{format}: unsupported packed data must not be claimed: {claims:?}"
+        );
+    }
+    anyhow::ensure!(
+        adds.iter()
+            .all(|node| claims.iter().any(|claim| claim.node_ids.contains(node))),
+        "the independent FP32 operations must be claimed by the plugin: {claims:?}"
+    );
+
+    let mut reference_graph = graph.clone();
+    reference_graph.add_output(decoded);
+    let mut reference = InferenceSession::builder()
+        .model_graph(reference_graph, Arc::new(Default::default()))
+        .execution_provider(cpu.clone())
+        .build()?;
+    anyhow::ensure!(
+        reference
+            .graph()
+            .nodes
+            .values()
+            .any(|node| node.op_type == "DequantizePacked"),
+        "the CPU oracle must execute the unfused decode"
+    );
+    let provider = Arc::new(PluginExecutionProvider::new(
+        path.to_path_buf(),
+        Some(format!("ml_drift:{device}")),
+        "ml_drift",
+        device,
+        cpu,
+    )?);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let nodes = &session.graph().nodes;
+    anyhow::ensure!(
+        nodes
+            .values()
+            .any(|node| node.op_type == "NativePluginFused")
+            && nodes
+                .values()
+                .all(|node| node.op_type != "DequantizePacked" && node.op_type != "Gather"),
+        "expected packed-row fusion plus a real plugin partition, got {nodes:?}"
+    );
+    anyhow::ensure!(
+        nodes
+            .values()
+            .filter_map(onnx_runtime_session::plugin_shape_graph)
+            .any(|source| source.nodes.values().any(|node| node.op_type == "Add")),
+        "the retained plugin source graph must describe the claimed Add operations"
+    );
+    let plugin_gather = nodes
+        .values()
+        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .any(|source| {
+            source
+                .nodes
+                .values()
+                .any(|node| matches!(node.op_type.as_str(), "DequantizePackedGather" | "Gather"))
+        });
+    anyhow::ensure!(
+        plugin_gather == device_gather
+            && nodes
+                .values()
+                .any(|node| node.op_type == "DequantizePackedGather")
+                != device_gather,
+        "{format}: the split gather must execute on the selected provider"
+    );
+    // SAFETY: this test explicitly selects the plugin and retains the library.
+    let diagnostics = unsafe { libloading::Library::new(path)? };
+    let runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_gather_runs")?
+    };
+
+    let packed = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], bytes)?;
+    let left = Tensor::from_f32(&[2], &[1., -2.])?;
+    let right = Tensor::from_f32(&[2], &[3., 4.])?;
+    for values in [&[1, 0, -1][..], &[0][..]] {
+        let indices = Tensor::from_i64(&[values.len()], values)?;
+        let feeds = [
+            ("packed", &packed),
+            ("indices", &indices),
+            ("left", &left),
+            ("right", &right),
+        ];
+        let expected = reference.run(&feeds)?;
+        let before = unsafe { runs() };
+        let actual = session.run(&feeds)?;
+        anyhow::ensure!(
+            unsafe { runs() } == before + usize::from(device_gather),
+            "{format}: actual packed Gather execution did not match the placement"
+        );
+        anyhow::ensure!(
+            actual[0].as_bytes() == expected[0].as_bytes()
+                && actual[1].as_bytes() == expected[1].as_bytes()
+                && actual[0].shape == [values.len(), row_elements],
+            "mixed plugin and host packed-gather outputs differ from the unfused CPU oracle"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn packed_gather_reads_only_selected_rows() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    // SAFETY: this test explicitly selects and retains both libraries.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_gather_runs")?
+    };
+    let backend = if device == "metal" {
+        let path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend")?;
+        Some(unsafe { libloading::Library::new(path)? })
+    } else {
+        None
+    };
+    let zero_copy = backend
+        .as_ref()
+        .map(|backend| unsafe {
+            backend
+                .get::<unsafe extern "C" fn() -> u64>(b"nxrt_drift_metal_borrowed_zero_copy_bytes")
+        })
+        .transpose()?;
+    let direct_compiles = backend
+        .as_ref()
+        .map(|backend| unsafe {
+            backend
+                .get::<unsafe extern "C" fn() -> u64>(b"nxrt_drift_metal_borrowed_direct_compiles")
+        })
+        .transpose()?;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            cpu.clone(),
+        )?
+        .without_cpu_fallback(),
+    );
+    let (rows, width) = (5usize, 256usize);
+    let indices = [4i64, -1, 0, 2, 2, -5, 1, 3, 4, 0, -2];
+    for format in [Format::Q8_0, Format::Iq4Nl] {
+        let (block, block_bytes) = format.block();
+        let row_bytes = width / block * block_bytes;
+        anyhow::ensure!(row_bytes.is_multiple_of(16));
+        let mut weights = vec![0u8; rows * row_bytes];
+        for (index, chunk) in weights.chunks_exact_mut(block_bytes).enumerate() {
+            chunk[0] = 0;
+            chunk[1] = 0x3c;
+            for (i, byte) in chunk[2..].iter_mut().enumerate() {
+                *byte = (index * 37 + i * 19) as u8;
+            }
+        }
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            for index_dtype in [DataType::Int32, DataType::Int64] {
+                let mut graph = Graph::new();
+                graph.opset_imports.insert(String::new(), 29);
+                let packed = graph.create_named_value(
+                    "packed",
+                    DataType::Uint8,
+                    static_shape([weights.len()]),
+                );
+                let index = graph.create_named_value(
+                    "indices",
+                    index_dtype,
+                    static_shape([1, indices.len()]),
+                );
+                let decoded =
+                    graph.create_named_value("decoded", dtype, static_shape([rows, width]));
+                let output = graph.create_named_value(
+                    "output",
+                    dtype,
+                    static_shape([1, indices.len(), width]),
+                );
+                graph.add_input(packed);
+                graph.add_input(index);
+                graph.add_output(output);
+                let mut decode = Node::new(
+                    NodeId(0),
+                    "DequantizePacked",
+                    vec![Some(packed)],
+                    vec![decoded],
+                );
+                decode
+                    .attributes
+                    .insert("format".into(), Attribute::String(format.name().into()));
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![rows as i64, width as i64]),
+                );
+                decode.attributes.insert(
+                    "output_dtype".into(),
+                    Attribute::Int(i64::from(dtype.to_onnx())),
+                );
+                graph.insert_node(decode);
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Gather",
+                    vec![Some(decoded), Some(index)],
+                    vec![output],
+                ));
+                let mut reference_graph = graph.clone();
+                reference_graph.add_output(decoded);
+                let mut reference = InferenceSession::builder()
+                    .model_graph(reference_graph, Arc::new(Default::default()))
+                    .execution_provider(cpu.clone())
+                    .build()?;
+                anyhow::ensure!(
+                    reference
+                        .graph()
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked"),
+                    "CPU oracle must execute the unfused decode"
+                );
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph.clone(), Arc::new(Default::default()))
+                    .execution_provider(provider.clone())
+                    .build()?;
+                let nodes = &session.graph().nodes;
+                anyhow::ensure!(
+                    nodes.len() == 1
+                        && nodes
+                            .values()
+                            .all(onnx_runtime_session::is_plugin_fused_node),
+                    "{format:?}: the complete gather graph must be claimed"
+                );
+                let node = nodes.values().next().unwrap();
+                let source = onnx_runtime_session::plugin_shape_graph(node)
+                    .context("missing retained source graph")?;
+                anyhow::ensure!(
+                    source
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked")
+                        && source.nodes.values().any(|node| node.op_type == "Gather"),
+                    "{format:?}: source must contain both operations before the shared rewrite"
+                );
+                let inventory = onnx_runtime_session::plugin_packed_decode_inventory(node)
+                    .context("missing compiled packed-decode inventory")?;
+                anyhow::ensure!(
+                    matches!(
+                        inventory,
+                        onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory::Known(
+                            onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeBytes {
+                                full_decode_count: 0,
+                                float32_bytes: 0,
+                                float16_bytes: 0,
+                                bfloat16_bytes: 0,
+                                float64_bytes: 0,
+                            }
+                        )
+                    ),
+                    "{format:?}: compiled Gather must not retain a full decode: {inventory:?}"
+                );
+                let weight_tensor =
+                    Tensor::from_raw(DataType::Uint8, vec![weights.len()], &weights)?;
+                anyhow::ensure!(
+                    weight_tensor.as_bytes().as_ptr() as usize % 16 == 0,
+                    "the selected-row fixture must be directly Metal-bindable"
+                );
+                let index_bytes: Vec<_> = indices
+                    .iter()
+                    .flat_map(|&value| {
+                        if index_dtype == DataType::Int32 {
+                            (value as i32).to_ne_bytes().to_vec()
+                        } else {
+                            value.to_ne_bytes().to_vec()
+                        }
+                    })
+                    .collect();
+                let index_tensor =
+                    Tensor::from_raw(index_dtype, vec![1, indices.len()], &index_bytes)?;
+                let bindings = [("packed", &weight_tensor), ("indices", &index_tensor)];
+                let expected = reference.run(&bindings)?[0].as_bytes().to_vec();
+                let before_runs = unsafe { runs() };
+                let before_bytes = zero_copy.as_ref().map(|counter| unsafe { counter() });
+                let before_direct = direct_compiles.as_ref().map(|counter| unsafe { counter() });
+                let actual = session.run(&bindings)?;
+                anyhow::ensure!(
+                    unsafe { runs() } == before_runs + 1
+                        && actual[0].as_bytes() == expected
+                        && actual[0].shape == [1, indices.len(), width],
+                    "{format:?} {dtype:?} {index_dtype:?}: selected rows differ from CPU"
+                );
+                if let Some(counter) = &zero_copy {
+                    anyhow::ensure!(
+                        unsafe { counter() }
+                            >= before_bytes.unwrap() + (indices.len() * row_bytes) as u64,
+                        "{format:?}: selected packed rows were not zero-copy bound"
+                    );
+                }
+                if let Some(counter) = &direct_compiles {
+                    anyhow::ensure!(
+                        unsafe { counter() } == before_direct.unwrap() + 2,
+                        "{format:?}: both Gather batches must compile without a full input temporary"
+                    );
+                }
+                let mut changed = weights.clone();
+                changed[4 * row_bytes + 2] ^= 0x7f;
+                let changed = Tensor::from_raw(DataType::Uint8, vec![changed.len()], &changed)?;
+                let changed_bindings = [("packed", &changed), ("indices", &index_tensor)];
+                let changed_expected = reference.run(&changed_bindings)?[0].as_bytes().to_vec();
+                anyhow::ensure!(
+                    changed_expected != expected,
+                    "changed row must affect the oracle"
+                );
+                anyhow::ensure!(
+                    session.run(&changed_bindings)?[0].as_bytes() == changed_expected,
+                    "{format:?}: changed packed rows must not reuse stale contents"
+                );
+                let mut invalid = index_bytes;
+                if index_dtype == DataType::Int32 {
+                    invalid[..4].copy_from_slice(&(-6i32).to_ne_bytes());
+                } else {
+                    invalid[..8].copy_from_slice(&i64::MAX.to_ne_bytes());
+                }
+                let invalid = Tensor::from_raw(index_dtype, vec![1, indices.len()], &invalid)?;
+                let error = session
+                    .run(&[("packed", &weight_tensor), ("indices", &invalid)])
+                    .unwrap_err();
+                anyhow::ensure!(
+                    format!("{error:#}").contains("indices[0]"),
+                    "{format:?}: invalid index must report its location: {error:#}"
+                );
+                let retired = session.run(&bindings).unwrap_err();
+                anyhow::ensure!(
+                    format!("{retired:#}").contains("recreate the session"),
+                    "{format:?}: failed plugin lane must report how to recover: {retired:#}"
+                );
+                let mut recovered = InferenceSession::builder()
+                    .model_graph(graph, Arc::new(Default::default()))
+                    .execution_provider(provider.clone())
+                    .build()?;
+                anyhow::ensure!(recovered.run(&bindings)?[0].as_bytes() == expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn packed_decode_memory_control() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let elements = 4 * 256 * 256;
+    let mut bytes = vec![0u8; elements / 32 * 34];
+    for (index, block) in bytes.chunks_exact_mut(34).enumerate() {
+        block[1] = 0x3c;
+        for (i, value) in block[2..].iter_mut().enumerate() {
+            *value = ((i + index) % 17) as u8;
+        }
+    }
+    let input = graph.create_named_value("packed", DataType::Uint8, static_shape([bytes.len()]));
+    let output =
+        graph.create_named_value("decoded", DataType::Float32, static_shape([4, 256, 256]));
+    graph.add_input(input);
+    graph.add_output(output);
+    let mut decode = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(input)],
+        vec![output],
+    );
+    decode
+        .attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    decode
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![4, 256, 256]));
+    graph.insert_node(decode);
+
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), Arc::new(Default::default()))
+        .execution_provider(cpu.clone())
+        .build()?;
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            cpu,
+        )?
+        .without_cpu_fallback(),
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    anyhow::ensure!(
+        session.graph().nodes.len() == 1
+            && session
+                .graph()
+                .nodes
+                .values()
+                .all(onnx_runtime_session::is_plugin_fused_node),
+        "the memory control must execute the real Drift plugin"
+    );
+    let node = session.graph().nodes.values().next().unwrap();
+    let inventory = onnx_runtime_session::plugin_packed_decode_inventory(node)
+        .context("the real plugin partition must have a packed-decode inventory")?;
+    anyhow::ensure!(
+        matches!(
+            inventory,
+            onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory::Known(
+                onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeBytes {
+                    full_decode_count: 1,
+                    float32_bytes: 1_048_576,
+                    float16_bytes: 0,
+                    bfloat16_bytes: 0,
+                    float64_bytes: 0,
+                }
+            )
+        ),
+        "standalone boundary decode must appear in the compiled inventory: {inventory:?}"
+    );
+    let input = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
+    let expected = reference.run(&[("packed", &input)])?;
+    for _ in 0..2 {
+        let actual = session.run(&[("packed", &input)])?;
+        anyhow::ensure!(
+            actual[0].as_bytes() == expected[0].as_bytes(),
+            "packed decode memory control differs from the CPU reference"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn packed_dense_projection_stays_quantized() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    // SAFETY: this is the explicitly selected test plugin and its diagnostic ABI.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let packed_runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_grouped_runs")?
+    };
+    let metal_backend = if device == "metal" {
+        let path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend")?;
+        // SAFETY: the plugin loads this same test backend.
+        Some(unsafe { libloading::Library::new(path)? })
+    } else {
+        None
+    };
+    let direct_compiles = metal_backend
+        .as_ref()
+        .map(|backend| unsafe {
+            backend
+                .get::<unsafe extern "C" fn() -> u64>(b"nxrt_drift_metal_borrowed_direct_compiles")
+        })
+        .transpose()?;
+    let zero_copy_bytes = metal_backend
+        .as_ref()
+        .map(|backend| unsafe {
+            backend
+                .get::<unsafe extern "C" fn() -> u64>(b"nxrt_drift_metal_borrowed_zero_copy_bytes")
+        })
+        .transpose()?;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            cpu.clone(),
+        )?
+        .without_cpu_fallback(),
+    );
+    for (format, columns) in [(Format::Q8_0, 512), (Format::Q2K, 8), (Format::Iq4Nl, 8)] {
+        let k = 256;
+        let (block, block_bytes) = format.block();
+        let mut packed = vec![0u8; columns * k / block * block_bytes];
+        for (index, chunk) in packed.chunks_exact_mut(block_bytes).enumerate() {
+            for (i, byte) in chunk.iter_mut().enumerate() {
+                *byte = (i * 73 + index * 17) as u8;
+            }
+            let scales: &[usize] = if format == Format::Q2K {
+                &[80, 82]
+            } else {
+                &[0]
+            };
+            for &offset in scales {
+                chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
+            }
+        }
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(k)]);
+        let weights =
+            graph.create_named_value("weights", DataType::Uint8, static_shape([packed.len()]));
+        let decoded = graph.create_value(DataType::Float32, static_shape([columns, k]));
+        let transposed = graph.create_value(DataType::Float32, static_shape([k, columns]));
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            vec![rows, Dim::Static(columns)],
+        );
+        graph.add_input(x);
+        graph.add_input(weights);
+        graph.add_output(output);
+        let mut decode = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(weights)],
+            vec![decoded],
+        );
+        decode
+            .attributes
+            .insert("format".into(), Attribute::String(format.name().into()));
+        decode.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![columns as i64, k as i64]),
+        );
+        graph.insert_node(decode);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![transposed],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(transposed)],
+            vec![output],
+        ));
+        let mut reference = InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .execution_provider(cpu.clone())
+            .build()?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        anyhow::ensure!(
+            session.graph().nodes.len() == 1
+                && session
+                    .graph()
+                    .nodes
+                    .values()
+                    .all(onnx_runtime_session::is_plugin_fused_node),
+            "{format:?}: the complete dense source must be claimed by the plugin"
+        );
+        let node = session.graph().nodes.values().next().unwrap();
+        let inventory = onnx_runtime_session::plugin_packed_decode_inventory(node)
+            .context("the dense plugin partition must have a packed-decode inventory")?;
+        anyhow::ensure!(
+            matches!(
+                inventory,
+                onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory::Known(
+                    onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeBytes {
+                        full_decode_count: 0,
+                        float32_bytes: 0,
+                        float16_bytes: 0,
+                        bfloat16_bytes: 0,
+                        float64_bytes: 0,
+                    }
+                )
+            ),
+            "{format:?}: dense fusion retained a full-weight decode: {inventory:?}"
+        );
+        for rows in [1, 3] {
+            let activation: Vec<f32> = (0..rows * k)
+                .map(|index| (index as i32 % 17 - 8) as f32 / 16.0)
+                .collect();
+            let x = Tensor::from_f32(&[rows, k], &activation)?;
+            let weights = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
+            let bindings = [("x", &x), ("weights", &weights)];
+            let expected = reference.run(&bindings)?[0].to_vec_f32();
+            let before_runs = unsafe { packed_runs() };
+            let before_direct = direct_compiles.as_ref().map(|counter| unsafe { counter() });
+            let before_zero = zero_copy_bytes.as_ref().map(|counter| unsafe { counter() });
+            let actual = session.run(&bindings)?[0].to_vec_f32();
+            anyhow::ensure!(
+                unsafe { packed_runs() } == before_runs + 1,
+                "{format:?}: the dense packed GPU projection did not execute"
+            );
+            if let Some(counter) = &direct_compiles {
+                anyhow::ensure!(
+                    unsafe { counter() } == before_direct.unwrap() + 1,
+                    "{format:?}: dense projection created a packed-weight-sized temporary"
+                );
+            }
+            if packed.len() > 64 * 1024 {
+                let counter = zero_copy_bytes
+                    .as_ref()
+                    .context("missing Metal zero-copy diagnostic")?;
+                anyhow::ensure!(
+                    unsafe { counter() } >= before_zero.unwrap() + packed.len() as u64,
+                    "{format:?}: dense packed weights were not zero-copy bound"
+                );
+            }
+            anyhow::ensure!(actual.len() == expected.len() && !actual.is_empty());
+            for (index, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(
+                    (a - b).abs() <= 0.0001 * b.abs().max(1.0),
+                    "{format:?} rows={rows} output[{index}] differs: GPU={a}, CPU={b}"
+                );
+            }
+            if packed.len() > 64 * 1024 {
+                let mut changed = packed.clone();
+                changed[2] ^= 0x7f;
+                let changed = Tensor::from_raw(DataType::Uint8, vec![changed.len()], &changed)?;
+                let bindings = [("x", &x), ("weights", &changed)];
+                let expected_changed = reference.run(&bindings)?[0].to_vec_f32();
+                anyhow::ensure!(
+                    expected_changed != expected,
+                    "changed weight fixture must affect the result"
+                );
+                let actual = session.run(&bindings)?[0].to_vec_f32();
+                for (index, (&a, &b)) in actual.iter().zip(&expected_changed).enumerate() {
+                    anyhow::ensure!(
+                        (a - b).abs() <= 0.0001 * b.abs().max(1.0),
+                        "changed packed input output[{index}] differs: GPU={a}, CPU={b}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn packed_grouped_projection_stays_quantized() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    // SAFETY: this diagnostic has the published no-argument C ABI.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let packed_runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_grouped_runs")?
+    };
+    let metal_backend = if device == "metal" {
+        let path = std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend")?;
+        // SAFETY: this is the same backend selected for the plugin.
+        Some(unsafe { libloading::Library::new(path)? })
+    } else {
+        None
+    };
+    let zero_copy_bytes = metal_backend
+        .as_ref()
+        .map(|backend| {
+            // SAFETY: the diagnostic has a no-argument C ABI and the library remains loaded.
+            unsafe {
+                backend.get::<unsafe extern "C" fn() -> u64>(
+                    b"nxrt_drift_metal_borrowed_zero_copy_bytes",
+                )
+            }
+        })
+        .transpose()?;
+    let direct_compiles = metal_backend
+        .as_ref()
+        .map(|backend| unsafe {
+            backend
+                .get::<unsafe extern "C" fn() -> u64>(b"nxrt_drift_metal_borrowed_direct_compiles")
+        })
+        .transpose()?;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            cpu.clone(),
+        )?
+        .without_cpu_fallback(),
+    );
+    use onnx_runtime_ir::dequantize_packed::Format;
+    for format in [
+        Format::Q4_0,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Q8_0,
+        Format::Q8_1,
+        Format::Q2K,
+        Format::Q3K,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+        Format::Iq4Nl,
+    ] {
+        let (block, block_bytes) = format.block();
+        let scales: &[usize] = match format {
+            Format::Q4_1 | Format::Q5_1 | Format::Q4K | Format::Q5K => &[0, 2],
+            Format::Q2K => &[80, 82],
+            Format::Q3K => &[108],
+            Format::Q6K => &[208],
+            _ => &[0],
+        };
+        let mut cases = vec![(1, DataType::Int32, 5, 2), (3, DataType::Int64, 5, 2)];
+        if format == Format::Q8_0 && device == "metal" {
+            cases.push((1, DataType::Int32, 64, 8));
+        }
+        for (rows, route_dtype, columns, blocks_per_row) in cases {
+            let (groups, selections, k) = (4, 3, block * blocks_per_row);
+            let mut packed = vec![0u8; groups * columns * k / block * block_bytes];
+            for (index, chunk) in packed.chunks_exact_mut(block_bytes).enumerate() {
+                for (i, byte) in chunk.iter_mut().enumerate() {
+                    *byte = (i * 73 + index * 17) as u8;
+                }
+                for &offset in scales {
+                    chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
+                }
+            }
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
+            let x = graph.create_named_value("x", DataType::Float32, vec![row_dim, Dim::Static(k)]);
+            let weights =
+                graph.create_named_value("weights", DataType::Uint8, static_shape([packed.len()]));
+            let indices = graph.create_named_value(
+                "indices",
+                route_dtype,
+                vec![row_dim, Dim::Static(selections)],
+            );
+            let decoded = graph.create_value(DataType::Float32, static_shape([groups, columns, k]));
+            let output = graph.create_named_value(
+                "output",
+                DataType::Float32,
+                vec![row_dim, Dim::Static(selections), Dim::Static(columns)],
+            );
+            for input in [x, weights, indices] {
+                graph.add_input(input);
+            }
+            graph.add_output(output);
+            let mut decode = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(weights)],
+                vec![decoded],
+            );
+            decode
+                .attributes
+                .insert("format".into(), Attribute::String(format.name().into()));
+            decode.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![groups as i64, columns as i64, k as i64]),
+            );
+            graph.insert_node(decode);
+            let mut projection = Node::new(
+                NodeId(0),
+                "GroupedMatMul",
+                vec![Some(x), Some(decoded), Some(indices)],
+                vec![output],
+            );
+            projection
+                .attributes
+                .insert("transB".into(), Attribute::Int(1));
+            graph.insert_node(projection);
+            let mut reference = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(cpu.clone())
+                .build()?;
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            anyhow::ensure!(
+                session.graph().nodes.len() == 1
+                    && session
+                        .graph()
+                        .nodes
+                        .values()
+                        .all(onnx_runtime_session::is_plugin_fused_node),
+                "{format:?}: the complete source must be claimed by the real plugin"
+            );
+            let source = onnx_runtime_session::plugin_shape_graph(
+                session.graph().nodes.values().next().unwrap(),
+            )
+            .context("missing plugin source graph")?;
+            anyhow::ensure!(
+                source.nodes.len() == 2
+                    && source
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked")
+                    && source
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "GroupedMatMul"),
+                "{format:?}: the test did not reach the plugin rewrite with both source operations"
+            );
+            let node = session.graph().nodes.values().next().unwrap();
+            let inventory = onnx_runtime_session::plugin_packed_decode_inventory(node)
+                .context("the real plugin partition must have a packed-decode inventory")?;
+            anyhow::ensure!(
+                matches!(
+                    inventory,
+                    onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory::Known(
+                        onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeBytes {
+                            full_decode_count: 0,
+                            float32_bytes: 0,
+                            float16_bytes: 0,
+                            bfloat16_bytes: 0,
+                            float64_bytes: 0,
+                        }
+                    )
+                ),
+                "{format:?}: the fused partition must not retain a full decode: {inventory:?}"
+            );
+            let activation: Vec<f32> = (0..rows * k)
+                .map(|index| (index as i32 % 17 - 8) as f32 / 16.0)
+                .collect();
+            let route_values: Vec<i64> = (0..rows * selections)
+                .map(|index| [3, 0, 3, 1, 2, 1, 0, 3, 2][index])
+                .collect();
+            let route_bytes: Vec<u8> = route_values
+                .iter()
+                .flat_map(|&value| {
+                    if route_dtype == DataType::Int32 {
+                        (value as i32).to_le_bytes().to_vec()
+                    } else {
+                        value.to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            let inputs = [
+                Tensor::from_f32(&[rows, k], &activation)?,
+                Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?,
+                Tensor::from_raw(route_dtype, vec![rows, selections], &route_bytes)?,
+            ];
+            let bindings = [
+                ("x", &inputs[0]),
+                ("weights", &inputs[1]),
+                ("indices", &inputs[2]),
+            ];
+            let expected = reference.run(&bindings)?[0].to_vec_f32();
+            let zero_before = zero_copy_bytes.as_ref().map(|counter| unsafe { counter() });
+            let direct_before = direct_compiles.as_ref().map(|counter| unsafe { counter() });
+            if packed.len() > 64 * 1024 {
+                anyhow::ensure!(
+                    inputs[1].as_bytes().as_ptr() as usize % 16 == 0
+                        && packed.len().is_multiple_of(16),
+                    "large packed fixture must be directly Metal-bindable"
+                );
+            }
+            // SAFETY: the live diagnostics library owns the function for this test.
+            let before = unsafe { packed_runs() };
+            let actual = session.run(&bindings)?[0].to_vec_f32();
+            anyhow::ensure!(
+                unsafe { packed_runs() } == before + 1,
+                "{format:?}: the fused packed GPU kernel did not execute"
+            );
+            if let Some(counter) = &direct_compiles {
+                anyhow::ensure!(
+                    unsafe { counter() } == direct_before.unwrap() + 1,
+                    "{format:?}: packed projection must compile without a full bank temporary"
+                );
+            }
+            if packed.len() > 64 * 1024 {
+                let counter = zero_copy_bytes.as_ref().unwrap();
+                anyhow::ensure!(
+                    unsafe { counter() } >= zero_before.unwrap() + packed.len() as u64,
+                    "{format:?}: large packed input was not bound without a copy"
+                );
+            }
+            for (index, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(
+                    (a - b).abs() <= 0.0001 * b.abs().max(1.0),
+                    "{format:?} rows={rows} output[{index}] differs: GPU={a}, CPU={b}"
+                );
+            }
+            if packed.len() > 64 * 1024 {
+                let mut changed = packed.clone();
+                let selected_group = 3 * columns * blocks_per_row * block_bytes;
+                changed[selected_group + 2] ^= 0x7f;
+                let replacement = Tensor::from_raw(DataType::Uint8, vec![changed.len()], &changed)?;
+                let changed_bindings = [
+                    ("x", &inputs[0]),
+                    ("weights", &replacement),
+                    ("indices", &inputs[2]),
+                ];
+                let changed_expected = reference.run(&changed_bindings)?[0].to_vec_f32();
+                anyhow::ensure!(
+                    changed_expected != expected,
+                    "changed weight fixture must change the CPU result"
+                );
+                let counter = zero_copy_bytes.as_ref().unwrap();
+                let before = unsafe { counter() };
+                let actual = session.run(&changed_bindings)?[0].to_vec_f32();
+                anyhow::ensure!(
+                    unsafe { counter() } >= before + changed.len() as u64,
+                    "replacement packed weights were not zero-copy bound"
+                );
+                for (index, (&a, &b)) in actual.iter().zip(&changed_expected).enumerate() {
+                    anyhow::ensure!(
+                        (a - b).abs() <= 0.0001 * b.abs().max(1.0),
+                        "changed packed input output[{index}] differs: GPU={a}, CPU={b}"
+                    );
+                }
+            }
+            let mut invalid = route_bytes;
+            if route_dtype == DataType::Int32 {
+                invalid[..4].copy_from_slice(&(groups as i32).to_le_bytes());
+            } else {
+                invalid[..8].copy_from_slice(&(groups as i64).to_le_bytes());
+            }
+            let invalid = Tensor::from_raw(route_dtype, vec![rows, selections], &invalid)?;
+            let error = session
+                .run(&[
+                    ("x", &inputs[0]),
+                    ("weights", &inputs[1]),
+                    ("indices", &invalid),
+                ])
+                .unwrap_err();
+            anyhow::ensure!(
+                format!("{error:#}").contains("group_indices[0]"),
+                "{format:?}: invalid route did not report its index: {error:#}"
+            );
+            let retired = session.run(&bindings).unwrap_err();
+            anyhow::ensure!(
+                format!("{retired:#}").contains("recreate the session"),
+                "{format:?}: the failed plugin lane must report how to recover: {retired:#}"
+            );
+            let mut recovered = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let recovered = recovered.run(&bindings)?[0].to_vec_f32();
+            for (index, (&a, &b)) in recovered.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(
+                    (a - b).abs() <= 0.0001 * b.abs().max(1.0),
+                    "{format:?} recovered output[{index}] differs: GPU={a}, CPU={b}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_metal_shared_tensor_handoff(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     backend_path: &std::path::Path,

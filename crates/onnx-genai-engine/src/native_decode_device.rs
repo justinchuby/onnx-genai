@@ -664,7 +664,7 @@ mod tests {
     fn drift_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> {
         use crate::NativeDecodeSession;
         use crate::native_decode::{NativeDecodeExtent, NativeExternalKvDecoder};
-        use onnx_runtime_ep_drift_plugin::shared_tensor::SharedBackend;
+        use onnx_runtime_ep_drift_plugin::shared_tensor::{SharedBackend, SharedTensor};
         use onnx_runtime_ir::DataType;
 
         let model = std::env::var("NXRT_ML_DRIFT_TEST_DECODER")?;

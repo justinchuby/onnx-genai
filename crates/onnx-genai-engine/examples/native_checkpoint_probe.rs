@@ -5,7 +5,318 @@ use anyhow::{Context, ensure};
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostArenaCapacities,
 };
+use onnx_runtime_ir::{DataType, Graph, Value};
+use serde::Serialize;
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
+
+#[derive(Debug, Default, Serialize)]
+struct StaticOutputEstimate {
+    host_intermediate_bytes: u64,
+    host_intermediate_bytes_by_dtype: BTreeMap<String, u64>,
+    plugin_packed_decode_bytes: u64,
+    plugin_packed_decode_bytes_by_dtype: BTreeMap<String, u64>,
+    unresolved_plugin_packed_decode_count: usize,
+    host_packed_weight_decode_count: usize,
+    host_unclassified_packed_decode_count: usize,
+    host_packed_decode_bytes: u64,
+    unresolved_output_count: usize,
+    plugin_partitions: Vec<PartitionOutputEstimate>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct PartitionOutputEstimate {
+    node_id: u32,
+    name: String,
+    host_output_bytes_by_dtype: BTreeMap<String, u64>,
+    unresolved_output_count: usize,
+    claimed_ops: BTreeMap<String, usize>,
+    packed_decode_outputs: Vec<PackedDecodeEstimate>,
+    compiled_full_decode_count: Option<u64>,
+    compiled_full_decode_bytes_by_dtype: Option<BTreeMap<String, u64>>,
+    compiled_inventory_issue: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedDecodeEstimate {
+    format: Option<String>,
+    name: Option<String>,
+    dtype: String,
+    shape: String,
+    bytes: Option<u64>,
+    leaves_partition: bool,
+}
+
+fn static_output_bytes(value: &Value) -> anyhow::Result<Option<u64>> {
+    if matches!(value.dtype, DataType::String | DataType::Undefined) {
+        return Ok(None);
+    }
+    let Some(shape) = value.tensor_shape() else {
+        return Ok(None);
+    };
+    let mut elements = 1usize;
+    for dim in shape {
+        let Some(dim) = dim.as_static() else {
+            return Ok(None);
+        };
+        elements = elements.checked_mul(dim).with_context(|| {
+            format!(
+                "static output {:?} has an unrepresentable shape {:?}; reduce its dimensions",
+                value.name, shape
+            )
+        })?;
+    }
+    let bytes = value
+        .dtype
+        .checked_storage_bytes(elements)
+        .with_context(|| {
+            format!(
+                "static output {:?} with dtype {:?} and shape {:?} exceeds addressable storage; reduce its dimensions",
+                value.name, value.dtype, shape
+            )
+        })?
+        .max(1);
+    Ok(Some(u64::try_from(bytes)?))
+}
+
+fn add_bytes(
+    by_dtype: &mut BTreeMap<String, u64>,
+    dtype: DataType,
+    bytes: u64,
+) -> anyhow::Result<()> {
+    let total = by_dtype.entry(format!("{dtype:?}")).or_default();
+    *total = total
+        .checked_add(bytes)
+        .context("static output byte estimate overflows; reduce the graph's tensor sizes")?;
+    Ok(())
+}
+
+fn estimate_claimed_nodes(
+    source: &Graph,
+    partition: &mut PartitionOutputEstimate,
+    estimate: &mut StaticOutputEstimate,
+) -> anyhow::Result<()> {
+    for claimed in source.nodes.values() {
+        *partition
+            .claimed_ops
+            .entry(format!("{}::{}", claimed.domain, claimed.op_type))
+            .or_default() += 1;
+        if !claimed.is_default_domain() || claimed.op_type != "DequantizePacked" {
+            continue;
+        }
+        for id in claimed.output_values() {
+            let value = source.value(id);
+            let bytes = static_output_bytes(value)?;
+            let leaves_partition = source.outputs.contains(&id);
+            if let Some(bytes) = bytes {
+                estimate.plugin_packed_decode_bytes = estimate
+                    .plugin_packed_decode_bytes
+                    .checked_add(bytes)
+                    .context("source packed-decode byte estimate overflows; reduce the graph's tensor sizes")?;
+                add_bytes(
+                    &mut estimate.plugin_packed_decode_bytes_by_dtype,
+                    value.dtype,
+                    bytes,
+                )?;
+            } else {
+                estimate.unresolved_plugin_packed_decode_count += 1;
+            }
+            partition.packed_decode_outputs.push(PackedDecodeEstimate {
+                format: claimed
+                    .attr("format")
+                    .and_then(onnx_runtime_ir::Attribute::as_str)
+                    .map(str::to_owned),
+                name: value.name.clone(),
+                dtype: format!("{:?}", value.dtype),
+                shape: format!("{:?}", value.shape),
+                bytes,
+                leaves_partition,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn merge_partition_decode_estimate(
+    estimate: &mut StaticOutputEstimate,
+    source: &StaticOutputEstimate,
+    partition: &mut PartitionOutputEstimate,
+    actual: Option<&onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory>,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::abi::packed_decode_inventory::PackedDecodeInventory;
+    let (by_dtype, unresolved) = match actual {
+        Some(PackedDecodeInventory::Known(inventory)) => {
+            let by_dtype = [
+                (DataType::Float32, inventory.float32_bytes),
+                (DataType::Float16, inventory.float16_bytes),
+                (DataType::BFloat16, inventory.bfloat16_bytes),
+                (DataType::Float64, inventory.float64_bytes),
+            ]
+            .into_iter()
+            .filter(|(_, bytes)| *bytes != 0)
+            .map(|(dtype, bytes)| (format!("{dtype:?}"), bytes))
+            .collect::<BTreeMap<_, _>>();
+            partition.compiled_full_decode_count = Some(inventory.full_decode_count);
+            partition.compiled_full_decode_bytes_by_dtype = Some(by_dtype.clone());
+            (by_dtype, 0)
+        }
+        Some(PackedDecodeInventory::Unknown(reason)) => {
+            partition.compiled_inventory_issue = Some(reason.to_string());
+            (
+                source.plugin_packed_decode_bytes_by_dtype.clone(),
+                source.unresolved_plugin_packed_decode_count,
+            )
+        }
+        None => {
+            partition.compiled_inventory_issue =
+                Some("the node has no actual compiled plugin inventory".into());
+            (
+                source.plugin_packed_decode_bytes_by_dtype.clone(),
+                source.unresolved_plugin_packed_decode_count,
+            )
+        }
+    };
+    for (dtype, bytes) in by_dtype {
+        estimate.plugin_packed_decode_bytes = estimate
+            .plugin_packed_decode_bytes
+            .checked_add(bytes)
+            .context(
+                "compiled packed-decode byte estimate overflows; reduce the graph's tensor sizes",
+            )?;
+        let total = estimate
+            .plugin_packed_decode_bytes_by_dtype
+            .entry(dtype)
+            .or_default();
+        *total = total.checked_add(bytes).context(
+            "packed-decode dtype byte estimate overflows; reduce the graph's tensor sizes",
+        )?;
+    }
+    estimate.unresolved_plugin_packed_decode_count = estimate
+        .unresolved_plugin_packed_decode_count
+        .checked_add(unresolved)
+        .context("packed-decode output count overflows; reduce the graph's node count")?;
+    Ok(())
+}
+
+fn estimate_static_outputs(graph: &Graph) -> anyhow::Result<StaticOutputEstimate> {
+    let mut estimate = StaticOutputEstimate::default();
+    for (node_id, node) in graph.nodes.iter() {
+        let mut partition =
+            (node.op_type == "NativePluginFused").then(|| PartitionOutputEstimate {
+                node_id: node_id.0,
+                name: node.name.clone(),
+                ..Default::default()
+            });
+        for id in node.output_values() {
+            let value = graph.value(id);
+            match static_output_bytes(value)? {
+                Some(bytes) => {
+                    if let Some(partition) = &mut partition {
+                        add_bytes(
+                            &mut partition.host_output_bytes_by_dtype,
+                            value.dtype,
+                            bytes,
+                        )?;
+                    }
+                    // Graph outputs may be externally bound. The remaining
+                    // sum is logical payload, not a simultaneous peak.
+                    if !value.is_graph_output && !graph.initializers.contains_key(&id) {
+                        estimate.host_intermediate_bytes = estimate
+                            .host_intermediate_bytes
+                            .checked_add(bytes)
+                            .context("static intermediate byte estimate overflows; reduce the graph's tensor sizes")?;
+                        add_bytes(
+                            &mut estimate.host_intermediate_bytes_by_dtype,
+                            value.dtype,
+                            bytes,
+                        )?;
+                    }
+                }
+                None => {
+                    estimate.unresolved_output_count += 1;
+                    if let Some(partition) = &mut partition {
+                        partition.unresolved_output_count += 1;
+                    }
+                }
+            }
+        }
+        if node.is_default_domain() && node.op_type == "DequantizePacked" {
+            if node
+                .inputs
+                .first()
+                .and_then(|input| *input)
+                .is_some_and(|input| graph.is_initializer(input))
+            {
+                estimate.host_packed_weight_decode_count += 1;
+            } else {
+                estimate.host_unclassified_packed_decode_count += 1;
+            }
+            for id in node.output_values() {
+                if let Some(bytes) = static_output_bytes(graph.value(id))? {
+                    estimate.host_packed_decode_bytes = estimate
+                        .host_packed_decode_bytes
+                        .checked_add(bytes)
+                        .context("host packed-weight decode estimate overflows; reduce the graph's tensor sizes")?;
+                }
+            }
+        }
+        if let Some(partition) = &mut partition {
+            if let Some(source) = onnx_runtime_session::plugin_shape_graph(node) {
+                let mut source_estimate = StaticOutputEstimate::default();
+                estimate_claimed_nodes(source, partition, &mut source_estimate)?;
+                merge_partition_decode_estimate(
+                    &mut estimate,
+                    &source_estimate,
+                    partition,
+                    onnx_runtime_session::plugin_packed_decode_inventory(node),
+                )?;
+            } else {
+                partition.compiled_inventory_issue =
+                    Some("the plugin node has no retained source graph".into());
+                estimate.unresolved_plugin_packed_decode_count += 1;
+            }
+        }
+        if let Some(partition) = partition {
+            estimate.plugin_partitions.push(partition);
+        }
+    }
+    Ok(estimate)
+}
+
+fn check_static_output_budget(
+    estimate: &StaticOutputEstimate,
+    mapped_weights: u64,
+    allowance: u64,
+) -> anyhow::Result<()> {
+    let total = mapped_weights
+        .checked_add(estimate.host_intermediate_bytes)
+        .and_then(|total| total.checked_add(estimate.plugin_packed_decode_bytes))
+        .context(
+            "mapped weight capacity and static intermediate estimates overflow; reduce the model size",
+        )?;
+    ensure!(
+        total <= allowance,
+        "mapped weight capacity ({mapped_weights} bytes), statically sized Host intermediate outputs ({} bytes), and potential plugin packed-decode payloads ({} bytes) total {total} bytes, exceeding the configured Host backing allowance of {allowance} bytes before the first forward; use a packed execution path or a smaller model, or select a device and allowance with sufficient memory. This conservative exposure estimate can count reusable or boundary payloads and excludes dynamic tensors, other plugin allocations and process memory; it is not measured peak or resident memory",
+        estimate.host_intermediate_bytes,
+        estimate.plugin_packed_decode_bytes,
+    );
+    Ok(())
+}
+
+fn require_packed_plugin_weights(estimate: &StaticOutputEstimate) -> anyhow::Result<()> {
+    ensure!(
+        estimate.host_packed_weight_decode_count == 0
+            && estimate.host_unclassified_packed_decode_count == 0
+            && estimate.plugin_packed_decode_bytes == 0
+            && estimate.unresolved_plugin_packed_decode_count == 0,
+        "plugin plan may materialize full decoded weights before forward: {} host initializer decode(s), {} unclassified host decode(s) ({} logical bytes total), {} plugin packed-decode bytes, and {} unresolved plugin decode(s); use native packed matmul or row-gather kernels for these partitions before retrying",
+        estimate.host_packed_weight_decode_count,
+        estimate.host_unclassified_packed_decode_count,
+        estimate.host_packed_decode_bytes,
+        estimate.plugin_packed_decode_bytes,
+        estimate.unresolved_plugin_packed_decode_count,
+    );
+    Ok(())
+}
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -67,12 +378,38 @@ fn main() -> anyhow::Result<()> {
                 };
                 args.drain(..10);
             }
+            Some("--plugin") => {
+                ensure!(
+                    args.len() >= 7,
+                    "--plugin requires LIBRARY PROVIDER STRICT(0|1) WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES; use 0 arena bytes for the unscoped path"
+                );
+                let arenas = args[4..7]
+                    .iter()
+                    .map(|s| s.parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .context("parse plugin Host arena bytes")?;
+                device = NativeDecodeDevice::Plugin {
+                    library: args[1].clone().into(),
+                    registration_name: None,
+                    provider_name: args[2].clone(),
+                    require_full_graph: args[3] == "1",
+                    dimension_overrides: Vec::new(),
+                    host_arenas: arenas.iter().any(|&v| v != 0).then(|| {
+                        NativePluginHostArenaCapacities {
+                            weights: arenas[0],
+                            session_workspace: arenas[1],
+                            step_workspace: arenas[2],
+                        }
+                    }),
+                };
+                args.drain(..7);
+            }
             _ => break,
         }
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --plugin LIBRARY PROVIDER STRICT(0|1) WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; all-zero plugin arenas select the unscoped plugin path; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -128,17 +465,27 @@ fn main() -> anyhow::Result<()> {
     let native = engine
         .native_decode_session_mut()
         .context("requested Native checkpoint has no decoder session")?;
+    let mapped_weight_capacity_bytes = native.mapped_weight_capacity_bytes()?;
     let graph = native.compiled_graph();
+    let memory_estimate = estimate_static_outputs(graph)?;
     let mut operators = BTreeMap::<String, usize>::new();
     let mut packed = Vec::new();
+    let mut static_outputs = Vec::new();
     for (_, node) in graph.nodes.iter() {
         *operators
             .entry(format!("{}::{}", node.domain, node.op_type))
             .or_default() += 1;
+        for id in node.output_values() {
+            let value = graph.value(id);
+            if let Some(bytes) = static_output_bytes(value)? {
+                static_outputs.push((bytes, node, value));
+            }
+        }
         if matches!(
             node.op_type.as_str(),
             "DequantizePacked"
                 | "DequantizePackedGather"
+                | "PackedMatMul"
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
                 | "SoftmaxFirstRoutedMoE"
@@ -164,12 +511,30 @@ fn main() -> anyhow::Result<()> {
             packed.push(serde_json::json!({
                 "domain": node.domain,
                 "op": node.op_type,
-                "inputs": node.inputs.iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape),"dtype":format!("{:?}",graph.value(id).dtype)}))).collect::<Vec<_>>(),
+                "inputs": node.inputs.iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape),"dtype":format!("{:?}",graph.value(id).dtype),"initializer":graph.is_initializer(id)}))).collect::<Vec<_>>(),
+                "consumers": node.output_values().flat_map(|id| graph.uses(id).into_iter().map(|(consumer, input)| {
+                    let consumer = graph.node(consumer);
+                    serde_json::json!({"domain": consumer.domain, "op": consumer.op_type, "input": input})
+                })).collect::<Vec<_>>(),
                 "attributes": attributes,
                 "stream_decoded_rows": node.attr("_nxrt_stream_decoded_rows").and_then(onnx_runtime_ir::Attribute::as_int),
             }));
         }
     }
+    static_outputs.sort_unstable_by_key(|(bytes, _, _)| std::cmp::Reverse(*bytes));
+    let largest_static_outputs = static_outputs
+        .iter()
+        .take(32)
+        .map(|(bytes, node, value)| {
+            serde_json::json!({
+                "bytes": bytes,
+                "producer": format!("{}::{}", node.domain, node.op_type),
+                "name": value.name,
+                "shape": format!("{:?}", value.shape),
+                "dtype": format!("{:?}", value.dtype),
+            })
+        })
+        .collect::<Vec<_>>();
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)
@@ -181,7 +546,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"largest_static_outputs":largest_static_outputs,"memory_estimate":{"scope":"unmeasured mapped-file capacity, static Host outputs, and compiled full-decode outputs (including boundaries) when declared; otherwise conservative source full packed decodes. This can double-count reusable or boundary payloads and excludes dynamic tensors, other provider allocations and physical residency","mapped_weight_capacity_bytes":mapped_weight_capacity_bytes,"metal_allocated_bytes":null,"static_outputs":memory_estimate}}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -190,6 +555,13 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if matches!(
+        &device,
+        NativeDecodeDevice::Plugin { .. } | NativeDecodeDevice::HybridExperts { .. }
+    ) {
+        require_packed_plugin_weights(&memory_estimate)?;
+    }
+    check_static_output_budget(&memory_estimate, mapped_weight_capacity_bytes, host_bytes)?;
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
@@ -366,4 +738,225 @@ fn benchmark_forward(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Dim, Node, NodeId, static_shape};
+
+    #[test]
+    fn static_output_guard_counts_real_intermediates_and_rejects_insufficient_budget() {
+        let mut graph = Graph::new();
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([2, 3]));
+        let expanded =
+            graph.create_named_value("expanded", DataType::Float32, static_shape([2, 3]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+        let symbol = Dim::Symbolic(graph.intern_symbol("dynamic"));
+        let dynamic = graph.create_named_value("dynamic", DataType::Float32, vec![symbol]);
+        let packed = graph.create_named_value("packed", DataType::Uint4, static_shape([3]));
+        graph.add_input(input);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "NativePluginFused",
+            vec![Some(input)],
+            vec![expanded, dynamic, packed],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(expanded)],
+            vec![output],
+        ));
+        graph.add_output(output);
+
+        let estimate = estimate_static_outputs(&graph).unwrap();
+        assert_eq!(estimate.host_intermediate_bytes, 26);
+        assert_eq!(estimate.host_intermediate_bytes_by_dtype["Float32"], 24);
+        assert_eq!(estimate.host_intermediate_bytes_by_dtype["Uint4"], 2);
+        assert_eq!(estimate.unresolved_output_count, 1);
+        assert_eq!(estimate.plugin_partitions.len(), 1);
+        assert_eq!(
+            estimate.plugin_partitions[0].host_output_bytes_by_dtype["Float32"],
+            24
+        );
+        assert_eq!(estimate.plugin_partitions[0].unresolved_output_count, 1);
+        let error = check_static_output_budget(&estimate, 24, 49).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("capacity (24 bytes)"), "{text}");
+        assert!(text.contains("outputs (26 bytes)"), "{text}");
+        assert!(text.contains("total 50 bytes"), "{text}");
+        assert!(text.contains("allowance of 49 bytes"), "{text}");
+        assert!(text.contains("packed execution path"), "{text}");
+        assert!(
+            text.contains("not measured peak or resident memory"),
+            "{text}"
+        );
+        check_static_output_budget(&estimate, 24, 50).unwrap();
+        assert!(check_static_output_budget(&estimate, u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn static_output_guard_counts_source_decodes_including_boundaries() {
+        let mut source = Graph::new();
+        let internal =
+            source.create_named_value("internal", DataType::Float32, static_shape([4, 8]));
+        let boundary =
+            source.create_named_value("boundary", DataType::Float16, static_shape([4, 8]));
+        let symbolic = onnx_runtime_ir::Dim::Symbolic(source.intern_symbol("unknown"));
+        let unknown = source.create_named_value("unknown", DataType::Float32, vec![symbolic]);
+        for output in [internal, boundary, unknown] {
+            source.insert_node(Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![],
+                vec![output],
+            ));
+        }
+        source.add_output(boundary);
+        let mut partition = PartitionOutputEstimate::default();
+        let mut estimate = StaticOutputEstimate::default();
+        estimate_claimed_nodes(&source, &mut partition, &mut estimate).unwrap();
+        assert_eq!(partition.packed_decode_outputs.len(), 3);
+        assert_eq!(estimate.plugin_packed_decode_bytes, 192);
+        assert_eq!(estimate.plugin_packed_decode_bytes_by_dtype["Float32"], 128);
+        assert_eq!(estimate.plugin_packed_decode_bytes_by_dtype["Float16"], 64);
+        assert_eq!(estimate.unresolved_plugin_packed_decode_count, 1);
+        estimate.host_intermediate_bytes = 32;
+        let error = check_static_output_budget(&estimate, 48, 271).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("plugin packed-decode payloads (192 bytes)"),
+            "{text}"
+        );
+        assert!(text.contains("total 272 bytes"), "{text}");
+        check_static_output_budget(&estimate, 48, 272).unwrap();
+        estimate.plugin_packed_decode_bytes = u64::MAX;
+        assert!(check_static_output_budget(&estimate, 48, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn compiled_inventory_can_clear_only_proven_decodes() {
+        use onnx_runtime_ep_api::abi::packed_decode_inventory::{
+            PackedDecodeBytes, PackedDecodeInventory,
+        };
+        let mut source = StaticOutputEstimate::default();
+        source.plugin_packed_decode_bytes = 128;
+        source
+            .plugin_packed_decode_bytes_by_dtype
+            .insert("Float32".into(), 128);
+        source.unresolved_plugin_packed_decode_count = 1;
+
+        let mut actual = StaticOutputEstimate::default();
+        let mut partition = PartitionOutputEstimate::default();
+        merge_partition_decode_estimate(
+            &mut actual,
+            &source,
+            &mut partition,
+            Some(&PackedDecodeInventory::Known(PackedDecodeBytes::default())),
+        )
+        .unwrap();
+        assert_eq!(partition.compiled_full_decode_count, Some(0));
+        require_packed_plugin_weights(&actual).unwrap();
+
+        let mut fallback = StaticOutputEstimate::default();
+        let mut partition = PartitionOutputEstimate::default();
+        merge_partition_decode_estimate(
+            &mut fallback,
+            &source,
+            &mut partition,
+            Some(&PackedDecodeInventory::Unknown("unavailable".into())),
+        )
+        .unwrap();
+        assert_eq!(fallback.plugin_packed_decode_bytes, 128);
+        assert_eq!(fallback.unresolved_plugin_packed_decode_count, 1);
+        assert_eq!(
+            partition.compiled_inventory_issue.as_deref(),
+            Some("unavailable")
+        );
+        assert!(require_packed_plugin_weights(&fallback).is_err());
+
+        let mut boundary = StaticOutputEstimate::default();
+        merge_partition_decode_estimate(
+            &mut boundary,
+            &StaticOutputEstimate::default(),
+            &mut PartitionOutputEstimate::default(),
+            Some(&PackedDecodeInventory::Known(PackedDecodeBytes {
+                full_decode_count: 1,
+                float16_bytes: 64,
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        assert_eq!(boundary.plugin_packed_decode_bytes, 64);
+        assert!(require_packed_plugin_weights(&boundary).is_err());
+    }
+
+    #[test]
+    fn packed_weight_guard_rejects_host_initializer_decode() {
+        use onnx_runtime_ir::{TensorData, WeightRef};
+
+        let mut graph = Graph::new();
+        let weight = graph.create_named_value("weight", DataType::Uint8, static_shape([34]));
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![34], vec![0; 34]).into()),
+        );
+        let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(weight)],
+            vec![decoded],
+        ));
+        let estimate = estimate_static_outputs(&graph).unwrap();
+        assert_eq!(estimate.host_packed_weight_decode_count, 1);
+        assert_eq!(estimate.host_unclassified_packed_decode_count, 0);
+        assert_eq!(estimate.host_packed_decode_bytes, 128);
+        let text = require_packed_plugin_weights(&estimate)
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1 host initializer decode(s)"), "{text}");
+        assert!(text.contains("128 logical bytes"), "{text}");
+        assert!(text.contains("packed matmul or row-gather"), "{text}");
+    }
+
+    #[test]
+    fn packed_weight_guard_fails_closed_for_unclassified_host_input() {
+        let mut graph = Graph::new();
+        let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([34]));
+        graph.add_input(packed);
+        let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(packed)],
+            vec![decoded],
+        ));
+        let estimate = estimate_static_outputs(&graph).unwrap();
+        assert_eq!(estimate.host_packed_weight_decode_count, 0);
+        assert_eq!(estimate.host_unclassified_packed_decode_count, 1);
+        assert_eq!(estimate.host_packed_decode_bytes, 128);
+        let text = require_packed_plugin_weights(&estimate)
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("1 unclassified host decode(s)"), "{text}");
+    }
+
+    #[test]
+    fn static_output_estimate_rejects_overflow() {
+        let mut graph = Graph::new();
+        let output = graph.create_named_value(
+            "too_large",
+            DataType::Float32,
+            static_shape([usize::MAX, 2]),
+        );
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![], vec![output]));
+        let error = estimate_static_outputs(&graph).unwrap_err();
+        assert!(error.to_string().contains("too_large"), "{error}");
+        assert!(
+            error.to_string().contains("reduce its dimensions"),
+            "{error}"
+        );
+    }
 }

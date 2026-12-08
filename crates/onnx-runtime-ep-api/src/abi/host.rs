@@ -3311,6 +3311,10 @@ mod tests {
                         semantic_state: super::super::semantic_state::Declaration::Unknown(
                             "test plugin has no semantic declaration".into(),
                         ),
+                        packed_decode_inventory:
+                            super::super::packed_decode_inventory::PackedDecodeInventory::Unknown(
+                                "test plugin has no packed-decode inventory".into(),
+                            ),
                         create_state: initializer_create_state,
                         compute: initializer_compute,
                         release_state: Some(initializer_release_state),
