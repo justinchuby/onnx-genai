@@ -25,7 +25,10 @@ Standalone and fused FP32 binary operations use the same Rust lowering during
 compilation. Rust validates shapes, selects tiling and emits built-in elementwise
 operations or custom shader source through borrowed Drift builder handles. The plugin and backend must come from matching builds. Rust also
 validates region SSA, recognizes RMS and small attention patterns, and marks
-values and immutable projections needed by the native builder.
+values and immutable projections needed by the native builder. Pointwise and
+layout regions made from supported FP32 primitives are assembled directly in
+Rust through an owned builder. Other regions use the transitional typed-region
+compiler.
 
 | Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |

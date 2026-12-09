@@ -50,20 +50,20 @@ pub(super) struct BuilderApi {
 }
 
 #[repr(u32)]
-enum ElementwiseOperation {
+pub(super) enum ElementwiseOperation {
     Add = 0,
     Mul = 1,
     Div = 2,
     Sub = 3,
 }
 
-enum Operation {
+pub(super) enum Operation {
     Elementwise(ElementwiseOperation),
     Shader(BinaryShader),
 }
 
 impl Operation {
-    fn from_opcode(opcode: u32) -> Result<Self, String> {
+    pub(super) fn from_opcode(opcode: u32) -> Result<Self, String> {
         use BinaryShader as S;
         use ElementwiseOperation as E;
         Ok(match opcode {
@@ -171,7 +171,7 @@ pub(super) fn broadcast_output(left: Shape, right: Shape) -> Result<Shape, usize
     Ok(output)
 }
 
-fn expand_left(left: Shape, right: Shape, output: Shape) -> Result<bool, String> {
+pub(super) fn expand_left(left: Shape, right: Shape, output: Shape) -> Result<bool, String> {
     let actual = broadcast_output(left, right).map_err(|axis| {
         format!(
             "operands {left:?} and {right:?} cannot broadcast to {output:?} at axis {axis}; use positive, compatible dimensions"
