@@ -42,6 +42,7 @@ mod fourier;
 mod fused_matmul;
 mod gather_block_quantized;
 mod gather_elements;
+mod gather_rows;
 mod grid_sample;
 mod group_query_attention;
 mod grouped_matmul;
@@ -124,8 +125,6 @@ type CompileBroadcast = unsafe extern "C" fn(
 ) -> *mut c_void;
 type CompileLayout =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
-type CompileGather =
-    unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
 type Run = unsafe extern "C" fn(
     *mut c_void,
     *const *const c_void,
@@ -196,9 +195,7 @@ struct Backend {
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
-    compile_gather: CompileGather,
     compile_one_hot_encoder: one_hot_encoder::Compile,
-    compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
     compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
@@ -235,7 +232,6 @@ struct Backend {
     compile_einsum: einsum::Compile,
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
-    compile_mel_weight_matrix: mel_weight_matrix::Compile,
     compile_scatter_elements: scatter::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
@@ -461,17 +457,8 @@ impl Backend {
                 compile_affine_grid: *library
                     .get(b"nxrt_drift_compile_affine_grid")
                     .map_err(symbol_error)?,
-                compile_mel_weight_matrix: *library
-                    .get(b"nxrt_drift_compile_mel_weight_matrix")
-                    .map_err(symbol_error)?,
-                compile_window: *library
-                    .get(b"nxrt_drift_compile_window")
-                    .map_err(symbol_error)?,
                 compile_one_hot_encoder: *library
                     .get(b"nxrt_drift_compile_one_hot_encoder")
-                    .map_err(symbol_error)?,
-                compile_gather: *library
-                    .get(b"nxrt_drift_compile_gather_rows")
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
@@ -4750,7 +4737,7 @@ fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
 
 struct GatherKernel {
     backend: Arc<Backend>,
-    compiled: Mutex<Option<((bool, i32), DeviceGraph)>>,
+    compiled: Mutex<Option<((bool, bool, i32), DeviceGraph)>>,
     shape: GatherShape,
     input_shapes: Vec<Vec<usize>>,
     immutable_table: bool,
@@ -4807,7 +4794,7 @@ impl Kernel for GatherKernel {
         })?;
         let embedding = self.shape.embedding && table.dtype == DataType::Float32;
         let immutable = embedding && self.immutable_table;
-        let key = (embedding, geometry[2]);
+        let key = (embedding, immutable, geometry[2]);
         let table = table.data_ptr::<f32>();
         let output = output.data_ptr_mut::<f32>();
         if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
@@ -4824,19 +4811,20 @@ impl Kernel for GatherKernel {
             Some((cached_key, graph)) if *cached_key == key => graph,
             _ => {
                 let handle = if embedding {
-                    // SAFETY: the validated embedding descriptor matches the runtime table.
-                    // The compiler copies an immutable table before returning.
-                    let handle = unsafe {
-                        (self.backend.compile_gather)(
-                            self.shape.rows,
-                            self.shape.columns,
-                            self.shape.indices,
-                            if immutable { table } else { std::ptr::null() },
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
+                    let constant = if immutable {
+                        let count = self.shape.rows as usize * self.shape.columns as usize;
+                        // SAFETY: the validated, aligned and contiguous FP32 table covers these elements.
+                        Some(unsafe { std::slice::from_raw_parts(table, count) })
+                    } else {
+                        None
                     };
-                    NonNull::new(handle).ok_or_else(|| diagnostic("compile Gather", &error))?
+                    gather_rows::compile(
+                        &self.backend.builder_api,
+                        self.shape.rows,
+                        self.shape.columns,
+                        self.shape.indices,
+                        constant,
+                    )?
                 } else {
                     compress::compile_indexed_copy(&self.backend.builder_api, geometry)?
                 };

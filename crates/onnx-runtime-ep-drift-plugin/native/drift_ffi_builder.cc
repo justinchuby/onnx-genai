@@ -236,6 +236,13 @@ NxrtDriftStatus Constant(NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *d
     Require(bytes == size_t(shape.DimensionsProduct()) * sizeof(uint32_t),
             "Drift constant byte extent must exactly match the dense tensor");
     const auto &gpu = context.backend->Info();
+    if (dtype == DataType::kFloat32 &&
+        reinterpret_cast<uintptr_t>(data) % alignof(float) == 0) {
+      auto value = nxrt_drift::AddFloatBufferConstant(
+          graph, gpu, shape, static_cast<const float *>(data));
+      context.imports.insert(value.id);
+      return value;
+    }
     const auto value = dtype == DataType::kFloat32
         ? MakeConstant<ml_drift::TensorFloat32>(graph, gpu, shape, dtype, data, bytes)
         : MakeConstant<ml_drift::TensorInt32>(graph, gpu, shape, dtype, data, bytes);

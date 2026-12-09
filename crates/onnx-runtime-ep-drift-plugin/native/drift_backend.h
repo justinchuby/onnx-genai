@@ -227,11 +227,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
 // contiguous int32 storage and must already be normalized into [0, rows).
 // When immutable_data is supplied, the compiled graph owns the table and
 // takes only the indices as a runtime input.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
-                              const float *immutable_data, char *error,
-                              size_t error_size);
-
 // Integer codes and optional zero points use signed INT32 wire lanes.
 // lower < upper selects quantization and specifies its saturation bounds.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -589,14 +584,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
                               int32_t height, int32_t width, int32_t align_corners,
                               char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
-                                     size_t error_size);
-
-NxrtDriftGraph *
-nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
-                          size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,

@@ -63,18 +63,7 @@ MAIN_FUNCTION($0) {
             for lane in ['x', 'y', 'z', 'w'] {
                 writeln!(source, "{{ float value = in_value.{lane};").unwrap();
                 match opcode {
-                    4 | 5 => {
-                        source.push_str(TRIG_REDUCE);
-                        if opcode == 4 {
-                            source.push_str("    quadrant += 1;\n");
-                        }
-                        source.push_str(TRIG_POLYNOMIAL);
-                        if opcode == 5 {
-                            source.push_str("    if ((bits & 0x80000000u) != 0u) value = -value;\n  } else { value = sin(value); }\n");
-                        } else {
-                            source.push_str("  } else { value = cos(value); }\n");
-                        }
-                    }
+                    4 | 5 => append_portable_trig(&mut source, opcode == 5),
                     50 => source.push_str(ROUND),
                     51 => source.push_str(SOFTPLUS),
                     64 | 65 => {
@@ -109,6 +98,19 @@ MAIN_FUNCTION($0) {
     }
     source.push_str("  args.output.Write(out_value, 0, 0, slice);\n}\n");
     Ok(source)
+}
+
+pub(super) fn append_portable_trig(source: &mut String, sine: bool) {
+    source.push_str(TRIG_REDUCE);
+    if !sine {
+        source.push_str("    quadrant += 1;\n");
+    }
+    source.push_str(TRIG_POLYNOMIAL);
+    if sine {
+        source.push_str("    if ((bits & 0x80000000u) != 0u) value = -value;\n  } else { value = sin(value); }\n");
+    } else {
+        source.push_str("  } else { value = cos(value); }\n");
+    }
 }
 
 const ROUND: &str = r#"
