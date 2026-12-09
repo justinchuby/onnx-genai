@@ -13,6 +13,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -576,6 +577,104 @@ public:
            const void *const *inputs, void *const *outputs) override {
     RunMapped(input_ports, output_ports, input_ids, output_ids, inputs, outputs,
               {});
+  }
+
+  bool SupportsSharedBatch() const override { return true; }
+
+  bool RunSharedBatch(std::span<const SharedGraphRun> runs) override {
+    @autoreleasepool {
+      if (runs.empty()) return true;
+      struct PreparedRun {
+        MetalBackend *backend;
+        std::vector<SharedCopy> inputs;
+        std::vector<SharedCopy> outputs;
+      };
+      std::vector<PreparedRun> prepared;
+      prepared.reserve(runs.size());
+
+      // Resolve all bindings before encoding. An ineligible graph leaves the
+      // logical buffers untouched so the caller can execute the serial path.
+      for (const auto &run : runs) {
+        auto *graph = dynamic_cast<MetalBackend *>(run.backend);
+        if (!graph || graph->device_.get() != device_.get()) return false;
+        if (!graph->bindings_valid_)
+          throw std::runtime_error(
+              "ML Drift Metal input binding is invalid; recreate the graph");
+        if (run.inputs.size() != run.input_ids.size() ||
+            run.inputs.size() != run.input_ports.size() ||
+            run.outputs.size() != run.output_ids.size() ||
+            run.outputs.size() != run.output_ports.size()) {
+          throw std::invalid_argument(
+              "ML Drift Metal ordered batch requires one buffer per executable port");
+        }
+
+        auto &entry = prepared.emplace_back(PreparedRun{graph, {}, {}});
+        const auto bind = [&](auto ids, auto ports, auto buffers, bool pack,
+                              std::vector<SharedCopy> &copies) {
+          copies.reserve(ids.size());
+          for (size_t i = 0; i < ids.size(); ++i) {
+            auto shared = std::dynamic_pointer_cast<MetalSharedTensor>(buffers[i]);
+            if (!shared || shared->device.get() != device_.get()) return false;
+            if (pack) {
+              auto external = graph->external_inputs_.find(ids[i]);
+              if (external != graph->external_inputs_.end()) {
+                // Use stable graph-owned storage even if this executable
+                // appears again with different logical buffers.
+                graph->EnsureOwnedInput(ids[i], *external->second, ports[i],
+                                        shared->buffer.length);
+              }
+            }
+            auto *tensor = graph->inference_.GetTensor(ids[i]);
+            if (!tensor ||
+                tensor->GetStorageType() != ml_drift::TensorStorageType::kBuffer ||
+                tensor->GetDataType() != ports[i].dtype ||
+                tensor->GetDescriptor().GetBHWCShape() != ports[i].shape)
+              return false;
+            copies.push_back(PrepareSharedCopy(std::move(shared), *device_,
+                                               tensor, ports[i], pack));
+          }
+          return true;
+        };
+        if (!bind(run.input_ids, run.input_ports, run.inputs, true, entry.inputs) ||
+            !bind(run.output_ids, run.output_ports, run.outputs, false, entry.outputs))
+          return false;
+      }
+
+      id<MTLCommandBuffer> commands = [device_->queue commandBuffer];
+      if (!commands)
+        throw std::runtime_error(
+            "Metal could not create an ordered batch command buffer");
+      for (const auto &entry : prepared) {
+        EncodeSharedCopies(commands, *device_, entry.inputs);
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        if (!encoder)
+          throw std::runtime_error(
+              "Metal could not encode an ordered Drift batch graph");
+        entry.backend->inference_.EncodeWithEncoder(encoder);
+        [encoder endEncoding];
+        // Serial encoders and tracked buffers order these writes before the
+        // next graph's input packs, including reuse of graph-owned storage.
+        EncodeSharedCopies(commands, *device_, entry.outputs);
+      }
+      [commands commit];
+      [commands waitUntilCompleted];
+      if (commands.status != MTLCommandBufferStatusCompleted) {
+        const char *detail = commands.error.localizedDescription.UTF8String;
+        throw std::runtime_error(
+            std::string("Execute ML Drift Metal ordered batch: ") +
+            (detail ? detail : "command did not complete"));
+      }
+      for (const auto &entry : prepared) {
+        for (const auto &copy : entry.inputs)
+          copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
+        for (const auto &copy : entry.outputs)
+          copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (MetalTimingEnabled())
+        std::fprintf(stderr, "drift-metal-batch commands=%zu submissions=1\n",
+                     runs.size());
+      return true;
+    }
   }
 
   void *WritableInput(const TensorPort &port, ml_drift::ValueId id,

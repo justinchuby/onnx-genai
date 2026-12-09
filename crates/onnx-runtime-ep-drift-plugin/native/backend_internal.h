@@ -30,6 +30,15 @@ public:
   virtual uint64_t DeviceWrites() const = 0;
 };
 
+class Backend;
+
+struct SharedGraphRun {
+  Backend *backend;
+  std::span<const TensorPort> input_ports, output_ports;
+  std::span<const ml_drift::ValueId> input_ids, output_ids;
+  std::span<const std::shared_ptr<SharedTensor>> inputs, outputs;
+};
+
 class Backend {
 public:
   virtual ~Backend() = default;
@@ -54,6 +63,10 @@ public:
                          std::span<const NxrtDriftInputMapping>) {
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
+  virtual bool SupportsSharedBatch() const { return false; }
+  // Runs graphs in order and waits for the results. False leaves every
+  // executable and bound buffer ready for ordinary synchronous execution.
+  virtual bool RunSharedBatch(std::span<const SharedGraphRun>) { return false; }
   // Borrow the exact logical storage under the caller's graph run lock.
   virtual void *WritableInput(const TensorPort &, ml_drift::ValueId, size_t) {
     return nullptr;

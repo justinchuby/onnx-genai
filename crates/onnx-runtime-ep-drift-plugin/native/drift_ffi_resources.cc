@@ -80,6 +80,7 @@ struct Binding {
   bool needs_staging;
   const std::byte *import_base;
   size_t import_bytes;
+  const std::shared_ptr<nxrt_drift::SharedTensor> *complete_shared;
   std::vector<std::byte> staging;
 
   const void *ReadAddress() const {
@@ -112,8 +113,11 @@ Binding Bind(const DeviceState &device, NxrtDriftBufferSpan span,
   // Metal recognizes the base of an owned shared allocation as a whole tensor.
   const bool whole_tensor_mismatch =
       buffer.shared && span.offset == 0 && span.bytes != buffer.bytes;
-  return {data, span.bytes, write, unaligned || whole_tensor_mismatch,
-          buffer.imported, buffer.bytes, {}};
+  const bool needs_staging = unaligned || whole_tensor_mismatch;
+  const bool whole_shared = !needs_staging && buffer.shared &&
+                            span.offset == 0 && span.bytes == buffer.bytes;
+  return {data, span.bytes, write, needs_staging, buffer.imported, buffer.bytes,
+          whole_shared ? &buffer.shared : nullptr, {}};
 }
 
 void CheckDisjoint(const std::vector<Binding> &bindings) {
@@ -146,7 +150,13 @@ void CheckDisjoint(const std::vector<Binding> &bindings) {
   }
 }
 
-void RunDispatch(const DeviceState &device, const NxrtDriftDispatch &dispatch) {
+struct PreparedDispatch {
+  const NxrtDriftExecutable *model;
+  std::vector<Binding> bindings;
+};
+
+PreparedDispatch PrepareDispatch(const DeviceState &device,
+                                 const NxrtDriftDispatch &dispatch) {
   if (!dispatch.executable || dispatch.executable->device.get() != &device) {
     throw std::invalid_argument(
         "ML Drift dispatch needs an executable created by the selected device");
@@ -172,13 +182,17 @@ void RunDispatch(const DeviceState &device, const NxrtDriftDispatch &dispatch) {
                             i, true));
   }
   CheckDisjoint(bindings);
+  return {&model, std::move(bindings)};
+}
 
+void RunDispatch(PreparedDispatch &dispatch) {
+  const auto &model = *dispatch.model;
   std::vector<const void *> inputs;
-  inputs.reserve(dispatch.input_count);
+  inputs.reserve(model.input_ports.size());
   std::vector<void *> outputs;
-  outputs.reserve(dispatch.output_count);
+  outputs.reserve(model.output_ports.size());
   std::vector<NxrtDriftInputMapping> mappings;
-  for (auto &binding : bindings) {
+  for (auto &binding : dispatch.bindings) {
     if (binding.needs_staging) {
       binding.staging.resize(binding.bytes);
       if (!binding.write) {
@@ -196,12 +210,57 @@ void RunDispatch(const DeviceState &device, const NxrtDriftDispatch &dispatch) {
   }
   model.backend->RunMapped(model.input_ports, model.output_ports, model.inputs,
                            model.outputs, inputs.data(), outputs.data(), mappings);
-  for (auto &binding : bindings) {
+  for (auto &binding : dispatch.bindings) {
     if (binding.write && binding.needs_staging) {
       std::memcpy(const_cast<std::byte *>(binding.data), binding.staging.data(),
                   binding.bytes);
     }
   }
+}
+
+bool TryRunSharedBatch(nxrt_drift::Backend &backend,
+                       std::vector<PreparedDispatch> &dispatches) {
+  size_t buffer_count = 0;
+  for (const auto &dispatch : dispatches) {
+    if (std::any_of(dispatch.bindings.begin(), dispatch.bindings.end(),
+                    [](const Binding &binding) {
+                      return !binding.complete_shared;
+                    })) {
+      return false;
+    }
+    buffer_count += dispatch.bindings.size();
+  }
+  std::vector<std::shared_ptr<nxrt_drift::SharedTensor>> buffers;
+  buffers.reserve(buffer_count);
+  for (const auto &dispatch : dispatches) {
+    for (const auto &binding : dispatch.bindings) {
+      buffers.push_back(*binding.complete_shared);
+    }
+  }
+  std::vector<nxrt_drift::SharedGraphRun> runs;
+  runs.reserve(dispatches.size());
+  auto remaining = std::span<const std::shared_ptr<nxrt_drift::SharedTensor>>(buffers);
+  for (const auto &dispatch : dispatches) {
+    const auto &model = *dispatch.model;
+    const auto input_count = model.input_ports.size();
+    const auto output_count = model.output_ports.size();
+    runs.push_back({model.backend.get(), model.input_ports, model.output_ports,
+                    model.inputs, model.outputs, remaining.first(input_count),
+                    remaining.subspan(input_count, output_count)});
+    remaining = remaining.subspan(input_count + output_count);
+  }
+  if (backend.RunSharedBatch(runs)) {
+    return true;
+  }
+  // A backend may decline batching when a compiled port is not a packed GPU
+  // buffer. Use the host transfer path for those complete shared allocations
+  // so fallback does not request the same unsupported direct binding.
+  for (auto &dispatch : dispatches) {
+    for (auto &binding : dispatch.bindings) {
+      binding.needs_staging = true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -227,7 +286,8 @@ void ReleaseDevice(NxrtDriftDevice *device) { delete device; }
 NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
                            NxrtDriftDeviceInfo *out, NxrtDriftError error) {
   return Guard(error, [&] {
-    const auto &gpu = RequireDevice(device).backend->Info();
+    const auto &backend = *RequireDevice(device).backend;
+    const auto &gpu = backend.Info();
     if (!out) {
       throw std::invalid_argument("ML Drift device_info needs an output descriptor");
     }
@@ -238,6 +298,9 @@ NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
     out->capabilities = NXRT_DRIFT_FFI_HOST_VISIBLE | NXRT_DRIFT_FFI_IMPORT_HOST;
     if (gpu.IsApiMetal()) {
       out->capabilities |= NXRT_DRIFT_FFI_THREAD_TRANSFER;
+    }
+    if (backend.SupportsSharedBatch()) {
+      out->capabilities |= NXRT_DRIFT_FFI_ORDERED_BATCH;
     }
     if (gpu.supported_wave_sizes.size() == 1) {
       out->subgroup_width = positive(gpu.supported_wave_sizes.front());
@@ -349,14 +412,28 @@ void ReleaseExecutable(NxrtDriftExecutable *executable) { delete executable; }
 NxrtDriftStatus Execute(NxrtDriftDevice *device, const NxrtDriftDispatch *commands,
                        size_t count, NxrtDriftError error) {
   return Guard(error, [&] {
-    RequireDevice(device);
+    const auto &state = RequireDevice(device);
     if ((count && !commands) || count > kMaxExtent / sizeof(*commands)) {
       throw std::invalid_argument(
           "ML Drift execute needs a valid array of dispatch descriptors");
     }
     auto lock = std::lock_guard(device->device->mutex);
-    for (size_t i = 0; i < count; ++i) {
-      RunDispatch(*device->device, commands[i]);
+    if (count >= 2 && state.backend->SupportsSharedBatch()) {
+      std::vector<PreparedDispatch> dispatches;
+      dispatches.reserve(count);
+      for (size_t i = 0; i < count; ++i) {
+        dispatches.push_back(PrepareDispatch(state, commands[i]));
+      }
+      if (!TryRunSharedBatch(*state.backend, dispatches)) {
+        for (auto &dispatch : dispatches) {
+          RunDispatch(dispatch);
+        }
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        auto dispatch = PrepareDispatch(state, commands[i]);
+        RunDispatch(dispatch);
+      }
     }
   });
 }
