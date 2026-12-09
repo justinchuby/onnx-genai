@@ -12,6 +12,92 @@ use std::{
 };
 
 pub const RESOURCE_API_VERSION: u32 = 1;
+
+/// Read-only input mappings borrowed for one plugin Compute callback.
+pub struct ComputeInputSources<'a> {
+    api: &'a ort::OrtApi,
+    table: &'a NxrtResourceApi,
+    context: &'a ort::OrtKernelContext,
+}
+
+impl<'a> ComputeInputSources<'a> {
+    /// # Safety
+    /// The context must belong to this host API and remain live for 'a.
+    pub unsafe fn discover(
+        api: &'a ort::OrtApi,
+        context: *const ort::OrtKernelContext,
+    ) -> Option<Self> {
+        let get_api = api.GetExecutionProviderApi?;
+        let release = api.ReleaseStatus?;
+        let mut table = ptr::null();
+        let status = unsafe { get_api(c"nxrt".as_ptr(), RESOURCE_API_VERSION, &mut table) };
+        if !status.is_null() {
+            unsafe { release(status) };
+            return None;
+        }
+        let table = unsafe { table.cast::<NxrtResourceApi>().as_ref()? };
+        if table.version != RESOURCE_API_VERSION
+            || (table.struct_size as usize) < size_of::<NxrtResourceApi>()
+        {
+            return None;
+        }
+        Some(Self {
+            api,
+            table,
+            context: unsafe { context.as_ref()? },
+        })
+    }
+
+    /// Attach the mapping only if the delivered operand still matches the
+    /// source named by this context slot. Rebound or copied operands decline.
+    pub fn attach(
+        &self,
+        slot: usize,
+        input: crate::TensorView<'a>,
+    ) -> crate::Result<crate::TensorView<'a>> {
+        let mut info = empty_source_info();
+        let status =
+            unsafe { (self.table.context_input_source_info)(self.context, slot, &mut info) };
+        if !status.is_null() {
+            let message = self.api.GetErrorMessage.and_then(|get| {
+                let ptr = unsafe { get(status) };
+                (!ptr.is_null()).then(|| {
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            });
+            if let Some(release) = self.api.ReleaseStatus {
+                unsafe { release(status) };
+            }
+            return Err(crate::EpError::KernelFailed(format!(
+                "query immutable mapping for input {slot}: {}",
+                message
+                    .as_deref()
+                    .unwrap_or("host rejected the source query")
+            )));
+        }
+        if info.present == 0 {
+            return Ok(input);
+        }
+        let (Ok(bytes), Ok(offset)) = (
+            usize::try_from(info.backing_bytes),
+            usize::try_from(info.view_offset),
+        ) else {
+            return Ok(input);
+        };
+        if info.base.is_null()
+            || bytes > isize::MAX as usize
+            || input.checked_byte_size().map(|size| size as u64) != Some(info.view_bytes)
+        {
+            return Ok(input);
+        }
+        // SAFETY: the negotiated host callback certifies the complete read-only
+        // mapped range for the duration of the originating Compute.
+        let backing = unsafe { std::slice::from_raw_parts(info.base.cast::<u8>(), bytes) };
+        Ok(input.with_mapped_source(backing, offset))
+    }
+}
 #[repr(C)]
 pub struct NxrtDomain {
     _private: [u8; 0],
@@ -752,6 +838,26 @@ mod tests {
         let mut info = empty_source_info();
         let mut retained = ptr::null_mut();
         unsafe {
+            let reader = ComputeInputSources::discover(&*super::super::host::ort_api(), raw)
+                .expect("native host advertises the source API");
+            let original = reader.attach(0, inputs[0]).unwrap();
+            assert_eq!(original.mapped_source().unwrap().as_ptr(), base);
+            assert_eq!(original.mapped_source().unwrap().len(), 8);
+            assert!(
+                reader
+                    .attach(0, inputs[1])
+                    .unwrap()
+                    .mapped_source()
+                    .is_none()
+            );
+            assert!(
+                reader
+                    .attach(1, inputs[0])
+                    .unwrap()
+                    .mapped_source()
+                    .is_none()
+            );
+            assert!(reader.attach(99, inputs[0]).is_err());
             for _ in 0..32 {
                 check((API.context_input_source_info)(raw, 0, &mut info));
                 assert_eq!(info.present, 1);

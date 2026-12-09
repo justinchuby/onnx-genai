@@ -1,6 +1,8 @@
 #ifndef NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 #define NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 
+#include "drift_backend.h"
+
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -42,6 +44,14 @@ public:
                    const std::vector<ml_drift::ValueId> &input_ids,
                    const std::vector<ml_drift::ValueId> &output_ids,
                    const void *const *inputs, void *const *outputs) = 0;
+  virtual void RunMapped(const std::vector<TensorPort> &input_ports,
+                         const std::vector<TensorPort> &output_ports,
+                         const std::vector<ml_drift::ValueId> &input_ids,
+                         const std::vector<ml_drift::ValueId> &output_ids,
+                         const void *const *inputs, void *const *outputs,
+                         const NxrtDriftInputMapping *) {
+    Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
+  }
 };
 
 // Each shared library links exactly one implementation of CreateBackend.
