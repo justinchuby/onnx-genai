@@ -62,6 +62,7 @@ mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
 mod packed_codecs;
+mod packed_grouped;
 mod packed_ssm;
 mod paged_attention;
 mod qmoe;
@@ -1322,7 +1323,16 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        vec![Box::new(region::FuseRegions)]
+        let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        if self.backend.name == "metal" {
+            passes.push(Box::new(
+                onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
+        }
+        passes.push(Box::new(region::FuseRegions));
+        passes
     }
 
     fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
@@ -1652,6 +1662,22 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if packed_grouped::matches(node) {
+            if self.backend.name != "metal" {
+                return KernelMatch::unsupported(
+                    "ML Drift packed grouped projections require Metal",
+                );
+            }
+            return match packed_grouped::admit(node, shapes, dtypes) {
+                Ok(()) => KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![TensorLayout::contiguous(); 3]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                },
+                Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
         if packed_codecs::is_dequantize(node, opset) {
@@ -2342,6 +2368,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_codecs::is_packing(node, opset) {
             return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));
+        }
+        if packed_grouped::matches(node) {
+            return packed_grouped::prepare(node, Arc::clone(&self.backend));
         }
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));

@@ -295,7 +295,8 @@ typedef struct NxrtDriftBuilderApiV3 {
                                        uint32_t right, const int32_t output[4],
                                        const char *code, size_t code_len,
                                        char *, size_t);
-  // Copies the shader and source names. The destination is named output.
+  // Copies the shader and source names. Sources retain their tensor types.
+  // The FP32 destination is named output.
   uint32_t (*add_shader)(void *builder, const NxrtDriftShaderInput *inputs,
                          size_t input_count, const int32_t output[4],
                          const char *code, size_t code_len, char *, size_t);

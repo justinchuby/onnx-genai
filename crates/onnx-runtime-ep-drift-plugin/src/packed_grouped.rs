@@ -1,0 +1,238 @@
+//! Metal routed projections read GGUF blocks directly and stage only selected experts.
+
+mod shader;
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use onnx_runtime_ep_api::{
+    EpError, Kernel, Result, TensorMut, TensorView, packed_routed::packed_group_layout,
+};
+use onnx_runtime_ir::{
+    DataType, Node, RUNTIME_DOMAIN, Shape,
+    dequantize_packed::{Format, Metadata},
+    packed_routed::Op,
+    quantized_grouped::PACKED_OP,
+};
+
+use super::{
+    Backend, DeviceGraph, diagnostic, grouped_matmul,
+    region::builder,
+    word_buffer::{WordInput, with_word_output},
+};
+
+const MAX_BATCH_BYTES: usize = 64 << 20;
+const MAX_BATCH_ROUTES: usize = 8;
+const OP: Op = Op::GroupedMatMul { transposed: true };
+
+static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of completed packed expert projections.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_drift_packed_grouped_runs() -> usize {
+    EXECUTIONS.load(Ordering::Relaxed)
+}
+
+fn invalid(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift PackedGroupedMatMul: {detail}"))
+}
+
+pub(super) fn matches(node: &Node) -> bool {
+    node.domain == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1)
+}
+
+fn metadata(node: &Node) -> Result<Metadata> {
+    let metadata = Metadata::from_node(node).map_err(invalid)?;
+    let (block, bytes) = metadata.format().block();
+    let &[groups, n, k] = metadata.shape() else {
+        return Err(invalid("packed weight shape must be [groups,N,K]"));
+    };
+    if !cfg!(target_endian = "little")
+        || !matches!(metadata.format(), Format::Q2K | Format::Q4K)
+        || metadata.dtype() != DataType::Float32
+        || groups == 0
+        || groups > i32::MAX as usize
+        || n == 0
+        || k == 0
+        || k > MAX_BATCH_BYTES / 4
+        || !k.is_multiple_of(block)
+        || n.checked_mul(k / block)
+            .and_then(|count| count.checked_mul(bytes))
+            .is_none_or(|size| size > MAX_BATCH_BYTES)
+    {
+        return Err(invalid(
+            "require little-endian Q2_K or Q4_K, FP32 output, positive block-aligned rows and at most 64 MiB per expert",
+        ));
+    }
+    Ok(metadata)
+}
+
+pub(super) fn accepts(node: &Node) -> bool {
+    matches(node) && metadata(node).is_ok()
+}
+
+pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+    metadata(node)?;
+    if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(shapes, [x, weights, indices] if x.len() == 2 && weights.len() == 1 && indices.len() == 2)
+        || !matches!(
+            dtypes,
+            [
+                DataType::Float32,
+                DataType::Uint8,
+                DataType::Int32 | DataType::Int64
+            ]
+        )
+    {
+        return Err(invalid(
+            "bind FLOAT [M,K], packed UINT8 weights, INT32 or INT64 [M,S] routes and one FLOAT output",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+    let metadata = metadata(node)?;
+    let (block, bytes) = metadata.format().block();
+    let &[_, n, k] = metadata.shape() else {
+        unreachable!("metadata validates rank");
+    };
+    let expert_bytes = n * (k / block) * bytes;
+    Ok(Box::new(PackedGrouped {
+        backend,
+        shader: shader::projection(metadata.format(), n, k, expert_bytes),
+        metadata,
+        expert_bytes,
+        compiled: Mutex::new(None),
+    }))
+}
+
+struct PackedGrouped {
+    backend: Arc<Backend>,
+    metadata: Metadata,
+    expert_bytes: usize,
+    shader: String,
+    compiled: Mutex<Option<([usize; 2], DeviceGraph)>>,
+}
+
+impl Kernel for PackedGrouped {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let layout = packed_group_layout(&self.metadata, inputs, outputs)?;
+        let routes = grouped_matmul::routes(OP, &inputs[2], layout)?;
+        if layout.lanes == 0 {
+            return Ok(());
+        }
+        let activation = grouped_matmul::input_bytes(OP, &inputs[0], "activation")?;
+        let weights = &inputs[1];
+        if !weights.is_contiguous() || !weights.device.is_host_accessible() {
+            return Err(invalid("packed weights must be dense and Host-accessible"));
+        }
+        if weights.byte_size() > isize::MAX as usize {
+            return Err(invalid(
+                "packed weight source exceeds the maximum Host span",
+            ));
+        }
+        // SAFETY: packed_group_layout validated the dense, addressable Host span.
+        let weights =
+            unsafe { std::slice::from_raw_parts(weights.data_ptr::<u8>(), weights.byte_size()) };
+        let output = &mut outputs[0];
+        if !output.is_contiguous() || !output.device.is_host_accessible() {
+            return Err(invalid("output must be dense and Host-accessible"));
+        }
+        let staging_per_route = self.expert_bytes.max(layout.k * 4);
+        let batch_routes = (MAX_BATCH_BYTES / staging_per_route).min(MAX_BATCH_ROUTES);
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| invalid("shader cache poisoned; recreate the session"))?;
+        for (batch, chunk) in routes.chunks(batch_routes).enumerate() {
+            let first = batch * batch_routes;
+            let mut selected = Vec::with_capacity(chunk.len());
+            let mut route_slots = Vec::with_capacity(chunk.len());
+            let mut activation_rows = Vec::new();
+            activation_rows
+                .try_reserve_exact(chunk.len() * layout.k * 4)
+                .map_err(|error| invalid(format_args!("allocate activation staging: {error}")))?;
+            for (offset, &expert) in chunk.iter().enumerate() {
+                let slot = selected
+                    .iter()
+                    .position(|&id| id == expert)
+                    .unwrap_or_else(|| {
+                        selected.push(expert);
+                        selected.len() - 1
+                    });
+                route_slots.push(slot as i32);
+                let token = (first + offset) / layout.selections;
+                let byte = token * layout.k * 4;
+                activation_rows.extend_from_slice(&activation[byte..byte + layout.k * 4]);
+            }
+            let mut selected_bytes = Vec::new();
+            selected_bytes
+                .try_reserve_exact(selected.len() * self.expert_bytes)
+                .map_err(|error| {
+                    invalid(format_args!("allocate selected expert staging: {error}"))
+                })?;
+            for expert in selected {
+                let byte = expert as usize * self.expert_bytes;
+                selected_bytes.extend_from_slice(&weights[byte..byte + self.expert_bytes]);
+            }
+
+            let key = [chunk.len(), selected_bytes.len()];
+            let graph = match compiled.as_ref() {
+                Some((cached, graph)) if *cached == key => graph,
+                _ => {
+                    let rows = chunk.len() as i32;
+                    let handle = builder::packed_projection(
+                        &self.backend.builder_api,
+                        [1, 1, rows, layout.k as i32],
+                        [1, 1, 1, rows],
+                        [1, 1, 1, (selected_bytes.len() / 4) as i32],
+                        [1, 1, rows, layout.n as i32],
+                        &self.shader,
+                    )?;
+                    &compiled
+                        .insert((
+                            key,
+                            DeviceGraph {
+                                handle,
+                                backend: Arc::clone(&self.backend),
+                            },
+                        ))
+                        .1
+                }
+            };
+            let activation_words = WordInput::new(&activation_rows);
+            let weight_words = WordInput::new(&selected_bytes);
+            let pointers = [
+                activation_words.as_ptr().cast(),
+                route_slots.as_ptr().cast(),
+                weight_words.as_ptr().cast(),
+            ];
+            let mut error = [0; 1024];
+            // SAFETY: the buffers match the compiled tensors and the output subspan
+            // covers exactly this batch's rows. The graph run completes synchronously.
+            unsafe {
+                let destination = output.data_ptr_mut::<u8>().add(first * layout.n * 4);
+                with_word_output(destination, chunk.len() * layout.n * 4, |destination| {
+                    let status = (graph.backend.run)(
+                        graph.handle.as_ptr(),
+                        pointers.as_ptr(),
+                        [destination.cast()].as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    );
+                    if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(diagnostic("execute packed routed projection", &error))
+                    }
+                })?;
+            }
+        }
+        EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}

@@ -236,6 +236,189 @@ fn check_metal_shared_tensor_batch(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a built Drift Metal plugin and backend"]
+fn packed_expert_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("select the built Drift Metal plugin")?,
+    );
+    // SAFETY: the plugin's diagnostic ABI returns the count without arguments.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let packed_runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_grouped_runs")?
+    };
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            cpu.clone(),
+            Default::default(),
+        )?
+        .without_cpu_fallback(),
+    );
+    for format in [Format::Q2K, Format::Q4K] {
+        let (block, block_bytes) = format.block();
+        let scales = if format == Format::Q2K {
+            [80, 82]
+        } else {
+            [0, 2]
+        };
+        for (rows, route_dtype) in [(1, DataType::Int32), (3, DataType::Int64)] {
+            let (groups, selections, columns, k) = (4, 3, 5, 2 * block);
+            let mut packed = vec![0u8; groups * columns * k / block * block_bytes];
+            for (index, chunk) in packed.chunks_exact_mut(block_bytes).enumerate() {
+                for (i, byte) in chunk.iter_mut().enumerate() {
+                    *byte = (i * 73 + index * 17) as u8;
+                }
+                for offset in scales {
+                    chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
+                }
+            }
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
+            let x = graph.create_named_value("x", DataType::Float32, vec![row_dim, Dim::Static(k)]);
+            let weights =
+                graph.create_named_value("weights", DataType::Uint8, static_shape([packed.len()]));
+            let indices = graph.create_named_value(
+                "indices",
+                route_dtype,
+                vec![row_dim, Dim::Static(selections)],
+            );
+            let decoded = graph.create_value(DataType::Float32, static_shape([groups, columns, k]));
+            let output = graph.create_named_value(
+                "output",
+                DataType::Float32,
+                vec![row_dim, Dim::Static(selections), Dim::Static(columns)],
+            );
+            for input in [x, weights, indices] {
+                graph.add_input(input);
+            }
+            graph.add_output(output);
+            let mut decode = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(weights)],
+                vec![decoded],
+            );
+            decode
+                .attributes
+                .insert("format".into(), Attribute::String(format.name().into()));
+            decode.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![groups as i64, columns as i64, k as i64]),
+            );
+            graph.insert_node(decode);
+            let mut projection = Node::new(
+                NodeId(0),
+                "GroupedMatMul",
+                vec![Some(x), Some(decoded), Some(indices)],
+                vec![output],
+            );
+            projection
+                .attributes
+                .insert("transB".into(), Attribute::Int(1));
+            graph.insert_node(projection);
+            if rows == 1 {
+                use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+                use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
+
+                let mut shared = graph.clone();
+                shared.add_output(decoded);
+                QuantizedGroupedFusion::selecting(|node| {
+                    node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP
+                })
+                .run(&mut shared, &PassContext::new())
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                assert_eq!(
+                    shared.nodes.len(),
+                    2,
+                    "the decoded bank escapes as an output"
+                );
+            }
+            let mut reference = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(cpu.clone())
+                .build()?;
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            anyhow::ensure!(
+                session.graph().nodes.len() == 1
+                    && session
+                        .graph()
+                        .nodes
+                        .values()
+                        .all(onnx_runtime_session::is_plugin_fused_node),
+                "{format:?}: the complete source must be claimed by the real plugin"
+            );
+            let source = onnx_runtime_session::plugin_shape_graph(
+                session.graph().nodes.values().next().unwrap(),
+            )
+            .context("missing plugin source graph")?;
+            anyhow::ensure!(
+                source.nodes.len() == 2
+                    && source
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked")
+                    && source
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "GroupedMatMul"),
+                "{format:?}: the test did not reach the plugin rewrite with both source operations"
+            );
+            let activation: Vec<f32> = (0..rows * k)
+                .map(|index| (index as i32 % 17 - 8) as f32 / 16.0)
+                .collect();
+            let route_values: Vec<i64> = (0..rows * selections)
+                .map(|index| [3, 0, 3, 1, 2, 1, 0, 3, 2][index])
+                .collect();
+            let route_bytes: Vec<u8> = route_values
+                .iter()
+                .flat_map(|&value| {
+                    if route_dtype == DataType::Int32 {
+                        (value as i32).to_le_bytes().to_vec()
+                    } else {
+                        value.to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            let inputs = [
+                Tensor::from_f32(&[rows, k], &activation)?,
+                Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?,
+                Tensor::from_raw(route_dtype, vec![rows, selections], &route_bytes)?,
+            ];
+            let bindings = [
+                ("x", &inputs[0]),
+                ("weights", &inputs[1]),
+                ("indices", &inputs[2]),
+            ];
+            let expected = reference.run(&bindings)?[0].to_vec_f32();
+            let before = unsafe { packed_runs() };
+            let actual = session.run(&bindings)?[0].to_vec_f32();
+            anyhow::ensure!(
+                unsafe { packed_runs() } == before + 1,
+                "{format:?}: source rewrite did not execute the packed kernel"
+            );
+            anyhow::ensure!(actual.len() == rows * selections * columns);
+            for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(
+                    (got - want).abs() <= 0.0001 * want.abs().max(1.0),
+                    "{format:?} rows={rows} element {index}: expected {want}, got {got}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_grouped_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {

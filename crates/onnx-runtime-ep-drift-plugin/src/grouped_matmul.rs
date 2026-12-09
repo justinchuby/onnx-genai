@@ -86,67 +86,65 @@ struct GroupedMatMul {
     compiled: Mutex<Option<([i32; 8], DeviceGraph)>>,
 }
 
-impl GroupedMatMul {
-    fn input_bytes<'a>(&self, input: &'a TensorView, name: &str) -> Result<&'a [u8]> {
-        if !input.is_contiguous() || !input.device.is_host_accessible() {
-            return Err(fail(
-                self.op,
-                format_args!("bind {name} as a dense host-accessible tensor"),
-            ));
-        }
-        let count = input.validate()?;
-        if count == 0 {
-            return Ok(&[]);
-        }
-        if count > MAX_ELEMENTS || input.byte_size() > isize::MAX as usize {
-            return Err(fail(
-                self.op,
-                format_args!("{name} exceeds signed GPU indexing limits"),
-            ));
-        }
-        // SAFETY: tensor validation and the dense host layout cover all the borrowed bytes.
-        Ok(unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) })
+pub(super) fn input_bytes<'a>(op: Op, input: &'a TensorView, name: &str) -> Result<&'a [u8]> {
+    if !input.is_contiguous() || !input.device.is_host_accessible() {
+        return Err(fail(
+            op,
+            format_args!("bind {name} as a dense host-accessible tensor"),
+        ));
     }
+    let count = input.validate()?;
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if count > MAX_ELEMENTS || input.byte_size() > isize::MAX as usize {
+        return Err(fail(
+            op,
+            format_args!("{name} exceeds signed GPU indexing limits"),
+        ));
+    }
+    // SAFETY: tensor validation and the dense host layout cover all the borrowed bytes.
+    Ok(unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) })
+}
 
-    fn routes(&self, input: &TensorView, layout: GroupLayout) -> Result<Vec<i32>> {
-        let bytes = self.input_bytes(input, "group_indices")?;
-        let mut routes = Vec::new();
-        if layout.lanes != 0 {
-            routes.try_reserve_exact(layout.routes).map_err(|error| {
+pub(super) fn routes(op: Op, input: &TensorView, layout: GroupLayout) -> Result<Vec<i32>> {
+    let bytes = input_bytes(op, input, "group_indices")?;
+    let mut routes = Vec::new();
+    if layout.lanes != 0 {
+        routes.try_reserve_exact(layout.routes).map_err(|error| {
+            fail(
+                op,
+                format_args!("cannot allocate group index buffer: {error}"),
+            )
+        })?;
+    }
+    for (index, word) in bytes.chunks_exact(input.dtype.byte_size()).enumerate() {
+        let route = match input.dtype {
+            DataType::Int32 => i64::from(i32::from_ne_bytes(word.try_into().expect("one INT32"))),
+            DataType::Int64 => i64::from_ne_bytes(word.try_into().expect("one INT64")),
+            _ => return Err(fail(op, "group_indices must be INT32 or INT64")),
+        };
+        let valid = usize::try_from(route)
+            .ok()
+            .filter(|&route| route < layout.groups)
+            .ok_or_else(|| {
                 fail(
-                    self.op,
-                    format_args!("cannot allocate group index buffer: {error}"),
+                    op,
+                    format_args!(
+                        "group_indices[{index}] is {route}; select a group in [0, {})",
+                        layout.groups,
+                    ),
                 )
             })?;
+        if layout.lanes != 0 {
+            // The descriptor checks that all admissible groups fit i32.
+            routes.push(valid as i32);
         }
-        for (index, word) in bytes.chunks_exact(input.dtype.byte_size()).enumerate() {
-            let route = match input.dtype {
-                DataType::Int32 => {
-                    i64::from(i32::from_ne_bytes(word.try_into().expect("one INT32")))
-                }
-                DataType::Int64 => i64::from_ne_bytes(word.try_into().expect("one INT64")),
-                _ => return Err(fail(self.op, "group_indices must be INT32 or INT64")),
-            };
-            let valid = usize::try_from(route)
-                .ok()
-                .filter(|&route| route < layout.groups)
-                .ok_or_else(|| {
-                    fail(
-                        self.op,
-                        format_args!(
-                            "group_indices[{index}] is {route}; select a group in [0, {})",
-                            layout.groups,
-                        ),
-                    )
-                })?;
-            if layout.lanes != 0 {
-                // The descriptor checks that all admissible groups fit i32.
-                routes.push(valid as i32);
-            }
-        }
-        Ok(routes)
     }
+    Ok(routes)
+}
 
+impl GroupedMatMul {
     fn geometry(&self, layout: GroupLayout, storage: i32) -> Result<[i32; 8]> {
         let geometry = [
             layout.k,
@@ -183,24 +181,24 @@ impl Kernel for GroupedMatMul {
         let layout = group_layout(self.op, inputs, output)?;
         if layout.lanes == 0 {
             // Even an empty projection can have nonempty routing indices.
-            self.routes(&inputs[2], layout)?;
+            routes(self.op, &inputs[2], layout)?;
             return Ok(());
         }
         let storage = storage(inputs[0].dtype)
             .ok_or_else(|| fail(self.op, "use FP32, FP16 or BF16 for Drift GPU execution"))?;
         let descriptor = self.geometry(layout, storage)?;
-        let routes = self.routes(&inputs[2], layout)?;
+        let routes = routes(self.op, &inputs[2], layout)?;
         if !output.is_contiguous() || !output.device.is_host_accessible() {
             return Err(fail(self.op, "bind a dense host-accessible output"));
         }
         output.validate()?;
         let mut sources = Vec::with_capacity(3);
         if layout.k != 0 {
-            sources.push(WordInput::new(self.input_bytes(&inputs[0], "X")?));
-            sources.push(WordInput::new(self.input_bytes(&inputs[1], "weights")?));
+            sources.push(WordInput::new(input_bytes(self.op, &inputs[0], "X")?));
+            sources.push(WordInput::new(input_bytes(self.op, &inputs[1], "weights")?));
         }
         if layout.bias {
-            sources.push(WordInput::new(self.input_bytes(&inputs[3], "bias")?));
+            sources.push(WordInput::new(input_bytes(self.op, &inputs[3], "bias")?));
         }
         let pointers: Vec<_> = std::iter::once(routes.as_ptr().cast())
             .chain(sources.iter().map(|input| input.as_ptr().cast()))
