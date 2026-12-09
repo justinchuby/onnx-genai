@@ -569,7 +569,9 @@ fn rms_norm_into(
         axis,
         ..
     } = *geometry;
-    if crate::kernels::simd_normalize::scale_shape_is_exact_identity(x_shape, axis, scale_shape) {
+    // A contiguous suffix containing all normalized axes can vary by group
+    // without requiring per-element multidimensional broadcast indexing.
+    if scale_shape.len() >= x_shape.len() - axis && x_shape.ends_with(scale_shape) {
         for g in 0..groups {
             let base = g * norm_size;
             let slice = &x[base..base + norm_size];
@@ -578,11 +580,12 @@ fn rms_norm_into(
             if let Some(stat) = stats.next() {
                 *stat = inv_rms;
             }
+            let scale_base = base % scale.len();
             crate::kernels::simd_normalize::normalize_and_scale(
                 slice,
                 &mut y[base..base + norm_size],
                 inv_rms,
-                scale,
+                &scale[scale_base..scale_base + norm_size],
             );
         }
     } else {
