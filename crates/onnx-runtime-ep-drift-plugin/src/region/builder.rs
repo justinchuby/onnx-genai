@@ -22,16 +22,18 @@ type Handle = *mut ffi::NxrtDriftBuilder;
 pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,
+    needs_gles_log: bool,
 }
 
 impl Api {
-    pub(crate) fn new(primitive: drift::Api) -> Result<Self> {
+    pub(crate) fn new(primitive: drift::Api, backend_name: &str) -> Result<Self> {
         let device = drift::Device::open_device(primitive.clone(), 0)?;
         let subgroup =
             device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
         Ok(Self {
             primitive,
             subgroup,
+            needs_gles_log: backend_name == "opengl_es",
         })
     }
 
@@ -303,6 +305,13 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn unary(&mut self, input: Value, operation: UnaryPrimitive) -> Result<Value> {
+        if self.api.needs_gles_log && matches!(operation, UnaryPrimitive::Log) {
+            return self.named_shader(
+                [(c"src", input)],
+                input.shape,
+                crate::unary_shader::GLES_LOG,
+            );
+        }
         let unary = entry(self.api.table().unary, "unary")?;
         self.value("unary", input.shape, |handle, out, error| {
             // SAFETY: the operand belongs to this builder and the operation is ABI-typed.
@@ -2593,6 +2602,7 @@ MAIN_FUNCTION($0) {
         table.compile = Some(compile);
         Api {
             primitive: drift::Api::from_test_table(table),
+            needs_gles_log: false,
             subgroup: false,
         }
     }

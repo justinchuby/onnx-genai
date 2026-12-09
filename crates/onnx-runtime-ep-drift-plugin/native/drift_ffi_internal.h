@@ -145,8 +145,6 @@ NxrtDriftStatus CastWords(NxrtDriftBuilder *, NxrtDriftValue, int32_t, uint32_t,
                           NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus ValueDesc(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftTensorDesc *,
                           NxrtDriftError);
-ml_drift::TensorHandle LowerLog(ml_drift::GpuModelBuilder &, const ml_drift::TensorHandle &,
-                               const ml_drift::GpuInfo &);
 ml_drift::TensorHandle ImportI64Words(ml_drift::GpuModelBuilder &, const ml_drift::TensorHandle &);
 ml_drift::TensorHandle ConvertFloat16Words(ml_drift::GpuModelBuilder &,
     const ml_drift::TensorHandle &, int32_t, bool, bool);
