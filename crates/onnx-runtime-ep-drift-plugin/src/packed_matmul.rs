@@ -534,6 +534,38 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+fn short_subgroup_projection(columns: usize, blocks: usize, dot: &str) -> String {
+    // One SIMD group writes a vec4. Give each of its four columns eight
+    // adjacent lanes so independent columns execute in parallel.
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int part = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int column = slice * 4 + part / 8;
+  int first_block = part % 8;
+  const int last_block = {blocks};
+  const int step = 8;
+  float total = 0.0f;
+  if (column < {columns}) {{
+    {dot}
+  }}
+  total += ucl::SubGroupShuffleDown(total, 4u);
+  total += ucl::SubGroupShuffleDown(total, 2u);
+  total += ucl::SubGroupShuffleDown(total, 1u);
+  float4 result;
+  result.x = ucl::SubGroupBroadcast(total, 0u);
+  result.y = ucl::SubGroupBroadcast(total, 8u);
+  result.z = ucl::SubGroupBroadcast(total, 16u);
+  result.w = ucl::SubGroupBroadcast(total, 24u);
+  if (part == 0) args.output.Write(result, row, 0, slice);
+}}
+"#
+    )
+}
+
 pub(super) fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
     let delta = packed_shader::widen_half(
         "delta",
@@ -852,15 +884,18 @@ pub(super) mod parallel {
                 let down_blocks = middle / block;
                 let down_partials = down_blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
                 let down_subgroup =
-                    rows == 1 && down_partials > 1 && api.add_subgroup_shader.is_some();
+                    rows == 1 && down_blocks >= 4 && api.add_subgroup_shader.is_some();
                 let bank_offset = self.bytes - down.n * down.row_bytes;
                 let dot = if down.weights == DataType::Uint8 {
                     q8_bank(bytes, down.row_bytes, bank_offset, "column")
                 } else {
                     half_bank(down.weights, down.k, bank_offset, "column")
                 };
-                let down_shader =
-                    projection_shader(down.n, down_blocks, down_partials, down_subgroup, &dot);
+                let down_shader = if down_subgroup && down_blocks <= 8 {
+                    short_subgroup_projection(down.n, down_blocks, &dot)
+                } else {
+                    projection_shader(down.n, down_blocks, down_partials, down_subgroup, &dot)
+                };
                 let gate_shader = match stage {
                     ProjectionStage::SwiGlu(stage) => {
                         swiglu_shader(middle, offsets[stage.gate], offsets[stage.up])
