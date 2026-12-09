@@ -15717,15 +15717,16 @@ extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
   return nxrt_drift_run_mapped(graph, inputs, outputs, nullptr, error, error_size);
 }
 
-extern "C" int nxrt_drift_run_mapped(
+static int RunGraph(
     NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
-    const NxrtDriftInputMapping *mapping, char *error, size_t error_size) {
+    const NxrtDriftInputMapping *mapping, size_t fill_index,
+    NxrtDriftFillInput fill, void *context, char *error, size_t error_size) {
   try {
     if (!graph || !inputs || !outputs) {
       throw std::invalid_argument("Invalid ML Drift run arguments");
     }
     for (size_t i = 0; i < graph->inputs.size(); ++i) {
-      if (!inputs[i])
+      if (!inputs[i] && !(fill && i == fill_index))
         throw std::invalid_argument("Null ML Drift input");
     }
     for (size_t i = 0; i < graph->outputs.size(); ++i) {
@@ -15737,6 +15738,20 @@ extern "C" int nxrt_drift_run_mapped(
                     !mapping->base || !mapping->bytes)) {
       throw std::invalid_argument("Invalid immutable ML Drift input mapping");
     }
+    std::vector<const void *> filled_inputs;
+    if (fill) {
+      if (fill_index >= graph->inputs.size())
+        throw std::invalid_argument("ML Drift fill input index is outside the graph ports");
+      const auto &port = graph->input_ports[fill_index];
+      const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
+      auto *storage = graph->backend->WritableInput(port, graph->inputs[fill_index], bytes);
+      if (!storage) return 2;
+      filled_inputs.assign(inputs, inputs + graph->inputs.size());
+      if (fill(context, storage, bytes) != 0)
+        throw std::runtime_error("ML Drift input fill callback rejected the graph buffer");
+      filled_inputs[fill_index] = storage;
+      inputs = filled_inputs.data();
+    }
     graph->backend->RunMapped(graph->input_ports, graph->output_ports,
                               graph->inputs, graph->outputs, inputs, outputs,
                               mapping);
@@ -15745,6 +15760,23 @@ extern "C" int nxrt_drift_run_mapped(
     SetError(error, error_size, failure.what());
     return 1;
   }
+}
+
+extern "C" int nxrt_drift_run_mapped(
+    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    const NxrtDriftInputMapping *mapping, char *error, size_t error_size) {
+  return RunGraph(graph, inputs, outputs, mapping, 0, nullptr, nullptr, error, error_size);
+}
+
+extern "C" int nxrt_drift_run_filled(
+    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
+    size_t error_size) {
+  if (!fill) {
+    SetError(error, error_size, "ML Drift graph input fill callback is null");
+    return 1;
+  }
+  return RunGraph(graph, inputs, outputs, nullptr, input_index, fill, context, error, error_size);
 }
 
 struct NxrtDriftSharedTensor {

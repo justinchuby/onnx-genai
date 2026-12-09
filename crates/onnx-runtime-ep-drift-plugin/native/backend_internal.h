@@ -52,6 +52,10 @@ public:
                          const NxrtDriftInputMapping *) {
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
+  // Borrow the exact logical storage under the caller's graph run lock.
+  virtual void *WritableInput(const TensorPort &, ml_drift::ValueId, size_t) {
+    return nullptr;
+  }
 };
 
 // Each shared library links exactly one implementation of CreateBackend.

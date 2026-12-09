@@ -2,9 +2,13 @@
 
 mod shader;
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    ffi::c_void,
+    mem::MaybeUninit,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use onnx_runtime_ep_api::{
@@ -25,6 +29,7 @@ use super::{
 
 const MAX_BATCH_BYTES: usize = 64 << 20;
 const MAX_BATCH_ROUTES: usize = 8;
+const FILL_UNSUPPORTED: i32 = 2;
 const OP: Op = Op::GroupedMatMul { transposed: true };
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +123,55 @@ struct PackedGrouped {
     compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
 }
 
+struct SelectedExperts<'a> {
+    bank: &'a [u8],
+    experts: &'a [i32],
+    expert_bytes: usize,
+}
+
+impl SelectedExperts<'_> {
+    fn copy_to(&self, destination: &mut [MaybeUninit<u8>]) -> bool {
+        if destination.len() != self.experts.len() * self.expert_bytes {
+            return false;
+        }
+        for (chunk, &expert) in destination
+            .chunks_exact_mut(self.expert_bytes)
+            .zip(self.experts)
+        {
+            let start = expert as usize * self.expert_bytes;
+            let Some(source) = self.bank.get(start..start + self.expert_bytes) else {
+                return false;
+            };
+            // SAFETY: both slices cover one complete expert and are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source.as_ptr(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+        }
+        true
+    }
+}
+
+unsafe extern "C" fn fill_selected_experts(
+    context: *mut c_void,
+    destination: *mut c_void,
+    bytes: usize,
+) -> i32 {
+    // SAFETY: Run invokes the callback synchronously with an exclusive span
+    // from the live graph and the caller's SelectedExperts context.
+    let experts = unsafe { &*context.cast::<SelectedExperts<'_>>() };
+    let destination = unsafe { std::slice::from_raw_parts_mut(destination.cast(), bytes) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        experts.copy_to(destination)
+    })) {
+        Ok(true) => 0,
+        _ => 1,
+    }
+}
+
 impl Kernel for PackedGrouped {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let layout = packed_group_layout(&self.metadata, inputs, outputs)?;
@@ -169,19 +223,9 @@ impl Kernel for PackedGrouped {
                 let token = (first + offset) / layout.selections;
                 route_slots.extend([slot as i32, (token - first_token) as i32]);
             }
-            let mut selected_bytes = Vec::new();
-            selected_bytes
-                .try_reserve_exact(selected.len() * self.expert_bytes)
-                .map_err(|error| {
-                    invalid(format_args!("allocate selected expert staging: {error}"))
-                })?;
-            for expert in selected {
-                let byte = expert as usize * self.expert_bytes;
-                selected_bytes.extend_from_slice(&weights[byte..byte + self.expert_bytes]);
-            }
-
+            let selected_bytes = selected.len() * self.expert_bytes;
             let token_count = end_token - first_token;
-            let key = [chunk.len(), selected_bytes.len(), token_count];
+            let key = [chunk.len(), selected_bytes, token_count];
             let graph = match compiled.as_ref() {
                 Some((cached, graph)) if *cached == key => graph,
                 _ => {
@@ -190,7 +234,7 @@ impl Kernel for PackedGrouped {
                         &self.backend.builder_api,
                         [1, 1, token_count as i32, layout.k as i32],
                         [1, 1, 1, 2 * rows],
-                        [1, 1, 1, (selected_bytes.len() / 4) as i32],
+                        [1, 1, 1, (selected_bytes / 4) as i32],
                         [1, 1, rows, layout.n as i32],
                         &self.shader,
                     )?;
@@ -206,11 +250,15 @@ impl Kernel for PackedGrouped {
                 }
             };
             let activation_words = WordInput::new(activation_rows);
-            let weight_words = WordInput::new(&selected_bytes);
-            let pointers = [
+            let mut experts = SelectedExperts {
+                bank: weights,
+                experts: &selected,
+                expert_bytes: self.expert_bytes,
+            };
+            let mut pointers = [
                 activation_words.as_ptr().cast(),
                 route_slots.as_ptr().cast(),
-                weight_words.as_ptr().cast(),
+                std::ptr::null(),
             ];
             let mut error = [0; 1024];
             // SAFETY: the buffers match the compiled tensors and the output subspan
@@ -218,10 +266,49 @@ impl Kernel for PackedGrouped {
             unsafe {
                 let destination = output.data_ptr_mut::<u8>().add(first * layout.n * 4);
                 with_word_output(destination, chunk.len() * layout.n * 4, |destination| {
+                    let outputs = [destination.cast()];
+                    if let Some(run_filled) = graph.backend.run_filled {
+                        let status = run_filled(
+                            graph.handle.as_ptr(),
+                            pointers.as_ptr(),
+                            outputs.as_ptr(),
+                            2,
+                            fill_selected_experts,
+                            std::ptr::from_mut(&mut experts).cast(),
+                            error.as_mut_ptr(),
+                            error.len(),
+                        );
+                        match status {
+                            0 => return Ok(()),
+                            FILL_UNSUPPORTED => {}
+                            _ => {
+                                return Err(diagnostic(
+                                    "fill packed routed projection input",
+                                    &error,
+                                ));
+                            }
+                        }
+                    }
+                    let mut staging = Vec::<u32>::new();
+                    staging
+                        .try_reserve_exact(selected_bytes / 4)
+                        .map_err(|error| {
+                            invalid(format_args!("allocate selected expert staging: {error}"))
+                        })?;
+                    // The reserved word storage covers the packed input. Run
+                    // reads it only after copy_to initializes every byte.
+                    let buffer =
+                        std::slice::from_raw_parts_mut(staging.as_mut_ptr().cast(), selected_bytes);
+                    if !experts.copy_to(buffer) {
+                        return Err(invalid(
+                            "selected expert staging does not match the compiled buffer",
+                        ));
+                    }
+                    pointers[2] = staging.as_ptr().cast();
                     let status = (graph.backend.run)(
                         graph.handle.as_ptr(),
                         pointers.as_ptr(),
-                        [destination.cast()].as_ptr(),
+                        outputs.as_ptr(),
                         error.as_mut_ptr(),
                         error.len(),
                     );

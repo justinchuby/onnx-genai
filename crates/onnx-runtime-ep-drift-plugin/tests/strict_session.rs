@@ -268,8 +268,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
         } else {
             [0, 2]
         };
-        for (rows, route_dtype) in [(1, DataType::Int32), (3, DataType::Int64)] {
-            let (groups, selections, columns, k) = (4, 3, 5, 2 * block);
+        for (rows, route_dtype, columns) in [
+            (1, DataType::Int32, 5),
+            (3, DataType::Int64, 5),
+            // The two distinct experts exceed the Metal direct-fill threshold.
+            (1, DataType::Int32, 257),
+        ] {
+            let (groups, selections, k) = (4, 3, 2 * block);
             let mut packed = vec![0u8; groups * columns * k / block * block_bytes];
             for (index, chunk) in packed.chunks_exact_mut(block_bytes).enumerate() {
                 for (i, byte) in chunk.iter_mut().enumerate() {
@@ -332,7 +337,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 .attributes
                 .insert("transB".into(), Attribute::Int(1));
             graph.insert_node(projection);
-            if rows == 1 {
+            if rows == 1 && columns == 5 {
                 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
                 use onnx_runtime_ir::quantized_grouped::recognize_packed;
                 use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
