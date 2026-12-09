@@ -656,7 +656,7 @@ fn cell(
     peepholes: Option<Value>,
     stage: CellStage,
 ) -> Result<(Value, Option<Value>)> {
-    use mldrift_sys::v3 as ffi;
+    use mldrift_sys::v4 as ffi;
     use std::fmt::Write;
     let shape = prev.shape();
     let descriptor = |name: &'static std::ffi::CStr| ffi::NxrtDriftShaderOutputV1 {

@@ -562,32 +562,6 @@ NxrtDriftStatus FullyConnected(NxrtDriftBuilder *builder, NxrtDriftValue input,
   });
 }
 
-NxrtDriftStatus CastWords(NxrtDriftBuilder *builder, NxrtDriftValue input,
-                          int32_t elements, uint32_t format, uint32_t unpack,
-                          NxrtDriftValue *out, NxrtDriftError error) {
-  return Emit(builder, out, error, [&](auto &context, auto &graph) {
-    Require(elements > 0 && format >= 1 && format <= 3 && unpack <= 1,
-            "Drift word cast requires a positive extent, a supported format, and direction 0 or 1");
-    const auto &value = Value(context, input);
-    const auto extent = value.tensor_desc.GetBHWCShape();
-    const auto dtype = value.tensor_desc.GetDataType();
-    if (format == 3) {
-      Require(unpack && dtype == DataType::kInt32 &&
-                  elements <= kIndexLimit / 4 &&
-                  extent == BHWC(1, 1, elements, 2),
-              "Drift INT64 word import requires INT32 storage with shape [1,1,N,2] and unpack direction");
-      return ImportI64Words(graph, value);
-    }
-    const std::array<int32_t, 4> flat{1, 1, 1, elements};
-    Shape(flat.data());
-    const int32_t words = (elements - 1) / 2 + 1;
-    Require(extent == BHWC(1, 1, 1, unpack ? words : elements) &&
-                dtype == (unpack ? DataType::kInt32 : DataType::kFloat32),
-            "Drift FP16 or BF16 word cast requires a flat input of the declared storage and extent");
-    return ConvertFloat16Words(graph, value, elements, format == 2, unpack != 0);
-  });
-}
-
 NxrtDriftStatus ValueDesc(NxrtDriftBuilder *builder, NxrtDriftValue value,
                           NxrtDriftTensorDesc *out, NxrtDriftError error) {
   return Guard(error, [&] {

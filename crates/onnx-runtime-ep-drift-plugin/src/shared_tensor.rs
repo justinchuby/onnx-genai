@@ -6,7 +6,7 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use mldrift_sys::v3::NxrtDriftSharedTensor;
+use mldrift_sys::v4::NxrtDriftSharedTensor;
 use onnx_runtime_ir::{DataType, checked_expected_bytes};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -42,7 +42,7 @@ impl SharedBackend {
             .map_err(|error| invalid(error.to_string()))?
             .ok_or_else(|| {
                 invalid(format!(
-                    "Drift backend '{}' lacks nxrt_drift_api_v3; rebuild the matching backend",
+                    "Drift backend '{}' lacks nxrt_drift_api_v4; rebuild the matching backend",
                     path.display()
                 ))
             })?;

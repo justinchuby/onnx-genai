@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
 
-use mldrift_sys::v3 as ffi;
+use mldrift_sys::v4 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::super::lowering_binary::{ElementwiseOperation, Operation, expand_left};
@@ -45,11 +45,7 @@ impl Api {
         self.table().shader.is_some()
     }
 
-    pub(crate) fn supports_packed_cast(&self) -> bool {
-        self.table().cast_words.is_some()
-    }
-
-    fn table(&self) -> &ffi::NxrtDriftApiV3 {
+    fn table(&self) -> &ffi::NxrtDriftApiV4 {
         self.primitive.table()
     }
 }
@@ -57,7 +53,7 @@ impl Api {
 fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
     function.ok_or_else(|| {
         invalid(format!(
-            "backend omits {name}; rebuild the Drift v3 backend"
+            "backend omits {name}; rebuild the Drift v4 backend"
         ))
     })
 }
@@ -427,14 +423,10 @@ impl<'a> Builder<'a> {
                 invalid("INT64 input exceeds word cast capacity; use a smaller tensor")
             })?;
         let input = self.word_input([1, 1, count, 2])?;
-        let cast_words = entry(self.api.table().cast_words, "cast_words")?;
-        let result = self.value(
-            "cast INT64 words to FP32",
+        let result = self.named_shader(
+            [(c"source", input)],
             [1, 1, count, 1],
-            |handle, out, error| {
-                // SAFETY: input is the two-word tensor just created in this builder.
-                unsafe { cast_words(handle, input.id, count, 3, 1, out, error) }
-            },
+            super::word_cast_shader::I64_TO_F32,
         )?;
         self.reshape(result, output)
     }
@@ -743,7 +735,7 @@ impl<'a> Builder<'a> {
         let ends: Shape = std::array::from_fn(|axis| {
             let step = slice.steps[axis];
             if step < 0 {
-                // The planner validates the last selected index. v3 expects
+                // The planner validates the last selected index. v4 expects
                 // the normalized exclusive end, including -1 at index zero.
                 slice.starts[axis] + step * (slice.output[axis] - 1) - 1
             } else {
@@ -1252,32 +1244,40 @@ impl Builder<'_> {
         format: WordFormat,
         unpack: bool,
     ) -> Result<Value> {
-        let cast_words = entry(self.api.table().cast_words, "cast_words")?;
-        let width = if unpack { elements } else { (elements + 1) / 2 };
-        let scalar = if unpack {
-            ffi::NXRT_DRIFT_FFI_F32
+        let words = elements
+            .checked_sub(1)
+            .filter(|&last| last >= 0)
+            .map(|last| last / 2 + 1)
+            .ok_or_else(|| invalid("packed FP16/BF16 cast requires a positive element count"))?;
+        let (source_width, source_storage, width, output_storage) = if unpack {
+            (
+                words,
+                ffi::NXRT_DRIFT_FFI_I32,
+                elements,
+                ShaderStorage::Float32,
+            )
         } else {
-            ffi::NXRT_DRIFT_FFI_I32
+            (
+                elements,
+                ffi::NXRT_DRIFT_FFI_F32,
+                words,
+                ShaderStorage::Int32,
+            )
         };
-        self.typed_value(
-            "cast packed float16 words",
+        if input.shape != [1, 1, 1, source_width] || input.scalar != source_storage {
+            return Err(invalid(format!(
+                "packed FP16/BF16 cast expected a flat input of width {source_width} and storage {source_storage}, got {:?} and storage {}",
+                input.shape, input.scalar
+            )));
+        }
+        let (grid, source) = super::word_cast_shader::packed(width, format, unpack);
+        self.single_shader(
+            &[(c"src", input)],
             [1, 1, 1, width],
-            scalar,
-            |handle, out, error| {
-                // SAFETY: the source is owned by the builder. The primitive
-                // validates its dtype and extent before conversion.
-                unsafe {
-                    cast_words(
-                        handle,
-                        input.id,
-                        elements,
-                        format as u32,
-                        u32::from(unpack),
-                        out,
-                        error,
-                    )
-                }
-            },
+            output_storage,
+            Some(grid),
+            [0; 3],
+            &source,
         )
     }
 }
@@ -2170,7 +2170,6 @@ mod tests {
         Elementwise(u32, u32, u32),
         Concat(u32, Vec<u32>),
         InputWords(Shape),
-        CastWords(u32),
         FullyConnected(u32, u32, Vec<f32>),
         BatchedMatMul(u32, u32),
         NamedShader(Vec<(u32, Vec<u8>)>, Shape),
@@ -2421,29 +2420,6 @@ MAIN_FUNCTION($0) {
         0
     }
 
-    unsafe extern "C" fn cast_words(
-        h: Handle,
-        id: u32,
-        count: i32,
-        _: u32,
-        _: u32,
-        out: *mut u32,
-        _: ffi::NxrtDriftError,
-    ) -> ffi::NxrtDriftStatus {
-        // SAFETY: the mock is live and the fixture casts INT64 into this FP32 port.
-        unsafe {
-            record(
-                h,
-                out,
-                ffi::NxrtDriftTensorDesc {
-                    bhwc: [1, 1, count, 1],
-                    scalar: ffi::NXRT_DRIFT_FFI_F32,
-                },
-                Event::CastWords(id),
-            )
-        }
-    }
-
     unsafe extern "C" fn fully_connected(
         h: Handle,
         id: u32,
@@ -2580,7 +2556,7 @@ MAIN_FUNCTION($0) {
 
     fn mock_api() -> Api {
         // SAFETY: the generated table contains only optional function pointers.
-        let mut table: ffi::NxrtDriftApiV3 = unsafe { std::mem::zeroed() };
+        let mut table: ffi::NxrtDriftApiV4 = unsafe { std::mem::zeroed() };
         table.open_device = Some(open_device);
         table.release_device = Some(release_device);
         table.create_builder = Some(create);
@@ -2591,7 +2567,6 @@ MAIN_FUNCTION($0) {
         table.transpose = Some(transpose);
         table.tile = Some(tile);
         table.binary = Some(elementwise);
-        table.cast_words = Some(cast_words);
         table.fully_connected = Some(fully_connected);
         table.matmul = Some(batched_matmul);
         table.shader = Some(named_shader);
@@ -2707,7 +2682,7 @@ MAIN_FUNCTION($0) {
                 *events.borrow(),
                 [
                     Event::InputWords([1, 1, 2, 2]),
-                    Event::CastWords(0),
+                    Event::NamedShader(vec![(0, b"source".to_vec())], [1, 1, 2, 1]),
                     Event::Reshape(1, [1, 1, 1, 2]),
                     Event::FullyConnected(2, 3, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
                     Event::Outputs(vec![(3, [1, 1, 1, 3])]),

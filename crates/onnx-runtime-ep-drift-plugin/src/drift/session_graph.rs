@@ -1,4 +1,4 @@
-//! A v3 executable whose complete device state is exclusively moved by Session.
+//! A v4 executable whose complete device state is exclusively moved by Session.
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
