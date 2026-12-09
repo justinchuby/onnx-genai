@@ -232,15 +232,6 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size);
 
-// Comparisons take two FP32 inputs. Logical operators take INT32 predicate
-// lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.
-// Integer operations and FP32 remainders take and write raw INT32 words. Select bits 8 and 9
-// mark 64-bit pairs and signed arithmetic, and bits 10-11 encode log2(byte width)
-// for shifts and remainders. All shapes are positive BHWC in wire words.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
-                         const int32_t *output, char *error, size_t error_size);
-
 // Integer codes and optional zero points use signed INT32 wire lanes.
 // lower < upper selects quantization and specifies its saturation bounds.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

@@ -308,7 +308,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn tile(&mut self, input: Value, output: Shape) -> Result<Value> {
+    pub(crate) fn tile(&mut self, input: Value, output: Shape) -> Result<Value> {
         if input.shape == output {
             return Ok(input);
         }
@@ -484,14 +484,14 @@ impl<'a> Builder<'a> {
         self.shader(inputs, &descriptors, Some(grid), [0; 3], source)
     }
 
-    pub(crate) fn named_shader<const N: usize>(
+    pub(crate) fn named_shader<'name>(
         &mut self,
-        inputs: [(&CStr, Value); N],
+        inputs: impl AsRef<[(&'name CStr, Value)]>,
         output: Shape,
         source: &str,
     ) -> Result<Value> {
         self.single_shader(
-            &inputs,
+            inputs.as_ref(),
             output,
             ShaderStorage::Float32,
             None,
@@ -500,14 +500,21 @@ impl<'a> Builder<'a> {
         )
     }
 
-    pub(crate) fn named_word_shader<const N: usize>(
+    pub(crate) fn named_word_shader<'name>(
         &mut self,
-        inputs: [(&CStr, Value); N],
+        inputs: impl AsRef<[(&'name CStr, Value)]>,
         output: Shape,
         grid: Option<[i32; 3]>,
         source: &str,
     ) -> Result<Value> {
-        self.single_shader(&inputs, output, ShaderStorage::Int32, grid, [0; 3], source)
+        self.single_shader(
+            inputs.as_ref(),
+            output,
+            ShaderStorage::Int32,
+            grid,
+            [0; 3],
+            source,
+        )
     }
 
     fn single_shader(

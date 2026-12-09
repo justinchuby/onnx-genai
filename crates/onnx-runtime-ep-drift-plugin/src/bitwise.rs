@@ -1,13 +1,16 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic, select_shape};
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    select_shader::{self, Operation, Words},
+    select_shape,
+};
 
 pub(super) struct Bitwise {
     code: u32,
@@ -141,10 +144,10 @@ impl Bitwise {
         })
     }
 
-    fn compile(&self, backend: &Arc<Backend>, encoding: u32) -> Result<DeviceGraph> {
+    fn compile(&self, backend: &Arc<Backend>, words: Words) -> Result<DeviceGraph> {
         // A 64-bit element occupies two adjacent integer channels. Both
         // words receive the same bitwise operation and broadcast together.
-        let paired = encoding & 256 != 0;
+        let paired = words.width == 8;
         let to_words = |mut shape: [i32; 4]| {
             shape[3] *= if paired { 2 } else { 1 };
             shape
@@ -156,20 +159,13 @@ impl Bitwise {
             .map(to_words)
             .collect::<Vec<_>>();
         let output = to_words(self.output);
-        let mut error = [0; 1024];
-        // SAFETY: the descriptors represent validated, nonempty word shapes.
-        let handle = unsafe {
-            (backend.compile_select)(
-                encoding,
-                inputs.as_ptr().cast(),
-                output.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
         Ok(DeviceGraph {
-            handle: NonNull::new(handle)
-                .ok_or_else(|| diagnostic("compile bitwise operation", &error))?,
+            handle: select_shader::compile(
+                &backend.builder_api,
+                Operation::Words(words),
+                &inputs,
+                output,
+            )?,
             backend: Arc::clone(backend),
         })
     }
@@ -178,7 +174,7 @@ impl Bitwise {
 struct BitwiseKernel {
     spec: Bitwise,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<(u32, DeviceGraph)>>,
+    compiled: Mutex<Option<(Words, DeviceGraph)>>,
 }
 
 impl Kernel for BitwiseKernel {
@@ -215,21 +211,21 @@ impl Kernel for BitwiseKernel {
             return Err(invalid());
         }
         let paired = width == 8;
-        let mut encoding = self.spec.code | (u32::from(paired) << 8);
-        if output.dtype == DataType::Float32 {
-            encoding += 2;
-        } else if self.spec.code >= 19 {
-            encoding |= u32::from(is_signed(output.dtype)) << 9;
-            encoding |= width.ilog2() << 10;
-        }
+        let words = Words {
+            code: self.spec.code
+                + if output.dtype == DataType::Float32 {
+                    2
+                } else {
+                    0
+                },
+            width,
+            signed: is_signed(output.dtype),
+        };
         let mut cached = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift bitwise graph cache lock is poisoned".into())
         })?;
-        if cached
-            .as_ref()
-            .is_none_or(|(current, _)| *current != encoding)
-        {
-            *cached = Some((encoding, self.spec.compile(&self.backend, encoding)?));
+        if cached.as_ref().is_none_or(|(current, _)| *current != words) {
+            *cached = Some((words, self.spec.compile(&self.backend, words)?));
         }
         let (_, graph) = cached.as_ref().expect("bitwise graph was compiled above");
         let mut staged_inputs = Vec::new();
