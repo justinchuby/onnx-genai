@@ -147,6 +147,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
         let NativeDecodeDevice::Plugin {
             library,
             registration_name,
+            session_options,
             provider_name,
             require_full_graph: true,
             dimension_overrides: base_dimensions,
@@ -177,6 +178,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
                 provider_name,
                 true,
                 Arc::clone(&cpu),
+                session_options.clone(),
             )
             .context("initialize strict external KV plugin")?,
         );
@@ -474,6 +476,7 @@ mod tests {
         let device = NativeDecodeDevice::Plugin {
             library: "unused-plugin-library".into(),
             registration_name: None,
+            session_options: Default::default(),
             provider_name: "test-provider".into(),
             require_full_graph: true,
             dimension_overrides: vec![],

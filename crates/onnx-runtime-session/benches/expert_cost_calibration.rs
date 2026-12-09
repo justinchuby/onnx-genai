@@ -843,6 +843,7 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
             "mlx_expert_calibration",
             "mlx",
             host.clone(),
+            Default::default(),
         )?);
         let (cpu, target) = if c.arm == "cpu" {
             (ExpertCostEstimate::new(0, 0), ExpertCostEstimate::new(1, 1))

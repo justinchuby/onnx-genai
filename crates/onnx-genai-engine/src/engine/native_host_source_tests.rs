@@ -314,6 +314,7 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
                 native_device: Some(NativeDecodeDevice::Plugin {
                     library: library.clone(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: "cold-source-admission-test".into(),
                     require_full_graph: false,
                     dimension_overrides: Vec::new(),

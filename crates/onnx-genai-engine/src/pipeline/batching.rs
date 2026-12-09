@@ -806,8 +806,8 @@ fn validate_ownership_slices(
         for parent in 0..parent_count {
             let start = usize::try_from(level.offsets[parent]).expect("validated offset");
             let end = usize::try_from(level.offsets[parent + 1]).expect("validated offset");
-            for unit in start..end {
-                let owner = level.owners[unit];
+            for (offset, &owner) in level.owners[start..end].iter().enumerate() {
+                let unit = start + offset;
                 let actual =
                     usize::try_from(owner).map_err(|_| BatchContractError::OwnerOutsideLevel {
                         component: component.into(),

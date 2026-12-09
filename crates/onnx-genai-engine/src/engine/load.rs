@@ -5490,6 +5490,7 @@ fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
     let mut device = crate::NativeDecodeDevice::Plugin {
         library: "not-loaded.dylib".into(),
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "SelectedPlugin".into(),
         require_full_graph: false,
         dimension_overrides: vec![],

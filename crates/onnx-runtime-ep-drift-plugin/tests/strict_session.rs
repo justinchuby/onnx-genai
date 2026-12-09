@@ -6996,6 +6996,7 @@ fn check_matrix_fp64_cpu_fallback(
         "ml_drift",
         device,
         cpu,
+        Default::default(),
     )?);
     let f64_tensor = |shape: &[usize], data: &[f64]| {
         let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -7237,6 +7238,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
             "ml_drift",
             device,
             cpu.clone(),
+            Default::default(),
         )
     };
     let target = Tensor::from_raw(
@@ -7494,6 +7496,7 @@ fn check_verified_onnax_attention_model_bytes(
             "ml_drift",
             device,
             cpu,
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7677,6 +7680,7 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7803,6 +7807,7 @@ fn check_verified_onnax_centered_pullback(
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7935,6 +7940,7 @@ fn check_verified_onnax_masked_implicit(
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -8114,6 +8120,7 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -9760,6 +9767,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -16709,6 +16717,7 @@ fn strict_session() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             cpu,
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );

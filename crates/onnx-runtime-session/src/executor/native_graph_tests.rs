@@ -1143,9 +1143,15 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
     let host = provider(Arc::new(WeightStore::new()));
-    let ep =
-        crate::PluginExecutionProvider::new(path.into(), None, "mlx_test", "mlx", host.clone())
-            .unwrap();
+    let ep = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx_test",
+        "mlx",
+        host.clone(),
+        Default::default(),
+    )
+    .unwrap();
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 29);
     let rows = graph.intern_symbol("expert_rows");
@@ -1315,37 +1321,150 @@ fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_matches_unfused_reference() {
-    check_whole_packed_moe(false, false, None);
+    check_whole_packed_moe(false, false, None, Default::default());
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_reuses_fixed_encoded_banks() {
-    check_whole_packed_moe(true, false, None);
+    check_whole_packed_moe(true, false, None, Default::default());
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_recovers_capture_after_prefill() {
-    check_whole_packed_moe(false, true, None);
+    check_whole_packed_moe(false, true, None, Default::default());
 }
 
 #[test]
 #[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
 fn mlx_whole_packed_moe_fixed_bank_latency_sample() {
-    check_whole_packed_moe(true, false, Some(64));
+    check_whole_packed_moe(true, false, Some(64), Default::default());
 }
 
 #[test]
 #[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
 fn mlx_whole_packed_moe_mutable_bank_latency_sample() {
-    check_whole_packed_moe(false, false, Some(64));
+    check_whole_packed_moe(false, false, Some(64), Default::default());
+}
+
+fn plugin_config_test_graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 21);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    graph
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and actual Apple GPU"]
+fn mlx_plugin_receives_cold_session_options() {
+    let options = onnx_runtime_ep_api::abi::PluginSessionOptions::new([
+        ("ep.mlx.enable_compile".into(), "0".into()),
+        ("ep.mlx.cache_limit_bytes".into(), "0".into()),
+    ])
+    .unwrap();
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the actual MLX library");
+    // SAFETY: the test explicitly selects the production plugin image.
+    let library =
+        unsafe { onnx_runtime_ep_api::abi::PluginLibrary::open(std::path::Path::new(&path)) }
+            .unwrap()
+            .with_session_config(options.clone());
+    let frozen = onnx_runtime_ir::FrozenGraph::build(plugin_config_test_graph()).unwrap();
+    let view = frozen.view();
+    let claims = onnx_runtime_ep_api::abi::OrtGraphView::new(&view)
+        .query_plugin_capabilities(&library, None, None)
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].node_ids, [NodeId(0)]);
+    check_whole_packed_moe(false, false, None, options);
+}
+
+#[test]
+#[ignore = "requires the production MLX plugin library"]
+fn mlx_plugin_rejects_invalid_cold_configuration() {
+    use onnx_runtime_ep_api::abi::{OrtGraphView, PluginLibrary, PluginSessionOptions};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the actual MLX library");
+    let options =
+        PluginSessionOptions::new([("ep.mlx.cache_limit_bytes".into(), "invalid".into())]).unwrap();
+    let graph = plugin_config_test_graph();
+    // SAFETY: the test explicitly selects the production native plugin.
+    let library = unsafe { PluginLibrary::open(std::path::Path::new(&path)) }
+        .unwrap()
+        .with_session_config(options.clone());
+    let frozen = onnx_runtime_ir::FrozenGraph::build(graph.clone()).unwrap();
+    let view = frozen.view();
+    let error = OrtGraphView::new(&view)
+        .query_plugin_capabilities(&library, None, None)
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("ep.mlx.cache_limit_bytes")
+            && message.contains("nonnegative decimal byte count"),
+        "{message}"
+    );
+    let cpu =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    for strict in [false, true] {
+        let ep = crate::PluginExecutionProvider::new(
+            path.clone().into(),
+            None,
+            "mlx",
+            "mlx",
+            cpu.clone(),
+            options.clone(),
+        )
+        .unwrap();
+        let ep = if strict {
+            ep.without_cpu_fallback()
+        } else {
+            ep
+        };
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(ep))
+            .build()
+            .err()
+            .expect("invalid EP configuration must fail even when CPU op fallback is allowed");
+        let message = error.to_string();
+        assert!(
+            message.contains("ep.mlx.cache_limit_bytes")
+                && message.contains("nonnegative decimal byte count"),
+            "{message}"
+        );
+    }
+    let ep = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx",
+        "mlx",
+        cpu,
+        Default::default(),
+    )
+    .unwrap()
+    .without_cpu_fallback();
+    let mut healthy = crate::InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(Arc::new(ep))
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let output = healthy.run(&[("x", &input)]).unwrap();
+    assert_eq!(
+        output[0].to_vec_f32(),
+        [4.],
+        "rejected configuration must not poison a new session"
+    );
 }
 
 fn check_whole_packed_moe(
     fixed_banks: bool,
     dynamic_tokens: bool,
     measured_samples: Option<usize>,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     let fixture = fixture_banks(
@@ -1465,9 +1584,16 @@ fn check_whole_packed_moe(
         Arc::new(ExecutionResources::new(domain, scopes).unwrap())
     };
     let ep = Arc::new(
-        crate::PluginExecutionProvider::new(path.into(), None, "mlx_whole_moe", "mlx", host)
-            .unwrap()
-            .without_cpu_fallback(),
+        crate::PluginExecutionProvider::new(
+            path.into(),
+            None,
+            "mlx_whole_moe",
+            "mlx",
+            host,
+            session_options,
+        )
+        .unwrap()
+        .without_cpu_fallback(),
     );
     let mut reference =
         crate::InferenceSession::from_graph(unfused_reference(&reference_graph, fixture.banks))

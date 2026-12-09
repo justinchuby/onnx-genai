@@ -239,6 +239,7 @@ fn mlx_engine_controlflow_kv_snapshot_matches_history_dependent_oracle() -> anyh
     exercise(NativeDecodeDevice::Plugin {
         library: library.into(),
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),

@@ -43,6 +43,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
     let device = NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
@@ -146,6 +147,7 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         "shared_semantic_plugin",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )?);
     let build = |path: &Path| {
         InferenceSession::builder()

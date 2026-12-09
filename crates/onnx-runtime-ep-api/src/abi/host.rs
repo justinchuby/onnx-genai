@@ -1354,6 +1354,8 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         GetErrorMessage: Some(host_get_error_message),
         ReleaseStatus: Some(host_release_status),
         GetEpApi: Some(host_get_ep_api),
+        HasSessionConfigEntry: Some(super::session_options::has_entry),
+        GetSessionConfigEntry: Some(super::session_options::get_entry),
         GetExecutionProviderApi: Some(super::resources::get_api),
         GetOnnxTypeFromTypeInfo: Some(host_get_onnx_type_from_type_info),
         CastTypeInfoToTensorInfo: Some(host_cast_type_info_to_tensor_info),
@@ -3091,6 +3093,13 @@ unsafe extern "C" fn host_kernel_context_get_output(
         *out = (value as *mut HostOrtValue).cast::<ort::OrtValue>();
     }
     ptr::null_mut()
+}
+
+// A stable opaque CPU Host-device identity. Native plugins receive Host tensors;
+// accelerator discovery and contexts remain owned by their explicit backend.
+static CPU_HOST_DEVICE: u8 = 0;
+pub(super) fn cpu_hardware_device() -> *const ort::OrtHardwareDevice {
+    (&CPU_HOST_DEVICE as *const u8).cast()
 }
 
 unsafe extern "C" fn host_hardware_device_type(

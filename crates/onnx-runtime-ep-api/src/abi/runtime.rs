@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
 use std::ptr;
 use std::sync::{
     Arc, Mutex,
@@ -35,13 +34,48 @@ unsafe impl Send for PluginRuntime {}
 unsafe impl Sync for PluginRuntime {}
 
 impl PluginRuntime {
-    pub(super) fn load(library_path: &Path, registration_name: Option<&CStr>) -> Result<Self> {
-        // SAFETY: the caller explicitly selected this trusted native plugin.
-        let library = unsafe { super::PluginLibrary::open(library_path) }?;
-        Self::load_from_library(&library, registration_name)
+    pub(super) fn load_from_library(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        let library_path = &library.path;
+        let mut runtime = Self::create_factory(library, registration_name)?;
+        // Native calls expose Host tensors. The selected plugin owns its own
+        // accelerator context; advertise only the actual CPU Host device here.
+        // Never claim a device count with null arrays or invent GPU hardware.
+        let hardware = [super::host::cpu_hardware_device()];
+        let metadata = [ptr::null()];
+        // SAFETY: the aligned arrays, immutable options and EP out-pointer
+        // remain live for this synchronous CreateEp call.
+        let status = unsafe {
+            let create_ep = (*runtime.factory)
+                .CreateEp
+                .ok_or_else(|| EpError::EpLoadFailed {
+                    path: library_path.to_path_buf(),
+                    reason: "OrtEpFactory.CreateEp is null; use a complete plugin EP factory"
+                        .into(),
+                })?;
+            create_ep(
+                runtime.factory,
+                hardware.as_ptr(),
+                metadata.as_ptr(),
+                hardware.len(),
+                library.session_options.as_ort(),
+                ptr::null(),
+                &mut runtime.ep,
+            )
+        };
+        check_status(library_path, "OrtEpFactory.CreateEp", status)?;
+        if runtime.ep.is_null() {
+            return Err(EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason: "OrtEpFactory.CreateEp returned a null EP; check plugin Host-device support and session options".into(),
+            });
+        }
+        Ok(runtime)
     }
 
-    pub(super) fn load_from_library(
+    fn create_factory(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
@@ -110,37 +144,11 @@ impl PluginRuntime {
                 ),
             });
         }
-        let mut ep: *mut ort::OrtEp = ptr::null_mut();
-        // SAFETY: The factory pointer came from the plugin and CreateEp writes
-        // the out-pointer before returning a null status.
-        let status = unsafe {
-            let create_ep = (*factory).CreateEp.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEpFactory.CreateEp is null; fix by using a complete plugin EP factory"
-                    .into(),
-            })?;
-            create_ep(
-                factory,
-                ptr::null(),
-                ptr::null(),
-                1,
-                ptr::null(),
-                ptr::null(),
-                &mut ep,
-            )
-        };
-        check_status(library_path, "OrtEpFactory.CreateEp", status)?;
-        if ep.is_null() {
-            return Err(EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEpFactory.CreateEp returned a null EP; fix by checking plugin device requirements and options".into(),
-            });
-        }
         Ok(Self {
             path: library_path.to_path_buf(),
             lib,
             factory,
-            ep,
+            ep: ptr::null_mut(),
             release_factory,
             compute_infos: Vec::new(),
             initializer_owners: Vec::new(),
@@ -153,7 +161,8 @@ impl Drop for PluginRuntime {
         // SAFETY: Release callbacks belong to the plugin objects this runtime
         // owns, and the dynamic library is still loaded while they run.
         unsafe {
-            if !self.compute_infos.is_empty()
+            if !self.ep.is_null()
+                && !self.compute_infos.is_empty()
                 && let Some(release_infos) = (*self.ep).ReleaseNodeComputeInfos
             {
                 release_infos(
@@ -162,7 +171,9 @@ impl Drop for PluginRuntime {
                     self.compute_infos.len(),
                 );
             }
-            if let Some(release_ep) = (*self.factory).ReleaseEp {
+            if !self.ep.is_null()
+                && let Some(release_ep) = (*self.factory).ReleaseEp
+            {
                 release_ep(self.factory, self.ep);
             }
             if let Some(release_factory) = &self.release_factory {
@@ -422,5 +433,61 @@ impl Kernel for PluginCompiledKernel {
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, unix))]
+mod factory_release_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(C)]
+    struct Factory {
+        api: ort::OrtEpFactory,
+        order: AtomicUsize,
+    }
+    unsafe extern "C" fn release_ep(factory: *mut ort::OrtEpFactory, _ep: *mut ort::OrtEp) {
+        let factory = unsafe { &*factory.cast::<Factory>() };
+        factory.order.store(
+            factory.order.load(Ordering::SeqCst) * 10 + 1,
+            Ordering::SeqCst,
+        );
+    }
+    unsafe extern "C" fn release_factory(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus {
+        let factory = unsafe { &*factory.cast::<Factory>() };
+        factory.order.store(
+            factory.order.load(Ordering::SeqCst) * 10 + 2,
+            Ordering::SeqCst,
+        );
+        ptr::null_mut()
+    }
+
+    #[test]
+    fn failed_ep_creation_releases_factory_and_live_ep_precedes_factory_release() {
+        for live_ep in [false, true] {
+            // SAFETY: all vtable pointer fields are Option function pointers;
+            // zero initializes their valid None representation.
+            let mut factory = Factory {
+                api: unsafe { std::mem::zeroed() },
+                order: AtomicUsize::new(0),
+            };
+            factory.api.ReleaseEp = Some(release_ep);
+            let mut ep: ort::OrtEp = unsafe { std::mem::zeroed() };
+            let library: libloading::Library = libloading::os::unix::Library::this().into();
+            let runtime = PluginRuntime {
+                path: Default::default(),
+                lib: super::super::code::NativeCodeImage::new(library),
+                factory: &mut factory.api,
+                ep: if live_ep { &mut ep } else { ptr::null_mut() },
+                release_factory: Some(release_factory),
+                compute_infos: vec![],
+                initializer_owners: vec![],
+            };
+            drop(runtime);
+            assert_eq!(
+                factory.order.load(Ordering::SeqCst),
+                if live_ep { 12 } else { 2 }
+            );
+        }
     }
 }

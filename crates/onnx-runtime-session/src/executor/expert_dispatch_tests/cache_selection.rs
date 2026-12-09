@@ -707,9 +707,16 @@ fn hardware_session(
     let device = std::env::var("NXRT_HYBRID_MOE_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let name = std::env::var("NXRT_HYBRID_MOE_TEST_PROVIDER").unwrap_or_else(|_| "ml_drift".into());
     let plugin = Arc::new(
-        crate::PluginExecutionProvider::new(path, None, &name, &device, host.clone())
-            .unwrap()
-            .without_cpu_fallback(),
+        crate::PluginExecutionProvider::new(
+            path,
+            None,
+            &name,
+            &device,
+            host.clone(),
+            Default::default(),
+        )
+        .unwrap()
+        .without_cpu_fallback(),
     );
     let observation = Arc::new(Observation::default());
     let target = Arc::new(Target {

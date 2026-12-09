@@ -1039,6 +1039,7 @@ fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
     policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "test-plugin".into(),
         require_full_graph: false,
         dimension_overrides: vec![],

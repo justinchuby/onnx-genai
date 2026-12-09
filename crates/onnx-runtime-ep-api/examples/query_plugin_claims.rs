@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::path::PathBuf;
 
-use onnx_runtime_ep_api::abi::OrtGraphView;
+use onnx_runtime_ep_api::abi::{OrtGraphView, PluginLibrary};
 use onnx_runtime_ir::FrozenGraph;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,6 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let graph = FrozenGraph::build(model_graph)?;
     let graph_view = graph.view();
     let view = OrtGraphView::new(&graph_view);
+    // SAFETY: the user explicitly selected this native plugin.
+    let plugin = unsafe { PluginLibrary::open(&plugin) }?;
     let claims =
         view.query_plugin_capabilities(&plugin, registration_name.as_deref(), Some(&resolver))?;
 
