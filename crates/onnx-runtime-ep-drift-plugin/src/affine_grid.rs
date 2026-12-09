@@ -1,18 +1,14 @@
 //! Shape-specialized FP32 AffineGrid for 2-D and 3-D sampling.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, word_grid},
+};
 
 pub(super) struct AffineGrid {
     align_corners: bool,
@@ -141,25 +137,32 @@ impl Kernel for GridKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: dimensions passed checked GPU limits and the diagnostic buffer is live.
-                let handle = unsafe {
-                    (self.backend.compile_affine_grid)(
-                        geometry[0],
-                        geometry[1],
-                        depth,
-                        height,
-                        width,
-                        i32::from(self.spec.align_corners),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let grid = word_grid(grid_count);
+                let source = SHADER
+                    .replace("GRID_X", &grid[0].to_string())
+                    .replace("GRID_Y", &grid[1].to_string())
+                    .replace("SPATIAL_RANK", &rank.to_string())
+                    .replace("SPATIAL_WIDTH", &width.to_string())
+                    .replace("SPATIAL_HEIGHT", &height.to_string())
+                    .replace("SPATIAL_DEPTH", &depth.to_string())
+                    .replace(
+                        "ALIGN_CORNERS",
+                        &i32::from(self.spec.align_corners).to_string(),
+                    );
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let theta = builder.float_input([1, 1, 1, theta_count as i32])?;
+                let grid_value = builder.named_shader_grid(
+                    [(c"theta", theta)],
+                    [1, 1, 1, grid_count as i32],
+                    Some(grid),
+                    &source,
+                )?;
+                let handle = builder.finish(&[grid_value])?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile AffineGrid", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -208,3 +211,43 @@ impl Kernel for GridKernel {
         Ok(())
     }
 }
+
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= GRID_X || y >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + y) * GRID_X + x;
+  if (slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int point = index / SPATIAL_RANK;
+    int row = index % SPATIAL_RANK;
+    int matrix_stride = SPATIAL_RANK * (SPATIAL_RANK + 1);
+    int volume = SPATIAL_WIDTH * SPATIAL_HEIGHT * SPATIAL_DEPTH;
+    int batch = point / volume;
+    int coefficient = batch * matrix_stride + row * (SPATIAL_RANK + 1);
+    float value = 0.0f;
+    for (int axis = 0; axis < SPATIAL_RANK; ++axis) {
+      int extent = SPATIAL_WIDTH;
+      if (axis == 1) extent = SPATIAL_HEIGHT;
+      if (axis == 2) extent = SPATIAL_DEPTH;
+      float position = ucl::Convert<float>(point % extent);
+      point /= extent;
+      float coordinate = 0.0f;
+      if (ALIGN_CORNERS == 0) {
+        coordinate = (2.0f * position + 1.0f) / ucl::Convert<float>(extent) - 1.0f;
+      } else if (extent > 1) {
+        coordinate = 2.0f * position / ucl::Convert<float>(extent - 1) - 1.0f;
+      }
+      float weight = args.theta.Read(0, 0, coefficient / 4)[coefficient % 4];
+      value += weight * coordinate;
+      ++coefficient;
+    }
+    result[lane] = value + args.theta.Read(0, 0, coefficient / 4)[coefficient % 4];
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

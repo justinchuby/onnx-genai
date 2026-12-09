@@ -1,17 +1,16 @@
 use std::{
     collections::BTreeMap,
-    ffi::{c_char, c_void},
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic, label_encoder};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, *const i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic, label_encoder,
+    numeric_lookup::{self, KeyMode},
+    region::builder::Builder,
+};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "ai.onnx.ml" && node.op_type == "OneHotEncoder" && opset >= 1
@@ -142,21 +141,21 @@ impl Kernel for OneHotEncoder {
             .lock()
             .map_err(|_| failure("compiled graph lock is poisoned"))?;
         if cached.as_ref().is_none_or(|(key, _)| *key != signature) {
-            // SAFETY: validated extents and the live array of four-word rows
-            // match the C compiler contract. The native graph copies the rows.
-            let handle = unsafe {
-                (self.backend.compile_one_hot_encoder)(
-                    elements,
-                    storage,
-                    self.categories as i32,
-                    self.rows.len() as i32,
-                    self.rows.as_ptr().cast(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            let mode = match input.dtype {
+                DataType::Float32 => KeyMode::TruncateFloat,
+                DataType::Int32 => KeyMode::SignExtend,
+                _ => KeyMode::Raw,
             };
-            let handle =
-                NonNull::new(handle).ok_or_else(|| diagnostic("compile OneHotEncoder", &error))?;
+            let key_words = if input.dtype == DataType::Int64 { 2 } else { 1 };
+            let mut builder = Builder::new(&self.backend.builder_api)?;
+            let input = builder.word_input([1, 1, elements, key_words])?;
+            let indices = numeric_lookup::emit(&mut builder, input, 1, mode, &self.rows)?;
+            let output = builder.named_shader(
+                [(c"indices", indices)],
+                [1, 1, elements, self.categories as i32],
+                SHADER,
+            )?;
+            let handle = builder.finish(&[output])?;
             *cached = Some((
                 signature,
                 DeviceGraph {
@@ -184,3 +183,16 @@ impl Kernel for OneHotEncoder {
         Ok(())
     }
 }
+
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 selection = args.indices.Read(x, 0, 0, 0);
+  float4 result = ucl::Init<float4>(0.0f);
+  int lane = selection.x - 4 * slice;
+  if (lane >= 0 && lane < 4) result[lane] = 1.0f;
+  args.output.Write(result, x, 0, slice, 0);
+}
+"#;

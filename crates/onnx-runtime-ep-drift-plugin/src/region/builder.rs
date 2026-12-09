@@ -170,23 +170,8 @@ impl<'a> Builder<'a> {
             scalar: ffi::NXRT_DRIFT_FFI_F32,
         };
         if let Some(pointer) = constant {
-            let bytes = elements(shape)
-                .and_then(|count| (count as usize).checked_mul(size_of::<f32>()))
-                .ok_or_else(|| invalid("FP32 constant exceeds the supported extent"))?;
-            let constant = entry(self.api.table().constant, "constant")?;
-            self.value("bind region constant", shape, |builder, out, error| {
-                // SAFETY: the caller proves the descriptor's full byte span is live.
-                unsafe {
-                    constant(
-                        builder,
-                        &descriptor,
-                        pointer.as_ptr().cast(),
-                        bytes,
-                        out,
-                        error,
-                    )
-                }
-            })
+            // SAFETY: the caller proves the full FP32 span is live.
+            unsafe { self.constant(descriptor, pointer.cast()) }
         } else {
             self.runtime_input(descriptor)
         }
@@ -202,6 +187,42 @@ impl<'a> Builder<'a> {
         let data = NonNull::from(data).cast::<f32>();
         // SAFETY: the checked slice covers the entire shape and the call copies it.
         unsafe { self.input(shape, Some(data)) }
+    }
+
+    pub(crate) fn word_constant(&mut self, shape: Shape, data: &[i32]) -> Result<Value> {
+        if elements(shape).map(|count| count as usize) != Some(data.len()) {
+            return Err(invalid(format!(
+                "INT32 constant shape {shape:?} does not match {} words",
+                data.len()
+            )));
+        }
+        let descriptor = ffi::NxrtDriftTensorDesc {
+            bhwc: shape,
+            scalar: ffi::NXRT_DRIFT_FFI_I32,
+        };
+        // SAFETY: the checked slice covers the entire shape and the call copies it.
+        unsafe { self.constant(descriptor, NonNull::from(data).cast()) }
+    }
+
+    /// Data must span the complete dense FP32 or INT32 descriptor.
+    unsafe fn constant(
+        &mut self,
+        descriptor: ffi::NxrtDriftTensorDesc,
+        data: NonNull<c_void>,
+    ) -> Result<Value> {
+        let bytes = elements(descriptor.bhwc)
+            .and_then(|count| (count as usize).checked_mul(size_of::<u32>()))
+            .ok_or_else(|| invalid("32-bit constant exceeds the supported extent"))?;
+        let constant = entry(self.api.table().constant, "constant")?;
+        self.typed_value(
+            "bind region constant",
+            descriptor.bhwc,
+            descriptor.scalar,
+            |builder, out, error| {
+                // SAFETY: caller provides the checked byte extent and the FFI copies it.
+                unsafe { constant(builder, &descriptor, data.as_ptr(), bytes, out, error) }
+            },
+        )
     }
 
     fn runtime_input(&mut self, descriptor: ffi::NxrtDriftTensorDesc) -> Result<Value> {
@@ -502,11 +523,21 @@ impl<'a> Builder<'a> {
         output: Shape,
         source: &str,
     ) -> Result<Value> {
+        self.named_shader_grid(inputs, output, None, source)
+    }
+
+    pub(crate) fn named_shader_grid<'name>(
+        &mut self,
+        inputs: impl AsRef<[(&'name CStr, Value)]>,
+        output: Shape,
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Value> {
         self.single_shader(
             inputs.as_ref(),
             output,
             ShaderStorage::Float32,
-            None,
+            grid,
             [0; 3],
             source,
         )

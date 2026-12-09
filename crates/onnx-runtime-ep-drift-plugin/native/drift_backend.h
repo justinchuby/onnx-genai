@@ -335,22 +335,6 @@ nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
                                const float *scale, const int32_t *imputation,
                                char *error, size_t error_size);
 
-// Dictionary rows contain key-low, key-high, value-low, value-high raw words.
-// Sorted keys precede the final row carrying the default value.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_label_encoder(int32_t elements, int32_t key_words,
-                                int32_t value_words, int32_t table_rows,
-                                int32_t canonical_float, const int32_t *table,
-                                char *error, size_t error_size);
-
-// Numeric OneHotEncoder uses the same sorted dictionary representation, with
-// the category column in value-low and a final unknown row carrying -1.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_one_hot_encoder(int32_t elements, int32_t storage,
-                                  int32_t categories, int32_t table_rows,
-                                  const int32_t *table, char *error,
-                                  size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_linear_regressor(int32_t rows, int32_t features, int32_t targets,
                                     int32_t storage, int32_t transform,
@@ -571,11 +555,6 @@ nxrt_drift_compile_grid_sample(const int32_t shape[5], int32_t points,
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
                          char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_affine_grid(int32_t batch, int32_t rank, int32_t depth,
-                              int32_t height, int32_t width, int32_t align_corners,
-                              char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
