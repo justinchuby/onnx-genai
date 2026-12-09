@@ -1,8 +1,4 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -10,9 +6,10 @@ use onnx_runtime_ir::{
     scatter::{ScatterReduction, validate_nd_index_type},
 };
 
-use super::{Backend, DeviceGraph, diagnostic, normalize_indices, words_per_element};
-
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic, normalize_indices, region::builder::word_shader,
+    words_per_element,
+};
 
 enum Indexing {
     Cache {
@@ -424,23 +421,25 @@ impl Kernel for ScatterKernel {
         let graph = match graph.as_ref() {
             Some((cached_count, graph)) if *cached_count == count => graph,
             _ => {
-                // SAFETY: element counts and reduction were validated at compilation time.
-                let handle = unsafe {
-                    (self.backend.compile_scatter_elements)(
-                        count,
-                        update_count.max(1),
-                        self.spec.reduction as i32,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let shape = [1, 1, 1, count];
+                let updates = [1, 1, 1, update_count.max(1)];
+                let source = scatter_source(self.spec.reduction)?;
+                let handle = word_shader(
+                    &self.backend.builder_api,
+                    [
+                        (c"data", shape),
+                        (c"values", updates),
+                        (c"heads", shape),
+                        (c"next", updates),
+                    ],
+                    shape,
+                    &source,
+                )?;
                 &graph
                     .insert((
                         count,
                         DeviceGraph {
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic(&format!("compile {}", self.spec.name), &error)
-                            })?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -475,3 +474,74 @@ impl Kernel for ScatterKernel {
         Ok(())
     }
 }
+
+fn scatter_source(reduction: ScatterReduction) -> Result<String> {
+    let mut source = START.to_owned();
+    match reduction {
+        ScatterReduction::None => source.push_str("        bits = update;\n"),
+        ScatterReduction::Add | ScatterReduction::Mul => {
+            let arithmetic = if reduction == ScatterReduction::Add {
+                '+'
+            } else {
+                '*'
+            };
+            source.push_str(&format!(
+                "        float value = ucl::Reinterpret<int, float>(bits) {arithmetic} ucl::Reinterpret<int, float>(update);\n        bits = ucl::Reinterpret<float, int>(value);\n"
+            ));
+        }
+        ScatterReduction::Max | ScatterReduction::Min => {
+            source.push_str(COMPARE);
+            let comparison = if reduction == ScatterReduction::Max {
+                '>'
+            } else {
+                '<'
+            };
+            source.push_str(&format!(
+                "          if (right {comparison} left) {{ bits = update; }}\n        }}\n"
+            ));
+        }
+        ScatterReduction::Mean => {
+            return Err(EpError::KernelFailed(
+                "ML Drift scatter does not support mean reduction".into(),
+            ));
+        }
+    }
+    source.push_str(END);
+    Ok(source)
+}
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = args.data.Read(0, 0, slice);
+  int4 starts = args.heads.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    if (slice * 4 + lane < args.output.Channels()) {
+      int index = starts[lane];
+      int bits = result[lane];
+      while (index >= 0) {
+        int4 packed_lanes = args.values.Read(0, 0, index / 4);
+        int update = packed_lanes[index % 4];
+"#;
+
+const COMPARE: &str = r#"
+        uint a = ucl::Reinterpret<int, uint>(bits);
+        uint b = ucl::Reinterpret<int, uint>(update);
+        if ((a & 0x7fffffffu) > 0x7f800000u || (b & 0x7fffffffu) > 0x7f800000u) {
+          bits = 2143289344;
+        } else {
+          float left = ucl::Reinterpret<int, float>(bits);
+          float right = ucl::Reinterpret<int, float>(update);
+"#;
+
+const END: &str = r#"
+        int4 links = args.next.Read(0, 0, index / 4);
+        index = links[index % 4];
+      }
+      result[lane] = bits;
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
