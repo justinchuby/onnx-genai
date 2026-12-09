@@ -1,6 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -8,14 +7,14 @@ use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape, as_static_shape};
 
 use super::{
-    Backend, DeviceGraph, diagnostic,
+    Backend, DeviceGraph,
+    block_fp_matmul::compile_fp4,
+    diagnostic,
     word_buffer::{WordInput, with_word_output},
 };
 
 const OP: &str = "MatMulBlockQuantizedFp4Weight";
 const MAX_ELEMENTS: usize = (i32::MAX - 7) as usize;
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == OP && opset == 1
@@ -224,22 +223,13 @@ impl Kernel for Fp4MatMul {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if cached == &geometry => graph,
             _ => {
-                // SAFETY: the initialized descriptor remains live throughout compilation.
-                let handle = unsafe {
-                    (self.backend.compile_block_fp4_matmul)(
-                        geometry.descriptor.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile_fp4(&self.backend.builder_api, geometry.descriptor)?;
                 &compiled
                     .insert((
                         geometry,
                         DeviceGraph {
                             backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic("compile MatMulBlockQuantizedFp4Weight", &error)
-                            })?,
+                            handle,
                         },
                     ))
                     .1

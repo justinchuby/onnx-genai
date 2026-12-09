@@ -233,18 +233,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_qmoe(const int32_t *dims, const float *activation,
                        const void *const immutable_banks[4], char *error, size_t error_size);
 
-// Block FP8 MatMul accepts packed 16-bit activations, raw E4M3FN weight words,
-// FP32 block scales, optional FP32 activation scale and optional packed bias.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_block_fp8_matmul(const int32_t geometry[5], char *error,
-                                   size_t error_size);
-
-// MatMulNBits consumes packed little-endian words, FP32 scales, and optional
-// packed zero points, INT32 group indices and FP32 bias in that order.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_matmul_nbits(const int32_t geometry[6], char *error,
-                               size_t error_size);
-
 // RotaryEmbedding receives FP32 activation and caches, followed by optional
 // INT32 position indices already validated against the cache length.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -429,10 +417,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_softmax(
     int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t logarithmic,
     char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
-                                   size_t error_size);
 
 // AttentionVJP geometry[8] uses bit 0 for causality and bit 1 for verified
 // exporter dV arithmetic.
