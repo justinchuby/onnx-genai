@@ -224,10 +224,8 @@ struct Backend {
     compile_einsum: einsum::Compile,
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
-    compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
-    cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     run_mapped: Option<RunMapped>,
     run_filled: Option<RunFilled>,
@@ -334,9 +332,6 @@ impl Backend {
                 compile_quantized_conv: *library
                     .get(b"nxrt_drift_compile_quantized_conv")
                     .map_err(symbol_error)?,
-                compile_affine_quantization: *library
-                    .get(b"nxrt_drift_compile_affine_quantization")
-                    .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
                     .map_err(symbol_error)?,
@@ -426,9 +421,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
-                    .map_err(symbol_error)?,
-                cast_numeric: *library
-                    .get(b"nxrt_drift_compile_numeric_cast")
                     .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 run_mapped: library
@@ -3953,20 +3945,38 @@ impl NumericCastKernel {
         source: DataType,
         target: DataType,
     ) -> Result<Box<dyn Kernel>> {
-        let mut error = [0; 1024];
-        // SAFETY: count and the type pair were validated before compilation.
-        let handle = unsafe {
-            (backend.cast_numeric)(
-                count,
-                source as i32,
-                target as i32,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let mut builder = region::builder::Builder::new(&backend.builder_api)?;
+        let packed = |dtype| match dtype {
+            DataType::Float16 => Some(region::builder::WordFormat::Float16),
+            DataType::BFloat16 => Some(region::builder::WordFormat::BFloat16),
+            _ => None,
         };
+        let result = if source == DataType::Int32 {
+            let shape = [1, 1, 1, count];
+            let input = builder.word_input(shape)?;
+            builder.named_shader(
+                [(c"input", input)],
+                shape,
+                r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 value = args.input.Read(0, 0, slice);
+  float4 converted;
+  for (int lane = 0; lane < 4; ++lane) {
+    converted[lane] = ucl::Convert<float>(value[lane]);
+  }
+  args.output.Write(converted, 0, 0, slice);
+}
+"#,
+            )?
+        } else {
+            builder.flat_float_input(count, packed(source))?
+        };
+        let handle = builder.finish_flat_float(result, count, packed(target))?;
         Ok(Box::new(Self {
             graph: DeviceGraph {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                handle,
                 backend: Arc::clone(backend),
             },
             shape,

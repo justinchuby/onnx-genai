@@ -223,18 +223,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
-// Gather from a row-major FP32 matrix along the row axis. Indices use
-// contiguous int32 storage and must already be normalized into [0, rows).
-// When immutable_data is supplied, the compiled graph owns the table and
-// takes only the indices as a runtime input.
-// Integer codes and optional zero points use signed INT32 wire lanes.
-// lower < upper selects quantization and specifies its saturation bounds.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t scale[4],
-                             int32_t axis, int32_t block, int32_t zero,
-                                      int32_t lower, int32_t upper,
-                             char *error, size_t error_size);
-
 // MatMulInteger takes widened INT32 codes and zero points and emits INT32 accumulators.
 // The batch map pairs left and right batch indices for each output batch.
 // Nonzero output bounds select QLinearMatMul with three scales and an output zero point.
@@ -323,10 +311,6 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
                                         const int32_t *sequence_lengths,
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
-                                char *error, size_t error_size);
 
 // Shape-preserving preprocessing over a flattened feature matrix. Storage is
 // FP32, INT32, or little-endian INT64; only Binarizer preserves integer output.

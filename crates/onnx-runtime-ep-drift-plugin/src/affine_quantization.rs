@@ -1,5 +1,4 @@
 use std::{
-    ffi::{c_char, c_void},
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -7,19 +6,7 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
 
-use super::{Backend, DeviceGraph, bhwc, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
+use super::{Backend, DeviceGraph, bhwc, diagnostic, region::builder::Builder};
 
 pub(super) struct AffineQuantization {
     opset: u64,
@@ -170,23 +157,37 @@ impl AffineQuantization {
                 self.name()
             ))
         })?;
-        let mut error = [0; 1024];
-        // SAFETY: both shape arrays have four entries and remain live during compilation.
-        let handle = unsafe {
-            (backend.compile_affine_quantization)(
-                input.as_ptr(),
-                self.scale_wire.as_ptr(),
-                self.axis,
-                self.block,
-                i32::from(self.zero),
-                bounds.0,
-                bounds.1,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let code = if self.quantize {
+            builder.float_input(input)?
+        } else {
+            builder.word_input(input)?
         };
+        let scale = builder.float_input(self.scale_wire)?;
+        let mut inputs = vec![(c"code", code), (c"scale", scale)];
+        if self.zero {
+            inputs.push((c"zero", builder.word_input(self.scale_wire)?));
+        }
+        let mut chunks = vec![START];
+        if self.zero {
+            chunks.push(ZERO_POINT);
+        }
+        chunks.push(if self.quantize { QUANTIZE } else { DEQUANTIZE });
+        chunks.push(END);
+        let source = chunks
+            .concat()
+            .replace("args.axis", &self.axis.to_string())
+            .replace("args.block", &self.block.to_string())
+            .replace("LOWER_BOUND", &format!("({})", bounds.0))
+            .replace("UPPER_BOUND", &format!("({})", bounds.1));
+        let result = if self.quantize {
+            builder.named_word_shader(&inputs, input, None, &source)?
+        } else {
+            builder.named_shader(&inputs, input, &source)?
+        };
+        let handle = builder.finish(&[result])?;
         Ok(DeviceGraph {
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic(self.name(), &error))?,
+            handle,
             backend: Arc::clone(backend),
         })
     }
@@ -535,3 +536,62 @@ impl Kernel for DynamicQuantizeKernel {
         Ok(())
     }
 }
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+int linear = ucl::GetGlobalId<0>();
+int b = linear % args.output.Batch();
+int x = linear / args.output.Batch();
+int y = ucl::GetGlobalId<1>();
+int s = ucl::GetGlobalId<2>();
+if (x >= args.output.Width() || y >= args.output.Height() ||
+    s >= args.output.Slices()) return;
+int sb = b;
+int sx = x;
+int sy = y;
+if (args.axis == 0) { sb = sb / args.block; }
+if (args.axis == 1) { sy = sy / args.block; }
+if (args.axis == 2) { sx = sx / args.block; }
+if (args.scale.Batch() == 1) { sb = 0; }
+if (args.scale.Height() == 1) { sy = 0; }
+if (args.scale.Width() == 1) { sx = 0; }
+args.code::type codes = args.code.Read(x, y, s, b);
+args.output::type result = args.output::zero_value;
+for (int lane = 0; lane < 4; ++lane) {
+  int channel = s * 4 + lane;
+  if (channel < args.output.Channels()) {
+    int sc = channel;
+    if (args.axis == 3) { sc = sc / args.block; }
+    if (args.scale.Channels() == 1) { sc = 0; }
+    float4 scales = args.scale.Read(sx, sy, sc / 4, sb);
+    int offset = 0;
+"#;
+
+const ZERO_POINT: &str = r#"
+    args.zero::type zero = args.zero.Read(sx, sy, sc / 4, sb);
+    offset = zero[sc % 4];
+"#;
+
+const QUANTIZE: &str = r#"
+    float quotient = codes[lane] / scales[sc % 4];
+    uint magnitude = ucl::Reinterpret<float, uint>(quotient) & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) { quotient = 0.0f; }
+    float bounded = clamp(quotient, ucl::Convert<float>(LOWER_BOUND - offset),
+                          ucl::Convert<float>(UPPER_BOUND - offset));
+    float integral = floor(bounded);
+    float fraction = bounded - integral;
+    bool odd = (ucl::Convert<int>(integral) & 1) != 0;
+    if (fraction > 0.5f || (fraction == 0.5f && odd)) { integral += 1.0f; }
+    result[lane] = ucl::Convert<int>(integral) + offset;
+"#;
+
+const DEQUANTIZE: &str = r#"
+    result[lane] = ucl::Convert<float>(codes[lane] - offset) * scales[sc % 4];
+"#;
+
+const END: &str = r#"
+  }
+}
+args.output.Write(result, x, y, s, b);
+}
+"#;
