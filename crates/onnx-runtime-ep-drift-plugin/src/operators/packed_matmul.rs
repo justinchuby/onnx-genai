@@ -272,9 +272,8 @@ impl Kernel for PackedMatMul {
         let fill =
             self.immutable_weights && mapping.is_none() && self.backend.supports_filled_run();
         let standard_tile = WEIGHT_TILE_BYTES / row_bytes;
-        let resident_decode = fill
-            && rows == 1
-            && (2..=MAX_RESIDENT_DECODE_TILES).contains(&n.div_ceil(standard_tile));
+        let resident_decode =
+            fill && rows == 1 && n.div_ceil(standard_tile) <= MAX_RESIDENT_DECODE_TILES;
         // Use wider mapped tiles only for one-dispatch decode. Keep each
         // tile aligned to the Metal input vector so it can borrow the mapping.
         let mapped_decode = self.immutable_weights
@@ -292,7 +291,7 @@ impl Kernel for PackedMatMul {
         let tile_count = n.div_ceil(column_tile);
         // A single-row graph can preserve each immutable column tile while
         // prefill continues to reuse its two transient graph slots.
-        let keep_decode_tiles = resident_decode && tile_count > 1;
+        let keep_decode_tiles = resident_decode;
         if keep_decode_tiles {
             compiled.decode.resize_with(tile_count, || None);
         }
@@ -1161,7 +1160,7 @@ MAIN_FUNCTION($0) {{
         Ok(Box::new(ParallelPackedMatMul {
             geometry: Geometry::parse(node)?,
             backend,
-            compiled: Mutex::new([None, None]),
+            compiled: Mutex::new([None, None, None]),
             immutable_weights: false,
         }))
     }
@@ -1169,7 +1168,7 @@ MAIN_FUNCTION($0) {{
     struct ParallelPackedMatMul {
         geometry: Geometry,
         backend: Arc<Backend>,
-        compiled: Mutex<[Option<CompiledTile>; 2]>,
+        compiled: Mutex<[Option<CompiledTile>; 3]>,
         immutable_weights: bool,
     }
 
@@ -1265,7 +1264,13 @@ MAIN_FUNCTION($0) {{
                         count * depth * 4,
                     )
                 });
-                let slot = &mut compiled[usize::from(count != ROW_TILE)];
+                // A prefill tail can have one row too, but only decode retains its dedicated slot.
+                let slot =
+                    if rows == 1 && self.immutable_weights && self.backend.supports_filled_run() {
+                        &mut compiled[2]
+                    } else {
+                        &mut compiled[usize::from(count != ROW_TILE)]
+                    };
                 if slot.as_ref().is_none_or(|tile| tile.dimensions[0] != count) {
                     *slot = Some(geometry.compile(&self.backend, count, columns)?);
                 }
