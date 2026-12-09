@@ -57,7 +57,7 @@ builder_functions! {
     elementwise: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
     add_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const c_char, usize, *mut c_char, usize) -> u32,
     finalize: unsafe extern "C" fn(Handle, *const Value, usize, *mut c_char, usize) -> Handle,
-    concat: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
+    concat: unsafe extern "C" fn(Handle, *const u32, usize, u32, *mut c_char, usize) -> u32,
     softmax: Unary,
     reduce_mean: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     rms_normalization: unsafe extern "C" fn(Handle, u32, f32, *mut c_char, usize) -> u32,
@@ -171,6 +171,24 @@ impl<'a> Builder<'a> {
                     }
                     None => (api.input)(builder, shape.as_ptr(), error, capacity),
                 }
+            }
+        })
+    }
+
+    fn concat(&mut self, inputs: &[Value], output: Shape, axis: usize) -> Result<Value> {
+        let ids: Vec<u32> = inputs.iter().map(|value| value.id).collect();
+        let api = self.api;
+        self.value("concat", output, |handle, error, capacity| {
+            // SAFETY: these IDs belong to this builder and their slice is live for the call.
+            unsafe {
+                (api.concat)(
+                    handle,
+                    ids.as_ptr(),
+                    ids.len(),
+                    axis as u32,
+                    error,
+                    capacity,
+                )
             }
         })
     }
@@ -626,6 +644,22 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void
     };
     let output = [1, batch, rows, columns];
     let result = builder.dynamic_matmul(left, right, output)?;
+    builder.finish(&[result])
+}
+
+pub(crate) fn concat(
+    api: &Api,
+    inputs: &[Shape],
+    output: Shape,
+    axis: usize,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let inputs = inputs
+        .iter()
+        // SAFETY: runtime inputs have no bound constant storage.
+        .map(|&shape| unsafe { builder.input(shape, None) })
+        .collect::<Result<Vec<_>>>()?;
+    let result = builder.concat(&inputs, output, axis)?;
     builder.finish(&[result])
 }
 
@@ -1614,10 +1648,7 @@ impl Command {
                         left.shape, right.shape
                     )));
                 }
-                builder.value("concat", output, |handle, error, capacity| {
-                    // SAFETY: both operands belong to this builder and the axis is valid.
-                    unsafe { (api.concat)(handle, left.id, right.id, axis as u32, error, capacity) }
-                })
+                builder.concat(&[left, right], output, axis as usize)
             }
             Self::Softmax | Self::Rms => {
                 if left.shape != output {
@@ -1772,6 +1803,7 @@ mod tests {
         Transpose(u32, Shape),
         Tile(u32, Shape),
         Elementwise(u32, u32, u32),
+        Concat(u32, Vec<u32>),
         InputWords(Shape),
         CastWords(u32),
         FullyConnected(u32, u32, Vec<f32>),
@@ -1922,6 +1954,19 @@ MAIN_FUNCTION($0) {
     ) -> u32 {
         // SAFETY: the mock builder handle is still live.
         unsafe { record(h, Event::Elementwise(primitive, left, right)) }
+    }
+
+    unsafe extern "C" fn concat_mock(
+        h: Handle,
+        ids: *const u32,
+        count: usize,
+        axis: u32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: the builder borrows the IDs for this call.
+        let ids = unsafe { std::slice::from_raw_parts(ids, count) };
+        unsafe { record(h, Event::Concat(axis, ids.to_vec())) }
     }
 
     unsafe extern "C" fn finalize(
@@ -2112,7 +2157,7 @@ MAIN_FUNCTION($0) {
             elementwise,
             add_gpu_operation: shader,
             finalize,
-            concat: elementwise,
+            concat: concat_mock,
             softmax: unary,
             reduce_mean: reduce,
             rms_normalization: rms,

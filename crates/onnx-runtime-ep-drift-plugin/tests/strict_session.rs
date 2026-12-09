@@ -18723,6 +18723,35 @@ fn strict_session() -> anyhow::Result<()> {
     }
     println!("PASS: strict FP32 KV Concat for empty and populated past");
 
+    let mut concat = Graph::new();
+    concat.opset_imports.insert(String::new(), 14);
+    let mut ports = Vec::new();
+    let parts = [
+        ("left", Tensor::from_f32(&[1, 2], &[1., 2.])?),
+        ("empty", Tensor::from_f32(&[0, 2], &[])?),
+        ("middle", Tensor::from_f32(&[1, 2], &[3., 4.])?),
+        ("right", Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?),
+    ];
+    for (name, part) in &parts {
+        let port =
+            concat.create_named_value(*name, DataType::Float32, static_shape([part.shape[0], 2]));
+        concat.add_input(port);
+        ports.push(Some(port));
+    }
+    let output = concat.create_named_value("output", DataType::Float32, static_shape([4, 2]));
+    concat.add_output(output);
+    let mut node = Node::new(NodeId(0), "Concat", ports, vec![output]);
+    node.attributes
+        .insert("axis".into(), onnx_runtime_ir::Attribute::Int(0));
+    concat.insert_node(node);
+    let feeds = parts.each_ref().map(|(name, part)| (*name, part));
+    let actual = build(concat)?.run(&feeds)?;
+    anyhow::ensure!(
+        actual[0].shape == [4, 2] && actual[0].to_vec_f32() == [1., 2., 3., 4., 5., 6., 7., 8.],
+        "incorrect strict variadic FP32 Concat with an empty middle input"
+    );
+    println!("PASS: strict variadic FP32 Concat with an empty middle input");
+
     let mut reshape = Graph::new();
     reshape.opset_imports.insert(String::new(), 14);
     let data = reshape.create_named_value("data", DataType::Float32, static_shape([2, 3]));
