@@ -316,8 +316,7 @@ impl Kernel for PackedMatMul {
                     let output = [1, 1, row_count as i32, columns as i32];
                     let handle = if self.matrix.weights == DataType::Uint8 {
                         let api = &self.backend.builder_api;
-                        let subgroup =
-                            row_count == 1 && partials > 1 && api.add_subgroup_shader.is_some();
+                        let subgroup = row_count == 1 && partials > 1 && api.supports_subgroup();
                         let source =
                             shader(columns, k / block, bytes, row_bytes, partials, subgroup);
                         if subgroup {
@@ -877,7 +876,7 @@ pub(super) mod parallel {
             let blocks = self.depth / block;
             let partials = blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
             let api = &backend.builder_api;
-            let subgroup = rows == 1 && partials > 1 && api.add_subgroup_shader.is_some();
+            let subgroup = rows == 1 && partials > 1 && api.supports_subgroup();
             let banks = &self.banks[..self.banks.len() - usize::from(self.stage.is_some())];
             let parallel_columns: usize = banks.iter().map(|bank| bank.n).sum();
             let source = if banks.iter().all(|bank| bank.weights == DataType::Uint8) {
@@ -926,8 +925,7 @@ pub(super) mod parallel {
                 let middle = down.k;
                 let down_blocks = middle / block;
                 let down_partials = down_blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
-                let down_subgroup =
-                    rows == 1 && down_blocks >= 4 && api.add_subgroup_shader.is_some();
+                let down_subgroup = rows == 1 && down_blocks >= 4 && api.supports_subgroup();
                 let bank_offset = self.bytes - down.n * down.row_bytes;
                 let dot = if down.weights == DataType::Uint8 {
                     q8_bank(bytes, down.row_bytes, bank_offset, "column")

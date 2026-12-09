@@ -1,7 +1,7 @@
 # Browser WebGPU integration test
 
 This test launches a production native Drift backend with a browser-owned WebGPU
-device. It executes an FP32 Add through the backend ABI and checks its exact
+device. It executes an FP32 Add through the v2 primitive ABI and checks its exact
 output, queue submission, and asynchronous GPU readback. Use a browser with an
 available hardware WebGPU adapter. The backend rejects fallback adapters.
 

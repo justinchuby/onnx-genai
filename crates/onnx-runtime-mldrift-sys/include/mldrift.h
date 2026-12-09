@@ -57,6 +57,7 @@ enum {
   // The entire device and all its children can move together between threads.
   // Calls still require exclusive, synchronous access.
   NXRT_DRIFT_FFI_THREAD_TRANSFER = 1u << 4,
+  NXRT_DRIFT_FFI_SUBGROUP_32 = 1u << 5,
 };
 
 // A zero limit means the backend did not report it.
@@ -135,7 +136,10 @@ enum {
 // mutation poisons the builder. Release each successfully created handle once.
 // Child handles retain their device. No function retains caller-owned arrays,
 // names, or shader text after returning. Execution is synchronous at this ABI.
-typedef struct NxrtDriftApiV1 {
+typedef int32_t (*NxrtDriftFillWeightsV1)(void *context, float *ohwi,
+                                          size_t elements);
+
+typedef struct NxrtDriftApiV2 {
   const char *(*backend_name)(void);
   NxrtDriftStatus (*open_device)(uint32_t ordinal, NxrtDriftDevice **out, NxrtDriftError);
   void (*release_device)(NxrtDriftDevice *);
@@ -174,7 +178,7 @@ typedef struct NxrtDriftApiV1 {
                            NxrtDriftValue *out, NxrtDriftError);
   // Nonnegative extents. The low scalar-width bits specify the fill value.
   NxrtDriftStatus (*pad)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t before[4],
-                          const int32_t after[4], uint32_t fill_bits,
+                          const int32_t after[4], uint32_t reflect, uint32_t fill_bits,
                           NxrtDriftValue *out, NxrtDriftError);
   NxrtDriftStatus (*unary)(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
                            NxrtDriftValue *out, NxrtDriftError);
@@ -190,6 +194,19 @@ typedef struct NxrtDriftApiV1 {
   // [1,batch,rows,K] × [1,batch-or-one,K,cols] -> [1,batch,rows,cols].
   NxrtDriftStatus (*matmul)(NxrtDriftBuilder *, NxrtDriftValue left, NxrtDriftValue right,
                             NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*rms_normalization)(NxrtDriftBuilder *, NxrtDriftValue, float epsilon,
+                                       NxrtDriftValue *out, NxrtDriftError);
+  // The callback fills dense FP32 OHWI storage during the call and returns zero on success.
+  NxrtDriftStatus (*fully_connected)(NxrtDriftBuilder *, NxrtDriftValue,
+                                     uint32_t output_channels, void *context,
+                                     NxrtDriftFillWeightsV1 fill, NxrtDriftValue *out,
+                                     NxrtDriftError);
+  // Formats 1 and 2 are FP16 and BF16. Format 3 imports two I32 words per I64.
+  NxrtDriftStatus (*cast_words)(NxrtDriftBuilder *, NxrtDriftValue, int32_t elements,
+                                uint32_t format, uint32_t unpack,
+                                NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*value_desc)(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftTensorDesc *out,
+                                NxrtDriftError);
   NxrtDriftStatus (*shader)(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
                             NxrtDriftValue *out_values, NxrtDriftError);
 
@@ -205,7 +222,7 @@ typedef struct NxrtDriftApiV1 {
   // A failed batch may already have executed some commands.
   NxrtDriftStatus (*execute)(NxrtDriftDevice *, const NxrtDriftDispatch *, size_t count,
                              NxrtDriftError);
-} NxrtDriftApiV1;
+} NxrtDriftApiV2;
 
 #if defined(_WIN32)
 #if defined(NXRT_DRIFT_BUILD_BACKEND)
@@ -216,7 +233,7 @@ typedef struct NxrtDriftApiV1 {
 #else
 #define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
 #endif
-NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV1 *nxrt_drift_api_v1(void);
+NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV2 *nxrt_drift_api_v2(void);
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

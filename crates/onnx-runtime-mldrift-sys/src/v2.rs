@@ -51,6 +51,7 @@ pub const NXRT_DRIFT_FFI_IMPORT_HOST: _bindgen_ty_3 = 2;
 pub const NXRT_DRIFT_FFI_ORDERED_BATCH: _bindgen_ty_3 = 4;
 pub const NXRT_DRIFT_FFI_TYPED_F16: _bindgen_ty_3 = 8;
 pub const NXRT_DRIFT_FFI_THREAD_TRANSFER: _bindgen_ty_3 = 16;
+pub const NXRT_DRIFT_FFI_SUBGROUP_32: _bindgen_ty_3 = 32;
 pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -137,9 +138,16 @@ pub const NXRT_DRIFT_FFI_REDUCE_MAX_V1: _bindgen_ty_6 = 2;
 pub const NXRT_DRIFT_FFI_REDUCE_MIN_V1: _bindgen_ty_6 = 3;
 pub const NXRT_DRIFT_FFI_REDUCE_MEAN_V1: _bindgen_ty_6 = 4;
 pub type _bindgen_ty_6 = ::std::os::raw::c_uint;
+pub type NxrtDriftFillWeightsV1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        context: *mut ::std::os::raw::c_void,
+        ohwi: *mut f32,
+        elements: usize,
+    ) -> i32,
+>;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct NxrtDriftApiV1 {
+pub struct NxrtDriftApiV2 {
     pub backend_name:
         ::std::option::Option<unsafe extern "C" fn() -> *const ::std::os::raw::c_char>,
     pub open_device: ::std::option::Option<
@@ -277,6 +285,7 @@ pub struct NxrtDriftApiV1 {
             arg2: NxrtDriftValue,
             before: *const i32,
             after: *const i32,
+            reflect: u32,
             fill_bits: u32,
             out: *mut NxrtDriftValue,
             arg3: NxrtDriftError,
@@ -328,6 +337,45 @@ pub struct NxrtDriftApiV1 {
             arg2: NxrtDriftError,
         ) -> NxrtDriftStatus,
     >,
+    pub rms_normalization: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut NxrtDriftBuilder,
+            arg2: NxrtDriftValue,
+            epsilon: f32,
+            out: *mut NxrtDriftValue,
+            arg3: NxrtDriftError,
+        ) -> NxrtDriftStatus,
+    >,
+    pub fully_connected: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut NxrtDriftBuilder,
+            arg2: NxrtDriftValue,
+            output_channels: u32,
+            context: *mut ::std::os::raw::c_void,
+            fill: NxrtDriftFillWeightsV1,
+            out: *mut NxrtDriftValue,
+            arg3: NxrtDriftError,
+        ) -> NxrtDriftStatus,
+    >,
+    pub cast_words: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut NxrtDriftBuilder,
+            arg2: NxrtDriftValue,
+            elements: i32,
+            format: u32,
+            unpack: u32,
+            out: *mut NxrtDriftValue,
+            arg3: NxrtDriftError,
+        ) -> NxrtDriftStatus,
+    >,
+    pub value_desc: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut NxrtDriftBuilder,
+            arg2: NxrtDriftValue,
+            out: *mut NxrtDriftTensorDesc,
+            arg3: NxrtDriftError,
+        ) -> NxrtDriftStatus,
+    >,
     pub shader: ::std::option::Option<
         unsafe extern "C" fn(
             arg1: *mut NxrtDriftBuilder,
@@ -357,5 +405,5 @@ pub struct NxrtDriftApiV1 {
     >,
 }
 unsafe extern "C" {
-    pub fn nxrt_drift_api_v1() -> *const NxrtDriftApiV1;
+    pub fn nxrt_drift_api_v2() -> *const NxrtDriftApiV2;
 }
