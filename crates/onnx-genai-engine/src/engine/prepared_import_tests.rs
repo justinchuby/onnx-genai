@@ -1039,13 +1039,14 @@ fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
     policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "test-plugin".into(),
         require_full_graph: false,
         dimension_overrides: vec![],
         host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: 1 << 20,
-            session_workspace: 1 << 20,
-            step_workspace: 1 << 20,
+            weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
         }),
     });
     let options = SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));
@@ -2722,6 +2723,9 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
     let healthy = prepare(&policy).unwrap();
     assert_eq!(healthy.import().unwrap().identity, original_identity);
     assert_native(healthy, policy.clone());
+    // Release the last prepared mapping before truncating its original file.
+    // Windows rejects truncation while a user-mapped section remains open.
+    drop(reformatted);
     // Same original explicit-scale GGUF, same graph semantics: presence still
     // binds the supplied original config as a distinct semantic source role.
     std::fs::write(&path, fixture.bare_gemma2(true)).unwrap();

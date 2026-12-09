@@ -196,7 +196,7 @@ fn replace_global_budget(old: u64, new: u64) {
         GLOBAL_BUDGET_BYTES.fetch_add(new - old, Ordering::Relaxed);
     } else {
         let decrease = old - new;
-        let _ = GLOBAL_BUDGET_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let _ = GLOBAL_BUDGET_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_sub(decrease))
         });
     }
@@ -1270,7 +1270,7 @@ impl WeightReleaseAction {
             return;
         }
         allowance.unmap(unmapped);
-        let _ = GLOBAL_WEIGHT_MAPPED_BYTES.fetch_update(
+        let _ = GLOBAL_WEIGHT_MAPPED_BYTES.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(unmapped)),
@@ -2470,7 +2470,7 @@ static NEXT_ROUTE_RESERVATION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_route_reservation_generation(counter: &AtomicU64) -> Option<u64> {
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
             next.checked_add(1)
         })
         .ok()
@@ -6120,7 +6120,7 @@ impl CudaWeightResidency {
                         let excess = required_mapped.saturating_sub(commit.newly_mapped_bytes);
                         if excess > 0 {
                             allowance.unmap(excess);
-                            let _ = GLOBAL_WEIGHT_MAPPED_BYTES.fetch_update(
+                            let _ = GLOBAL_WEIGHT_MAPPED_BYTES.try_update(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                                 |current| Some(current.saturating_sub(excess)),
@@ -6190,7 +6190,7 @@ impl CudaWeightResidency {
                     }
                     Err(error) => {
                         allowance.unmap(required_mapped);
-                        let _ = GLOBAL_WEIGHT_MAPPED_BYTES.fetch_update(
+                        let _ = GLOBAL_WEIGHT_MAPPED_BYTES.try_update(
                             Ordering::Relaxed,
                             Ordering::Relaxed,
                             |current| Some(current.saturating_sub(required_mapped)),
@@ -7137,7 +7137,7 @@ impl Drop for CudaWeightResidency {
             .policy
             .resident_bytes;
         replace_global_budget(budget, 0);
-        let _ = GLOBAL_CONTENT_RESIDENT_BYTES.fetch_update(
+        let _ = GLOBAL_CONTENT_RESIDENT_BYTES.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(resident)),
@@ -7285,7 +7285,7 @@ impl ResidencyInner {
         if self.pages.remove(&key).is_some()
             && let Some(bytes) = self.policy.remove_page(key)
         {
-            let _ = GLOBAL_CONTENT_RESIDENT_BYTES.fetch_update(
+            let _ = GLOBAL_CONTENT_RESIDENT_BYTES.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_sub(bytes)),
@@ -7303,7 +7303,7 @@ impl ResidencyInner {
             page.retire_after_stream_sync();
         }
         if let Some(bytes) = bytes {
-            let _ = GLOBAL_CONTENT_RESIDENT_BYTES.fetch_update(
+            let _ = GLOBAL_CONTENT_RESIDENT_BYTES.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_sub(bytes)),
@@ -7330,7 +7330,7 @@ impl ResidencyInner {
         for key in evicted {
             if let Some(page) = self.pages.remove(&key) {
                 let bytes = page.len() as u64;
-                let _ = GLOBAL_CONTENT_RESIDENT_BYTES.fetch_update(
+                let _ = GLOBAL_CONTENT_RESIDENT_BYTES.try_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                     |current| Some(current.saturating_sub(bytes)),

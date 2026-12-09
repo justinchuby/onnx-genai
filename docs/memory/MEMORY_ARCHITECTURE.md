@@ -7553,8 +7553,10 @@ role-aware MLX consumer paths are described below.
 `NativeArenaFactory::load(...).prepare_scope(...)` uses the selected image's
 `nxrt_get_native_arena_factory` export and the `nxrt_native_arena.h` contract.
 The caller explicitly selects registered physical funding. The adapter checks
-that source against the factory, queries rounded backing capacity, reserves once,
-and transfers the unique grant on entry to native `create`. Native owns that grant
+that source against the factory and queries both bounds of the explicit
+`CapacityRange`. It tries a distinct rounded preference without pressure, then
+admits the rounded minimum if the preference is unavailable. Only one funded
+grant transfers on entry to native `create`; creation errors are never retried. Native owns that grant
 on success and failure; the Host never reconstructs it from a failed result.
 The lease independently pins callback code, not the compiled plan.
 
@@ -7675,6 +7677,10 @@ ledger. Missing governed Host resources, an unavailable native factory, or faile
 capacity admission aborts cold loading with an error. Standalone decoder loading
 without governed Host resources rejects `Some`; use the governed Engine load path.
 No capacities are guessed.
+The three fields are `CapacityRange` values. Group preparation may release an
+incomplete preferred group and retry all minima once, only after typed capacity
+admission refusal; this prevents an earlier preference from permanently crowding
+out a later minimum. It never retries native creation or ownership errors.
 Cloning the configuration creates independent arenas for each new session.
 `host_arenas: None` preserves unscoped plugin execution and never passes an empty
 plugin resource envelope. Resource preparation adds no warm-run quota calls.

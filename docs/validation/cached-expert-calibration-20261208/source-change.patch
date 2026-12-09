@@ -1,0 +1,106 @@
+diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md
+index 17c189f..b49214a 100644
+--- a/crates/onnx-runtime-session/benches/README.md
++++ b/crates/onnx-runtime-session/benches/README.md
+@@ -149,0 +150,30 @@ protocol; retain all samples and unresolved results.
++
++
++## Cached expert calibration
++
++`expert_cost_calibration` also accepts `--cache-mib N` (positive). Omitting it
++uses the original estimated-cost forcing policy. Supplying it selects the
++production Cached policy: MLX gets the declared encoded-source byte budget,
++zero CPU miss share and the maximum requested current/prime row count; CPU uses
++a one-byte effective budget (too small for any complete fixture expert) as an
++explicit all-CPU control. Eligible expert 1 is
++unchanged. This is a fixture calibration knob, not a fitted placement model or
++a physical device-memory cap. The plugin's existing Weights arena is separate.
++
++Build with `--features expert-cost-calibration --bench expert_cost_calibration`.
++Use independent `--qualification-only --trace PATH --output PATH` processes for
++CPU/MLX and estimated/cached paths before interpreting any trace-off timings.
++Each Full qualification requires actual group decisions to name the requested
++policy, exact target selection, synchronous completed fragments, original
++nonzero arithmetic and A/B/A oracle agreement. A too-small cache that routes
++eligible expert 1 to CPU fails MLX qualification. No benchmark label alone
++proves a cache hit, physical residency, transfer overlap or throughput benefit.
++Results record declared/effective cache budgets, maximum rows and actual policy.
++
++For the dynamic source-owner/rebinding case, use `--scenario funded-window
++--prime-rows 16 --rows 8 --warmup 3 --cache-mib 1`. Qualification-only deliberately
++emits no latency/transition samples. Formal timings retain the existing shared
++lock, environment controls, executable/source provenance, independent cohorts
++and planned same-arm repetitions. On Darwin use the shared stable fcntl lock;
++`hostlock.sh` deliberately requires Linux `/proc` and must not be treated as an
++acquired lock when it exits unsupported.
+diff --git a/crates/onnx-runtime-session/benches/expert_cost_calibration.rs b/crates/onnx-runtime-session/benches/expert_cost_calibration.rs
+index 259e7f6..bc8f6a8 100644
+--- a/crates/onnx-runtime-session/benches/expert_cost_calibration.rs
++++ b/crates/onnx-runtime-session/benches/expert_cost_calibration.rs
+@@ -5 +5,3 @@ use onnx_runtime_ep_api::sources::ResourceMappingAdmission;
+-use onnx_runtime_ep_api::{ExecutionProvider, ExpertCostEstimate, ExpertPlacementPolicy};
++use onnx_runtime_ep_api::{
++    ExecutionProvider, ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy,
++};
+@@ -37,0 +40 @@ struct Config {
++    cache_bytes: Option<u64>,
+@@ -66,0 +70 @@ impl Config {
++            cache_bytes: None,
+@@ -96,0 +101,3 @@ impl Config {
++                "--cache-mib" => {
++                    c.cache_bytes = Some(u64::try_from(product(&[number()?, 1 << 20])?)?)
++                }
+@@ -102 +109 @@ impl Config {
+-                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH]"
++                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH] [--cache-mib N]"
+@@ -138,0 +146,5 @@ impl Config {
++        if c.cache_bytes == Some(0) {
++            return Err(reject(
++                "--cache-mib must be positive; omit it for the estimated-cost path",
++            ));
++        }
+@@ -796,5 +808,10 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
+-        let provider = host.fork_with_expert_body_provider(
+-            plugin,
+-            vec![1],
+-            ExpertPlacementPolicy::EstimatedCosts { cpu, target },
+-        )?;
++        let placement = if let Some(bytes) = c.cache_bytes {
++            ExpertPlacementPolicy::Cached(ExpertCachePolicy::new(
++                if c.arm == "cpu" { 1 } else { bytes },
++                0.0,
++                c.rows.max(c.prime_rows),
++            )?)
++        } else {
++            ExpertPlacementPolicy::EstimatedCosts { cpu, target }
++        };
++        let provider = host.fork_with_expert_body_provider(plugin, vec![1], placement)?;
+@@ -1129,0 +1147,10 @@ fn execute(c: &Config) -> Result<Value> {
++                let expected_policy = if c.cache_bytes.is_some() {
++                    "cached_miss_share"
++                } else {
++                    "estimated_costs"
++                };
++                if args["policy"] != expected_policy {
++                    return Err(reject(
++                        "actual complete-group placement policy differs from the requested calibration path",
++                    ));
++                }
+@@ -1228,3 +1255,14 @@ fn execute(c: &Config) -> Result<Value> {
+-    Ok(
+-        json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs","scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required"}),
+-    )
++    let mut result = json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":if c.cache_bytes.is_some() {"cached eligible expert1; CPU arm has a one-byte budget (zero complete experts), MLX arm uses declared encoded-byte budget; no fitted costs"} else {"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs"},"scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required" });
++    result["placement"] = json!(if c.cache_bytes.is_some() {
++        "cached"
++    } else {
++        "estimated_costs"
++    });
++    result["declared_cache_bytes"] = json!(c.cache_bytes);
++    result["effective_cache_bytes"] =
++        json!(
++            c.cache_bytes
++                .map(|bytes| if c.arm == "cpu" { 1 } else { bytes })
++        );
++    result["cache_max_batch_rows"] = json!(c.cache_bytes.map(|_| c.rows.max(c.prime_rows)));
++    Ok(result)

@@ -27,6 +27,7 @@
 
 use onnx_runtime_ir::DataType;
 use onnx_runtime_ir::DeviceId;
+pub use onnx_runtime_ir::ExternalMmapRegion;
 use onnx_runtime_memory_api::{AllocationIdentity, ProviderContextIdentity};
 use std::marker::PhantomData;
 
@@ -39,17 +40,6 @@ pub struct DevicePtr(pub *const std::ffi::c_void);
 /// An opaque mutable device pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct DevicePtrMut(pub *mut std::ffi::c_void);
-
-/// One validated read-only range in an ONNX external-data mmap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExternalMmapRegion {
-    /// Identity of the live mapping that owns this range.
-    pub mapping_id: usize,
-    /// Absolute byte offset within the mapping.
-    pub offset: usize,
-    /// Length of the mapped tensor range in bytes.
-    pub len: usize,
-}
 
 /// Lifetime capability for one actual managed, physically stable allocation.
 /// This grants neither immutability, exclusive access nor device completion.

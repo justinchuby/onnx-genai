@@ -6022,16 +6022,31 @@ MAIN_FUNCTION($0) {
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
-                         uint32_t upper, char *error, size_t error_size) {
+nxrt_drift_compile_trilu_v2(int32_t matrices, int32_t rows, int32_t columns,
+                            uint32_t element_bytes, uint32_t upper, char *error,
+                            size_t error_size) {
   try {
     using namespace ml_drift;
-    const int32_t dimensions[] = {matrices, rows, columns};
-    Channels(dimensions, 3);
-    if (upper > 1) {
-      throw std::invalid_argument("ML Drift Trilu upper must be 0 or 1");
+    constexpr int limit = std::numeric_limits<int>::max() - 3;
+    if (matrices <= 0 || rows <= 0 || columns <= 0 ||
+        matrices > limit / rows || int64_t(matrices) * rows > limit / columns) {
+      throw std::invalid_argument(
+          "ML Drift Trilu requires nonempty matrices with representable dimensions; use a smaller tensor");
     }
-    const BHWC shape(1, 1, matrices * rows, columns);
+    const int elements = matrices * rows * columns;
+    if (upper > 1 || (element_bytes != 1 && element_bytes != 2 &&
+                      element_bytes != 4 && element_bytes != 8 &&
+                      element_bytes != 16)) {
+      throw std::invalid_argument(
+          "ML Drift Trilu requires upper 0 or 1 and element width 1, 2, 4, 8, or 16 bytes");
+    }
+    const int64_t words = (int64_t(elements) * element_bytes + 3) / 4;
+    if (words > std::numeric_limits<int>::max() - 3) {
+      throw std::invalid_argument("ML Drift Trilu exceeds backend word capacity; use a smaller tensor");
+    }
+    const BHWC shape = element_bytes == 4
+                           ? BHWC(1, 1, matrices * rows, columns)
+                           : BHWC(1, 1, 1, static_cast<int>(words));
     const BHWC scalar_shape(1, 1, 1, 1);
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
@@ -6048,7 +6063,8 @@ nxrt_drift_compile_trilu(int32_t matrices, int32_t rows, int32_t columns,
     op->args_.AddInt("matrix_rows", rows);
     op->args_.AddInt("upper", upper);
     op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
+    if (element_bytes == 4) {
+      op->code_ = R"(
 MAIN_FUNCTION($0) {
   int matrix_row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
@@ -6075,6 +6091,47 @@ MAIN_FUNCTION($0) {
   args.output.Write(words, matrix_row, 0, slice);
 }
 )";
+    } else {
+      op->args_.AddInt("matrix_columns", columns);
+      op->args_.AddInt("elements", elements);
+      op->args_.AddInt("elements_per_word", element_bytes < 4 ? 4 / element_bytes : 1);
+      op->args_.AddInt("words_per_element", element_bytes > 4 ? element_bytes / 4 : 1);
+      op->args_.AddInt("element_bits", element_bytes < 4 ? element_bytes * 8 : 32);
+      op->code_ = R"(
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 in_words = args.input.Read(0, 0, slice);
+  int4 out_words = args.output::zero_value;
+  int k = args.diagonal.Read(0, 0, 0).x;
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    uint mask = 0u;
+    for (int part = 0; part < args.elements_per_word; ++part) {
+      int element = (word / args.words_per_element) * args.elements_per_word + part;
+      if (element >= args.elements) continue;
+      int row = (element / args.matrix_columns) % args.matrix_rows;
+      int column = element % args.matrix_columns;
+      int difference = column - row;
+      bool keep = args.upper != 0 ? difference >= k : difference <= k;
+      if (keep) {
+        if (args.element_bits == 32) {
+          mask = 0xffffffffu;
+        } else {
+          uint bits = ucl::Convert<uint>(args.element_bits);
+          uint shift = ucl::Convert<uint>(part * args.element_bits);
+          mask |= ((1u << bits) - 1u) << shift;
+        }
+      }
+    }
+    uint bits = ucl::Reinterpret<int, uint>(in_words[lane]);
+    out_words[lane] = ucl::Reinterpret<uint, int>(bits & mask);
+  }
+  args.output.Write(out_words, 0, 0, slice);
+}
+)";
+    }
     builder.AddGpuOperation(std::vector<TensorHandle>{input, diagonal}, output,
                             std::move(op), "onnx_trilu");
     graph->inputs = {input.id, diagonal.id};
@@ -6344,6 +6401,47 @@ MAIN_FUNCTION($0) {
 }
 
 } // namespace
+
+extern "C" NxrtDriftGraph *
+nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
+                                char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    constexpr int kFloat = 1, kInt32 = 6, kFloat16 = 10, kBFloat16 = 16;
+    const bool unpack = (from == kFloat16 || from == kBFloat16) && to == kFloat;
+    const bool pack = from == kFloat && (to == kFloat16 || to == kBFloat16);
+    const bool int_to_float = from == kInt32 && to == kFloat;
+    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4 ||
+        (!unpack && !pack && !int_to_float)) {
+      throw std::invalid_argument("ML Drift Cast received unsupported types or element count");
+    }
+    const BHWC input_shape(1, 1, 1, unpack ? (elements + 1) / 2 : elements);
+    const DataType input_type = from == kFloat ? DataType::kFloat32 : DataType::kInt32;
+    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
+    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
+                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
+    const auto source = builder.AddTensor(input_shape, input_type);
+    const auto output = unpack
+        ? UnpackFloat16Words(builder, source, elements, from == kBFloat16)
+        : pack ? PackFloat16Words(builder, source, elements, to == kBFloat16)
+               : builder.Cast(source, DataType::kFloat32);
+    graph->inputs = {source.id};
+    graph->outputs = {output.id};
+    graph->input_ports = {{input_shape, input_type}};
+    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
+    GpuModel model;
+    nxrt_drift::Check("Finalize ML Drift numeric Cast",
+                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
+    CreateGpuModelInfo options{};
+    options.precision = CalculationsPrecision::kF32;
+    options.storage_type = TensorStorageType::kBuffer;
+    graph->backend->Compile(options, model);
+    return graph.release();
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+    return nullptr;
+  }
+}
 
 namespace {
 
@@ -7937,6 +8035,7 @@ TensorHandle UnpackFloat16Words(GpuModelBuilder &builder,
     uint widened = sign;
     if (exponent == 31u) {
       widened = sign | 0x7f800000u | (fraction << 13u);
+      if (fraction != 0u) widened |= 0x00400000u;
     } else if (exponent != 0u) {
       widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
     } else if (fraction != 0u) {

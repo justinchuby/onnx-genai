@@ -26,6 +26,7 @@ fn region_add_broadcasts_without_fallback() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -122,6 +123,7 @@ fn rejects_stale_region_backend() -> anyhow::Result<()> {
         "ml_drift",
         &device,
         Arc::new(CpuExecutionProvider::new()?),
+        Default::default(),
     )?
     .without_cpu_fallback();
     let mut graph = Graph::new();

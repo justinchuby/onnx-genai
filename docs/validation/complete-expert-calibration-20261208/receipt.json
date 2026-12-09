@@ -1,0 +1,526 @@
+{
+  "compiler_artifact": {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/Cargo.toml",
+    "target": {
+      "kind": [
+        "bench"
+      ],
+      "crate_types": [
+        "bin"
+      ],
+      "name": "expert_cost_calibration",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/benches/expert_cost_calibration.rs",
+      "edition": "2024",
+      "required-features": [
+        "expert-cost-calibration"
+      ],
+      "doc": false,
+      "doctest": false,
+      "test": false
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "features": [
+      "cuda-13000",
+      "default",
+      "expert-cost-calibration"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962"
+    ],
+    "executable": "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962",
+    "fresh": false
+  },
+  "binary_sha256": "3766619907ddf50222e4a2b48eb16cf51911935046a3abb29f89eaee54927467",
+  "plugin_sha256": "db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a",
+  "lock_inode": 366497966,
+  "runs": [
+    {
+      "label": "default-cpu",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/default-cpu.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/default-cpu.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        1
+      ]
+    },
+    {
+      "label": "default-mlx",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/default-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/default-mlx.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        1
+      ]
+    },
+    {
+      "label": "complete-cpu-cost",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--rows",
+        "64",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/complete-cpu-cost.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/complete-cpu-cost.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "label": "complete-mlx-cost",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--rows",
+        "64",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/complete-mlx-cost.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/complete-mlx-cost.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "label": "complete-cpu-cached",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--rows",
+        "64",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/complete-cpu-cached.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/complete-cpu-cached.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "label": "complete-mlx-cached",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--rows",
+        "64",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/complete-mlx-cached.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/complete-mlx-cached.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "label": "subset-mlx",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "0,2",
+        "--scenario",
+        "funded-window",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/subset-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/subset-mlx.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        2
+      ]
+    },
+    {
+      "label": "inactive-mlx",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "2",
+        "--scenario",
+        "funded-window",
+        "--route",
+        "dense",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/inactive-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/inactive-mlx.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        2
+      ]
+    },
+    {
+      "label": "rebind-mlx",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--rows",
+        "64",
+        "--prime-rows",
+        "128",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/rebind-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/rebind-mlx.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "label": "default-cached-mlx",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--cache-mib",
+        "8",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/default-cached-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/default-cached-mlx.json"
+      ],
+      "returncode": 0,
+      "expected_rejection": null,
+      "eligible": [
+        1
+      ]
+    },
+    {
+      "label": "reject-empty",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-empty.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-empty.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "nonnegative expert ID",
+      "eligible": null
+    },
+    {
+      "label": "reject-duplicate",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "1,1",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-duplicate.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-duplicate.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "distinct",
+      "eligible": null
+    },
+    {
+      "label": "reject-descending",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "2,0",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-descending.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-descending.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "ascending",
+      "eligible": null
+    },
+    {
+      "label": "reject-invalid",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "x",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-invalid.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-invalid.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "nonnegative expert ID",
+      "eligible": null
+    },
+    {
+      "label": "reject-out-of-range",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "cpu",
+        "--eligible-experts",
+        "3",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-out-of-range.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-out-of-range.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "exceeds source bank",
+      "eligible": null
+    },
+    {
+      "label": "reject-incomplete-target",
+      "command": [
+        "/tmp/nxrt-complete-experts-20261208/expert_cost_calibration",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--arm",
+        "mlx",
+        "--eligible-experts",
+        "0,1,2",
+        "--scenario",
+        "funded-window",
+        "--hidden",
+        "512",
+        "--intermediate",
+        "512",
+        "--cache-mib",
+        "1",
+        "--trace",
+        "/tmp/nxrt-complete-experts-20261208/reject-incomplete-target.trace.json",
+        "--output",
+        "/tmp/nxrt-complete-experts-20261208/reject-incomplete-target.json"
+      ],
+      "returncode": 1,
+      "expected_rejection": "complete-group target differs",
+      "eligible": null
+    }
+  ],
+  "benchmark_source_sha256": "14ec76b1eb950a6af7732108522e56cbfba2d4eb3d6fa1c147104a0d848e56e0",
+  "source_base_commit": "d5291c9f23a9dfd6f430b97a54ab3f15e323a361",
+  "hardware": "Apple M1 Max, 32 GiB, macOS 27.0.1"
+}

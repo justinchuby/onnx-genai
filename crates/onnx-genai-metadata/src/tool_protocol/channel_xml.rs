@@ -426,7 +426,7 @@ impl ChannelXmlCursor {
         use std::sync::atomic::Ordering;
         let serial = self
             .checkpoint_serial
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
                 serial.checked_add(1)
             })
             .map(|previous| previous + 1)

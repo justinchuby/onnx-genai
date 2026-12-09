@@ -314,13 +314,14 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
                 native_device: Some(NativeDecodeDevice::Plugin {
                     library: library.clone(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: "cold-source-admission-test".into(),
                     require_full_graph: false,
                     dimension_overrides: Vec::new(),
                     host_arenas: scoped.then_some(NativePluginHostArenaCapacities {
-                        weights: 64 << 10,
-                        session_workspace: 64 << 10,
-                        step_workspace: 64 << 10,
+                        weights: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+                        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+                        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
                     }),
                 }),
                 limits: ResourceLimits {

@@ -48,7 +48,6 @@
 # Directories
 .agents
 .cargo
-.copilot
 .github
 .squad
 bench-scripts
@@ -72,7 +71,6 @@ xtask
 .gitattributes
 .gitignore
 .gitmodules
-.mcp.json
 AGENTS.md
 Cargo.lock
 Cargo.toml

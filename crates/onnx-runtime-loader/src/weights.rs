@@ -163,7 +163,7 @@ fn map_file(
         }
     })?;
     let id = NEXT_MAPPING_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| {
             LoaderError::Mmap(
                 "external mmap identity space exhausted; restart after releasing mappings".into(),

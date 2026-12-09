@@ -93,7 +93,7 @@ static NEXT_ARTIFACT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn allocate_non_reusable_identity(counter: &AtomicU64, exhausted: &'static str) -> Result<u64> {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
         })
         .map_err(|_| EpError::KernelFailed(exhausted.to_string()).into())

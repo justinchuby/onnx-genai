@@ -81,6 +81,7 @@ struct PluginIdentity {
     path: PathBuf,
     registration: Option<CString>,
     image: OnceLock<PluginLibrary>,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 }
 
 impl PluginIdentity {
@@ -89,7 +90,8 @@ impl PluginIdentity {
             return Ok(library);
         }
         // SAFETY: only explicitly configured trusted plugin images reach a provider.
-        let library = unsafe { PluginLibrary::open(&self.path) }?;
+        let library = unsafe { PluginLibrary::open(&self.path) }?
+            .with_session_config(self.session_options.clone());
         // Concurrent callers use whichever loaded image this provider pins
         // first, including when a package update replaces the path on disk.
         Ok(self.image.get_or_init(|| library))
@@ -146,6 +148,7 @@ impl PluginExecutionProvider {
         provider_name: impl Into<String>,
         device_label: impl Into<String>,
         cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     ) -> onnx_runtime_ep_api::Result<Self> {
         if cpu.device_type() != DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -170,6 +173,7 @@ impl PluginExecutionProvider {
                 path: library,
                 registration,
                 image: OnceLock::new(),
+                session_options,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
@@ -1182,6 +1186,7 @@ mod domain_tests {
                 path: PathBuf::new(),
                 registration: None,
                 image: OnceLock::new(),
+                session_options: Default::default(),
             })
         };
         let provider = create_identity();
@@ -1248,6 +1253,7 @@ mod domain_tests {
             "unknown",
             "unknown",
             cpu,
+            Default::default(),
         )
         .unwrap();
         let add = Node::new(NodeId(1), "Add", vec![], vec![]);

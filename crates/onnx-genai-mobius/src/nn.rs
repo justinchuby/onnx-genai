@@ -438,6 +438,7 @@ impl Module for Mlp {
 }
 
 mod routed;
+pub(crate) use routed::RouterScore;
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };

@@ -13,7 +13,10 @@ fn plugin() -> Arc<PluginExecutionProvider> {
             onnx_runtime_ep_cpu::CpuBackend::Generic,
         ),
     );
-    Arc::new(PluginExecutionProvider::new(library.into(), None, "mlx", "mlx", cpu).unwrap())
+    Arc::new(
+        PluginExecutionProvider::new(library.into(), None, "mlx", "mlx", cpu, Default::default())
+            .unwrap(),
+    )
 }
 fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {
     let session = InferenceSession::builder()

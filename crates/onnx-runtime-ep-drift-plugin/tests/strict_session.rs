@@ -6996,6 +6996,7 @@ fn check_matrix_fp64_cpu_fallback(
         "ml_drift",
         device,
         cpu,
+        Default::default(),
     )?);
     let f64_tensor = |shape: &[usize], data: &[f64]| {
         let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -7237,6 +7238,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
             "ml_drift",
             device,
             cpu.clone(),
+            Default::default(),
         )
     };
     let target = Tensor::from_raw(
@@ -7494,6 +7496,7 @@ fn check_verified_onnax_attention_model_bytes(
             "ml_drift",
             device,
             cpu,
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7677,6 +7680,7 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7803,6 +7807,7 @@ fn check_verified_onnax_centered_pullback(
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -7935,6 +7940,7 @@ fn check_verified_onnax_masked_implicit(
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -8114,6 +8120,7 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -9760,6 +9767,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             "ml_drift",
             device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
@@ -16678,6 +16686,137 @@ fn check_trilu(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_numeric_cast() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
+            anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
+        })?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            cpu.clone(),
+            Default::default(),
+        )?
+        .without_cpu_fallback(),
+    );
+
+    let floats = [
+        0.0,
+        -0.0,
+        1.0,
+        -2.0,
+        1.000_488_3,
+        1.003_906_3,
+        65_504.0,
+        0.000_061_035_156,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.000_000_059_604_645,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::NAN,
+        1.000_976_6,
+        -0.000_061_035_156,
+    ];
+    let mut fp16_bits = floats.map(|x| half::f16::from_f32(x).to_bits());
+    fp16_bits[14..].copy_from_slice(&[0x7c01, 0xfd55]);
+    let integers = [
+        0_i32,
+        -1,
+        16_777_217,
+        i32::MIN,
+        i32::MAX,
+        42,
+        -19,
+        3,
+        99,
+        -42,
+        16_777_219,
+        4,
+        -16_777_217,
+        12,
+        127,
+        65_535,
+    ];
+    for (from, to) in [
+        (DataType::Float32, DataType::Float16),
+        (DataType::Float32, DataType::BFloat16),
+        (DataType::Float16, DataType::Float32),
+        (DataType::BFloat16, DataType::Float32),
+        (DataType::Int32, DataType::Float32),
+    ] {
+        for count in [0, 1, 3, 4, 5, 9, 16] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 18);
+            let input = graph.create_named_value("input", from, static_shape([count]));
+            let output = graph.create_named_value("output", to, static_shape([count]));
+            graph.add_input(input);
+            graph.add_output(output);
+            let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+            cast.attributes
+                .insert("to".into(), Attribute::Int(to as i64));
+            graph.insert_node(cast);
+            let bytes: Vec<_> = match from {
+                DataType::Float32 => floats[..count]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect(),
+                DataType::Float16 => fp16_bits[..count]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => floats[..count]
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                    .collect(),
+                DataType::Int32 => integers[..count]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect(),
+                _ => unreachable!(),
+            };
+            let input = Tensor::from_raw(from, vec![count], &bytes)?;
+            let mut oracle = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(cpu.clone())
+                .build()?;
+            let expected = oracle.run(&[("input", &input)])?;
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            anyhow::ensure!(
+                session.graph().nodes.len() == 1
+                    && session
+                        .graph()
+                        .nodes
+                        .values()
+                        .all(|node| node.op_type == "NativePluginFused"),
+                "Cast {from:?} to {to:?} was not claimed by the strict Drift plugin"
+            );
+            let actual = session.run(&[("input", &input)])?;
+            anyhow::ensure!(
+                actual[0].dtype == to
+                    && actual[0].shape == [count]
+                    && actual[0].as_bytes() == expected[0].as_bytes(),
+                "Cast {from:?} to {to:?}, count {count}: expected {:?}, got {:?}",
+                expected[0].as_bytes(),
+                actual[0].as_bytes()
+            );
+        }
+    }
+    println!("PASS: strict numeric Cast matches CPU for empty, odd and aligned tensors");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
@@ -16709,6 +16848,7 @@ fn strict_session() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             cpu,
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );

@@ -1,0 +1,10 @@
+{
+  "cache-tests.log": {
+    "bytes": 8661,
+    "sha256": "e77c611e67af64b801f813a8297444795e4196a902ae8f7bb72c4902093eba0b"
+  },
+  "minimum-loan-tests.log": {
+    "bytes": 643,
+    "sha256": "cd7f3b0a1a93794dc2033343411e90ed5a0208c4759b5b8b310df52a8fd20734"
+  }
+}

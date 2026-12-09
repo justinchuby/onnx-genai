@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/drift-ep.yml"
+      - ".github/scripts/drift_cargo_artifacts.py"
+      - ".github/scripts/test_drift_cargo_artifacts.py"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/onnx-genai-engine/**"
@@ -102,10 +104,18 @@ jobs:
         run: |
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libonnx_runtime_ep_drift_plugin.so"
+          for test in strict_session strict_numeric_cast; do
+            log="drift-artifacts/${test//_/-}.log"
+            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+              --test strict_session -- "$test" --exact --ignored --nocapture \
+              | tee "$log"
+            grep -F '1 passed; 0 failed' "$log"
+          done
           cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
-            --test strict_session -- strict_session --exact --ignored --nocapture \
-            | tee drift-artifacts/strict-session.log
-          grep -F '1 passed; 0 failed' drift-artifacts/strict-session.log
+            --test trilu_dtypes -- trilu_preserves_fixed_width_bits_and_runtime_diagonals \
+            --exact --ignored --nocapture | tee drift-artifacts/trilu-dtypes.log
+          grep -F 'test trilu_preserves_fixed_width_bits_and_runtime_diagonals ... ok' drift-artifacts/trilu-dtypes.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/trilu-dtypes.log
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib
@@ -193,23 +203,8 @@ jobs:
             -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
             --message-format=json-render-diagnostics > drift-ios-artifacts.jsonl
           cp target/aarch64-apple-ios/release/libonnx_runtime_ep_drift_plugin.dylib drift-artifacts/
-          python3 - <<'PYTHON'
-          import json
-          import shutil
-
-          with open("drift-ios-artifacts.jsonl", encoding="utf-8") as artifacts:
-              executables = [
-                  event["executable"]
-                  for event in map(json.loads, artifacts)
-                  if event["reason"] == "compiler-artifact"
-                  and event["target"]["name"] == "strict_session"
-                  and event["target"]["kind"] == ["test"]
-                  and event["executable"]
-              ]
-          if len(executables) != 1:
-              raise SystemExit(f"expected one iOS strict Session executable, got {executables}")
-          shutil.copy2(executables[0], "drift-artifacts/strict_session")
-          PYTHON
+          python3 .github/scripts/drift_cargo_artifacts.py copy-test \
+            drift-ios-artifacts.jsonl strict_session drift-artifacts/strict_session
           for artifact in drift-artifacts/*; do
             test "$(xcrun lipo -archs "$artifact")" = arm64
             xcrun vtool -show-build "$artifact" | grep -E '^[[:space:]]*platform IOS$'
@@ -269,12 +264,13 @@ jobs:
           cargo build --locked --release --target aarch64-linux-android \
             -p onnx-runtime-ep-drift-plugin --lib
           cargo test --locked --release --target aarch64-linux-android \
-            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run
+            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
+            --message-format=json-render-diagnostics > drift-android-artifacts.jsonl
           release=target/aarch64-linux-android/release
           cp "$release/libonnx_runtime_ep_drift_plugin.so" drift-artifacts/
           cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" drift-artifacts/
-          find "$release/deps" -type f -name 'strict_session-*' -executable \
-            -exec cp {} drift-artifacts/strict_session \;
+          python3 .github/scripts/drift_cargo_artifacts.py copy-test \
+            drift-android-artifacts.jsonl strict_session drift-artifacts/strict_session
           for artifact in drift-artifacts/*; do
             readelf -h "$artifact" | grep -E 'Machine: +AArch64$'
           done

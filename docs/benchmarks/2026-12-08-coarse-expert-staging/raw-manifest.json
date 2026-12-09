@@ -1,0 +1,1410 @@
+{
+  "p0-baseline-r64-cpu-cached.host.json.gz": {
+    "bytes": 63213,
+    "sha256": "39c21a3e400562fce97cde9ef79c8b8a6564b93f1d2056c348c6ac4268533280"
+  },
+  "p0-baseline-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "b1d13550047b88ca7ce65e74e4702e7708304da7e2d2b17a217d160a22e3bd64"
+  },
+  "p0-baseline-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r64-cpu-cost.host.json.gz": {
+    "bytes": 63203,
+    "sha256": "db3de11228944957bb87f95dc4c7b836ad0a845cb7994406cfd7d76dda9e3bd1"
+  },
+  "p0-baseline-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "a122bd9a201097adb1665be4a81fb2f7b34f86e488f9ed3573cce472f5edc5e5"
+  },
+  "p0-baseline-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r64-mlx-cached.host.json.gz": {
+    "bytes": 63201,
+    "sha256": "60ba4d2e10c014887da6ffe873b6e281758af0ff5647c70c0eb4005d1dd1d72f"
+  },
+  "p0-baseline-r64-mlx-cached.json": {
+    "bytes": 91348,
+    "sha256": "9fc5d5ae3d7113343e0669899b338a05b489c50f77aeacdb5c6f2abb923e32ef"
+  },
+  "p0-baseline-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r64-mlx-cost.host.json.gz": {
+    "bytes": 63206,
+    "sha256": "2aa5f649863c67cf7e33eb52e8b20e09aab7a2d430edfa7ba5c73b7c60f750e9"
+  },
+  "p0-baseline-r64-mlx-cost.json": {
+    "bytes": 91301,
+    "sha256": "910ae4f1c257c7b24a1850d438c9e1ac486fead7eba0e3394bb9b11a74f4ff24"
+  },
+  "p0-baseline-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r8-cpu-cached.host.json.gz": {
+    "bytes": 63186,
+    "sha256": "c95c8eec82963d9c631ad54474e1087d1d9564b2deb36cd64fa1db1214073d2d"
+  },
+  "p0-baseline-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "e6fc836d75f7534e8907961eda822d0039dcb28e75ad069efc2719252192d96b"
+  },
+  "p0-baseline-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r8-cpu-cost.host.json.gz": {
+    "bytes": 63187,
+    "sha256": "a0e60382c4a7230b2b0308dbb4f1331182ac15afb4ba5a5dbab763b9bb27bb96"
+  },
+  "p0-baseline-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "87d22d3a92d2ac51336fefc369fc3db6ef0606cf6b3fa933abc97bc9a0f3cafb"
+  },
+  "p0-baseline-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r8-mlx-cached.host.json.gz": {
+    "bytes": 63179,
+    "sha256": "0c22fd06689de9e1f08ec4110df14211fc255e88e20c7ad3cbc9b2a24f79d38c"
+  },
+  "p0-baseline-r8-mlx-cached.json": {
+    "bytes": 90590,
+    "sha256": "74b31c3276da27984a2eb99b0079747f9426e2d0ab2536f97d180c3bf75f9650"
+  },
+  "p0-baseline-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p0-baseline-r8-mlx-cost.host.json.gz": {
+    "bytes": 63233,
+    "sha256": "579050c5f70b0e8699efa5e81afae133a705892a54d14377813608ae1ea4a156"
+  },
+  "p0-baseline-r8-mlx-cost.json": {
+    "bytes": 90544,
+    "sha256": "86d7e596fb9354c7bf8886820b219de176290954d930fb831422b6c1c98e6063"
+  },
+  "p0-baseline-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p0-baseline-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r64-cpu-cached.host.json.gz": {
+    "bytes": 63227,
+    "sha256": "a44fe09134eec1b346dfa5dab69ff3f6dce741c5cd86037bd0698b810b3ffd6c"
+  },
+  "p1-candidate-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "b6ce53a412ddcc0d1b01b610aa5383ce6b648dcba77018daafdccf20be997f46"
+  },
+  "p1-candidate-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r64-cpu-cost.host.json.gz": {
+    "bytes": 63224,
+    "sha256": "77101fd488a99be5bdc575e12ca7615d31d40650d6422d7e6e8c7c65d3c2a1a4"
+  },
+  "p1-candidate-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "dd1b0a5285e573155ab4ff9c11335d3c015315ca8678a6ec92482d001f81c8da"
+  },
+  "p1-candidate-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r64-mlx-cached.host.json.gz": {
+    "bytes": 63229,
+    "sha256": "6bff046f3921520cafed7fa19c3d0f87674a83625e65468ff46a528cbfd29980"
+  },
+  "p1-candidate-r64-mlx-cached.json": {
+    "bytes": 90982,
+    "sha256": "70a67d87fc2e298b84a7c9b38a68ddb43bba347b00fe839027d19dfce5c5c621"
+  },
+  "p1-candidate-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r64-mlx-cost.host.json.gz": {
+    "bytes": 63216,
+    "sha256": "dcfbd3ab893ae4b6a7c82fd5291fac6acf6c40f2967d5e9fe8be8ba47c30eb96"
+  },
+  "p1-candidate-r64-mlx-cost.json": {
+    "bytes": 90935,
+    "sha256": "4b60d175c453dd43d486c57a8160d544cc9cfdde0984c49fa0c61b4a4fd1f92c"
+  },
+  "p1-candidate-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r8-cpu-cached.host.json.gz": {
+    "bytes": 63253,
+    "sha256": "066a538bb6e0bcc3dde5cb48cf04e9dff6f79c37a91285283d70eff48ed80ebe"
+  },
+  "p1-candidate-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "8cb4e6267e7f80bed7db432df0544a14316b07f56c6ffc84e4ca12cb0dfdc163"
+  },
+  "p1-candidate-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r8-cpu-cost.host.json.gz": {
+    "bytes": 63250,
+    "sha256": "5dcfdca2bf7e60a3889153a0205ba5ba030e33da085cbaf4ff3b254a188e0849"
+  },
+  "p1-candidate-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "ad1f0fe5f28ff6c90f4558e08a5a5487a4c3b95338fc42c6ea5f44457756d1a8"
+  },
+  "p1-candidate-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r8-mlx-cached.host.json.gz": {
+    "bytes": 63223,
+    "sha256": "1448dc91e77ae4680de18f3354135019ac3c1f3eb97ea460ea0b49fbd1774fe7"
+  },
+  "p1-candidate-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "655f7a86a3e8f2e01dc224bccae0740ec3e4e39046d22b18dd4ee4c7208df6bd"
+  },
+  "p1-candidate-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p1-candidate-r8-mlx-cost.host.json.gz": {
+    "bytes": 63257,
+    "sha256": "484bd7de62d7057c000107c10df4ccd59b91afe5122592b32c86f4ce314c2f66"
+  },
+  "p1-candidate-r8-mlx-cost.json": {
+    "bytes": 90545,
+    "sha256": "17c6766ef709649861c81cd7978b7a9643f0017c57d0f9fb773172960905e659"
+  },
+  "p1-candidate-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p1-candidate-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r64-cpu-cached.host.json.gz": {
+    "bytes": 63266,
+    "sha256": "58f5904dd2cf031d0c9527b83acb6cebdf8a6d447a880e09f199c7d1ddec73e6"
+  },
+  "p2-candidate-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "5c53b514af490951c946e759e6917913b746a47bdd56d7eee1f5126434276af6"
+  },
+  "p2-candidate-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r64-cpu-cost.host.json.gz": {
+    "bytes": 63217,
+    "sha256": "3a3f8bb089f79edcd11072949cc2d1f237aeab955583bf84bb90dcc43ba4374b"
+  },
+  "p2-candidate-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "c363fbe2c22bdf868a89421ae77ccd474b84eece6eda9878517fb9bb1708c260"
+  },
+  "p2-candidate-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r64-mlx-cached.host.json.gz": {
+    "bytes": 63220,
+    "sha256": "eeae40f3e4a08bc18d0c7937551e3bff28ab6e44e49c799ff6406fe4cf08856d"
+  },
+  "p2-candidate-r64-mlx-cached.json": {
+    "bytes": 90983,
+    "sha256": "bc3222717a750159e736bc2a6f2a41da41141ed29076d3bac5fe9f4b9c456c83"
+  },
+  "p2-candidate-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r64-mlx-cost.host.json.gz": {
+    "bytes": 63218,
+    "sha256": "e860cd18c39e686f7109a2d628bbb579292615fc95136b44078eabad21c75e17"
+  },
+  "p2-candidate-r64-mlx-cost.json": {
+    "bytes": 90935,
+    "sha256": "2df3f5057a521816e27d2dfdacd70f3421640ae47c1a1dbed75388c21c1b272b"
+  },
+  "p2-candidate-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r8-cpu-cached.host.json.gz": {
+    "bytes": 63217,
+    "sha256": "f5bf2e478768c1126becac81dd9c68a610f459478e69879776ee4a263ae91ace"
+  },
+  "p2-candidate-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "70148da6b0545a3df3f1abaa9f2bacd408f0e03ebdc76ee21cd8d47e7e4eac77"
+  },
+  "p2-candidate-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r8-cpu-cost.host.json.gz": {
+    "bytes": 63216,
+    "sha256": "92195f27adf4916755cbd46e6bf457e4963043fe8b666e504c71d1f96eda39b6"
+  },
+  "p2-candidate-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "40fdbdbd53e034b633ad03f44a6840579f92356b3b654cef85f1cb86d5dfa16e"
+  },
+  "p2-candidate-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r8-mlx-cached.host.json.gz": {
+    "bytes": 63212,
+    "sha256": "e6619fc8d275b0dbc73cffa7ea6bcc23f2c5308e2050dc4d360f9c25d9ce1ba0"
+  },
+  "p2-candidate-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "29073d3b2463765990b0ee33291bcc427e7b7ab1b0ba4a0a2f571f0582d30cee"
+  },
+  "p2-candidate-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p2-candidate-r8-mlx-cost.host.json.gz": {
+    "bytes": 63208,
+    "sha256": "312e5abf04cc7b6e15b523a168505db001b8ab3e867027283eb2c4c3184516d9"
+  },
+  "p2-candidate-r8-mlx-cost.json": {
+    "bytes": 90544,
+    "sha256": "89c63aa4a91c64e42982f83dff74ee962cb91c9fda1845afd56cc75fb88709ac"
+  },
+  "p2-candidate-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p2-candidate-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r64-cpu-cached.host.json.gz": {
+    "bytes": 63179,
+    "sha256": "8c5921c03d6c04ad39e509c605f3fd5c57df52b1e9d3744d71ac34dcd7ed9d91"
+  },
+  "p3-baseline-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "4be4bce70017ebfa6c2c4158b693f33e3a56eacba37673e432a69e2bbf4b8846"
+  },
+  "p3-baseline-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r64-cpu-cost.host.json.gz": {
+    "bytes": 63188,
+    "sha256": "1ecc8a9c4747e2932a2e5300a24c517ae99b9b971b6213126c1a950bd9941d43"
+  },
+  "p3-baseline-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "18ca0b7ebea5a6cf3db225cea071f967527a36d9467a392f63521bdc6fd8c1fc"
+  },
+  "p3-baseline-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r64-mlx-cached.host.json.gz": {
+    "bytes": 63184,
+    "sha256": "3b37b6876d33f42f1e4d574628e9f32abaa750ab498f39582f3ccf47faac4e26"
+  },
+  "p3-baseline-r64-mlx-cached.json": {
+    "bytes": 91348,
+    "sha256": "b53e44df266fdb3d3bddc2a82d0be1e721029fc961890cbe8aeefe6d708ed039"
+  },
+  "p3-baseline-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r64-mlx-cost.host.json.gz": {
+    "bytes": 63164,
+    "sha256": "f8114fc9aa10a2faca5f25a6bd13c3b1d84795697b47201ecfc4cddfdd6c9c3d"
+  },
+  "p3-baseline-r64-mlx-cost.json": {
+    "bytes": 91301,
+    "sha256": "e60d5e0c03ff7303eb251e9063049154655984933950d579408767bc5d97ab93"
+  },
+  "p3-baseline-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r8-cpu-cached.host.json.gz": {
+    "bytes": 63213,
+    "sha256": "54ae852a6f33677878b187cb7cbe35d37bbc057104ccc8d7e665913168cb86a9"
+  },
+  "p3-baseline-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "30cf0b103ace591722c3579a7ab91740a11704bade30dc3c6af84b1728f37a23"
+  },
+  "p3-baseline-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r8-cpu-cost.host.json.gz": {
+    "bytes": 63201,
+    "sha256": "d69500a58ef04a332f4fe278ceeb1a3ec9931ed04b1bf6b565eab268fa9a3b2f"
+  },
+  "p3-baseline-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "92f5c2acb25222a2928657b8d8c8dc204f8a335d5dec51f19c68ae399bbfd890"
+  },
+  "p3-baseline-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r8-mlx-cached.host.json.gz": {
+    "bytes": 63212,
+    "sha256": "a2da6a7f46367d1a4b32f007c4aa84426c0de0ebfe9ad1cfbd4e9296f583bd39"
+  },
+  "p3-baseline-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "fe4b8f8f2e832c37ac83ee1a7459090788327e2673aacee380df1657cd98426b"
+  },
+  "p3-baseline-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p3-baseline-r8-mlx-cost.host.json.gz": {
+    "bytes": 63264,
+    "sha256": "f1c990939da2a4ceb2ac293f4c3e42b05f91cd70f20404cc19deb7286ef96f8c"
+  },
+  "p3-baseline-r8-mlx-cost.json": {
+    "bytes": 90546,
+    "sha256": "c990a01411a3e79156457499ca8e1a994b3c9fd9e142fda6bbce310bc6db0a64"
+  },
+  "p3-baseline-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p3-baseline-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r64-cpu-cached.host.json.gz": {
+    "bytes": 63182,
+    "sha256": "5169fe048300475cefa8b4429566c34bdd5341260c85d0a983ad3ed0cd198912"
+  },
+  "p4-candidate-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "c7a278ffc493aa23bc53287af7862d8cb9294a2a42413e897bc81ce7d7524565"
+  },
+  "p4-candidate-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r64-cpu-cost.host.json.gz": {
+    "bytes": 63182,
+    "sha256": "52dc6948a95d765b44e9ef61fe26b658bae1136fb2d4f7a8d522327fc7eee6a6"
+  },
+  "p4-candidate-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "1dfdc300721a77189ce0a6027b49d93e85cf139ee4c5d8286e48b8f360625ab7"
+  },
+  "p4-candidate-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r64-mlx-cached.host.json.gz": {
+    "bytes": 63163,
+    "sha256": "3b80bf293caa3186d9a06da69b8123abf65315f3ad8fc1edcfb663ee2a1175b2"
+  },
+  "p4-candidate-r64-mlx-cached.json": {
+    "bytes": 90982,
+    "sha256": "2717fce451adce6179e6fd2025c186942f58009e699fb97ecf787af1d34c50a7"
+  },
+  "p4-candidate-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r64-mlx-cost.host.json.gz": {
+    "bytes": 63162,
+    "sha256": "d70195cc6d5c69d7723c7470d83efdee25fa95bed51ddfcc5f7070f57e1ddacb"
+  },
+  "p4-candidate-r64-mlx-cost.json": {
+    "bytes": 90935,
+    "sha256": "618fb9827eb7a1212c4e27448becb85cce2bd7866666831a681b4d14215ffb3b"
+  },
+  "p4-candidate-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r8-cpu-cached.host.json.gz": {
+    "bytes": 63182,
+    "sha256": "04a3b985002b6f838a2241af5c704cd7a9948bdabf7c02db040e1eb0de0bc9a3"
+  },
+  "p4-candidate-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "25af70173a935f1ffde8961994c8a657b962483a5ca982aea1a53ab4a77a22f7"
+  },
+  "p4-candidate-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r8-cpu-cost.host.json.gz": {
+    "bytes": 63186,
+    "sha256": "8db14f0d199aa038df6a4a6db5a93650aec090b8c462910918e0d59157571433"
+  },
+  "p4-candidate-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "b12c1c5795bdba770676763b431b6b7d9cea2debce889abde7b0f4084e734506"
+  },
+  "p4-candidate-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r8-mlx-cached.host.json.gz": {
+    "bytes": 63167,
+    "sha256": "1b49b13b041ffc9aa65da8653406a8cee1623ddcbe113d7baaf63ac9beb4a240"
+  },
+  "p4-candidate-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "c28a331994430fbcaf8f153c436d1f1d09a77567ee2ad810d27a0c4e38e7dbca"
+  },
+  "p4-candidate-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p4-candidate-r8-mlx-cost.host.json.gz": {
+    "bytes": 63223,
+    "sha256": "c1b0b155c6ea4d7ca889ba9b793c37b160400b35a3e3a15219544f1a77ab44db"
+  },
+  "p4-candidate-r8-mlx-cost.json": {
+    "bytes": 90544,
+    "sha256": "9362d2b8c72dc9c7b3fe5255472a1c03d2657360a0de382c7deb034404cfee75"
+  },
+  "p4-candidate-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p4-candidate-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r64-cpu-cached.host.json.gz": {
+    "bytes": 63161,
+    "sha256": "e96bfe9b5c765175d3409617aaba84187bbb0af2e1dd8fa1da41b9214ea03699"
+  },
+  "p5-baseline-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "d72714ed0b6f897f639f774f4aef7e06a99a39f3bde211ecb2eae670d4560b52"
+  },
+  "p5-baseline-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r64-cpu-cost.host.json.gz": {
+    "bytes": 63151,
+    "sha256": "b674e5e127170058fd8f76bb2a2d0726bb56fcf6d708e39508e5eaf2f520c306"
+  },
+  "p5-baseline-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "390f15a91a5054f2db3454c44f3434f5c10fb843e8fa121c2706a9892f317e61"
+  },
+  "p5-baseline-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r64-mlx-cached.host.json.gz": {
+    "bytes": 63206,
+    "sha256": "15ebd47df722cf92a11088d40f3b6161cccc60395ae9b3fc7b68b96745db4b90"
+  },
+  "p5-baseline-r64-mlx-cached.json": {
+    "bytes": 91348,
+    "sha256": "5fde047a2226f62d4e74402eddcea1494c39d07a12e88ebeeeb5dcf5a53d7b97"
+  },
+  "p5-baseline-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r64-mlx-cost.host.json.gz": {
+    "bytes": 63197,
+    "sha256": "53db099a9b8c741bb4b72bd3df966dc8ab0bb4259d2daa4f9a5dafa6ebc5b301"
+  },
+  "p5-baseline-r64-mlx-cost.json": {
+    "bytes": 91301,
+    "sha256": "7c158cb88e47333144addf37bbb6b3ff57fe1430459a9c27239f97179e53eda0"
+  },
+  "p5-baseline-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r8-cpu-cached.host.json.gz": {
+    "bytes": 63156,
+    "sha256": "a6e73770c00226c12de92ab42d0019180fed0028937cc98944cfbba66beee83d"
+  },
+  "p5-baseline-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "42c0676a7e990f429302657ba581251b67e91e8a89efc75537e71b0b0bff4d78"
+  },
+  "p5-baseline-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r8-cpu-cost.host.json.gz": {
+    "bytes": 63167,
+    "sha256": "b72a8a742b42c0569d1d1b057fcd35e2805b86222f14031c1a09b029dc6c84af"
+  },
+  "p5-baseline-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "6a8c14127dd4d1a108f3212da7a02fdb2b9f0260fbf0690919498cca2fad24b3"
+  },
+  "p5-baseline-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r8-mlx-cached.host.json.gz": {
+    "bytes": 63154,
+    "sha256": "2fd083bf6a9b26642d7d5027ecb10e08013107ce8acab34d75b679c6e6585583"
+  },
+  "p5-baseline-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "4c810f46c5fddaed8c7be2ef0f8ab90d8d9e56c67122de24462c49b7eff521b6"
+  },
+  "p5-baseline-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p5-baseline-r8-mlx-cost.host.json.gz": {
+    "bytes": 63261,
+    "sha256": "618d93de8675a49b2a08a1e80e54a6706d72d8700917050cdea1a50718b78f73"
+  },
+  "p5-baseline-r8-mlx-cost.json": {
+    "bytes": 90545,
+    "sha256": "2ad21d373d4a144e9ef0eb882845141b1d7246c89ff585c992f0ed6e88e8bd9c"
+  },
+  "p5-baseline-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p5-baseline-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r64-cpu-cached.host.json.gz": {
+    "bytes": 63249,
+    "sha256": "4578d0e2e52560bf76537c7c9dd9c65cdfe0e7967468f17554dce091f89acf8f"
+  },
+  "p6-baseline-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "b29298eb5468d4852a5c8907334809adb424464f79ac6aa36dacd6e224919c7d"
+  },
+  "p6-baseline-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r64-cpu-cost.host.json.gz": {
+    "bytes": 63198,
+    "sha256": "f3f5935d9f5cc633fbe74a9728291cea5ee8e382630d07cb2e4cbc160f1da526"
+  },
+  "p6-baseline-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "6073fb763571fdc0104562bc3aef9570429f619531be7f2a0d6c1a84253c1e5a"
+  },
+  "p6-baseline-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r64-mlx-cached.host.json.gz": {
+    "bytes": 63199,
+    "sha256": "43daf9a52a075e7d8cfe1838e6115147d0547ed66c7fca73d6159e29538c610e"
+  },
+  "p6-baseline-r64-mlx-cached.json": {
+    "bytes": 91348,
+    "sha256": "e1c89e066f073b0eb674d02d2106563dae5ea6dc854d65538d7f8409cae75638"
+  },
+  "p6-baseline-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r64-mlx-cost.host.json.gz": {
+    "bytes": 63237,
+    "sha256": "40b78a2a6c85db85eed1a55ed05df4a7bc07fb20112443fad975bb2e009bb96b"
+  },
+  "p6-baseline-r64-mlx-cost.json": {
+    "bytes": 91301,
+    "sha256": "0fa0bed2a6f01244a8695507e590956aec286f587f29016ed416d34e901e8d50"
+  },
+  "p6-baseline-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r8-cpu-cached.host.json.gz": {
+    "bytes": 63200,
+    "sha256": "08546ca07d3e94bd3ee747e7cb40c944cdfc86a6b2d1768caf0bfc827b004404"
+  },
+  "p6-baseline-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "6ef4e304ff1b5f4d027cae702383c081079cc431a0eff4ea3d80e71a4b96fed2"
+  },
+  "p6-baseline-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r8-cpu-cost.host.json.gz": {
+    "bytes": 63239,
+    "sha256": "8ba504ffaca3cbfcaaebbfd14e49d570d700b82d52499da667090069283380b2"
+  },
+  "p6-baseline-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "22b1a4920addc08e997e5f8cfaf1f4ee83f0cde34bd80547cd956e8cfd2c7c2c"
+  },
+  "p6-baseline-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r8-mlx-cached.host.json.gz": {
+    "bytes": 63187,
+    "sha256": "843da36abf856ad46b3247eebb01e5ac02640ab2577560855f4591238466e1f9"
+  },
+  "p6-baseline-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "06b00de9f6e0774f7198122d2c055f7fef7d5eb9b07569abc93a30e44f2e339a"
+  },
+  "p6-baseline-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p6-baseline-r8-mlx-cost.host.json.gz": {
+    "bytes": 63188,
+    "sha256": "bfdcd9704518d5e190d6a34c799999fed161a10d0a8c17a5936d5c439442c41c"
+  },
+  "p6-baseline-r8-mlx-cost.json": {
+    "bytes": 90543,
+    "sha256": "b326893f7027e5e689c6dc1fce8463c09fcfc290f2c94e83fcbb5ded2a5947aa"
+  },
+  "p6-baseline-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p6-baseline-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r64-cpu-cached.host.json.gz": {
+    "bytes": 63154,
+    "sha256": "ec8c1a68e6a3d2287c983d9071fa27714ae3f62a3cb2d6a5a7a9908823d84427"
+  },
+  "p7-candidate-r64-cpu-cached.json": {
+    "bytes": 31082,
+    "sha256": "ef3ced8fdc93b408756e1f724d1d870c729f91e28fa44fc4d5a0c84468b684e8"
+  },
+  "p7-candidate-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r64-cpu-cost.host.json.gz": {
+    "bytes": 63213,
+    "sha256": "30297c1d7921657c5366d64ca9cd641996f5aa97a0e4a1f6da26535606498f0c"
+  },
+  "p7-candidate-r64-cpu-cost.json": {
+    "bytes": 31041,
+    "sha256": "e94bf3c8b4821f175519defb3560c1ec4b156e03a61f58a7353d06d36bfd8b85"
+  },
+  "p7-candidate-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r64-mlx-cached.host.json.gz": {
+    "bytes": 63153,
+    "sha256": "b5e08ee78f59c6e2e1163045e809788084d39a5991682091fe580c09aed451db"
+  },
+  "p7-candidate-r64-mlx-cached.json": {
+    "bytes": 90982,
+    "sha256": "c5788432d0b3e87e54c0adeaeab9c535c4273b9b56ea57284482844e5d4cdacd"
+  },
+  "p7-candidate-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r64-mlx-cost.host.json.gz": {
+    "bytes": 63099,
+    "sha256": "687301e4fd7aa6fcd90273942b9d107487e03a2948db322bcd5d25faf7f393b9"
+  },
+  "p7-candidate-r64-mlx-cost.json": {
+    "bytes": 90935,
+    "sha256": "0d464ad30332d82b19e87e8fd384bda6318df25ebe3172e4ac5ca5620f04aac5"
+  },
+  "p7-candidate-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r8-cpu-cached.host.json.gz": {
+    "bytes": 63194,
+    "sha256": "2049cd25fb5c4e51afdcfbedc228ca72cfded482e7727d4b8a29056182d8a284"
+  },
+  "p7-candidate-r8-cpu-cached.json": {
+    "bytes": 30966,
+    "sha256": "eccd903301f647ba1b57ac880e64582fb6fd4378f41f4f802f6b1019ac7727e1"
+  },
+  "p7-candidate-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r8-cpu-cost.host.json.gz": {
+    "bytes": 63205,
+    "sha256": "3bbeef951510395c8372b024f890c6b28667b2c003870a4e58d7723aa1d17750"
+  },
+  "p7-candidate-r8-cpu-cost.json": {
+    "bytes": 30926,
+    "sha256": "8303653dd60b92ed4f0a621c129c4a3722bf2933dbfc049709ea148a2f802885"
+  },
+  "p7-candidate-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r8-mlx-cached.host.json.gz": {
+    "bytes": 63204,
+    "sha256": "05656735f3ef67f43de33638164939c3044caa373f9d544388135721f24480d2"
+  },
+  "p7-candidate-r8-mlx-cached.json": {
+    "bytes": 90589,
+    "sha256": "9eacb62117a1631076518eb2952d37da959e3e82bbf92c09140455fd1de661b2"
+  },
+  "p7-candidate-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "p7-candidate-r8-mlx-cost.host.json.gz": {
+    "bytes": 63233,
+    "sha256": "63053129157e269b121195f7c05ef2aa82838c12294f7ef1e163bf01419b4d32"
+  },
+  "p7-candidate-r8-mlx-cost.json": {
+    "bytes": 90544,
+    "sha256": "0eb1eff5ab0ea927989407439c2aa979fecbbe2c5259c1d76476da837e710e8b"
+  },
+  "p7-candidate-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "p7-candidate-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r64-cpu-cached.host.json.gz": {
+    "bytes": 63212,
+    "sha256": "37b3a868b2408d32e609ef73428188541ff4f71bba9f27be7f9e748f45bcbaff"
+  },
+  "q-baseline-r64-cpu-cached.json": {
+    "bytes": 66565,
+    "sha256": "a4a27f73b27a705c298722f94c5f2e2eb8e2b58bb84d70198115a4131fa48dad"
+  },
+  "q-baseline-r64-cpu-cached.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "f79b25f001c5b634cf6e1a7cb9a1d45cc6cd9f6994077012a6264b0914d7f1f6"
+  },
+  "q-baseline-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r64-cpu-cached.trace.json": {
+    "bytes": 55449,
+    "sha256": "c873aa4074a5b26ef983d76888e139390cb8f5f7c54767e1145fa82823a8d4e2"
+  },
+  "q-baseline-r64-cpu-cost.host.json.gz": {
+    "bytes": 63230,
+    "sha256": "1aa771d7873fde47873704d253c9bc8b1c067968683cfe5ad39cd98bf1db8ae6"
+  },
+  "q-baseline-r64-cpu-cost.json": {
+    "bytes": 66384,
+    "sha256": "d4da0283d27187d486283a4ddf0ae6577f904a613f16cf568fc7e907db68f8db"
+  },
+  "q-baseline-r64-cpu-cost.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "679155dfcf48b0969c106e57b99a890d6004452cb5bef70c067dda027ccc49a4"
+  },
+  "q-baseline-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r64-cpu-cost.trace.json": {
+    "bytes": 55311,
+    "sha256": "9fc2545da781e30832813b570e5febbebc53a40802919bec934b3bb1b8ef81ac"
+  },
+  "q-baseline-r64-mlx-cached.host.json.gz": {
+    "bytes": 63212,
+    "sha256": "d98ba6736593c7ef1e97701d00d1e35cd08d32a0bf06795ea42d25d243255ffa"
+  },
+  "q-baseline-r64-mlx-cached.json": {
+    "bytes": 66410,
+    "sha256": "1483dd6df46391533ecf4eab8b0f533eebcc5d2ae974b3d5630d7ce87933bfe2"
+  },
+  "q-baseline-r64-mlx-cached.native.trace.json": {
+    "bytes": 196690,
+    "sha256": "5f17dfe8780722c3321b5aff7e2b18073086f39c40b7b3c74e4cd70a4dbf77ed"
+  },
+  "q-baseline-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r64-mlx-cached.trace.json": {
+    "bytes": 57294,
+    "sha256": "e5c212a4524a630638e5178eb1bd1d52fef3cb7e5643a948359c17d7dd04a63c"
+  },
+  "q-baseline-r64-mlx-cost.host.json.gz": {
+    "bytes": 63208,
+    "sha256": "14cc435570d9c6acd16e46aceeb7eabcdd3799cfed8d4049d98f45a62160ac54"
+  },
+  "q-baseline-r64-mlx-cost.json": {
+    "bytes": 66223,
+    "sha256": "2a9e8de2e18b67101359b62a1a5ae7c0656358ca84a6287249af62c1322e2920"
+  },
+  "q-baseline-r64-mlx-cost.native.trace.json": {
+    "bytes": 191967,
+    "sha256": "20eac0f168344a422755a19ae8b6aeee6179dd9712c6ecb3d2b7ecf612fca9f2"
+  },
+  "q-baseline-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r64-mlx-cost.trace.json": {
+    "bytes": 57156,
+    "sha256": "b160a15d255135aedd368c7cf731933470e9dbeb6c295e5b93927360e498560f"
+  },
+  "q-baseline-r8-cpu-cached.host.json.gz": {
+    "bytes": 63234,
+    "sha256": "96501056aba053f5ac4fee0d93791cf7b5e40accf94ec78d3fb7b29ca6e49903"
+  },
+  "q-baseline-r8-cpu-cached.json": {
+    "bytes": 65175,
+    "sha256": "d33ca281b418a797ea25b6ae4ee32343a00f5a294d6761d82db86c2c77ca409d"
+  },
+  "q-baseline-r8-cpu-cached.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "28c49f851968f3ee212ff0fe21d6cfc238fe9f7273d98bc3e74a4284938a4380"
+  },
+  "q-baseline-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r8-cpu-cached.trace.json": {
+    "bytes": 42361,
+    "sha256": "7b968ffee0a4721e3078712cc664804f681b1ddaf293754e2d2920ca5d4b5281"
+  },
+  "q-baseline-r8-cpu-cost.host.json.gz": {
+    "bytes": 63227,
+    "sha256": "c8b9a844f7b4cab71532afceecbcfd936f27ff760854bca9afc3162f11be46a7"
+  },
+  "q-baseline-r8-cpu-cost.json": {
+    "bytes": 64995,
+    "sha256": "c1d4e94dd8a300807d4790ef58539565804a3e074a8ab45e47a3e2b308813015"
+  },
+  "q-baseline-r8-cpu-cost.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "9795f2071deaae14c8e0cbc76dc634044dc943bde28feb7f00519e6a9f1b38cf"
+  },
+  "q-baseline-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r8-cpu-cost.trace.json": {
+    "bytes": 42223,
+    "sha256": "569a5d3658a3b6422933bd9ef3b284104d1e29c73dac544eeeffe85e40d50aaf"
+  },
+  "q-baseline-r8-mlx-cached.host.json.gz": {
+    "bytes": 63281,
+    "sha256": "8b5f43316321a96c1cd29829d2866050d259d341fdbc0a6990c6cabbf9836b95"
+  },
+  "q-baseline-r8-mlx-cached.json": {
+    "bytes": 65043,
+    "sha256": "244584d7334228e3360a5a787cac1cb487472014c6fe79d89f54e931772cbaac"
+  },
+  "q-baseline-r8-mlx-cached.native.trace.json": {
+    "bytes": 127133,
+    "sha256": "026e3e3a5382b1ed79b6e88b47a13e6abded4d1254dd164320fc731573ff14d1"
+  },
+  "q-baseline-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r8-mlx-cached.trace.json": {
+    "bytes": 43494,
+    "sha256": "e5855e79264f9a4a937fb479560df001bd26d8c7c9f0134ea6e9ce4f990e5c70"
+  },
+  "q-baseline-r8-mlx-cost.host.json.gz": {
+    "bytes": 63284,
+    "sha256": "a478bebf6243e60a4042d93e2c45dff726cffb6be44b2d89c81d5485bec16447"
+  },
+  "q-baseline-r8-mlx-cost.json": {
+    "bytes": 64857,
+    "sha256": "fccf611b26886f37fe637614b22591596fc343e4a581e3ee56e3d9b9e2070cd0"
+  },
+  "q-baseline-r8-mlx-cost.native.trace.json": {
+    "bytes": 125914,
+    "sha256": "4734a06b5277edf85216464d84601400796ac057be7f1129634b3a87c2670bae"
+  },
+  "q-baseline-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-baseline-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-baseline-r8-mlx-cost.trace.json": {
+    "bytes": 43356,
+    "sha256": "92f0a7f98dbd3a802758e19603bd5b476e6264f85fa4624c15dc4180a651a7ab"
+  },
+  "q-candidate-r64-cpu-cached.host.json.gz": {
+    "bytes": 63190,
+    "sha256": "cb3e809cad5d29f19dd8692dc1008df9720599c8b8b328318da8664e2c3f9535"
+  },
+  "q-candidate-r64-cpu-cached.json": {
+    "bytes": 65554,
+    "sha256": "3f05dabec51f8f3612b80a8a321824731f99ded84dffb21dfbf64adda2495651"
+  },
+  "q-candidate-r64-cpu-cached.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "9471eab26398781e4c4c211ed5593f8a80dc74c6a73a7cdd9b865281f85ac4d0"
+  },
+  "q-candidate-r64-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r64-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r64-cpu-cached.trace.json": {
+    "bytes": 42707,
+    "sha256": "2d6450f348f14304b25d6246ff5bb78222862c934502e05e49c8acf6edaf81d4"
+  },
+  "q-candidate-r64-cpu-cost.host.json.gz": {
+    "bytes": 63188,
+    "sha256": "69fbed1a23bd8929fe7d9f678d42133032439b08395347498fae507abfe6a820"
+  },
+  "q-candidate-r64-cpu-cost.json": {
+    "bytes": 65373,
+    "sha256": "83e1fd8f5a4f006c65a7cdd0a341a8dd3516d7cdc2442eb2015b33f1c52f25da"
+  },
+  "q-candidate-r64-cpu-cost.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "3885c255bf14a0bf27f0a7c819b2e0a0945510ea1c61dbe215bc6795dd962c0c"
+  },
+  "q-candidate-r64-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r64-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r64-cpu-cost.trace.json": {
+    "bytes": 42569,
+    "sha256": "06a1748c3a243a8af65a66ed13eca5f354fb3f59bd4d68ba1f4c1993f261c70f"
+  },
+  "q-candidate-r64-mlx-cached.host.json.gz": {
+    "bytes": 63186,
+    "sha256": "43e9a24e571833dd90204f844bdcd95bcfbacbd92e2f158c8422efcc8752fe56"
+  },
+  "q-candidate-r64-mlx-cached.json": {
+    "bytes": 65422,
+    "sha256": "c721180197b52bc1db5c76e1d7203fef4e40ef558b3e36a1b6289ed9e2961e0b"
+  },
+  "q-candidate-r64-mlx-cached.native.trace.json": {
+    "bytes": 127392,
+    "sha256": "1f0bb696a1f0e8df3544d490a97f6de31d4ae5009f8aa98f5005898dc7470261"
+  },
+  "q-candidate-r64-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r64-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r64-mlx-cached.trace.json": {
+    "bytes": 43770,
+    "sha256": "9bf30570d52ee8d0b89e65c55ae9d110e63092052fffa9f78fe225d90c7d4164"
+  },
+  "q-candidate-r64-mlx-cost.host.json.gz": {
+    "bytes": 63185,
+    "sha256": "36294fe9f04c3870d0b742bee89adb681167aba2b52389580b07d83655186abd"
+  },
+  "q-candidate-r64-mlx-cost.json": {
+    "bytes": 65235,
+    "sha256": "2ab1b445f811a1e1aa026eb77cb50da0930ac2f179ef1b529f6eeab9c982f538"
+  },
+  "q-candidate-r64-mlx-cost.native.trace.json": {
+    "bytes": 126160,
+    "sha256": "23536a95fff1b0d9dc27fa81d90f4edb832f869cd6301f1968fd69e2dd164388"
+  },
+  "q-candidate-r64-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r64-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r64-mlx-cost.trace.json": {
+    "bytes": 43632,
+    "sha256": "b69c88ffe8849a048b15e59c930078dcf6f5cbaf03fe98eadc17f876f8730da6"
+  },
+  "q-candidate-r8-cpu-cached.host.json.gz": {
+    "bytes": 63236,
+    "sha256": "f1da6abf3413f5a0238dc42c1cfd812d61c7ca8283d66e263bb85dd8051db4c1"
+  },
+  "q-candidate-r8-cpu-cached.json": {
+    "bytes": 65176,
+    "sha256": "2268796abd5a93b00930f9795de7212fb25bd84ae0bb60697d5ced0df4ee8cec"
+  },
+  "q-candidate-r8-cpu-cached.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "6a4fb09bb24cd84b6de07307cfbf21b4ffc5af60ff83743d2649de8793e8641e"
+  },
+  "q-candidate-r8-cpu-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r8-cpu-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r8-cpu-cached.trace.json": {
+    "bytes": 42361,
+    "sha256": "ad70ef3c3851fb9233326ab09570cca24eb438cfeb6221f1fc56427320cd4f28"
+  },
+  "q-candidate-r8-cpu-cost.host.json.gz": {
+    "bytes": 63252,
+    "sha256": "2781f8f97362db98469e2b33e45e563f2a2f444cf17b39a729bf41050374e5c6"
+  },
+  "q-candidate-r8-cpu-cost.json": {
+    "bytes": 64996,
+    "sha256": "e5e98a3fc17a71d5670e25b3e581d54661996dbdca5f938cd1e51bf695968548"
+  },
+  "q-candidate-r8-cpu-cost.native.trace.json": {
+    "bytes": 2681,
+    "sha256": "daf1377167d68250074f51187f41a847bee8068154ee1225d1d9aa846eb97634"
+  },
+  "q-candidate-r8-cpu-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r8-cpu-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r8-cpu-cost.trace.json": {
+    "bytes": 42223,
+    "sha256": "851d86e1169f1cb2762668af6ef1a83de2d688be19577d8d5816c545dcae8d15"
+  },
+  "q-candidate-r8-mlx-cached.host.json.gz": {
+    "bytes": 63182,
+    "sha256": "a59aaedd1550ee6c17aec2bb469366566f196cfb144f127d2e6a527a62af404b"
+  },
+  "q-candidate-r8-mlx-cached.json": {
+    "bytes": 65044,
+    "sha256": "7c0c8728d8e3e15abf3f551d074ee08b6813fd940d2b1b57df8ca331d8a70d01"
+  },
+  "q-candidate-r8-mlx-cached.native.trace.json": {
+    "bytes": 127136,
+    "sha256": "081d9b8085c4c0e67412d3a2178f105dde019a7f2d2660d90ec993065e1cfd73"
+  },
+  "q-candidate-r8-mlx-cached.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r8-mlx-cached.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r8-mlx-cached.trace.json": {
+    "bytes": 43494,
+    "sha256": "419aedd68bf962f2479e916c5ac52a0c442f0e581f210aea7dc42b68d6f164d8"
+  },
+  "q-candidate-r8-mlx-cost.host.json.gz": {
+    "bytes": 63199,
+    "sha256": "f36da1e5ecefd5d338a73f57e251d43f720620fe158c89c689506527650ceea6"
+  },
+  "q-candidate-r8-mlx-cost.json": {
+    "bytes": 64858,
+    "sha256": "2d4aedf38ef49ffffb9237b2d9ff472146222a53bc4ae240f919aa1d9bc88c51"
+  },
+  "q-candidate-r8-mlx-cost.native.trace.json": {
+    "bytes": 125912,
+    "sha256": "a8608db9e444676b0e74514278c0cec42996586908f40f2108ce372114a0900a"
+  },
+  "q-candidate-r8-mlx-cost.stderr": {
+    "bytes": 111,
+    "sha256": "9bb8e7e0a33d34fa0f846bf8b0b931fb442c375dae6d1f190d4bfa591a0b5a75"
+  },
+  "q-candidate-r8-mlx-cost.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "q-candidate-r8-mlx-cost.trace.json": {
+    "bytes": 43359,
+    "sha256": "467d19c8d6d55dda290f41334a7f26242b03093504121da4a36894ffeef61d47"
+  }
+}

@@ -133,6 +133,11 @@ pub fn plan_double_buffer(num_experts: usize) -> Vec<PrefetchStep> {
 /// buffer reuse is write-after-read safe on async EPs. On a synchronous EP this
 /// still runs correctly — `copy_async` completes inline, and `wait_fence` /
 /// `copy_wait_fence` are no-ops — it simply does not overlap.
+/// Successful return orders the copy stream after both final consumers, allowing
+/// consecutive calls to reuse these buffers without a host barrier and consuming
+/// their tail event handles. This is stream ordering, not host completion.
+/// On error, work may remain queued: establish EP completion before reusing the
+/// borrowed buffers; use the provider's deferred retirement when releasing them.
 pub fn drive_double_buffer<F>(
     ep: &dyn ExecutionProvider,
     buffers: &mut [DeviceBuffer; 2],
@@ -194,6 +199,15 @@ where
         }
     }
 
+    // Close the stream dependency chain before a subsequent invocation primes
+    // slot 0. These waits also consume the two tail events; otherwise every
+    // successful invocation leaves them registered until provider teardown.
+    // They enqueue ordering on the copy stream, never a host synchronization.
+    for fence in last_compute_fence {
+        if !fence.is_signalled() {
+            ep.copy_wait_fence(&fence)?;
+        }
+    }
     Ok(())
 }
 
@@ -321,6 +335,10 @@ mod tests {
         cpu_device: DeviceId,
         log: Mutex<Vec<String>>,
         next_fence_id: std::sync::atomic::AtomicU64,
+        compute_fences: bool,
+        events: Mutex<std::collections::HashMap<u64, usize>>,
+        unordered_reads: Mutex<std::collections::HashMap<usize, u64>>,
+        current_consumer: Mutex<Option<usize>>,
     }
 
     impl RecordingEp {
@@ -329,6 +347,10 @@ mod tests {
                 cpu_device: DeviceId::cpu(),
                 log: Mutex::new(Vec::new()),
                 next_fence_id: std::sync::atomic::AtomicU64::new(1),
+                compute_fences: false,
+                events: Mutex::new(Default::default()),
+                unordered_reads: Mutex::new(Default::default()),
+                current_consumer: Mutex::new(None),
             }
         }
 
@@ -418,22 +440,111 @@ mod tests {
             // return a *real* (un-signalled) fence and log the enqueue so the
             // test can prove the driver issues the next prefetch before it
             // waits on / consumes the current expert.
+            let destination = dst.as_ptr() as usize;
+            if self
+                .unordered_reads
+                .lock()
+                .unwrap()
+                .contains_key(&destination)
+            {
+                return Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                    "prefetch overwrite is not ordered after its previous consumer".into(),
+                ));
+            }
             self.copy(src, dst, size)?;
             let id = self
                 .next_fence_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.log.lock().unwrap().push(format!("copy_async({id})"));
+            self.events.lock().unwrap().insert(id, destination);
             Ok(Fence::new(id))
         }
         fn wait_fence(&self, fence: &Fence) -> Result<()> {
+            let destination = self.events.lock().unwrap().remove(&fence.id);
+            if self.compute_fences {
+                *self.current_consumer.lock().unwrap() = destination;
+            }
             self.log
                 .lock()
                 .unwrap()
                 .push(format!("wait_fence({})", fence.id));
             Ok(())
         }
-        fn sync(&self) -> Result<()> {
+        fn record_compute_fence(&self) -> Result<Fence> {
+            if !self.compute_fences {
+                return Ok(Fence::signalled());
+            }
+            let destination = self.current_consumer.lock().unwrap().unwrap();
+            let id = self
+                .next_fence_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.events.lock().unwrap().insert(id, destination);
+            self.unordered_reads.lock().unwrap().insert(destination, id);
+            Ok(Fence::new(id))
+        }
+        fn copy_wait_fence(&self, fence: &Fence) -> Result<()> {
+            if let Some(destination) = self.events.lock().unwrap().remove(&fence.id) {
+                let mut reads = self.unordered_reads.lock().unwrap();
+                if reads.get(&destination) == Some(&fence.id) {
+                    reads.remove(&destination);
+                }
+            }
             Ok(())
+        }
+        fn sync(&self) -> Result<()> {
+            assert!(
+                !self.compute_fences,
+                "the prefetch scheduler must not host-synchronize"
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn consecutive_prefetch_calls_order_tail_reads_and_release_all_events() {
+        for experts in [1, 2, 3, 6] {
+            let mut ep = RecordingEp::new();
+            ep.compute_fences = true;
+            let mut sources = Vec::new();
+            for expert in 0..experts {
+                let mut source = ep.allocate(8, 8).unwrap();
+                // SAFETY: source owns eight live Host bytes.
+                unsafe {
+                    std::ptr::write_bytes(source.as_mut_ptr().cast::<u8>(), expert as u8 + 1, 8)
+                };
+                sources.push(source);
+            }
+            let mut buffers = [ep.allocate(8, 8).unwrap(), ep.allocate(8, 8).unwrap()];
+            for _ in 0..4 {
+                drive_double_buffer(
+                    &ep,
+                    &mut buffers,
+                    &sources,
+                    &vec![8; experts],
+                    |expert, weights| {
+                        // SAFETY: the recording EP completed the byte copy before the callback.
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), 8) };
+                        assert_eq!(bytes, &[expert as u8 + 1; 8]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(
+                    ep.events.lock().unwrap().is_empty(),
+                    "a successful wave left native event handles registered"
+                );
+                assert!(
+                    ep.unordered_reads.lock().unwrap().is_empty(),
+                    "the next prime could overwrite an unordered tail read"
+                );
+            }
+            for source in sources {
+                ep.deallocate(source).unwrap();
+            }
+            for buffer in buffers {
+                ep.deallocate(buffer).unwrap();
+            }
         }
     }
 

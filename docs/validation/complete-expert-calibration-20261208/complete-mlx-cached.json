@@ -1,0 +1,1856 @@
+{
+  "status": "passed",
+  "execution_role": "qualification_only",
+  "scenario": "funded-window",
+  "model_form": "serialized_dynamic_routed_node_from_production_fusion",
+  "arm": "mlx",
+  "rows": 64,
+  "prime_rows": 0,
+  "hidden": 512,
+  "intermediate": 512,
+  "route": "clustered",
+  "owner_mode": "same",
+  "eligible_rows": 128,
+  "variant_routes": [
+    "clustered",
+    "clustered"
+  ],
+  "variant_changes": "X only; router fixed within each runtime route",
+  "bank_count": 6,
+  "arena_bytes_per_class": 67108864,
+  "host_budget_bytes": 536870912,
+  "iterations": 2,
+  "warmup_rounds": 3,
+  "warmup_unit": "complete ABA round",
+  "oracle_setup": {
+    "wall_ns": "457726334",
+    "process_cpu_ns": 457771000,
+    "scope": "fixture inputs and independent standard oracles for each runtime geometry/route, outside all measured Session samples"
+  },
+  "setup": [
+    {
+      "owner": 2,
+      "execution_role": "qualification",
+      "file_creation_and_cold_model_export_wall_ns": "2297792",
+      "session_load_compile_wall_ns": "39569625",
+      "session_load_compile_process_cpu_ns": 12753000,
+      "model_path": "/var/folders/59/5mtp2rns59n7n99ndkm5x6gc0000gn/T/nxrt-expert-calibration-83027-1796766314544284000-2/model.onnx",
+      "bank_manifest": [
+        {
+          "name": "w1",
+          "dtype": 2,
+          "shape": [
+            3,
+            1024,
+            256
+          ],
+          "location": "w1.bin",
+          "view_offset": 65536,
+          "view_bytes": 786432,
+          "file_bytes": 851968,
+          "file_sha256": "19f6199cec569f4809e9d74126a1e249fa2edd79ecb258d78c2526fc25ae2533",
+          "view_sha256": "faccaa4477aeeb29f8625add75da1e51acf6929e467e00a8b3d2767b16e04b9e"
+        },
+        {
+          "name": "s1",
+          "dtype": 1,
+          "shape": [
+            3,
+            1024,
+            32
+          ],
+          "location": "s1.bin",
+          "view_offset": 65536,
+          "view_bytes": 393216,
+          "file_bytes": 458752,
+          "file_sha256": "3a13f1d6df608dfa724832ebc131cac836a6c3de83cd42eb8fd3d21120c38321",
+          "view_sha256": "c7551d61a3cf61737415973c31c3de3876e774080a32b460fd7dff617c702e01"
+        },
+        {
+          "name": "z1",
+          "dtype": 2,
+          "shape": [
+            3,
+            1024,
+            16
+          ],
+          "location": "z1.bin",
+          "view_offset": 65536,
+          "view_bytes": 49152,
+          "file_bytes": 131072,
+          "file_sha256": "2c49794be65b9f0492662da411b9080e1267f902773b5021edde8ae4d1594ff9",
+          "view_sha256": "679885139c74437762add426ee73da77c5d53b47a9877c2eed5f7a13a75df759"
+        },
+        {
+          "name": "w2",
+          "dtype": 2,
+          "shape": [
+            3,
+            512,
+            256
+          ],
+          "location": "w2.bin",
+          "view_offset": 65536,
+          "view_bytes": 393216,
+          "file_bytes": 458752,
+          "file_sha256": "f29b12a578be18f0e88fd5bfc63997d961d97f897dffd3b1368e808198b66d3a",
+          "view_sha256": "3c749e6e6ee67ba0440fbbb73f126baf25cfe77ae6bb905e9e02d1ff1c547983"
+        },
+        {
+          "name": "s2",
+          "dtype": 1,
+          "shape": [
+            3,
+            512,
+            32
+          ],
+          "location": "s2.bin",
+          "view_offset": 65536,
+          "view_bytes": 196608,
+          "file_bytes": 262144,
+          "file_sha256": "157bce42f2673a5f932f87c15b454ecbeafe9ec35bb51afd0e3afb25de7209d1",
+          "view_sha256": "866a95c14ebb5188e52a625914470e0e1be5df520e575054f4457ff3a6a70410"
+        },
+        {
+          "name": "z2",
+          "dtype": 2,
+          "shape": [
+            3,
+            512,
+            16
+          ],
+          "location": "z2.bin",
+          "view_offset": 65536,
+          "view_bytes": 24576,
+          "file_bytes": 131072,
+          "file_sha256": "eff9596be2ec78a12ddffe6f9ae1bd7b65b2ca33fa3e541174374d9423765b71",
+          "view_sha256": "85cbf35e965396c660c47a2dd0bab624d9010f2a21f7d15135c34073c0769e0b"
+        }
+      ],
+      "serialized_model_sha256": "a86ec82850b5ed28fd297372ff94b870dbd6eccde37d2c9e0a185e4c0da92bc3",
+      "scope": "qualification cold setup only; not performance samples"
+    }
+  ],
+  "transition_samples": [],
+  "samples": [],
+  "resource_snapshots": [],
+  "qualification_runs": [
+    {
+      "run_index": 0,
+      "phase": "first_current_session_run",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 1,
+      "phase": "ordinary_body_warmup",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 2,
+      "phase": "ordinary_body_warmup",
+      "iteration": 0,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 3,
+      "phase": "ordinary_body_warmup",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 4,
+      "phase": "preprime_route_warmup",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 5,
+      "phase": "preprime_route_warmup",
+      "iteration": 0,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 6,
+      "phase": "preprime_route_warmup",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 7,
+      "phase": "first_postprime_run",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 8,
+      "phase": "postprime_warmup_aba",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 9,
+      "phase": "postprime_warmup_aba",
+      "iteration": 0,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 10,
+      "phase": "postprime_warmup_aba",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 11,
+      "phase": "postprime_warmup_aba",
+      "iteration": 1,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 12,
+      "phase": "postprime_warmup_aba",
+      "iteration": 1,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 13,
+      "phase": "postprime_warmup_aba",
+      "iteration": 1,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 14,
+      "phase": "postprime_warmup_aba",
+      "iteration": 2,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 15,
+      "phase": "postprime_warmup_aba",
+      "iteration": 2,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 16,
+      "phase": "postprime_warmup_aba",
+      "iteration": 2,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 17,
+      "phase": "warm_aba",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 18,
+      "phase": "warm_aba",
+      "iteration": 0,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 19,
+      "phase": "warm_aba",
+      "iteration": 0,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 20,
+      "phase": "warm_aba",
+      "iteration": 1,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 21,
+      "phase": "warm_aba",
+      "iteration": 1,
+      "variant": 1,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    },
+    {
+      "run_index": 22,
+      "phase": "warm_aba",
+      "iteration": 1,
+      "variant": 0,
+      "rows": 64,
+      "route": "clustered",
+      "eligible_rows": 128,
+      "group_decisions": [
+        {
+          "expert": 0,
+          "rows": 64,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 1,
+          "rows": 16,
+          "fragments": 1,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        },
+        {
+          "expert": 2,
+          "rows": 48,
+          "fragments": 2,
+          "tile_rows": 32,
+          "target": true,
+          "policy": "cached_miss_share"
+        }
+      ],
+      "fragment_histogram": {
+        "expert=0;rows=32;target=true": 2,
+        "expert=1;rows=16;target=true": 1,
+        "expert=2;rows=16;target=true": 1,
+        "expert=2;rows=32;target=true": 1
+      },
+      "resources_after_run": {
+        "workspace_allocations": [
+          {
+            "allocation_identity": "AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(13) }",
+            "binding_identity": "BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }",
+            "state": "Live",
+            "physical_bytes": 400678,
+            "charged_bytes": 400678,
+            "authority": "ProcessAuthorityId { manager: 3, serial: 1 }",
+            "role": "Workspace { step_scoped: true }"
+          }
+        ],
+        "issuer_calls": 3,
+        "issuer_requests_and_grants": [
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 67108864,
+            "preferred_bytes": 67108864,
+            "granted_bytes": 67108864
+          },
+          {
+            "minimum_bytes": 146726,
+            "preferred_bytes": 400678,
+            "granted_bytes": 400678
+          }
+        ],
+        "scope": "actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"
+      }
+    }
+  ],
+  "qualification_trace": "/tmp/nxrt-complete-experts-20261208/complete-mlx-cached.trace.json",
+  "plugin": "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+  "pid": 83027,
+  "environment": {
+    "OMP_NUM_THREADS": "1",
+    "ONNX_GENAI_CPU_DECODE_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1"
+  },
+  "absolute_tolerance": 9.99999993922529e-9,
+  "relative_tolerance": 0.000019999999494757503,
+  "policy": "cached declared eligible set; CPU arm has a one-byte budget (zero complete experts), MLX arm uses declared encoded-byte budget; no fitted costs",
+  "scope": "synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim",
+  "workspace_lifecycle": "actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot",
+  "fusion_scope": "production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test",
+  "first_run_scope": "after independent standard oracles and process setup, includes lazy work; not disk/GPU cold",
+  "control": "two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required",
+  "eligible_experts": [
+    0,
+    1,
+    2
+  ],
+  "route_populations": [
+    {
+      "0": 64,
+      "1": 16,
+      "2": 48
+    },
+    {
+      "0": 64,
+      "1": 16,
+      "2": 48
+    }
+  ],
+  "placement": "cached",
+  "declared_cache_bytes": 8388608,
+  "effective_cache_bytes": 8388608,
+  "cache_max_batch_rows": 64
+}

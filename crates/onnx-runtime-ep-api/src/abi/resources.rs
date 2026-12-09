@@ -384,7 +384,7 @@ unsafe extern "C" fn context_input_source_info(
         let input = context.input_views.get(index).ok_or_else(|| format!("input index {index} is outside {} original positional inputs; preserve the compiled boundary", context.input_views.len()))?;
         if let Some(resources) = context.resources
             && let Some(source) = resources
-                .input_source(input)
+                .input_source(&input)
                 .map_err(|error| error.to_string())?
         {
             unsafe {
@@ -425,7 +425,7 @@ unsafe extern "C" fn retain_context_input_source(
         let input = context.input_views.get(index).ok_or_else(|| {
             format!("input index {index} is outside the original Compute boundary")
         })?;
-        let source = context.resources.ok_or("Compute has no source envelope; prepare original admitted source mappings before retaining")?.input_source(input).map_err(|error|error.to_string())?.ok_or("input has no certified immutable source; preserve original mapping provenance and attach its actual same-domain mapping admission before retaining")?;
+        let source = context.resources.ok_or("Compute has no source envelope; prepare original admitted source mappings before retaining")?.input_source(&input).map_err(|error|error.to_string())?.ok_or("input has no certified immutable source; preserve original mapping provenance and attach its actual same-domain mapping admission before retaining")?;
         let code = context.native_code.ok_or("Compute has no caller code owner; export sources through the configured plugin bridge")?.retain_for_callback().map_err(|error|error.to_string())?;
         unsafe {
             *out = Box::into_raw(Box::new(OwnedSource {

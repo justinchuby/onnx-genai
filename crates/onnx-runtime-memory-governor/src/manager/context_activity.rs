@@ -109,7 +109,7 @@ impl ContextActivity {
     fn transition(&self, next: impl Fn(ContextLifecycle) -> ContextLifecycle) {
         let _ = self
             .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 let lifecycle = ContextLifecycle::of(state);
                 let next = next(lifecycle);
                 (next != lifecycle)
