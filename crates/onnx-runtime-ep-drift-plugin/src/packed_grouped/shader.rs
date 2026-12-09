@@ -1,12 +1,5 @@
-use crate::packed_shader::{read_byte, read_half};
+use crate::packed_shader::{SWIGLU_LANE, read_byte, read_half};
 use onnx_runtime_ir::dequantize_packed::Format;
-
-const SWIGLU_LANE: &str = r#"
-    float e = exp(-abs(gate));
-    float activated = gate >= 0.0f ? gate / (1.0f + e) : (gate * e) / (1.0f + e);
-    if (ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
-    result[lane] = activated * up;
-"#;
 
 pub(super) fn reduce_swiglu() -> String {
     r#"

@@ -125,15 +125,14 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         op: ctx.node.op_type.clone(),
         detail: detail.into(),
     };
-    let (depth, banks) =
-        onnx_runtime_ir::packed_matmul::parallel_metadata(ctx.node).map_err(invalid)?;
+    let geometry = onnx_runtime_ir::packed_matmul::parallel_metadata(ctx.node).map_err(invalid)?;
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
     let Some(last) = shape.last() else {
         return Err(invalid("activation requires a final K axis"));
     };
-    if last.as_const().is_some_and(|k| k != depth as i64)
+    if last.as_const().is_some_and(|k| k != geometry.depth as i64)
         || ctx
             .input_dtype(0)
             .is_some_and(|dtype| dtype != DataType::Float32)
@@ -141,7 +140,13 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         return Err(invalid("activation must be FP32 with the declared depth"));
     }
     let axis = shape.len() - 1;
-    for (index, (width, dtype)) in banks.into_iter().enumerate() {
+    let down_dtype = geometry.swiglu.iter().map(|_| DataType::Uint8);
+    let bank_dtypes = geometry
+        .banks
+        .iter()
+        .map(|&(_, dtype)| dtype)
+        .chain(down_dtype);
+    for (index, dtype) in bank_dtypes.enumerate() {
         if ctx
             .input_dtype(index + 1)
             .is_some_and(|actual| actual != dtype)
@@ -150,6 +155,8 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
                 "packed weight dtype differs from the declared bank",
             ));
         }
+    }
+    for (index, width) in geometry.output_widths().enumerate() {
         shape[axis] = DimExpr::constant(width as i64);
         ctx.set_output(index, DataType::Float32, shape.clone());
     }

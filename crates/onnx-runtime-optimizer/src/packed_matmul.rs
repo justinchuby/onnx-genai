@@ -135,6 +135,137 @@ fn single_row_weight_view(
     Some((view.id, *vector))
 }
 
+type Sibling = (Vec<NodeId>, ValueId, ValueId, usize, DataType);
+
+fn extend_swiglu(
+    graph: &Graph,
+    captured: &std::collections::HashSet<ValueId>,
+    siblings: &[Sibling],
+    projection_group: &Node,
+    members: &[NodeId],
+    matcher: &MatchSession<'_>,
+    accepts: fn(&Node) -> bool,
+    parallel_inputs: &std::collections::HashSet<ValueId>,
+) -> Option<ClosedReplacement> {
+    for (gate, (_, _, gate_value, width, _)) in siblings.iter().enumerate() {
+        for swish in graph
+            .consumers(*gate_value)
+            .into_iter()
+            .map(|id| graph.node(id))
+        {
+            let [Some(activated)] = swish.outputs.as_slice() else {
+                continue;
+            };
+            if !swish.is_default_domain()
+                || swish.op_type != "Swish"
+                || swish.inputs.as_slice() != [Some(*gate_value)]
+                || graph.effective_opset(swish).is_none_or(|opset| opset < 24)
+                || !swish.overload.is_empty()
+                || swish.has_runtime_artifact()
+                || !swish.attributes.iter().all(|(name, attr)| {
+                    name == "alpha" && matches!(attr, Attribute::Float(value) if *value == 1.0)
+                })
+            {
+                continue;
+            }
+            for mul in graph
+                .consumers(*activated)
+                .into_iter()
+                .map(|id| graph.node(id))
+            {
+                let ([Some(left), Some(right)], [Some(product)]) =
+                    (mul.inputs.as_slice(), mul.outputs.as_slice())
+                else {
+                    continue;
+                };
+                if !mul.is_default_domain()
+                    || mul.op_type != "Mul"
+                    || !mul.overload.is_empty()
+                    || !mul.attributes.is_empty()
+                    || mul.has_runtime_artifact()
+                {
+                    continue;
+                }
+                let other = if left == activated { right } else { left };
+                let Some(up) = siblings.iter().position(|(_, _, value, n, _)| {
+                    value == other
+                        && n == width
+                        && graph.value(*value).tensor_shape()
+                            == graph.value(*gate_value).tensor_shape()
+                }) else {
+                    continue;
+                };
+                if gate == up || parallel_inputs.contains(product) {
+                    continue;
+                }
+                for down in graph
+                    .consumers(*product)
+                    .into_iter()
+                    .map(|id| graph.node(id))
+                {
+                    let Some((down_nodes, packed)) = projection(graph, down, captured) else {
+                        continue;
+                    };
+                    let ([Some(input), Some(bank)], [Some(output)]) =
+                        (packed.inputs.as_slice(), packed.outputs.as_slice())
+                    else {
+                        continue;
+                    };
+                    let Ok(metadata) = Metadata::from_node(&packed) else {
+                        continue;
+                    };
+                    let &[down_width, depth] = metadata.shape() else {
+                        continue;
+                    };
+                    if *input != *product
+                        || depth != *width
+                        || metadata.dtype() != DataType::Float32
+                        || metadata.format() != Format::Q8_0
+                        || graph.value(*bank).producer.is_some()
+                    {
+                        continue;
+                    }
+                    let mut fused = projection_group.clone();
+                    fused.id = down.id;
+                    fused.inputs.push(Some(*bank));
+                    fused.outputs = siblings
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != gate && *index != up)
+                        .map(|(_, (_, _, value, _, _))| Some(*value))
+                        .chain([Some(*output)])
+                        .collect();
+                    fused.attributes.insert(
+                        "swiglu".into(),
+                        Attribute::Ints(vec![
+                            i64::try_from(gate).ok()?,
+                            i64::try_from(up).ok()?,
+                            i64::try_from(down_width).ok()?,
+                        ]),
+                    );
+                    let mut source_nodes = members.to_vec();
+                    source_nodes.extend(down_nodes);
+                    source_nodes.extend([swish.id, mul.id, down.id]);
+                    source_nodes.sort_unstable();
+                    source_nodes.dedup();
+                    let visible: Vec<_> = fused.output_values().collect();
+                    if matcher
+                        .first_escaping_use(&source_nodes, &visible)
+                        .is_none()
+                        && accepts(&fused)
+                    {
+                        return Some(ClosedReplacement {
+                            source_nodes,
+                            replacement: fused,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Collect independent transposed-weight projections with a common activation.
 pub struct ParallelPackedMatMulFusion {
     accepts: fn(&Node) -> bool,
@@ -245,11 +376,16 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                 .or_default()
                 .push((members, weight, *output, width, dtype));
         }
+        let parallel_inputs: std::collections::HashSet<_> = by_activation
+            .iter()
+            .filter(|(_, siblings)| siblings.len() > 1)
+            .map(|(&(activation, _), _)| activation)
+            .collect();
         let mut proposals = Vec::new();
         for ((activation, depth), siblings) in by_activation {
             // Try one submission for two adjacent groups when the provider can
             // still stage the combined banks. Keep the smaller groups when it cannot.
-            let propose = |siblings: &[(Vec<NodeId>, ValueId, ValueId, usize, DataType)]| {
+            let propose = |siblings: &[Sibling]| {
                 if siblings.len() < 2
                     || siblings
                         .iter()
@@ -298,6 +434,18 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                             .collect(),
                     ),
                 );
+                if let Some(chain) = extend_swiglu(
+                    graph,
+                    &captured,
+                    siblings,
+                    &fused,
+                    &members,
+                    &matcher,
+                    self.accepts,
+                    &parallel_inputs,
+                ) {
+                    return Some(chain);
+                }
                 (matcher.first_escaping_use(&members, &outputs).is_none() && (self.accepts)(&fused))
                     .then_some(ClosedReplacement {
                         source_nodes: members,
