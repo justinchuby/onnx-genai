@@ -1315,16 +1315,22 @@ fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_matches_unfused_reference() {
-    check_whole_packed_moe(false);
+    check_whole_packed_moe(false, false);
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_reuses_fixed_encoded_banks() {
-    check_whole_packed_moe(true);
+    check_whole_packed_moe(true, false);
 }
 
-fn check_whole_packed_moe(fixed_banks: bool) {
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_recovers_capture_after_prefill() {
+    check_whole_packed_moe(false, true);
+}
+
+fn check_whole_packed_moe(fixed_banks: bool, dynamic_tokens: bool) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     let fixture = fixture_banks(
         3,
@@ -1334,6 +1340,38 @@ fn check_whole_packed_moe(fixed_banks: bool) {
     );
     let original = fixture.graph;
     let mut graph = original.clone();
+    if dynamic_tokens {
+        // Compare two otherwise identical fixtures to identify token-dependent
+        // dimensions without accidentally making the three-expert bank dynamic.
+        // Token and flattened token*top-k dimensions have distinct symbols.
+        let other = fixture_banks(
+            5,
+            64,
+            64,
+            [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+        );
+        let tokens = graph.intern_symbol("tokens");
+        let pairs = graph.intern_symbol("token_expert_pairs");
+        let values: Vec<_> = graph.values.iter().map(|(id, _)| id).collect();
+        for id in values {
+            let value = graph.value_mut(id);
+            let counterpart = other.graph.value(id);
+            assert_eq!(value.shape.len(), counterpart.shape.len());
+            for (dim, other_dim) in value.shape.iter_mut().zip(&counterpart.shape) {
+                if dim != other_dim {
+                    let symbol = match (dim.as_static(), other_dim.as_static()) {
+                        (Some(3), Some(5)) => tokens,
+                        (Some(6), Some(10)) => pairs,
+                        unexpected => {
+                            panic!("unexpected token-dependent fixture dimension {unexpected:?}")
+                        }
+                    };
+                    *dim = Dim::Symbolic(symbol);
+                }
+            }
+        }
+    }
+    let reference_graph = graph.clone();
     if fixed_banks {
         let initial = whole_packed_moe_inputs(&original, 0, 0);
         let bank_ids: Vec<_> = graph
@@ -1416,7 +1454,8 @@ fn check_whole_packed_moe(fixed_banks: bool) {
             .without_cpu_fallback(),
     );
     let mut reference =
-        crate::InferenceSession::from_graph(unfused_reference(&original, fixture.banks)).unwrap();
+        crate::InferenceSession::from_graph(unfused_reference(&reference_graph, fixture.banks))
+            .unwrap();
     let mut builder = crate::InferenceSession::builder()
         .model_graph(graph.clone(), Arc::new(WeightStore::new()))
         .execution_provider(ep)
@@ -1454,9 +1493,21 @@ fn check_whole_packed_moe(fixed_banks: bool) {
             "the device partition must retain the complete {op} source contract"
         );
     }
-    for generation in 0..3 {
+    let rows: &[usize] = if dynamic_tokens {
+        &[3, 3, 5, 3, 5, 3]
+    } else {
+        &[3, 3, 3]
+    };
+    for (step, &rows) in rows.iter().enumerate() {
+        let generation = step % 3;
+        let concrete = fixture_banks(
+            rows,
+            64,
+            64,
+            [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+        );
         let inputs = whole_packed_moe_inputs(
-            &original,
+            &concrete.graph,
             generation,
             if fixed_banks { 0 } else { generation },
         );
@@ -1468,6 +1519,7 @@ fn check_whole_packed_moe(fixed_banks: bool) {
             .filter(|(name, _)| !fixed_banks || *name == "x" || *name == "router")
             .collect();
         let actual = target.run(&runtime).unwrap();
+        assert_eq!(actual[0].shape, expected[0].shape);
         let expected = expected[0].to_vec_f32();
         let actual = actual[0].to_vec_f32();
         assert_eq!(actual.len(), expected.len());
@@ -1502,7 +1554,7 @@ fn whole_packed_moe_inputs(
                                 [4., 3., -2., 4., -2., 3., -2., 4., 3.],
                                 [-2., 4., 3., 4., 3., -2., 4., -2., 3.],
                                 [4., -2., 3., -2., 4., 3., 4., 3., -2.],
-                            ][generation][i]
+                            ][generation][i % 9]
                         } else if name.starts_with('s') {
                             0.01 * (1 + (i + generation) % 5) as f32
                         } else {
