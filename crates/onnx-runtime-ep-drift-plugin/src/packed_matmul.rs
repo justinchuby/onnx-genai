@@ -20,6 +20,7 @@ use super::{
 };
 
 const WEIGHT_TILE_BYTES: usize = 32 << 20;
+const RESIDENT_Q8_TILE_BYTES: usize = 128 << 20;
 // Bound retained copies for one tiled projection, including the final tile.
 const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
@@ -262,19 +263,28 @@ impl Kernel for PackedMatMul {
             return Err(invalid("tensor exceeds the addressable Host span"));
         }
         let (block, bytes) = Format::Q8_0.block();
-        let column_tile = WEIGHT_TILE_BYTES / row_bytes;
         let partials = (k / block).div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
         let mut compiled = self
             .compiled
             .lock()
             .map_err(|_| invalid("shader cache poisoned; recreate the session"))?;
         let mapping = packed.mapped_source();
-        let tile_count = n.div_ceil(column_tile);
         let fill = self.immutable_weights && mapping.is_none() && self.backend.run_filled.is_some();
+        let standard_tile = WEIGHT_TILE_BYTES / row_bytes;
+        let resident_decode = fill
+            && rows == 1
+            && (2..=MAX_RESIDENT_DECODE_TILES).contains(&n.div_ceil(standard_tile));
+        // Larger tiles change submission granularity without increasing the
+        // maximum resident weight footprint of a projection.
+        let column_tile = if resident_decode && weights == DataType::Uint8 {
+            RESIDENT_Q8_TILE_BYTES / row_bytes
+        } else {
+            standard_tile
+        };
+        let tile_count = n.div_ceil(column_tile);
         // A single-row graph can preserve each immutable column tile while
         // prefill continues to reuse its two transient graph slots.
-        let keep_decode_tiles =
-            fill && rows == 1 && (2..=MAX_RESIDENT_DECODE_TILES).contains(&tile_count);
+        let keep_decode_tiles = resident_decode && tile_count > 1;
         if keep_decode_tiles {
             compiled.decode.resize_with(tile_count, || None);
         }
