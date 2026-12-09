@@ -13963,7 +13963,7 @@ static int RunGraph(
     }
     graph->backend->RunMapped(graph->input_ports, graph->output_ports,
                               graph->inputs, graph->outputs, inputs, outputs,
-                              mapping);
+                              std::span(mapping, mapping ? 1 : 0));
     return 0;
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());

@@ -78,6 +78,8 @@ struct Binding {
   size_t bytes;
   bool write;
   bool needs_staging;
+  const std::byte *import_base;
+  size_t import_bytes;
   std::vector<std::byte> staging;
 
   const void *ReadAddress() const {
@@ -107,13 +109,11 @@ Binding Bind(const DeviceState &device, NxrtDriftBufferSpan span,
   }
   const auto *data = buffer.ReadableData() + span.offset;
   const bool unaligned = reinterpret_cast<uintptr_t>(data) % alignof(uint32_t);
-  // Metal recognizes the base of a shared allocation as a whole tensor. An
-  // imported address could be a shared allocation from outside this device
-  // wrapper, so use staging when its provenance is unknown.
+  // Metal recognizes the base of an owned shared allocation as a whole tensor.
   const bool whole_tensor_mismatch =
-      (buffer.shared && span.offset == 0 && span.bytes != buffer.bytes) ||
-      (buffer.imported && device.backend->Info().IsApiMetal());
-  return {data, span.bytes, write, unaligned || whole_tensor_mismatch, {}};
+      buffer.shared && span.offset == 0 && span.bytes != buffer.bytes;
+  return {data, span.bytes, write, unaligned || whole_tensor_mismatch,
+          buffer.imported, buffer.bytes, {}};
 }
 
 void CheckDisjoint(const std::vector<Binding> &bindings) {
@@ -177,6 +177,7 @@ void RunDispatch(const DeviceState &device, const NxrtDriftDispatch &dispatch) {
   inputs.reserve(dispatch.input_count);
   std::vector<void *> outputs;
   outputs.reserve(dispatch.output_count);
+  std::vector<NxrtDriftInputMapping> mappings;
   for (auto &binding : bindings) {
     if (binding.needs_staging) {
       binding.staging.resize(binding.bytes);
@@ -187,11 +188,14 @@ void RunDispatch(const DeviceState &device, const NxrtDriftDispatch &dispatch) {
     if (binding.write) {
       outputs.push_back(binding.WriteAddress());
     } else {
+      if (binding.import_base && !binding.needs_staging) {
+        mappings.push_back({inputs.size(), binding.import_base, binding.import_bytes});
+      }
       inputs.push_back(binding.ReadAddress());
     }
   }
-  model.backend->Run(model.input_ports, model.output_ports, model.inputs,
-                     model.outputs, inputs.data(), outputs.data());
+  model.backend->RunMapped(model.input_ports, model.output_ports, model.inputs,
+                           model.outputs, inputs.data(), outputs.data(), mappings);
   for (auto &binding : bindings) {
     if (binding.write && binding.needs_staging) {
       std::memcpy(const_cast<std::byte *>(binding.data), binding.staging.data(),

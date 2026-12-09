@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -44,12 +45,13 @@ public:
                    const std::vector<ml_drift::ValueId> &input_ids,
                    const std::vector<ml_drift::ValueId> &output_ids,
                    const void *const *inputs, void *const *outputs) = 0;
+  // Mappings are ordered by input index, with at most one per input.
   virtual void RunMapped(const std::vector<TensorPort> &input_ports,
                          const std::vector<TensorPort> &output_ports,
                          const std::vector<ml_drift::ValueId> &input_ids,
                          const std::vector<ml_drift::ValueId> &output_ids,
                          const void *const *inputs, void *const *outputs,
-                         const NxrtDriftInputMapping *) {
+                         std::span<const NxrtDriftInputMapping>) {
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
   // Borrow the exact logical storage under the caller's graph run lock.

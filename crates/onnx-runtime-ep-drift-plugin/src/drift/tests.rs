@@ -347,3 +347,75 @@ MAIN_FUNCTION($0) {
     assert_eq!(actual.as_slice(), f32_bytes(&values.map(|x| x * 3.)));
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
+fn metal_v1_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, WeightRef};
+    use onnx_runtime_loader::WeightStore;
+
+    let device = metal_device()?;
+    let words = 16_384;
+    let bytes = words as usize * size_of::<i32>();
+    let tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
+    let mut builder = device.builder()?;
+    let left = builder.input(tensor)?;
+    let right = builder.input(tensor)?;
+    // SAFETY: one invocation writes a complete slice and reads the same slice
+    // from both equally sized word inputs.
+    let values = unsafe {
+        builder.shader(
+            r#"
+MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<0>();
+  if (s >= args.dst.Slices()) return;
+  args.dst.Write(args.left.Read(0, 0, s) + args.right.Read(0, 0, s), 0, 0, s);
+}
+"#,
+            &[(c"left", &left), (c"right", &right)],
+            &[(c"dst", tensor)],
+            Some([(words / 4) as u32, 1, 1]),
+            None,
+        )?
+    };
+    let graph = builder.compile(&values)?;
+    let mut output = device.allocate(bytes, true)?;
+    {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("weights.bin");
+        let mut data = vec![7u8; 2 * bytes];
+        data[bytes..].fill(11);
+        std::fs::write(&file, data)?;
+        let mut store = WeightStore::new();
+        store.map_external(&file)?;
+        let weight = WeightRef::External {
+            path: file,
+            offset: 0,
+            length: 2 * bytes,
+            dtype: DataType::Uint8,
+            dims: vec![2 * bytes],
+        };
+        let (id, _, _) = store.external_mmap_provenance(&weight).unwrap();
+        let backing = store.mmap_full_bytes(id).unwrap();
+        let mapped = device.import(backing)?;
+        device.execute(&[Dispatch {
+            executable: &graph,
+            inputs: &[mapped.span(0..bytes)?, mapped.span(bytes..2 * bytes)?],
+            outputs: &[output.span(0..bytes)?],
+        }])?;
+    }
+    assert!(output.host_bytes()?.iter().all(|&byte| byte == 18));
+
+    let mut owned = device.allocate(bytes, true)?;
+    owned.host_bytes()?.fill(3);
+    let unaligned = vec![1u8; bytes + 1];
+    let fallback = device.import(&unaligned[1..])?;
+    device.execute(&[Dispatch {
+        executable: &graph,
+        inputs: &[fallback.span(0..bytes)?, owned.span(0..bytes)?],
+        outputs: &[output.span(0..bytes)?],
+    }])?;
+    assert!(output.host_bytes()?.iter().all(|&byte| byte == 4));
+    Ok(())
+}
