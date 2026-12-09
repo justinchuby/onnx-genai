@@ -114,8 +114,9 @@ builder's runtime optimization options. MLX cache and wired settings affect its
 shared process allocator and persist after session teardown; choose consistent
 settings before starting work. A cache limit controls reusable free buffers,
 not total active memory, physical residency or expert placement. No limit is
-selected automatically, and no new per-inference option query, reservation or
-quota return is added.
+selected automatically. Cached kernel dispatch never queries options; a lazy
+cold compile can create another configured EP instance. No resource reservation
+or quota return is added.
 
 The [cold-configuration qualification](../validation/plugin-cold-config-20261208/README.md)
 checks standard getters, creation-failure cleanup, actual MLX option precedence,

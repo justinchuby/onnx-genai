@@ -6,7 +6,8 @@ when CreateEp runs. The selected plugin copies and interprets its own settings.
 The provider constructor requires this configuration explicitly, and Native
 Engine Plugin/HybridExperts devices forward it through decoder, workflow,
 external-KV and expert-body paths. Empty options preserve backend defaults.
-There is no compatibility constructor or per-inference configuration lookup.
+There is no compatibility constructor. Cached dispatch never queries options;
+a lazy cold compile can create another configured EP and read them then.
 
 Capability-only queries and compilation now share factory initialization and
 RAII teardown against the same configured image. Creation failure releases the

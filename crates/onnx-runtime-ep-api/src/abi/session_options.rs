@@ -12,7 +12,8 @@ use crate::error::{EpError, Result};
 /// Validated UTF-8 session entries for an ORT plugin factory.
 ///
 /// The plugin copies settings during CreateEp, as required by the ORT ABI.
-/// This owner is never consulted by inference dispatch or used as a resource ledger.
+/// Cached kernel execution does not consult this owner. A lazy cold compile
+/// may create another configured EP instance. Options are not a resource ledger.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct PluginSessionOptions {
     entries: Arc<BTreeMap<CString, CString>>,
