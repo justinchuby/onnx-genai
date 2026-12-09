@@ -473,6 +473,16 @@ impl<'a> Builder<'a> {
         self.typed_shader(inputs, output, ShaderStorage::Float32, None, source)
     }
 
+    pub(crate) fn named_word_shader<const N: usize>(
+        &mut self,
+        inputs: [(&CStr, Value); N],
+        output: Shape,
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Value> {
+        self.typed_shader(inputs, output, ShaderStorage::Int32, grid, source)
+    }
+
     fn typed_shader<const N: usize>(
         &mut self,
         inputs: [(&CStr, Value); N],
@@ -616,6 +626,12 @@ enum ShaderStorage {
     Int32 = 1,
 }
 
+pub(crate) fn copy_words(api: &Api, words: i32) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let source = builder.word_input([1, 1, 1, words])?;
+    builder.finish(&[source])
+}
+
 pub(crate) fn word_shader<const N: usize>(
     api: &Api,
     inputs: [(&CStr, Shape); N],
@@ -649,7 +665,7 @@ pub(crate) fn word_shader_grid<const N: usize>(
     let values: [(&CStr, Value); N] = values
         .try_into()
         .map_err(|_| invalid("word shader input count changed"))?;
-    let output = builder.typed_shader(values, output, ShaderStorage::Int32, grid, source)?;
+    let output = builder.named_word_shader(values, output, grid, source)?;
     builder.finish(&[output])
 }
 

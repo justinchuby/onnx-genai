@@ -558,24 +558,6 @@ nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32
                                      const int32_t *capacities, size_t count,
                                      char *error, size_t error_size);
 
-// Trilu preserves fixed-width element bits. The second input is an INT32
-// scalar diagonal normalized to [-rows, columns] before submission.
-// Compile a bit-preserving GPU copy of contiguous 32-bit words.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
-                           char *error, size_t error_size);
-
-// Input pointers address full dense tensors in the compiled input types.
-// Outputs use the compiled dense output types.
-// Input and output arrays have the counts supplied to compile.
-// A single compiled graph can be reused. Runs on that graph are serialized.
-// Permute flat 1-, 2-, 4-, or 8-byte elements through raw INT32 word buffers.
-// Describe output extents and input strides in output axis order, omitting
-// singleton axes. The final port word may contain zero padding.
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                            int32_t inverse,

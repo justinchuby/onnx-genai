@@ -1,9 +1,9 @@
-use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{ffi::c_void, sync::Arc};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView, bit_cast::copy_size};
 use onnx_runtime_ir::{DataType, Node, checked_numel, opset26};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
 pub(super) struct BitCast {
     target: DataType,
@@ -41,13 +41,8 @@ impl BitCast {
         let graph = if self.words == 0 {
             None
         } else {
-            let mut error = [0; 1024];
-            // SAFETY: the positive word count was checked against the backend limit.
-            let handle =
-                unsafe { (backend.copy_words)(self.words, error.as_mut_ptr(), error.len()) };
             Some(DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile BitCast", &error))?,
+                handle: builder::copy_words(&backend.builder_api, self.words)?,
                 backend: Arc::clone(backend),
             })
         };
