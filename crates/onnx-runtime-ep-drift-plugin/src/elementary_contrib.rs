@@ -1,7 +1,7 @@
 //! GPU elementary com.microsoft operators with explicit reduced-precision rounding.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -11,11 +11,10 @@ use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, usize, *mut c_char, usize) -> *mut c_void;
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -289,22 +288,12 @@ impl Kernel for Elementary {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: descriptor, positive port lengths and diagnostics live through compilation.
-                let handle = unsafe {
-                    (self.backend.compile_elementary_contrib)(
-                        geometry.config.as_ptr(),
-                        geometry.counts.as_ptr(),
-                        geometry.counts.len(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(&self.backend.builder_api, &geometry)?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic(self.spec.name, &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -329,4 +318,231 @@ impl Kernel for Elementary {
             })
         }
     }
+}
+
+const FINITE_LOOP: &str = r#"
+  int4 accepted = ucl::Init<int4>(1);
+  for (int lane = 0; lane < 4; ++lane) {
+    int cell = slice * 4 + lane;
+    if (cell >= args.output.Channels()) continue;
+    int base = cell * 64;
+    for (int i = base; i < base + min(64, args.count - base); ++i) {
+"#;
+
+const CHECK_FLAG: &str = r#"
+      if (args.src.Read(0, 0, i / 4)[i % 4] == 0) { accepted[lane] = 0; break; }
+"#;
+
+const READ_FLOAT: &str = r#"
+      uint bits = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, i / 4)[i % 4]);
+      bool special = (bits & 0x7f800000u) == 0x7f800000u;
+      bool nan = (bits & 0x007fffffu) != 0u;
+"#;
+
+const READ_SHORT: &str = r#"
+      int word = i / 2;
+      uint pair = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+      uint bits = (pair >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+"#;
+
+const CHECK_HALF: &str = r#"
+      bool special = (bits & 0x7c00u) == 0x7c00u;
+      bool nan = (bits & 0x03ffu) != 0u;
+"#;
+
+const CHECK_BFLOAT: &str = r#"
+      bool special = (bits & 0x7f80u) == 0x7f80u;
+      bool nan = (bits & 0x007fu) != 0u;
+"#;
+
+const READ_DOUBLE: &str = r#"
+      int word = i * 2;
+      int4 words = args.src.Read(0, 0, word / 4);
+      uint low = ucl::Reinterpret<int, uint>(words[word % 4]);
+      uint high = ucl::Reinterpret<int, uint>(words[word % 4 + 1]);
+      bool special = (high & 0x7ff00000u) == 0x7ff00000u;
+      bool nan = (high & 0x000fffffu) != 0u || low != 0u;
+"#;
+
+const REJECT_FINITE: &str = r#"
+      if (special && (args.flags == 0 || (args.flags == 1 && nan) ||
+          (args.flags == 2 && !nan))) { accepted[lane] = 0; break; }
+"#;
+
+const FINITE_END: &str = r#"
+    }
+  }
+  args.output.Write(accepted, 0, 0, slice);
+"#;
+
+const MERGE_FINITE: &str = r#"
+  args.output.Write(args.left.Read(0, 0, 0) & args.right.Read(0, 0, 0), 0, 0, 0);
+"#;
+
+const BIAS: &str = r#"
+  float4 result = args.x.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i < args.output.Channels()) {
+      int index = i % args.channels;
+      result[lane] += args.y.Read(0, 0, index / 4)[index % 4];
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+ "#;
+
+const ADD: &str = r#"
+  args.output.Write(args.x.Read(0, 0, slice) + args.y.Read(0, 0, slice), 0, 0, slice);
+"#;
+
+const SCALE: &str = r#"
+  args.output.Write(args.x.Read(0, 0, slice) * args.y.Read(0, 0, 0).x, 0, 0, slice);
+"#;
+
+const SIGMOID: &str = r#"
+  float4 value = args.x.Read(0, 0, slice);
+  float4 e = exp(-fabs(value));
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    float numerator = 1.0f;
+    if (value[lane] < 0.0f) numerator = e[lane];
+    result[lane] = numerator / (1.0f + e[lane]);
+  }
+  args.output.Write(result, 0, 0, slice);
+"#;
+
+const MULTIPLY: &str = r#"
+  args.output.Write(args.x.Read(0, 0, slice) * args.y.Read(0, 0, slice), 0, 0, slice);
+"#;
+
+fn word_format(storage: i32) -> Option<WordFormat> {
+    match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    }
+}
+
+fn round(builder: &mut Builder<'_>, value: Value, count: i32, storage: i32) -> Result<Value> {
+    if let Some(format) = word_format(storage) {
+        let packed = builder.cast_float16_words(value, count, format, false)?;
+        builder.cast_float16_words(packed, count, format, true)
+    } else {
+        Ok(value)
+    }
+}
+
+fn stage(
+    builder: &mut Builder<'_>,
+    count: i32,
+    inputs: &[(&std::ffi::CStr, Value)],
+    expression: &str,
+) -> Result<Value> {
+    let grid = word_grid(count as usize);
+    let source = flat_program(grid, &[expression, "}"]);
+    builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)
+}
+
+fn compile(api: &Api, geometry: &Geometry) -> Result<NonNull<c_void>> {
+    let [op, storage, parameter, channels, scale_storage] = geometry.config;
+    let mut builder = Builder::new(api)?;
+    if op == 3 {
+        return compile_finite(builder, &geometry.counts, storage, parameter);
+    }
+    let count = geometry.counts[0];
+    let x = builder.flat_float_input(count, word_format(storage))?;
+    let output = if op == 1 {
+        let bias = builder.flat_float_input(channels, word_format(storage))?;
+        let skip = builder.flat_float_input(count, word_format(storage))?;
+        let expression = BIAS.replace("args.channels", &channels.to_string());
+        let biased = stage(&mut builder, count, &[(c"x", x), (c"y", bias)], &expression)?;
+        let rounded = round(&mut builder, biased, count, storage)?;
+        stage(&mut builder, count, &[(c"x", rounded), (c"y", skip)], ADD)?
+    } else {
+        let factor = if scale_storage >= 0 {
+            builder.flat_float_input(1, word_format(scale_storage))?
+        } else {
+            let constant = builder.float_constant([1; 4], &[f32::from_bits(parameter as u32)])?;
+            if op == 0 {
+                round(&mut builder, constant, 1, storage)?
+            } else {
+                constant
+            }
+        };
+        let scaled = stage(&mut builder, count, &[(c"x", x), (c"y", factor)], SCALE)?;
+        let z = round(&mut builder, scaled, count, storage)?;
+        let gate = stage(&mut builder, count, &[(c"x", z)], SIGMOID)?;
+        let gate = round(&mut builder, gate, count, storage)?;
+        let basis = if op == 0 { x } else { z };
+        stage(&mut builder, count, &[(c"x", basis), (c"y", gate)], MULTIPLY)?
+    };
+    builder.finish_flat_float(output, count, word_format(storage))
+}
+
+fn finite_chunks(
+    builder: &mut Builder<'_>,
+    input: Value,
+    count: i32,
+    storage: i32,
+    flags: i32,
+) -> Result<Value> {
+    let chunks = 1 + (count - 1) / 64;
+    let grid = word_grid(chunks as usize);
+    let mut parts = vec![FINITE_LOOP];
+    match storage {
+        -1 => parts.push(CHECK_FLAG),
+        0 => parts.push(READ_FLOAT),
+        1 => parts.extend([READ_SHORT, CHECK_HALF]),
+        2 => parts.extend([READ_SHORT, CHECK_BFLOAT]),
+        _ => parts.push(READ_DOUBLE),
+    }
+    if storage >= 0 {
+        parts.push(REJECT_FINITE);
+    }
+    parts.extend([FINITE_END, "}"]);
+    let source = flat_program(grid, &parts)
+        .replace("args.count", &count.to_string())
+        .replace("args.flags", &flags.to_string());
+    builder.named_word_shader([(c"src", input)], [1, 1, 1, chunks], Some(grid), &source)
+}
+
+fn compile_finite(
+    mut builder: Builder<'_>,
+    counts: &[i32],
+    storage: i32,
+    flags: i32,
+) -> Result<NonNull<c_void>> {
+    let mut scalars = Vec::with_capacity(counts.len());
+    for &count in counts {
+        let words = match storage {
+            1 | 2 => (count + 1) / 2,
+            3 => count * 2,
+            _ => count,
+        };
+        let input = builder.word_input([1, 1, 1, words])?;
+        let mut value = finite_chunks(&mut builder, input, count, storage, flags)?;
+        let mut chunks = 1 + (count - 1) / 64;
+        while chunks > 1 {
+            value = finite_chunks(&mut builder, value, chunks, -1, 0)?;
+            chunks = 1 + (chunks - 1) / 64;
+        }
+        scalars.push(value);
+    }
+    let source = flat_program([1; 3], &[MERGE_FINITE, "}"]);
+    while scalars.len() > 1 {
+        scalars = scalars
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => builder.named_word_shader(
+                    [(c"left", *left), (c"right", *right)],
+                    [1; 4],
+                    Some([1; 3]),
+                    &source,
+                ),
+                [last] => Ok(*last),
+                _ => unreachable!("chunks of two are nonempty"),
+            })
+            .collect::<Result<_>>()?;
+    }
+    builder.finish(&scalars)
 }

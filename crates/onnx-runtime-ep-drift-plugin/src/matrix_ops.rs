@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -7,9 +7,7 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, diagnostic, region::builder};
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, packed_codecs::flat_program, region::builder};
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -194,17 +192,7 @@ impl Kernel for MatrixKernel {
                         key[2],
                         &distance_shader(key[1], key[2], self.euclidean),
                     )?,
-                    Kind::Inverse => {
-                        // SAFETY: the checked geometry and writable diagnostic buffer match the ABI.
-                        let handle = unsafe {
-                            (self.backend.compile_inverse)(
-                                key.as_ptr(),
-                                error.as_mut_ptr(),
-                                error.len(),
-                            )
-                        };
-                        NonNull::new(handle).ok_or_else(|| diagnostic(self.kind.name(), &error))?
-                    }
+                    Kind::Inverse => compile_inverse(&self.backend.builder_api, key[0], key[1])?,
                 };
                 &compiled
                     .insert((
@@ -357,4 +345,183 @@ MAIN_FUNCTION($0) {
         .concat()
         .replace("DISTANCE_COLUMNS", &columns.to_string())
         .replace("DISTANCE_FEATURES", &features.to_string())
+}
+
+const AUGMENT: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.output.Channels()) continue;
+    int width = 2 * args.order;
+    int col = i % width;
+    int row = i / width;
+    if (col < args.order) {
+      int at = row * args.order + col;
+      result[lane] = args.matrix.Read(0, 0, at / 4)[at % 4];
+    } else if (col - args.order == row % args.order) {
+      result[lane] = 1.0f;
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const FIRST_PIVOT: &str = r#"
+  int4 pivot = ucl::Init<int4>(0);
+  int count = args.order * args.order;
+  int base = slice * count;
+  for (int i = 0; i < count; ++i) {
+    int at = base + i;
+    float value = args.matrix.Read(0, 0, at / 4)[at % 4];
+    if ((ucl::Reinterpret<float, uint>(value) & 0x7fffffffu) >= 0x7f800000u) {
+      pivot.z = 2;
+      break;
+    }
+  }
+"#;
+
+const SELECT_PIVOT: &str = r#"
+  if (pivot.z == 0) {
+    int width = 2 * args.order;
+    int base = slice * args.order * width;
+    uint largest = 0u;
+    for (int row = args.step; row < args.order; ++row) {
+      int at = base + row * width + args.step;
+      uint bits = ucl::Reinterpret<float, uint>(args.tableau.Read(0, 0, at / 4)[at % 4]);
+      uint magnitude = bits & 0x7fffffffu;
+      if (magnitude >= 0x7f800000u) {
+        pivot.z = 3;
+        break;
+      }
+      if (magnitude > largest) {
+        largest = magnitude;
+        pivot.x = row;
+        pivot.y = ucl::Reinterpret<uint, int>(bits);
+      }
+    }
+    if (pivot.z == 0 && largest == 0u) pivot.z = 1;
+  }
+  args.output.Write(pivot, 0, 0, slice);
+}
+"#;
+
+const ELIMINATE: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.output.Channels()) continue;
+    int width = 2 * args.order;
+    int row = (i / width) % args.order;
+    int column = i % width;
+    int batch = i / (width * args.order);
+    int4 pivot = args.pivots.Read(0, 0, batch);
+    if (pivot.z != 0) continue;
+    if (column == args.step) {
+      if (row == args.step) result[lane] = 1.0f;
+      continue;
+    }
+    int base = batch * width * args.order;
+    int top_at = base + pivot.x * width + column;
+    float top = args.tableau.Read(0, 0, top_at / 4)[top_at % 4];
+    float diagonal = ucl::Reinterpret<int, float>(pivot.y);
+    if (row == args.step) {
+      result[lane] = top / diagonal;
+    } else {
+      if (row == pivot.x) row = args.step;
+      int start = base + row * width;
+      int at = start + column;
+      float value = args.tableau.Read(0, 0, at / 4)[at % 4];
+      at = start + args.step;
+      float factor = args.tableau.Read(0, 0, at / 4)[at % 4];
+      if (factor != 0.0f) value -= (factor / diagonal) * top;
+      result[lane] = value;
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const EXTRACT: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i >= args.output.Channels()) continue;
+    int at = (i / args.order) * (2 * args.order) + args.order + i % args.order;
+    result[lane] = args.tableau.Read(0, 0, at / 4)[at % 4];
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const GATHER_STATUS: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int i = slice * 4 + lane;
+    if (i < args.output.Channels()) result[lane] = args.pivots.Read(0, 0, i).z;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+fn compile_inverse(api: &builder::Api, batch: i32, order: i32) -> Result<NonNull<c_void>> {
+    let mut builder = builder::Builder::new(api)?;
+    let elements = batch * order * order;
+    let matrix = [1, 1, 1, elements];
+    let tableau_shape = [1, 1, 1, 2 * elements];
+    let pivot_shape = [1, 1, 1, 4 * batch];
+    let status_shape = [1, 1, 1, batch];
+    let matrix_grid = builder::word_grid(elements as usize);
+    let tableau_grid = builder::word_grid((2 * elements) as usize);
+    let pivot_grid = builder::word_grid((4 * batch) as usize);
+    let status_grid = builder::word_grid(batch as usize);
+    let program = |grid, parts: &[&str], step: i32| {
+        flat_program(grid, parts)
+            .replace("args.order", &order.to_string())
+            .replace("args.step", &step.to_string())
+    };
+    let input = builder.float_input(matrix)?;
+    let mut tableau = builder.named_shader_grid(
+        [(c"matrix", input)],
+        tableau_shape,
+        Some(tableau_grid),
+        &program(tableau_grid, &[AUGMENT], 0),
+    )?;
+    let mut previous = None;
+    for step in 0..order {
+        let (port, value, initial) = match previous {
+            Some(value) => (
+                c"previous",
+                value,
+                "int4 pivot = args.previous.Read(0, 0, slice);\n",
+            ),
+            None => (c"matrix", input, FIRST_PIVOT),
+        };
+        let pivot = builder.named_word_shader(
+            [(c"tableau", tableau), (port, value)],
+            pivot_shape,
+            Some(pivot_grid),
+            &program(pivot_grid, &[initial, SELECT_PIVOT], step),
+        )?;
+        tableau = builder.named_shader_grid(
+            [(c"tableau", tableau), (c"pivots", pivot)],
+            tableau_shape,
+            Some(tableau_grid),
+            &program(tableau_grid, &[ELIMINATE], step),
+        )?;
+        previous = Some(pivot);
+    }
+    let previous = previous.ok_or_else(|| Kind::Inverse.error("matrix order must be positive"))?;
+    let output = builder.named_shader_grid(
+        [(c"tableau", tableau)],
+        matrix,
+        Some(matrix_grid),
+        &program(matrix_grid, &[EXTRACT], 0),
+    )?;
+    let status = builder.named_word_shader(
+        [(c"pivots", previous)],
+        status_shape,
+        Some(status_grid),
+        &program(status_grid, &[GATHER_STATUS], 0),
+    )?;
+    builder.finish(&[output, status])
 }

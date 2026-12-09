@@ -1,5 +1,6 @@
 //! Compile static FP32 regions into one ML Drift graph.
 
+pub(super) mod axis_layout;
 pub(super) mod builder;
 mod layout;
 mod layout_shader;
@@ -7,6 +8,7 @@ mod matmul_shader;
 mod plan;
 mod projection;
 mod rewrites;
+mod spatial;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;

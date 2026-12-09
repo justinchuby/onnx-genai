@@ -1,6 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -11,9 +10,6 @@ use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "PackedMultiHeadAttention" && opset == 1
@@ -400,29 +396,19 @@ impl Kernel for PackedAttention {
         let graph = match compiled.as_ref() {
             Some((cached, segments, graph)) if cached == &geometry && segments == &lengths => graph,
             _ => {
-                let mask = geometry
-                    .mask
-                    .as_ref()
-                    .map_or(std::ptr::null(), |shape| shape.as_ptr());
-                // SAFETY: the metadata arrays match the declared batch and remain live for compilation.
-                let handle = unsafe {
-                    (self.backend.compile_packed_attention)(
-                        geometry.descriptor.as_ptr(),
-                        lengths.as_ptr(),
-                        mask,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = super::attention::lowering::compile_packed(
+                    &self.backend.builder_api,
+                    geometry.descriptor,
+                    &lengths,
+                    geometry.mask,
+                )?;
                 &compiled
                     .insert((
                         geometry,
                         lengths,
                         DeviceGraph {
                             backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic("compile PackedMultiHeadAttention", &error)
-                            })?,
+                            handle,
                         },
                     ))
                     .2

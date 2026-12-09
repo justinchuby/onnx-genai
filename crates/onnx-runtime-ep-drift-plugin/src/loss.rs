@@ -1,7 +1,7 @@
 //! GPU class gathering and reduction for ONNX classification losses.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -12,10 +12,14 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, i32, u32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, LayoutOp, diagnostic,
+    packed_codecs::flat_program,
+    region::{
+        axis_layout,
+        builder::{Api, Builder, ReductionPrimitive, word_grid},
+    },
+};
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let loss = Loss::from_node(node, opset)?;
@@ -197,22 +201,17 @@ impl Kernel for LossKernel {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                // SAFETY: checked geometry and diagnostic buffer live through compilation.
-                let handle = unsafe {
-                    (self.backend.compile_loss)(
-                        key.geometry.as_ptr(),
-                        loss.reduction as i32,
-                        key.flags,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(
+                    &self.backend.builder_api,
+                    key.geometry,
+                    loss.reduction,
+                    key.flags,
+                )?;
                 &compiled
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic(loss.op(), &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -233,5 +232,153 @@ impl Kernel for LossKernel {
             return Err(diagnostic(loss.op(), &error));
         }
         Ok(())
+    }
+}
+
+const EMPTY: &str = r#"
+  int bits = args.labels.Read(0, 0, 0).x | args.fill_bits;
+  args.output.Write(ucl::Init<int4>(bits), 0, 0, slice);
+}
+"#;
+
+const GATHER: &str = r#"
+  float4 values = ucl::Init<float4>(0.0f);
+  int4 ids = args.labels.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int item = slice * 4 + lane;
+    int class_id = ids[lane];
+    if (item >= args.output.Channels() || class_id < 0 ||
+        class_id >= args.log_probs.Width()) continue;
+    int b = item / args.spatial;
+    int s = item % args.spatial;
+    float log_prob = args.log_probs.Read(class_id, b, s / 4)[s % 4];
+"#;
+
+const DIVIDE: &str = r#"
+  float numerator = args.numerator.Read(0, 0, 0).x;
+  float denominator = args.denominator.Read(0, 0, 0).x;
+  uint nbits = ucl::Reinterpret<float, uint>(numerator);
+  uint dbits = ucl::Reinterpret<float, uint>(denominator);
+  uint numerator_abs = nbits & 0x7fffffffu;
+  uint denominator_abs = dbits & 0x7fffffffu;
+  uint bits = 0u;
+  // Write raw FP32 payloads so WGSL need not evaluate 0/0 or inf/inf.
+  if (numerator_abs > 0x7f800000u || denominator_abs > 0x7f800000u ||
+      (numerator_abs == 0x7f800000u && denominator_abs == 0x7f800000u)) {
+    bits = 0x7fc00000u;
+  } else if (denominator_abs == 0u) {
+    if (numerator_abs == 0u) { bits = 0x7fc00000u; }
+    else { bits = ((nbits ^ dbits) & 0x80000000u) | 0x7f800000u; }
+  } else if (numerator_abs == 0x7f800000u) {
+    bits = ((nbits ^ dbits) & 0x80000000u) | 0x7f800000u;
+  } else if (denominator_abs == 0x7f800000u || numerator_abs == 0u) {
+    bits = (nbits ^ dbits) & 0x80000000u;
+  } else {
+    bits = ucl::Reinterpret<float, uint>(numerator / denominator);
+  }
+  args.output.Write(ucl::Init<int4>(ucl::Reinterpret<uint, int>(bits)), 0, 0, slice);
+}
+"#;
+
+fn compile(
+    api: &Api,
+    [batch, classes, spatial]: [i32; 3],
+    reduction: Reduction,
+    flags: u32,
+) -> Result<NonNull<c_void>> {
+    use mldrift_sys::v2 as ffi;
+
+    let weighted = flags & 1 != 0;
+    let softmax = flags & 2 != 0;
+    let return_log_prob = flags & 4 != 0;
+    let mean = matches!(reduction, Reduction::Mean);
+    let items = batch * spatial;
+    let has_scores = items != 0 && classes != 0;
+    let mut builder = Builder::new(api)?;
+    let labels = builder.word_input([1, 1, 1, if has_scores { items } else { 1 }])?;
+    if !has_scores {
+        let count = if matches!(reduction, Reduction::None) {
+            items
+        } else {
+            1
+        };
+        let grid = word_grid(count as usize);
+        let shader = flat_program(grid, &[EMPTY])
+            .replace("args.fill_bits", if mean { "0x7fc00000" } else { "0" });
+        let result = builder.named_word_shader(
+            [(c"labels", labels)],
+            [1, 1, 1, count],
+            Some(grid),
+            &shader,
+        )?;
+        return builder.finish(&[result]);
+    }
+    let scores = builder.float_input([1, batch, classes, spatial])?;
+    let log_prob = if softmax {
+        axis_layout::emit(&mut builder, scores, LayoutOp::LogSoftmax, [2, 0, 0, 0])?
+    } else {
+        scores
+    };
+
+    let mut inputs = vec![(c"labels", labels), (c"log_probs", log_prob)];
+    let init = if mean {
+        "float4 scales = ucl::Init<float4>(0.0f);\n"
+    } else {
+        ""
+    };
+    let grid = word_grid(items as usize);
+    let mut shader =
+        flat_program(grid, &[init, GATHER]).replace("args.spatial", &spatial.to_string());
+    if weighted {
+        let weights = builder.float_input([1, 1, 1, classes])?;
+        inputs.push((c"weights", weights));
+        shader.push_str("float scale = args.weights.Read(0, 0, class_id / 4)[class_id % 4];\nvalues[lane] = -log_prob * scale;\n");
+    } else {
+        shader.push_str("values[lane] = -log_prob;\n");
+    }
+    if mean {
+        shader.push_str(if weighted {
+            "scales[lane] = scale;\n"
+        } else {
+            "scales[lane] = 1.0f;\n"
+        });
+    }
+    shader.push_str("}\nargs.output.Write(values, 0, 0, slice);\n");
+    if mean {
+        shader.push_str("args.per_item_scale.Write(scales, 0, 0, slice);\n");
+    }
+    shader.push_str("}\n");
+
+    let descriptor = |name: &'static std::ffi::CStr| ffi::NxrtDriftShaderOutputV1 {
+        name: name.as_ptr(),
+        tensor: ffi::NxrtDriftTensorDesc {
+            bhwc: [1, 1, 1, items],
+            scalar: ffi::NXRT_DRIFT_FFI_F32,
+        },
+    };
+    let mut outputs = vec![descriptor(c"output")];
+    if mean {
+        outputs.push(descriptor(c"per_item_scale"));
+    }
+    let values = builder.shader(&inputs, &outputs, Some(grid), [0; 3], &shader)?;
+    let result = match reduction {
+        Reduction::None => values[0],
+        Reduction::Sum => builder.reduce(values[0], ReductionPrimitive::Sum, 8)?,
+        Reduction::Mean => {
+            let numerator = builder.reduce(values[0], ReductionPrimitive::Sum, 8)?;
+            let denominator = builder.reduce(values[1], ReductionPrimitive::Sum, 8)?;
+            let shader = flat_program([1; 3], &[DIVIDE]);
+            builder.named_word_shader(
+                [(c"numerator", numerator), (c"denominator", denominator)],
+                [1; 4],
+                Some([1; 3]),
+                &shader,
+            )?
+        }
+    };
+    if return_log_prob {
+        builder.finish(&[result, log_prob])
+    } else {
+        builder.finish(&[result])
     }
 }

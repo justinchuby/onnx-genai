@@ -15,7 +15,7 @@ pub(super) fn compile(api: &Api, channels: i32, opcode: u32) -> Result<NonNull<c
     builder.finish(&[output])
 }
 
-fn emit(builder: &mut Builder<'_>, input: Value, opcode: u32) -> Result<Value> {
+pub(super) fn emit(builder: &mut Builder<'_>, input: Value, opcode: u32) -> Result<Value> {
     use UnaryPrimitive::*;
     let primitive = match opcode {
         6 => Neg,
@@ -44,24 +44,28 @@ fn shader_source(opcode: u32) -> Result<String> {
     let mut source = String::from(
         r#"
 MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.output.Slices()) return;
-  float4 in_value = args.input.Read(0, 0, slice);
-  float4 out_value;
+  if (x >= args.output.Width() || y >= args.output.Height() || slice >= args.output.Slices()) return;
+  float4 unary_input = args.input.Read(x, y, slice, b);
+  float4 unary_result;
 "#,
     );
     let expression = match opcode {
-        26 => "max(in_value, ucl::Init<float4>(0.0f))",
-        31 => "ucl::Init<float4>(1.0f) / in_value",
-        32 => "in_value / (ucl::Init<float4>(1.0f) + fabs(in_value))",
-        33 => "tan(in_value)",
-        34 => "sinh(in_value)",
-        35 => "cosh(in_value)",
-        36 => "atan(in_value)",
-        37 => "asinh(in_value)",
+        26 => "max(unary_input, ucl::Init<float4>(0.0f))",
+        31 => "ucl::Init<float4>(1.0f) / unary_input",
+        32 => "unary_input / (ucl::Init<float4>(1.0f) + fabs(unary_input))",
+        33 => "tan(unary_input)",
+        34 => "sinh(unary_input)",
+        35 => "cosh(unary_input)",
+        36 => "atan(unary_input)",
+        37 => "asinh(unary_input)",
         4 | 5 | 50 | 51 | 64..=68 => {
             for lane in ['x', 'y', 'z', 'w'] {
-                writeln!(source, "{{ float value = in_value.{lane};").unwrap();
+                writeln!(source, "{{ float value = unary_input.{lane};").unwrap();
                 match opcode {
                     4 | 5 => append_portable_trig(&mut source, opcode == 5),
                     50 => source.push_str(ROUND),
@@ -83,7 +87,7 @@ MAIN_FUNCTION($0) {
                     68 => source.push_str(ERF),
                     _ => unreachable!("only scalar shader opcodes enter this branch"),
                 }
-                writeln!(source, "  out_value.{lane} = value; }}").unwrap();
+                writeln!(source, "  unary_result.{lane} = value; }}").unwrap();
             }
             ""
         }
@@ -94,9 +98,9 @@ MAIN_FUNCTION($0) {
         }
     };
     if !expression.is_empty() {
-        writeln!(source, "  out_value = {expression};").unwrap();
+        writeln!(source, "  unary_result = {expression};").unwrap();
     }
-    source.push_str("  args.output.Write(out_value, 0, 0, slice);\n}\n");
+    source.push_str("  args.output.Write(unary_result, x, y, slice, b);\n}\n");
     Ok(source)
 }
 

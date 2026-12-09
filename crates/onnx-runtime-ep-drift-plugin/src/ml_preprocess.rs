@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -7,16 +7,12 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, as_static_shape, diagnostic, word_buffer::with_word_buffers};
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const f32,
-    *const f32,
-    *const i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, as_static_shape, diagnostic,
+    lowering_binary::ElementwiseOperation as Binary,
+    region::builder::{Api, Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+    word_buffer::with_word_buffers,
+};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "ai.onnx.ml"
@@ -416,33 +412,13 @@ impl Kernel for PreprocessKernel {
         let graph = match cached.as_ref() {
             Some((entry, graph)) if entry == &desc => graph,
             _ => {
-                let (offset, scale) = match &self.operation {
-                    Operation::Scaler { offset, scale } => (offset.as_ptr(), scale.as_ptr()),
-                    _ => (std::ptr::null(), std::ptr::null()),
-                };
-                let imputation = match &self.operation {
-                    Operation::Imputer(imputation) => imputation.words(desc[1]),
-                    _ => Vec::new(),
-                };
-                // SAFETY: immutable model metadata and the diagnostic buffer stay live through compilation.
-                let handle = unsafe {
-                    (self.backend.compile_ml_preprocess)(
-                        desc.as_ptr(),
-                        offset,
-                        scale,
-                        imputation.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = self.operation.compile(&self.backend.builder_api, desc)?;
                 &cached
                     .insert((
                         desc,
                         DeviceGraph {
                             backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic(&format!("compile {}", self.op), &error)
-                            })?,
+                            handle,
                         },
                     ))
                     .1
@@ -472,3 +448,215 @@ impl Kernel for PreprocessKernel {
         unsafe { with_word_buffers(bytes, output.data_ptr_mut::<u8>(), output.byte_size(), run) }
     }
 }
+
+const BINARY_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || slice >= args.output.Slices()) return;
+  args.source::type values = args.source.Read(x, 0, slice);
+  args.output::type result = args.output::zero_value;
+"#;
+
+const BINARY_WIDE: &str = r#"
+  uint value = ucl::Reinterpret<int, uint>(values.x);
+  uint threshold = ucl::Reinterpret<int, uint>(args.low);
+  bool greater = values.y > args.high || (values.y == args.high && value > threshold);
+  result.x = args.mode > 0 || (args.mode == 0 && greater) ? 1 : 0;
+"#;
+
+const BINARY_WORD: &str = r#"
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = args.mode > 0 || (args.mode == 0 && values[lane] > args.low) ? 1 : 0;
+  }
+"#;
+
+const BINARY_FLOAT: &str = r#"
+  float threshold = ucl::Reinterpret<int, float>(args.low);
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = values[lane] > threshold ? 1.0f : 0.0f;
+  }
+"#;
+
+const BINARY_END: &str = r#"
+  args.output.Write(result, x, 0, slice);
+}
+"#;
+
+const IMPUTE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 result = args.source.Read(x, 0, slice, 0);
+"#;
+
+const IMPUTE_WIDE: &str = r#"
+  if (result.x == args.sentinel_low && result.y == args.sentinel_high) {
+    int feature = args.scalar != 0 ? 0 : x % args.features;
+    result = args.values.Read(feature, 0, 0, 0);
+  }
+"#;
+
+const IMPUTE_WORD: &str = r#"
+  int feature_slice = args.scalar != 0 ? 0 : slice;
+  int4 replacement = args.values.Read(0, 0, feature_slice, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    bool replace = result[lane] == args.sentinel_low;
+"#;
+
+const IMPUTE_FLOAT: &str = r#"
+    uint bits = ucl::Reinterpret<int, uint>(result[lane]) & 0x7fffffffu;
+    uint sentinel = ucl::Reinterpret<int, uint>(args.sentinel_low) & 0x7fffffffu;
+    if (sentinel == 0u) {
+      replace = bits == 0u;
+    } else if (sentinel > 0x7f800000u) {
+      replace = bits > 0x7f800000u;
+    }
+"#;
+
+const IMPUTE_REPLACE: &str = r#"
+    if (replace) {
+      int index = args.scalar != 0 ? 0 : lane;
+      result[lane] = replacement[index];
+    }
+  }
+"#;
+
+const IMPUTE_END: &str = r#"
+  args.output.Write(result, x, 0, slice, 0);
+}
+"#;
+
+pub(super) fn feature_input(
+    builder: &mut Builder<'_>,
+    rows: i32,
+    features: i32,
+    storage: i32,
+) -> Result<Value> {
+    let shape = [1, 1, rows, features];
+    match storage {
+        2 => builder.i64_import(shape),
+        1 => {
+            let input = builder.word_input(shape)?;
+            builder.named_shader([(c"source", input)], shape, CAST_I32)
+        }
+        _ => builder.float_input(shape),
+    }
+}
+
+impl Operation {
+    fn compile(&self, api: &Api, geometry: [i32; 9]) -> Result<NonNull<c_void>> {
+        let [_, storage, rows, features, mode, low, high, count, _] = geometry;
+        let mut builder = Builder::new(api)?;
+        let matrix = [1, 1, rows, features];
+        let wire = if storage == 2 {
+            [1, 1, rows * features, 2]
+        } else {
+            matrix
+        };
+        let word = |bits: i32| format!("ucl::Reinterpret<uint, int>(0x{:08x}u)", bits as u32);
+        let output = match self {
+            Self::Binarizer(_) => {
+                let body = match storage {
+                    2 => BINARY_WIDE,
+                    1 => BINARY_WORD,
+                    _ => BINARY_FLOAT,
+                };
+                let code = [BINARY_START, body, BINARY_END]
+                    .concat()
+                    .replace("args.low", &word(low))
+                    .replace("args.high", &word(high))
+                    .replace("args.mode", &mode.to_string());
+                if storage == 0 {
+                    let input = builder.float_input(wire)?;
+                    builder.named_shader([(c"source", input)], wire, &code)?
+                } else {
+                    let input = builder.word_input(wire)?;
+                    builder.named_word_shader([(c"source", input)], wire, None, &code)?
+                }
+            }
+            Self::Imputer(imputation) => {
+                let input = builder.word_input(wire)?;
+                let replacement_shape = if storage == 2 {
+                    [1, 1, count, 2]
+                } else {
+                    [1, 1, 1, count]
+                };
+                let replacement =
+                    builder.word_constant(replacement_shape, &imputation.words(storage))?;
+                let mut parts = vec![IMPUTE_START];
+                if storage == 2 {
+                    parts.push(IMPUTE_WIDE);
+                } else {
+                    parts.push(IMPUTE_WORD);
+                    if storage == 0 {
+                        parts.push(IMPUTE_FLOAT);
+                    }
+                    parts.push(IMPUTE_REPLACE);
+                }
+                parts.push(IMPUTE_END);
+                let shader = parts
+                    .concat()
+                    .replace("args.sentinel_low", &word(low))
+                    .replace("args.sentinel_high", &word(high))
+                    .replace("args.features", &features.to_string())
+                    .replace("args.scalar", &i32::from(count == 1).to_string());
+                builder.named_word_shader(
+                    [(c"source", input), (c"values", replacement)],
+                    wire,
+                    None,
+                    &shader,
+                )?
+            }
+            Self::Scaler { offset, scale } => {
+                let input = feature_input(&mut builder, rows, features, storage)?;
+                let offset = builder.float_constant([1, 1, 1, offset.len() as i32], offset)?;
+                let scale = builder.float_constant([1, 1, 1, scale.len() as i32], scale)?;
+                let offset = builder.tile(offset, matrix)?;
+                let scale = builder.tile(scale, matrix)?;
+                let centered = builder.elementwise(Binary::Sub, input, offset, matrix)?;
+                builder.elementwise(Binary::Mul, centered, scale, matrix)?
+            }
+            Self::Normalizer(norm) => {
+                let input = feature_input(&mut builder, rows, features, storage)?;
+                let result = match norm {
+                    Norm::Max => builder.reduce(input, Reduce::Maximum, 8)?,
+                    Norm::L1 => {
+                        let abs = builder.unary(input, Unary::Abs)?;
+                        builder.reduce(abs, Reduce::Sum, 8)?
+                    }
+                    Norm::L2 => {
+                        let square = builder.unary(input, Unary::Square)?;
+                        let sum = builder.reduce(square, Reduce::Sum, 8)?;
+                        builder.unary(sum, Unary::Sqrt)?
+                    }
+                };
+                builder.named_shader([(c"source", input), (c"norm", result)], matrix, NORMALIZE)?
+            }
+        };
+        builder.finish(&[output])
+    }
+}
+
+const CAST_I32: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 input = args.source.Read(row, 0, slice);
+  float4 result = ucl::Convert<float4>(input);
+  args.output.Write(result, row, 0, slice);
+}
+"#;
+
+const NORMALIZE: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 input = args.source.Read(row, 0, slice);
+  float norm = args.norm.Read(row, 0, 0).x;
+  args.output.Write(norm == 0.0f ? input : input / norm, row, 0, slice);
+}
+"#;

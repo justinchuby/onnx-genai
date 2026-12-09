@@ -405,23 +405,14 @@ impl Kernel for ReductionKernel {
             .is_some_and(|(cached, _)| *cached == geometry)
         {
             let input = bhwc(&self.input_shape).ok_or_else(invalid)?;
-            let scan_opcode = match self.spec.operation {
-                Operation::CumSum => Some(13),
-                Operation::CumProd => Some(19),
-                _ => None,
-            };
-            let handle = if let Some(opcode) = scan_opcode {
-                // SAFETY: both arrays contain the four validated native descriptor words.
-                let handle = unsafe {
-                    (self.backend.compile_layout)(
-                        opcode,
-                        input.as_ptr(),
-                        geometry.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
-                std::ptr::NonNull::new(handle).ok_or_else(|| diagnostic("compile scan", &error))?
+            let handle = if let Some(scan) = self.spec.scan {
+                lowering::scan(
+                    &self.backend.builder_api,
+                    input,
+                    geometry[0] as usize,
+                    scan,
+                    matches!(self.spec.operation, Operation::CumProd),
+                )?
             } else {
                 lowering::compile(
                     &self.backend.builder_api,

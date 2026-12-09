@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashSet,
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -11,7 +11,12 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, as_static_shape, diagnostic, word_buffer::with_word_buffers};
+use super::{
+    Backend, DeviceGraph, as_static_shape, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, word_grid},
+    word_buffer::with_word_buffers,
+};
 
 pub(super) const OP: &str = "TfIdfVectorizer";
 const MAX_INDEX: usize = (i32::MAX - 3) as usize;
@@ -40,16 +45,6 @@ struct Gram {
     output: usize,
     weight: f32,
 }
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    i32,
-    *const i32,
-    *const i32,
-    *const i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift {OP}: {reason}"))
@@ -209,7 +204,7 @@ impl Vocabulary {
         })
     }
 
-    fn geometry(&self, batch: usize, row_size: usize, words: usize) -> Result<[i32; 8]> {
+    fn geometry(&self, batch: usize, row_size: usize, words: usize) -> Result<[i32; 5]> {
         if [batch, row_size]
             .into_iter()
             .any(|extent| extent > MAX_INDEX)
@@ -234,9 +229,6 @@ impl Vocabulary {
             self.width as i32,
             words as i32,
             stride as i32,
-            self.groups.len() as i32,
-            self.grams.len() as i32,
-            self.pool.len() as i32,
         ])
     }
 }
@@ -277,7 +269,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 struct TfIdfKernel {
     vocab: Vocabulary,
     backend: Arc<Backend>,
-    cache: Mutex<Option<([i32; 8], DeviceGraph)>>,
+    cache: Mutex<Option<([i32; 5], DeviceGraph)>>,
 }
 
 impl Kernel for TfIdfKernel {
@@ -333,25 +325,12 @@ impl Kernel for TfIdfKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: geometry, immutable attributes, and diagnostics
-                // describe all ABI buffers for synchronous compilation.
-                let handle = unsafe {
-                    (self.backend.compile_tfidf)(
-                        geometry.as_ptr(),
-                        self.vocab.mode as i32,
-                        self.vocab.groups.as_ptr().cast(),
-                        self.vocab.grams.as_ptr().cast(),
-                        self.vocab.pool.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = self.vocab.compile(&self.backend.builder_api, geometry)?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile TfIdfVectorizer", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -383,5 +362,130 @@ impl Kernel for TfIdfKernel {
         };
         // SAFETY: the validated destination is dense host storage and does not alias the input.
         unsafe { with_word_buffers(input, result.data_ptr_mut::<u8>(), result.byte_size(), run) }
+    }
+}
+
+const EMPTY: &str = r#"
+  args.output.Write(ucl::Init<int4>(args.tokens.Read(0, 0, 0).x), 0, 0, slice);
+}
+"#;
+
+const MATCH_GRAMS: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int item = 4 * slice + lane;
+    if (item >= args.output.Channels()) continue;
+    int feature = item % args.width;
+    int row_start = (item / args.width) * args.row_size;
+    int lo = 0;
+    int hi = args.groups.Slices();
+    while (lo < hi) {
+      int mid = lo + (hi - lo) / 2;
+      int key = args.groups.Read(0, 0, mid).x;
+      if (key < feature) { lo = mid + 1; }
+      else { hi = mid; }
+    }
+    if (lo >= args.groups.Slices()) continue;
+    int4 group = args.groups.Read(0, 0, lo);
+    if (group.x != feature) continue;
+    int first_length = args.grams.Read(0, 0, group.y).y;
+    if (first_length > args.row_size) continue;
+    int max_distance = 1;
+    if (group.w > 1) {
+      max_distance = max(1, min(args.max_stride, (args.row_size - 1) / (group.w - 1)));
+    }
+    float accumulated = 0.0f;
+    uint special_bits = 0u;
+    for (int distance = 1; distance <= max_distance; ++distance) {
+      int min_length = first_length;
+      if (distance != 1) { min_length = group.w; }
+      int last_start = args.row_size - 1 - (min_length - 1) * distance;
+      for (int start = 0; start <= last_start; ++start) {
+        int reach = (args.row_size - 1 - start) / distance;
+        for (int g = group.y; g < group.z; ++g) {
+          int4 gram = args.grams.Read(0, 0, g);
+          if (distance != 1 && gram.y == 1) continue;
+          if (gram.y - 1 > reach) break;
+          bool same = true;
+          for (int part = 0; part < gram.y; ++part) {
+            int token_index = row_start + start + part * distance;
+            int word = token_index * args.word_count;
+            int4 token_slice = args.tokens.Read(0, 0, word / 4);
+            int low_word = token_slice[word % 4];
+            int high_word = 0;
+            if (args.word_count == 2) { high_word = token_slice[(word % 4) + 1]; }
+            else if (low_word < 0) { high_word = -1; }
+            int at = 2 * (gram.x + part);
+            int4 expected_slice = args.pool.Read(0, 0, at / 4);
+            if (low_word != expected_slice[at % 4] ||
+                high_word != expected_slice[(at % 4) + 1]) {
+              same = false;
+              break;
+            }
+          }
+          if (!same) continue;
+          if (args.mode == 0) {
+            accumulated += 1.0f;
+          } else {
+            uint weight_bits = ucl::Reinterpret<int, uint>(gram.z);
+            uint magnitude = weight_bits & 0x7fffffffu;
+            if (args.mode == 1) {
+              // Preserve the latest match in distance/start/length order,
+              // including when distinct grams share an output index.
+              special_bits = weight_bits;
+            } else if (magnitude >= 0x7f800000u) {
+              if (magnitude > 0x7f800000u ||
+                  (special_bits != 0u && special_bits != weight_bits)) {
+                special_bits = 0x7fc00000u;
+              } else {
+                special_bits = weight_bits;
+              }
+            } else if (special_bits == 0u) {
+              accumulated += ucl::Reinterpret<uint, float>(weight_bits);
+            }
+          }
+        }
+      }
+    }
+    if (args.mode != 1 && special_bits == 0u) {
+      special_bits = ucl::Reinterpret<float, uint>(accumulated);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(special_bits);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+impl Vocabulary {
+    fn compile(&self, api: &Api, geometry: [i32; 5]) -> Result<NonNull<c_void>> {
+        let [batch, row_size, width, words, stride] = geometry;
+        let output = batch * width;
+        let active = row_size != 0 && !self.grams.is_empty();
+        let token_words = if active { batch * row_size * words } else { 1 };
+        let mut builder = Builder::new(api)?;
+        let tokens = builder.word_input([1, 1, 1, token_words])?;
+        let mut inputs = vec![(c"tokens", tokens)];
+        let grid = word_grid(output as usize);
+        let shader = if active {
+            // parse constructs sorted contiguous groups and validates all vocabulary bounds.
+            for (name, data) in [
+                (c"groups", self.groups.as_flattened()),
+                (c"grams", self.grams.as_flattened()),
+                (c"pool", self.pool.as_slice()),
+            ] {
+                let constant = builder.word_constant([1, 1, 1, data.len() as i32], data)?;
+                inputs.push((name, constant));
+            }
+            flat_program(grid, &[MATCH_GRAMS])
+                .replace("args.width", &width.to_string())
+                .replace("args.row_size", &row_size.to_string())
+                .replace("args.word_count", &words.to_string())
+                .replace("args.max_stride", &stride.to_string())
+                .replace("args.mode", &(self.mode as i32).to_string())
+        } else {
+            flat_program(grid, &[EMPTY])
+        };
+        let result = builder.named_word_shader(&inputs, [1, 1, 1, output], Some(grid), &shader)?;
+        builder.finish(&[result])
     }
 }

@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -348,22 +347,11 @@ impl MultiHeadAttention {
     }
 
     fn compile(&self, backend: Arc<Backend>) -> Result<MultiHeadAttentionKernel> {
-        let mut error = [0; 1024];
-        let mask = self
-            .mask
-            .as_ref()
-            .map_or(std::ptr::null(), |shape| shape.as_ptr());
-        // SAFETY: compilation borrows the live fixed-size geometry and optional mask arrays.
-        let graph = unsafe {
-            (backend.compile_multi_head_attention)(
-                self.geometry.as_ptr(),
-                mask,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        let handle =
-            NonNull::new(graph).ok_or_else(|| diagnostic("compile MultiHeadAttention", &error))?;
+        let handle = super::attention::lowering::compile_multi_head(
+            &backend.builder_api,
+            self.geometry,
+            self.mask,
+        )?;
         Ok(MultiHeadAttentionKernel {
             graph: DeviceGraph { handle, backend },
             inputs: self.inputs.clone(),

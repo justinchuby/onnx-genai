@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
@@ -445,25 +442,66 @@ impl DynamicQuantize {
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        const DYNAMIC_QUANTIZE: u32 = 25;
-        let mut error = [0; 1024];
-        // SAFETY: the shape descriptor has four live entries. This layout has no parameters.
-        let handle = unsafe {
-            (backend.compile_layout)(
-                DYNAMIC_QUANTIZE,
-                self.wire.as_ptr(),
-                std::ptr::null(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        use super::region::builder::ReductionPrimitive as Reduce;
+        use mldrift_sys::v2 as ffi;
+
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let input = builder.float_input(self.wire)?;
+        let clean = builder.named_shader([(c"input", input)], self.wire, CLEAN_NAN)?;
+        let minimum = builder.reduce(clean, Reduce::Minimum, 15)?;
+        let maximum = builder.reduce(clean, Reduce::Maximum, 15)?;
+        let descriptor = |name: &'static std::ffi::CStr, scalar| ffi::NxrtDriftShaderOutputV1 {
+            name: name.as_ptr(),
+            tensor: ffi::NxrtDriftTensorDesc {
+                bhwc: [1; 4],
+                scalar,
+            },
         };
+        let parameters = [
+            descriptor(c"scale", ffi::NXRT_DRIFT_FFI_F32),
+            descriptor(c"zero", ffi::NXRT_DRIFT_FFI_I32),
+        ];
+        let code = [
+            DYNAMIC_PARAMS,
+            &requantize_source((0, 255), "offset"),
+            DYNAMIC_PARAMS_END,
+        ]
+        .concat();
+        let params = builder.shader(
+            &[(c"minimum", minimum), (c"maximum", maximum)],
+            &parameters,
+            Some([1; 3]),
+            [0; 3],
+            &code,
+        )?;
+        let [scale, zero] = params.as_slice() else {
+            return Err(EpError::KernelFailed(
+                "ML Drift DynamicQuantizeLinear requires two shader parameter outputs".into(),
+            ));
+        };
+        let quantize = requantize_source((0, 255), "result[lane]")
+            .replace("quotient = 0.0f", "quotient = ucl::Convert<float>(-offset)");
+        let shader = [
+            START,
+            ZERO_POINT,
+            "float quotient = codes[lane] / scales[sc % 4];
+",
+            &quantize,
+            END,
+        ]
+        .concat()
+        .replace("args.axis", "0")
+        .replace("args.block", "1");
+        let values = builder.named_word_shader(
+            [(c"code", input), (c"scale", *scale), (c"zero", *zero)],
+            self.wire,
+            None,
+            &shader,
+        )?;
+        let handle = builder.finish(&[values, *scale, *zero])?;
         Ok(Box::new(DynamicQuantizeKernel {
             input: self.input,
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile DynamicQuantizeLinear", &error))?,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
         }))
     }
 }
@@ -605,5 +643,44 @@ const END: &str = r#"
   }
 }
 args.output.Write(result, x, y, s, b);
+}
+"#;
+
+const CLEAN_NAN: &str = r#"
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  float4 values = args.input.Read(x, y, s, b);
+  for (int lane = 0; lane < 4; ++lane) {
+    uint magnitude = ucl::Reinterpret<float, uint>(values[lane]) & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) values[lane] = 0.0f;
+  }
+  args.output.Write(values, x, y, s, b);
+}
+"#;
+
+const DYNAMIC_PARAMS: &str = r#"
+MAIN_FUNCTION($0) {
+  if (ucl::GetGlobalId<0>() != 0 || ucl::GetGlobalId<1>() != 0 ||
+      ucl::GetGlobalId<2>() != 0) return;
+  float low = min(args.minimum.Read(0, 0, 0, 0).x, 0.0f);
+  float high = max(args.maximum.Read(0, 0, 0, 0).x, 0.0f);
+  float step = (high - low) / 255.0f;
+  if (step == 0.0f) step = 1.0f;
+  float quotient = -low / step;
+  int offset = 0;
+"#;
+
+const DYNAMIC_PARAMS_END: &str = r#"
+  float4 scales = args.scale::zero_value;
+  int4 zero = args.zero::zero_value;
+  scales.x = step;
+  zero.x = offset;
+  args.scale.Write(scales, 0, 0, 0, 0);
+  args.zero.Write(zero, 0, 0, 0, 0);
 }
 "#;

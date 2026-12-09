@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -9,10 +9,10 @@ use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn is_multimodal(node: &Node, opset: u64) -> bool {
     node.op_type == "MRotaryEmbedding" && node.domain == "com.microsoft" && opset == 1
@@ -331,22 +331,13 @@ impl<'a> Rotary<'a> {
                 self.op_name
             ))
         })?;
-        let mut error = [0; 1024];
-        let compile = if self.geometry[12] != 0 {
-            backend.compile_mrotary_packed
-        } else if self.op_name == "MRotaryEmbedding" {
-            backend.compile_mrotary
-        } else {
-            backend.compile_rotary
-        };
-        // SAFETY: the live descriptor contains the required prefix for either compiler.
-        let handle = unsafe { compile(self.geometry.as_ptr(), error.as_mut_ptr(), error.len()) };
+        let handle = compile_graph(
+            &backend.builder_api,
+            self.geometry,
+            self.op_name == "MRotaryEmbedding",
+        )?;
         Ok(Box::new(RotaryKernel {
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic(&format!("compile {}", self.op_name), &error))?,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
             shapes: self.shapes.to_vec(),
             cos: self.cos,
             sin: self.sin,
@@ -478,3 +469,354 @@ impl Kernel for RotaryKernel {
         unsafe { with_word_output(output.data_ptr_mut::<u8>(), output.byte_size(), run) }
     }
 }
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<1>() != 0 || row >= args.output.Width() ||
+      slice >= args.output.Slices()) return;
+"#;
+
+const POSITION: &str = r#"
+  args.position::type positions = args.position.Read(0, 0, token / 4, 0);
+  token = positions[token % 4];
+"#;
+
+const ROTATE: &str = r#"
+  float4 current = args.src.Read(row, 0, slice, 0);
+  float4 rotated = current;
+  int half_width = args.rotary / 2;
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = slice * 4 + lane;
+    if (channel < args.rotary) {
+      int pair = channel % half_width;
+      bool high = channel >= half_width;
+      int other = pair;
+      if (!high) { other += half_width; }
+      if (args.interleaved != 0) {
+        pair = channel / 2;
+        high = (channel % 2) != 0;
+        other = channel ^ 1;
+      }
+      int cache_row = token;
+"#;
+
+const SECTION_CONTIGUOUS: &str = r#"
+      int stream = 2;
+      if (pair < args.section_t) {
+        stream = 0;
+      } else if (pair < args.section_th) {
+        stream = 1;
+      }
+"#;
+
+const SECTION_INTERLEAVED: &str = r#"
+      int stream = 0;
+      int candidate = pair % 3;
+      if ((candidate == 1 && pair / 3 < args.section_h) ||
+          (candidate == 2 && pair / 3 < args.section_w)) {
+        stream = candidate;
+      }
+"#;
+
+const MULTIMODAL_POSITION: &str = r#"
+      int position_index = stream * args.tokens + token;
+      int4 positions = args.position.Read(0, 0, position_index / 4, 0);
+      cache_row = positions[position_index % 4];
+"#;
+
+const READ_PARTNER: &str = r#"
+      float4 partner = args.src.Read(row, 0, other / 4, 0);
+      float4 cosine = args.cosine.Read(cache_row, 0, pair / 4, 0);
+      float4 sine = args.sine.Read(cache_row, 0, pair / 4, 0);
+      float c = cosine[pair % 4];
+      float s = sine[pair % 4];
+"#;
+
+const BFLOAT_START: &str = r#"
+      uint orthogonal_bits = ucl::Reinterpret<float, uint>(partner[other % 4]);
+      if (!high) { orthogonal_bits ^= 0x80000000u; }
+      float orthogonal = ucl::Reinterpret<uint, float>(orthogonal_bits);
+      // BF16 values can be FP32 subnormals. Split every nonzero finite
+      // operand into a normal mantissa and a separately tracked exponent.
+      // In particular, keep bitwise input reads away from FP32 arithmetic.
+      uint4 bits = ucl::Init<uint4>(0u);
+      bits.x = ucl::Reinterpret<float, uint>(current[lane]);
+      bits.y = ucl::Reinterpret<float, uint>(c);
+      bits.z = ucl::Reinterpret<float, uint>(orthogonal);
+      bits.w = ucl::Reinterpret<float, uint>(s);
+"#;
+
+const BFLOAT_FAST: &str = r#"
+      // The default scale permits a fast path when products and any
+      // nonzero cancellation residual are normal FP32 values.
+      bool normal_products = true;
+      for (int component = 0; component < 4; ++component) {
+        uint raw = bits[component] & 0x7fffffffu;
+        uint exponent = (raw >> 23u) & 0xffu;
+        if (raw != 0u && (exponent < 80u || exponent > 175u)) {
+          normal_products = false;
+        }
+      }
+      if (normal_products) {
+        rotated[lane] = current[lane] * c + orthogonal * s;
+        continue;
+      }
+"#;
+
+const BFLOAT_ARITHMETIC: &str = r#"
+      float4 mantissa = ucl::Init<float4>(0.0f);
+      int4 power = ucl::Init<int4>(0);
+      bool nonfinite = false;
+      for (int component = 0; component < 4; ++component) {
+        uint raw = bits[component];
+        uint sign = raw & 0x80000000u;
+        uint exponent = (raw >> 23u) & 0xffu;
+        uint fraction = raw & 0x007fffffu;
+        if (exponent == 255u) {
+          nonfinite = true;
+          mantissa[component] = ucl::Reinterpret<uint, float>(raw);
+        } else if (exponent == 0u && fraction == 0u) {
+          mantissa[component] = ucl::Reinterpret<uint, float>(sign);
+        } else {
+          int e = ucl::Convert<int>(max(exponent, 1u)) - 127;
+          if (exponent == 0u) {
+            while ((fraction & 0x00800000u) == 0u) {
+              fraction <<= 1u;
+              e -= 1;
+            }
+          }
+          mantissa[component] = ucl::Reinterpret<uint, float>(
+              sign | 0x3f800000u | (fraction & 0x007fffffu));
+          power[component] = e;
+        }
+      }
+      float a = mantissa.x * mantissa.y;
+      float b = mantissa.z * mantissa.w;
+      int pa = power.x + power.y;
+      int pb = power.z + power.w;
+      if (a == 0.0f) { pa = -512; }
+      if (b == 0.0f) { pb = -512; }
+      int peak = max(pa, pb);
+      int da = pa - peak;
+      int db = pb - peak;
+      float combined = (a * exp2(ucl::Convert<float>(max(da, -100))) +
+                        b * exp2(ucl::Convert<float>(max(db, -100)))) * args.scale_mantissa;
+      if (nonfinite) {
+        // With an infinity or NaN the finite product's magnitude is
+        // immaterial. Normal mantissas distinguish signed zero from tiny
+        // nonzero operands without relying on denormal arithmetic.
+        combined = (a + b) * args.scale_mantissa;
+      }
+      uint combined_bits = ucl::Reinterpret<float, uint>(combined);
+      uint sign = combined_bits & 0x80000000u;
+      uint exponent = (combined_bits >> 23u) & 0xffu;
+      uint fraction = combined_bits & 0x007fffffu;
+      uint output_bits = combined_bits;
+      if (!nonfinite && exponent != 0u && exponent != 255u) {
+        int e = ucl::Convert<int>(exponent) - 127 + peak + args.scale_exponent;
+        if (e > 127) {
+          output_bits = sign | 0x7f800000u;
+        } else if (e >= -126) {
+          output_bits = sign | (ucl::Convert<uint>(e + 127) << 23u) | fraction;
+        } else {
+          // Round into the BF16 subnormal range directly instead of
+          // producing a denormal through FP32 arithmetic.
+          output_bits = sign;
+          if (e >= -134) {
+            uint shift = ucl::Convert<uint>(16 - 126 - e);
+            uint significand = fraction | 0x00800000u;
+            uint midpoint = 1u << (shift - 1u);
+            uint truncated = significand >> shift;
+            uint remainder = significand & ((1u << shift) - 1u);
+            if (remainder > midpoint || (remainder == midpoint && (truncated & 1u) != 0u)) {
+              truncated += 1u;
+            }
+            output_bits |= truncated << 16u;
+          }
+        }
+      }
+      rotated[lane] = ucl::Reinterpret<uint, float>(output_bits);
+"#;
+
+const FP32_START: &str = r#"
+      float orthogonal = partner[other % 4];
+      if (!high) { orthogonal = -orthogonal; }
+"#;
+
+const FP32_SCALE: &str = r#"
+      c *= args.rope_scale;
+      s *= args.rope_scale;
+"#;
+
+const FP32_ARITHMETIC: &str = r#"
+      rotated[lane] = current[lane] * c + orthogonal * s;
+"#;
+
+const FINISH: &str = r#"
+    }
+  }
+  args.output.Write(rotated, row, 0, slice, 0);
+}
+"#;
+
+fn compile_graph(api: &Api, geometry: [i32; 13], multimodal: bool) -> Result<NonNull<c_void>> {
+    let [
+        batch,
+        sequence,
+        heads,
+        width,
+        rotary,
+        cache_rows,
+        flags,
+        layout,
+        section_t,
+        section_h,
+        section_w,
+        scale,
+        storage,
+    ] = geometry;
+    let scale = if multimodal {
+        f32::from_bits(scale as u32)
+    } else {
+        1.0
+    };
+    let format = match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    };
+    let bfloat = storage == 2;
+    let indexed = flags & 4 != 0;
+    let tokens = batch * sequence;
+    let shape = [1, 1, tokens * heads, width];
+    let cache = [1, 1, cache_rows, rotary / 2];
+    let elements = tokens * heads * width;
+    let mut builder = Builder::new(api)?;
+    let (activation, original) = if let Some(format) = format {
+        let words = builder.word_input([1, 1, 1, (elements + 1) / 2])?;
+        (
+            builder.cast_float16_words(words, elements, format, true)?,
+            Some(words),
+        )
+    } else {
+        (builder.float_input(shape)?, None)
+    };
+    let activation = builder.reshape(activation, shape)?;
+    let cosine = builder.flat_float_input(cache_rows * (rotary / 2), format)?;
+    let cosine = builder.reshape(cosine, cache)?;
+    let sine = builder.flat_float_input(cache_rows * (rotary / 2), format)?;
+    let sine = builder.reshape(sine, cache)?;
+    let mut inputs = vec![(c"src", activation), (c"cosine", cosine), (c"sine", sine)];
+    if indexed {
+        let position_count = tokens * if multimodal { 3 } else { 1 };
+        inputs.push((c"position", builder.word_input([1, 1, 1, position_count])?));
+    }
+    let token = if flags & 1 != 0 {
+        "int token = (row / (args.sequence * args.heads)) * args.sequence + row % args.sequence;\n"
+    } else {
+        "int token = row / args.heads;\n"
+    };
+    let mut parts = vec![START, token];
+    if indexed && !multimodal {
+        parts.push(POSITION);
+    }
+    parts.push(ROTATE);
+    if multimodal {
+        parts.extend([
+            if layout == 0 {
+                SECTION_CONTIGUOUS
+            } else {
+                SECTION_INTERLEAVED
+            },
+            MULTIMODAL_POSITION,
+        ]);
+    }
+    parts.push(READ_PARTNER);
+    if bfloat {
+        parts.push(BFLOAT_START);
+        if scale == 1.0 {
+            parts.push(BFLOAT_FAST);
+        }
+        parts.push(BFLOAT_ARITHMETIC);
+    } else {
+        parts.push(FP32_START);
+        if scale != 1.0 {
+            parts.push(FP32_SCALE);
+        }
+        parts.push(FP32_ARITHMETIC);
+    }
+    parts.push(FINISH);
+    let (mantissa, exponent) = if scale == 0.0 {
+        (scale, 0)
+    } else {
+        // Every finite FP32 value, including its subnormals, is normal in FP64.
+        let exponent = ((f64::from(scale).to_bits() >> 52) & 0x7ff) as i32 - 1022;
+        ((f64::from(scale) / 2.0f64.powi(exponent)) as f32, exponent)
+    };
+    let float = |v: f32| format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", v.to_bits());
+    let mut code = parts.concat();
+    for (name, value) in [
+        ("sequence", sequence),
+        ("heads", heads),
+        ("rotary", rotary),
+        ("interleaved", i32::from(flags & 2 != 0)),
+        ("tokens", tokens),
+        ("section_th", section_t + section_h),
+        ("section_t", section_t),
+        ("section_h", section_h),
+        ("section_w", section_w),
+        ("scale_exponent", exponent),
+    ] {
+        code = code.replace(&format!("args.{name}"), &value.to_string());
+    }
+    let code = code
+        .replace("args.rope_scale", &float(scale))
+        .replace("args.scale_mantissa", &float(mantissa));
+    let result = builder.named_shader(&inputs, shape, &code)?;
+    let result = if let Some(format) = format {
+        let flat = builder.reshape(result, [1, 1, 1, elements])?;
+        let packed = builder.cast_float16_words(flat, elements, format, false)?;
+        if rotary < width {
+            let words = (elements + 1) / 2;
+            let grid = word_grid(words as usize);
+            let shader = flat_program(grid, &[PRESERVE_TAIL])
+                .replace("ROTARY_WIDTH", &rotary.to_string())
+                .replace("HEAD_WIDTH", &width.to_string());
+            builder.named_word_shader(
+                [
+                    (c"packed", packed),
+                    (c"original", original.expect("packed activation")),
+                ],
+                [1, 1, 1, words],
+                Some(grid),
+                &shader,
+            )?
+        } else {
+            packed
+        }
+    } else {
+        result
+    };
+    builder.finish(&[result])
+}
+
+// A partial rotation preserves untouched input bits, even signaling NaNs.
+const PRESERVE_TAIL: &str = r#"
+  int4 packed = args.packed.Read(0, 0, slice);
+  int4 original = args.original.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int element = word * 2;
+    uint mask = 0u;
+    if (element % HEAD_WIDTH >= ROTARY_WIDTH) mask |= 0xffffu;
+    if ((element + 1) % HEAD_WIDTH >= ROTARY_WIDTH) mask |= 0xffff0000u;
+    uint a = ucl::Reinterpret<int, uint>(packed[lane]);
+    uint b = ucl::Reinterpret<int, uint>(original[lane]);
+    packed[lane] = ucl::Reinterpret<uint, int>((a & ~mask) | (b & mask));
+  }
+  args.output.Write(packed, 0, 0, slice);
+}
+"#;

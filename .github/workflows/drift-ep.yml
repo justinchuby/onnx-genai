@@ -334,7 +334,7 @@ jobs:
             throw Error('Drift Wasm plugin exports InferenceSession methods');
           }
           const backend = wasmExports('nxrt_drift_browser_backend.wasm');
-          for (const symbol of ['nxrt_drift_backend_name', 'nxrt_drift_compile_broadcast', 'nxrt_drift_run']) {
+          for (const symbol of ['nxrt_drift_backend_name', 'nxrt_drift_api_v2', 'nxrt_drift_run']) {
             if (!backend.has(symbol)) throw Error(`Drift Wasm backend is missing ${symbol}`);
           }
           JS

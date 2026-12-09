@@ -144,3 +144,75 @@ MAIN_FUNCTION($0) {
   args.output.Write(result, x, y, s, b);
 }
 "#;
+
+/// Dispatch one work item per scan line. Channel scans traverse the lanes
+/// inside each slice in the same order as the logical tensor values.
+pub(super) fn scan(
+    api: &Api,
+    shape: [i32; 4],
+    axis: usize,
+    scan: super::Scan,
+    product: bool,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let input = builder.float_input(shape)?;
+    let coordinates = ["b", "y", "x", "s"];
+    let mut extents = shape;
+    extents[3] = 1 + (shape[3] - 1) / 4;
+    let mut lines = extents;
+    lines[axis] = 1;
+    let [batches, height, width, slices] = lines;
+    let grid = [width * batches, height, slices];
+    let mut source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int linear = ucl::GetGlobalId<0>();
+  int x = linear / {batches};
+  int b = linear % {batches};
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= {width} || y >= {height} || s >= {slices}) return;
+"#
+    );
+    let loop_header = |index: &str, size: &str| {
+        if scan.reverse {
+            format!("  for ({index} = {size} - 1; {index} >= 0; --{index}) {{\n")
+        } else {
+            format!("  for ({index} = 0; {index} < {size}; ++{index}) {{\n")
+        }
+    };
+    let (identity, combine) = if product { ("1.0f", "*=") } else { ("0.0f", "+=") };
+    let outer = loop_header(coordinates[axis], &extents[axis].to_string());
+    if axis == 3 {
+        source.push_str(&format!("  float accum = {identity};\n{outer}"));
+        source.push_str(
+            r#"
+    float4 values = args.src.Read(x, y, s, b);
+    float4 result = ucl::Init<float4>(0.0f);
+    int count = min(4, args.src.Channels() - s * 4);
+    int lane;
+"#,
+        );
+        source.push_str(&loop_header("lane", "count"));
+        if scan.exclusive {
+            source.push_str("      result[lane] = accum;\n");
+        }
+        source.push_str(&format!("      accum {combine} values[lane];\n"));
+        if !scan.exclusive {
+            source.push_str("      result[lane] = accum;\n");
+        }
+        source.push_str("    }\n    args.output.Write(result, x, y, s, b);\n");
+    } else {
+        source.push_str(&format!("  float4 accum = ucl::Init<float4>({identity});\n{outer}"));
+        if scan.exclusive {
+            source.push_str("    args.output.Write(accum, x, y, s, b);\n");
+        }
+        source.push_str(&format!("    accum {combine} args.src.Read(x, y, s, b);\n"));
+        if !scan.exclusive {
+            source.push_str("    args.output.Write(accum, x, y, s, b);\n");
+        }
+    }
+    source.push_str("  }\n}\n");
+    let output = builder.named_shader_grid([(c"src", input)], shape, Some(grid), &source)?;
+    builder.finish(&[output])
+}
