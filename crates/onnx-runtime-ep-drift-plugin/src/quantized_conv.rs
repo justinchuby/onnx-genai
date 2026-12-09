@@ -1,6 +1,6 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::{self, NonNull},
+    ffi::c_void,
+    ptr,
     sync::{Arc, Mutex},
 };
 
@@ -9,19 +9,10 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph,
-    affine_quantization::{code_lanes, write_codes},
+    affine_quantization::{code_lanes, requantize_source, write_codes},
     checked_dims, diagnostic,
+    region::builder::Builder,
 };
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    usize,
-    i32,
-    i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 struct Geometry {
     output: Vec<usize>,
@@ -384,20 +375,12 @@ impl Kernel for QuantizedConvKernel {
             .as_ref()
             .is_none_or(|(dtype, _)| *dtype != output.dtype)
         {
-            let geometry = &self.spec.geometry;
-            // SAFETY: the descriptors contain nine dimensions and six integers per spatial axis.
-            let handle = unsafe {
-                (self.backend.compile_quantized_conv)(
-                    geometry.dimensions.as_ptr(),
-                    geometry.axes.as_ptr(),
-                    usize::from(matches!(self.spec.mode, Mode::Linear { bias: true })),
-                    bounds.0,
-                    bounds.1,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            let handle = NonNull::new(handle).ok_or_else(|| diagnostic(name, &error))?;
+            let handle = compile_graph(
+                &self.backend,
+                &self.spec.geometry,
+                matches!(self.spec.mode, Mode::Linear { bias: true }),
+                bounds,
+            )?;
             *graph = Some((
                 output.dtype,
                 DeviceGraph {
@@ -427,3 +410,146 @@ impl Kernel for QuantizedConvKernel {
         Ok(())
     }
 }
+
+fn compile_graph(
+    backend: &Backend,
+    geometry: &Geometry,
+    bias: bool,
+    bounds: (i32, i32),
+) -> Result<std::ptr::NonNull<c_void>> {
+    use std::fmt::Write;
+    let [
+        x_rows,
+        w_rows,
+        y_rows,
+        channels,
+        filters,
+        group_channels,
+        group_filters,
+        params,
+        _,
+    ] = geometry.dimensions;
+    let axes = geometry.axes.as_chunks::<6>().0;
+    let spatial = |index| {
+        axes.iter()
+            .try_fold(1i32, |product, axis| product.checked_mul(axis[index]))
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "ML Drift quantized convolution exceeds spatial indexing capacity".into(),
+                )
+            })
+    };
+    let [input_spatial, weight_spatial, output_spatial] = [spatial(0)?, spatial(1)?, spatial(2)?];
+    let scalar = [1, 1, 1, 1];
+    let parameter_shape = [1, 1, params, 1];
+    let mut builder = Builder::new(&backend.builder_api)?;
+    let mut inputs = vec![
+        (c"input", builder.word_input([1, x_rows, input_spatial, 1])?),
+        (
+            c"weights",
+            builder.word_input([1, w_rows, weight_spatial, 1])?,
+        ),
+        (c"xz", builder.word_input(scalar)?),
+        (c"wz", builder.word_input(parameter_shape)?),
+    ];
+    let mut code = START.to_owned();
+    writeln!(code, "  int out_channel = row % {filters};").unwrap();
+    writeln!(code, "  int input_row = (row / {filters}) * {channels} + (out_channel / {group_filters}) * {group_channels};").unwrap();
+    let parameter = if params == 1 { "0" } else { "out_channel" };
+    writeln!(code, "  int param = {parameter};").unwrap();
+    code.push_str(INITIALIZE);
+    for (axis, &[_, _, extent, ..]) in axes.iter().enumerate().rev() {
+        writeln!(code, "  int out{axis} = remaining_output % {extent};").unwrap();
+        writeln!(code, "  remaining_output /= {extent};").unwrap();
+    }
+    writeln!(
+        code,
+        "  for (int window = 0; window < {weight_spatial}; ++window) {{"
+    )
+    .unwrap();
+    code.push_str("    int remaining_window = window;\n");
+    for (axis, &[input, window, _, stride, dilation, pad]) in axes.iter().enumerate().rev() {
+        writeln!(code, "    int coord{axis} = out{axis} * {stride} + (remaining_window % {window}) * {dilation} - {pad};").unwrap();
+        writeln!(
+            code,
+            "    if (coord{axis} < 0 || coord{axis} >= {input}) continue;"
+        )
+        .unwrap();
+        writeln!(code, "    remaining_window /= {window};").unwrap();
+    }
+    code.push_str("    int spatial_index = 0;\n");
+    for (axis, &[input, ..]) in axes.iter().enumerate() {
+        writeln!(
+            code,
+            "    spatial_index = spatial_index * {input} + coord{axis};"
+        )
+        .unwrap();
+    }
+    writeln!(
+        code,
+        "    for (int channel = 0; channel < {group_channels}; ++channel) {{"
+    )
+    .unwrap();
+    writeln!(
+        code,
+        "      int weight_row = out_channel * {group_channels} + channel;"
+    )
+    .unwrap();
+    code.push_str(ACCUMULATE);
+    if bounds.0 < bounds.1 {
+        inputs.push((c"xs", builder.float_input(scalar)?));
+        inputs.push((c"ws", builder.float_input(parameter_shape)?));
+        inputs.push((c"ys", builder.float_input(scalar)?));
+        inputs.push((c"yz", builder.word_input(scalar)?));
+        if bias {
+            inputs.push((c"bias", builder.word_input([1, 1, filters, 1])?));
+            code.push_str(
+                "  acc += ucl::Reinterpret<int, uint>(args.bias.Read(out_channel, 0, 0, 0).x);\n",
+            );
+        }
+        code.push_str(SCALES);
+        code.push_str(&requantize_source(bounds, "result"));
+    } else {
+        code.push_str("  int result = ucl::Reinterpret<uint, int>(acc);\n");
+    }
+    code.push_str(END);
+    let output = builder.named_word_shader(&inputs, [1, y_rows, output_spatial, 1], None, &code)?;
+    builder.finish(&[output])
+}
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  if (x >= args.output.Width() || row >= args.output.Height()) return;
+"#;
+
+const INITIALIZE: &str = r#"
+  int x_zero = args.xz.Read(0, 0, 0, 0).x;
+  int w_zero = args.wz.Read(param, 0, 0, 0).x;
+  uint acc = 0u;
+  int remaining_output = x;
+"#;
+
+const ACCUMULATE: &str = r#"
+      int a = args.input.Read(spatial_index, input_row + channel, 0, 0).x - x_zero;
+      int b = args.weights.Read(window, weight_row, 0, 0).x - w_zero;
+      acc += ucl::Reinterpret<int, uint>(a * b);
+    }
+  }
+"#;
+
+const SCALES: &str = r#"
+  float ratio = (args.xs.Read(0, 0, 0, 0).x * args.ws.Read(param, 0, 0, 0).x) /
+                args.ys.Read(0, 0, 0, 0).x;
+  float quotient = ucl::Convert<float>(ucl::Reinterpret<uint, int>(acc)) * ratio;
+  int offset = args.yz.Read(0, 0, 0, 0).x;
+  int result;
+"#;
+
+const END: &str = r#"
+  args.output::type out_lane = ucl::Init<int4>(0);
+  out_lane.x = result;
+  args.output.Write(out_lane, x, row, 0, 0);
+}
+"#;

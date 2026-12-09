@@ -179,8 +179,6 @@ struct Backend {
     name: String,
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
-    compile_matmul_integer: matmul_integer::Compile,
-    compile_quantized_conv: quantized_conv::Compile,
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
     compile_dequantize_packed: packed_codecs::CompileDequantize,
     compile_packing: packed_codecs::CompilePacking,
@@ -325,12 +323,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_resident_gather_block_quantized: *library
                     .get(b"nxrt_drift_compile_resident_gather_block_quantized")
-                    .map_err(symbol_error)?,
-                compile_matmul_integer: *library
-                    .get(b"nxrt_drift_compile_matmul_integer")
-                    .map_err(symbol_error)?,
-                compile_quantized_conv: *library
-                    .get(b"nxrt_drift_compile_quantized_conv")
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")

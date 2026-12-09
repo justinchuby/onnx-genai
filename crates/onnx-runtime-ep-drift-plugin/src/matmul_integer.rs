@@ -1,6 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -9,12 +8,10 @@ use onnx_runtime_ir::{DataType, Node, matmul::Geometry};
 
 use super::{
     Backend, DeviceGraph,
-    affine_quantization::{code_lanes, write_codes},
+    affine_quantization::{code_lanes, requantize_source, write_codes},
     checked_dims, diagnostic,
+    region::builder::Builder,
 };
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
 #[derive(Clone, Copy)]
 #[repr(i32)]
@@ -170,20 +167,66 @@ fn compile_graph(
     bounds: (i32, i32),
     name: &str,
 ) -> Result<DeviceGraph> {
-    let mut error = [0; 1024];
-    // SAFETY: dimensions has eight entries and batches has two entries per output batch.
-    let handle = unsafe {
-        (backend.compile_matmul_integer)(
-            dimensions.as_ptr(),
-            batches.as_ptr(),
-            bounds.0,
-            bounds.1,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    };
+    let [
+        left_batch,
+        right_batch,
+        output_batch,
+        rows,
+        inner,
+        columns,
+        az_mode,
+        bz_mode,
+    ] = *dimensions;
+    if batches.len() != output_batch as usize * 2
+        || batches
+            .chunks_exact(2)
+            .any(|pair| !(0..left_batch).contains(&pair[0]) || !(0..right_batch).contains(&pair[1]))
+    {
+        return Err(EpError::KernelFailed(format!(
+            "ML Drift {name} batch map exceeds its operand"
+        )));
+    }
+    let az_shape = [
+        1,
+        if az_mode == 2 { left_batch } else { 1 },
+        1,
+        if az_mode == 0 { 1 } else { rows },
+    ];
+    let bz_shape = [
+        1,
+        if bz_mode == 2 { right_batch } else { 1 },
+        1,
+        if bz_mode == 0 { 1 } else { columns },
+    ];
+    let mut builder = Builder::new(&backend.builder_api)?;
+    let mut inputs = vec![
+        (c"left", builder.word_input([1, left_batch, rows, inner])?),
+        (
+            c"right",
+            builder.word_input([1, right_batch, inner, columns])?,
+        ),
+        (c"az", builder.word_input(az_shape)?),
+        (c"bz", builder.word_input(bz_shape)?),
+        (c"map", builder.word_input([1, 1, output_batch, 2])?),
+    ];
+    let mut source = START.to_owned();
+    if bounds.0 < bounds.1 {
+        let scalar = [1, 1, 1, 1];
+        inputs.push((c"a_scale", builder.float_input(az_shape)?));
+        inputs.push((c"b_scale", builder.float_input(bz_shape)?));
+        inputs.push((c"ys", builder.float_input(scalar)?));
+        inputs.push((c"yz", builder.word_input(scalar)?));
+        source.push_str(SCALES);
+        source.push_str(&requantize_source(bounds, "result[lane]"));
+    } else {
+        source.push_str(ACCUMULATE);
+    }
+    source.push_str(END);
+    let result =
+        builder.named_word_shader(&inputs, [1, output_batch, rows, columns], None, &source)?;
+    let handle = builder.finish(&[result])?;
     Ok(DeviceGraph {
-        handle: NonNull::new(handle).ok_or_else(|| diagnostic(name, &error))?,
+        handle,
         backend: Arc::clone(backend),
     })
 }
@@ -387,3 +430,64 @@ impl Kernel for IntegerKernel {
         Ok(())
     }
 }
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || batch >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  args.map::type ids = args.map.Read(batch, 0, 0, 0);
+  int az_row = row;
+  int az_batch = ids.x;
+  int bz_batch = ids.y;
+  if (args.az.Channels() == 1) { az_row = 0; }
+  if (args.az.Height() == 1) { az_batch = 0; }
+  if (args.bz.Height() == 1) { bz_batch = 0; }
+  args.az::type az = args.az.Read(0, az_batch, az_row / 4, 0);
+  int a_zero = az[az_row % 4];
+  int bz_slice = s;
+  if (args.bz.Channels() == 1) { bz_slice = 0; }
+  args.bz::type bz = args.bz.Read(0, bz_batch, bz_slice, 0);
+  if (args.bz.Channels() == 1) {
+    bz.y = bz.x;
+    bz.z = bz.x;
+    bz.w = bz.x;
+  }
+  uint4 acc = ucl::Init<uint4>(0u);
+  for (int k = 0; k < args.left.Channels(); ++k) {
+    args.left::type a = args.left.Read(row, ids.x, k / 4, 0);
+    args.right::type b = args.right.Read(k, ids.y, s, 0);
+    int lhs = a[k % 4] - a_zero;
+    for (int lane = 0; lane < 4; ++lane) {
+      int product = lhs * (b[lane] - bz[lane]);
+      acc[lane] += ucl::Reinterpret<int, uint>(product);
+    }
+  }
+  args.output::type result;
+"#;
+
+const SCALES: &str = r#"
+  float4 a_scales = args.a_scale.Read(0, az_batch, az_row / 4, 0);
+  float4 b_scales = args.b_scale.Read(0, bz_batch, bz_slice, 0);
+  float4 y_scales = args.ys.Read(0, 0, 0, 0);
+  args.yz::type output_zeros = args.yz.Read(0, 0, 0, 0);
+  int offset = output_zeros.x;
+  for (int lane = 0; lane < 4; ++lane) {
+    int b_lane = lane;
+    if (args.b_scale.Channels() == 1) { b_lane = 0; }
+    float ratio = (a_scales[az_row % 4] * b_scales[b_lane]) / y_scales.x;
+    float quotient = ucl::Convert<float>(ucl::Reinterpret<uint, int>(acc[lane])) * ratio;
+"#;
+
+const ACCUMULATE: &str = r#"
+  for (int lane = 0; lane < 4; ++lane) {
+    result[lane] = ucl::Reinterpret<uint, int>(acc[lane]);
+"#;
+
+const END: &str = r#"
+  }
+  args.output.Write(result, row, batch, s, 0);
+}
+"#;
