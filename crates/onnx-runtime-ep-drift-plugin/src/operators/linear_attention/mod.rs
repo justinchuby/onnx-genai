@@ -1003,7 +1003,7 @@ impl Spec {
         Box::new(LinearAttention {
             spec: self,
             backend,
-            cache: Mutex::new(None),
+            cache: Mutex::new([None, None]),
             immutable_weights: false,
             shared_weights,
         })
@@ -1032,7 +1032,7 @@ fn qkv_shapes(source: &[usize], widths: [usize; 3], token_major: bool) -> Result
 struct LinearAttention {
     spec: Spec,
     backend: Arc<Backend>,
-    cache: Mutex<Option<CompiledAttention>>,
+    cache: Mutex<[Option<CompiledAttention>; 2]>,
     immutable_weights: bool,
     shared_weights: Option<SharedProjectionWeights>,
 }
@@ -1403,6 +1403,8 @@ impl Kernel for LinearAttention {
             .cache
             .lock()
             .map_err(|_| error("compiled graph lock is poisoned; recreate the session"))?;
+        let compiled = &mut compiled
+            [usize::from(seq == 1 && self.immutable_weights && self.backend.supports_filled_run())];
         let mut failure = [0; 1024];
         if compiled
             .as_ref()
