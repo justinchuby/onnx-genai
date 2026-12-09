@@ -114,8 +114,7 @@ unsafe impl Sync for FactorySet {}
 
 impl Drop for FactorySet {
     fn drop(&mut self) {
-        for i in 0..self.count {
-            let factory = self.ptrs[i];
+        for (i, &factory) in self.ptrs[..self.count].iter().enumerate() {
             if !factory.is_null() {
                 // Catch panics at the plugin boundary.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
