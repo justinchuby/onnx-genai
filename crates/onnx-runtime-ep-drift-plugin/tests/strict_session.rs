@@ -263,15 +263,16 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     );
     for format in [Format::Q2K, Format::Q4K] {
         let (block, _) = format.block();
-        for (rows, route_dtype, columns, swiglu, mlp) in [
-            (1, DataType::Int32, 5, false, false),
-            (3, DataType::Int64, 5, false, false),
+        for (rows, route_dtype, columns, blocks, swiglu, mlp) in [
+            (1, DataType::Int32, 5, 2, false, false),
+            (3, DataType::Int64, 5, 2, false, false),
             // The two distinct experts exceed the Metal direct-fill threshold.
-            (1, DataType::Int32, 257, false, false),
-            (1, DataType::Int32, 257, true, false),
-            (3, DataType::Int64, 256, true, true),
+            (1, DataType::Int32, 257, 2, false, false),
+            (1, DataType::Int32, 257, 2, true, false),
+            (1, DataType::Int32, 257, 9, true, false),
+            (3, DataType::Int64, 256, 8, true, true),
         ] {
-            let (groups, selections, k) = (4, 3, 2 * block);
+            let (groups, selections, k) = (4, 3, blocks * block);
             let make_bank = |codec: Format, columns, k, salt| {
                 let (block, block_bytes) = codec.block();
                 let scales = if codec == Format::Q2K {

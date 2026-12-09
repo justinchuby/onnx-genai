@@ -169,9 +169,17 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     let gate_bytes = expert_bytes(&gate);
     let up_bytes = up.as_ref().map_or(0, expert_bytes);
     let expert_bytes = gate_bytes + up_bytes + down.as_ref().map_or(0, expert_bytes);
+    // Split long reductions into groups of roughly two quantization blocks.
+    // Short dots stay in one dispatch, and the cap bounds the partial tensor.
+    let blocks = k / gate.format().block().0;
+    let segments = if up.is_some() && blocks >= 8 {
+        blocks.div_ceil(2).min(16)
+    } else {
+        1
+    };
     let shader = shader::projection(
         gate.format(),
-        up.as_ref().map(Metadata::format),
+        up.as_ref().map(|metadata| (metadata.format(), segments)),
         n,
         k,
         gate_bytes,
@@ -192,6 +200,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     Ok(Box::new(PackedGrouped {
         backend,
         shader,
+        reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
         down_shader,
         metadata: gate,
         up,
@@ -212,6 +221,7 @@ struct PackedGrouped {
     up_bytes: usize,
     expert_bytes: usize,
     shader: String,
+    reduction: Option<(i32, String)>,
     down_shader: Option<String>,
     compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
 }
@@ -410,7 +420,12 @@ impl Kernel for PackedGrouped {
                         [1, 1, 1, 2 * rows],
                         [1, 1, 1, (selected_bytes / 4) as i32],
                         [1, 1, rows, layout.n as i32],
-                        &self.shader,
+                        (
+                            &self.shader,
+                            self.reduction
+                                .as_ref()
+                                .map(|(height, source)| (*height, source.as_str())),
+                        ),
                         self.down_shader
                             .as_deref()
                             .map(|source| ([1, 1, rows, output_width as i32], source)),
