@@ -868,6 +868,15 @@ typedef struct NxrtDriftInputMapping {
 NXRT_DRIFT_EXPORT int nxrt_drift_run_mapped(
     NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
     const NxrtDriftInputMapping *mapping, char *error, size_t error_size);
+// Invoked once under the graph's run lock. Fill the complete input span and
+// return zero on success. The callback must not retain the span or reenter the graph.
+typedef int (*NxrtDriftFillInput)(void *context, void *data, size_t bytes);
+// The input slot is supplied by the callback. Returns 2 if direct filling is
+// unsupported for the slot, without calling fill or executing the graph.
+NXRT_DRIFT_EXPORT int nxrt_drift_run_filled(
+    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
+    size_t error_size);
 NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);
 
 #ifdef __cplusplus

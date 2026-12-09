@@ -577,6 +577,19 @@ public:
               nullptr);
   }
 
+  void *WritableInput(const TensorPort &port, ml_drift::ValueId id,
+                      size_t bytes) override {
+    @autoreleasepool {
+      if (!bindings_valid_)
+        throw std::runtime_error("ML Drift Metal input binding is invalid; recreate the graph");
+      const auto found = external_inputs_.find(id);
+      if (found == external_inputs_.end() || bytes < kMinStagedBytes)
+        return nullptr;
+      auto target = EnsureOwnedInput(id, *found->second, port, bytes);
+      return static_cast<uint8_t *>(target.handle.contents) + target.offset;
+    }
+  }
+
   void RunMapped(const std::vector<TensorPort> &input_ports,
                  const std::vector<TensorPort> &output_ports,
                  const std::vector<ml_drift::ValueId> &input_ids,
@@ -591,6 +604,7 @@ public:
       const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
       size_t mapped_inputs = 0;
+      size_t filled_inputs = 0;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
@@ -641,18 +655,7 @@ public:
               continue;
             }
           }
-          if (!FlatSharedInput(idle, port, bytes)) {
-            id<MTLBuffer> buffer = [device_->device newBufferWithLength:bytes
-                                                        options:MTLResourceStorageModeShared];
-            if (!buffer || !buffer.contents)
-              throw std::runtime_error("Metal could not allocate a flat ML Drift input buffer");
-            Check("Create owned ML Drift Metal input",
-                  ml_drift::metal::CreateTensorSharedBuffer(buffer, descriptor, &idle));
-            bindings_valid_ = false;
-            Check("Bind owned ML Drift Metal input",
-                  inference_.SetTensor(input_ids[i], &idle));
-            bindings_valid_ = true;
-          }
+          EnsureOwnedInput(input_ids[i], idle, port, bytes);
         }
         auto *tensor = inference_.GetTensor(input_ids[i]);
         if (!tensor) {
@@ -674,9 +677,12 @@ public:
             (port.dtype == ml_drift::DataType::kFloat32 ||
              port.dtype == ml_drift::DataType::kInt32)) {
           if (auto target = FlatSharedInput(*tensor, port, bytes)) {
-            std::memcpy(static_cast<uint8_t *>(target->handle.contents) +
-                            target->offset,
-                        inputs[i], bytes);
+            auto *storage = static_cast<uint8_t *>(target->handle.contents) +
+                            target->offset;
+            if (storage == inputs[i])
+              ++filled_inputs;
+            else
+              std::memcpy(storage, inputs[i], bytes);
             continue;
           }
           auto &staging = input_staging_[i];
@@ -801,7 +807,7 @@ public:
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
                      "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
-                     "in_copies=%zu/%zu out_copies=%zu/%zu mapped_inputs=%zu "
+                     "in_copies=%zu/%zu out_copies=%zu/%zu mapped_inputs=%zu filled_inputs=%zu "
                      "graph_nodes=%zu first_op=%s last_op=%s\n",
                      input_ids.size(), output_ids.size(),
                      milliseconds(encoded - begin),
@@ -810,13 +816,34 @@ public:
                      milliseconds(Clock::now() - complete),
                      input_copy_dispatches, shared_inputs.size(),
                      output_copy_dispatches, shared_outputs.size(),
-                     mapped_inputs,
+                     mapped_inputs, filled_inputs,
                      timing_graph_nodes_, timing_first_op_.c_str(), timing_last_op_.c_str());
       }
     }
   }
 
 private:
+  auto EnsureOwnedInput(ml_drift::ValueId input_id,
+                        ml_drift::metal::MetalSpatialTensor &idle,
+                        const TensorPort &port, size_t bytes)
+      -> ml_drift::metal::GPUResourcesWithValue::BufferParameter {
+    if (auto target = FlatSharedInput(idle, port, bytes)) return *target;
+    id<MTLBuffer> buffer = [device_->device newBufferWithLength:bytes
+                                                options:MTLResourceStorageModeShared];
+    if (!buffer || !buffer.contents)
+      throw std::runtime_error("Metal could not allocate a flat ML Drift input buffer");
+    const auto descriptor = idle.GetDescriptor();
+    Check("Create owned ML Drift Metal input",
+          ml_drift::metal::CreateTensorSharedBuffer(buffer, descriptor, &idle));
+    bindings_valid_ = false;
+    Check("Bind owned ML Drift Metal input", inference_.SetTensor(input_id, &idle));
+    auto target = FlatSharedInput(idle, port, bytes);
+    if (!target)
+      throw std::runtime_error("Owned ML Drift Metal input disagrees with its flat buffer port");
+    bindings_valid_ = true;
+    return *target;
+  }
+
   void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
     if (staging && staging->buffer.length == bytes) return;
     staging.reset();
