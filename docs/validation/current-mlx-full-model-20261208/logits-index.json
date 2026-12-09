@@ -1,0 +1,42 @@
+[
+  {
+    "phase": "cpu",
+    "path": "cpu/checkpoint.run0.step0.f32",
+    "sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa"
+  },
+  {
+    "phase": "cpu",
+    "path": "cpu/checkpoint.run0.step1.f32",
+    "sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae"
+  },
+  {
+    "phase": "cpu",
+    "path": "cpu/checkpoint.run1.step0.f32",
+    "sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa"
+  },
+  {
+    "phase": "cpu",
+    "path": "cpu/checkpoint.run1.step1.f32",
+    "sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae"
+  },
+  {
+    "phase": "plugin",
+    "path": "plugin/checkpoint.run0.step0.f32",
+    "sha256": "f172170d6797e4ba7f7a372c12a2b77adaff0bf02875315449b7397d2fdfc914"
+  },
+  {
+    "phase": "plugin",
+    "path": "plugin/checkpoint.run0.step1.f32",
+    "sha256": "4f6d7b7d18f6b10e98572c18bfabaf8dc43c1c12e66072041175af25377c3e98"
+  },
+  {
+    "phase": "plugin",
+    "path": "plugin/checkpoint.run1.step0.f32",
+    "sha256": "f172170d6797e4ba7f7a372c12a2b77adaff0bf02875315449b7397d2fdfc914"
+  },
+  {
+    "phase": "plugin",
+    "path": "plugin/checkpoint.run1.step1.f32",
+    "sha256": "4f6d7b7d18f6b10e98572c18bfabaf8dc43c1c12e66072041175af25377c3e98"
+  }
+]
