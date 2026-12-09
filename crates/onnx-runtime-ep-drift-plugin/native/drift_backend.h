@@ -552,15 +552,6 @@ nxrt_drift_compile_grid_sample(const int32_t shape[5], int32_t points,
                               int32_t rank, int32_t mode, int32_t padding,
                               int32_t align_corners, char *error, size_t error_size);
 
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_col2im(int32_t inputs, int32_t outputs, int32_t rank,
-                         char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
-                                   int32_t reduction, char *error,
-                                   size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_elementary_contrib(
     const int32_t config[5], const int32_t *sizes, size_t arity,
     char *error, size_t error_size);

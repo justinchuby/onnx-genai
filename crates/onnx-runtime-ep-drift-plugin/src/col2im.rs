@@ -1,17 +1,14 @@
 //! N-dimensional Col2Im with runtime image and block geometry.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, word_grid},
+};
 
 pub(super) struct Col2Im {
     // Each axis carries the begin/end padding, dilation and stride.
@@ -227,22 +224,26 @@ impl Kernel for Col2ImKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == sizes => graph,
             _ => {
-                // SAFETY: counts and rank meet the backend bounds; the error buffer is live.
-                let handle = unsafe {
-                    (self.backend.compile_col2im)(
-                        sizes[0],
-                        sizes[1],
-                        rank as i32,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let grid = word_grid(output_count);
+                let source = SHADER
+                    .replace("GRID_X", &grid[0].to_string())
+                    .replace("GRID_Y", &grid[1].to_string())
+                    .replace("SPATIAL_RANK", &rank.to_string());
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let columns = builder.float_input([1, 1, 1, sizes[0]])?;
+                let geometry = builder.word_input([1, 1, 1, 4 + rank as i32 * 8])?;
+                let output = builder.named_shader_grid(
+                    [(c"columns", columns), (c"geometry", geometry)],
+                    [1, 1, 1, sizes[1]],
+                    Some(grid),
+                    &source,
+                )?;
+                let handle = builder.finish(&[output])?;
                 &cache
                     .insert((
                         sizes,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Col2Im", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -297,3 +298,53 @@ impl Kernel for Col2ImKernel {
         Ok(())
     }
 }
+
+// Descending kernel offsets visit the contributing column locations in ascending order.
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= GRID_X || y >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + y) * GRID_X + x;
+  if (slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  int4 totals = args.geometry.Read(0, 0, 0);
+  if (totals.z > 0) {
+    for (int lane = 0; lane < 4; ++lane) {
+      int index = slice * 4 + lane;
+      if (index >= args.output.Channels()) continue;
+      int image = index % totals.x;
+      int batch_channel = index / totals.x;
+      float sum = 0.0f;
+      for (int tap = totals.y - 1; tap >= 0; --tap) {
+        int image_remaining = image;
+        int kernel_remaining = tap;
+        int location = 0;
+        int location_stride = 1;
+        bool valid = true;
+        for (int axis = SPATIAL_RANK - 1; axis >= 0; --axis) {
+          int4 extents = args.geometry.Read(0, 0, 1 + axis * 2);
+          int4 positions = args.geometry.Read(0, 0, 2 + axis * 2);
+          int image_coordinate = image_remaining % extents.x;
+          int kernel_coordinate = kernel_remaining % extents.y;
+          int origin = image_coordinate + positions.x - kernel_coordinate * extents.z;
+          if (origin < 0 || origin % extents.w != 0 || origin / extents.w >= positions.y) {
+            valid = false;
+            break;
+          }
+          location += (origin / extents.w) * location_stride;
+          location_stride *= positions.y;
+          image_remaining /= extents.x;
+          kernel_remaining /= extents.y;
+        }
+        if (valid) {
+          int source = (batch_channel * totals.y + tap) * totals.z + location;
+          sum += args.columns.Read(0, 0, source / 4)[source % 4];
+        }
+      }
+      result[lane] = sum;
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

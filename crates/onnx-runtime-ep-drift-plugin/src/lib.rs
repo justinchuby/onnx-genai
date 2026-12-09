@@ -196,7 +196,6 @@ struct Backend {
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
-    compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
     compile_roi_pool: roi_align::Compile,
@@ -228,7 +227,6 @@ struct Backend {
     compile_einsum: einsum::Compile,
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
-    compile_scatter_elements: scatter::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
@@ -342,9 +340,6 @@ impl Backend {
                 compile_affine_quantization: *library
                     .get(b"nxrt_drift_compile_affine_quantization")
                     .map_err(symbol_error)?,
-                compile_scatter_elements: *library
-                    .get(b"nxrt_drift_compile_scatter_elements")
-                    .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
                     .map_err(symbol_error)?,
@@ -437,9 +432,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_grid_sample: *library
                     .get(b"nxrt_drift_compile_grid_sample")
-                    .map_err(symbol_error)?,
-                compile_col2im: *library
-                    .get(b"nxrt_drift_compile_col2im")
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
