@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -12,7 +12,7 @@ use onnx_runtime_ir::{
 
 use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
-    region::builder::{Builder, WordFormat},
+    region::builder::{Builder, ReductionPrimitive, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
 
@@ -118,11 +118,16 @@ impl Kernel for Dequantize {
             let [count, format, block, bytes, storage] = self.geometry;
             let mut builder = Builder::new(&self.backend.builder_api)?;
             let input = builder.word_input([1, 1, 1, (count / block * bytes + 3) / 4])?;
-            let source = [DECODE_START, &decode_program(format), DECODE_END]
-                .concat()
+            let grid = word_grid(count as usize);
+            let source = flat_program(grid, &[DECODE_START, &decode_program(format), DECODE_END])
                 .replace("args.block", &block.to_string())
                 .replace("args.bytes", &bytes.to_string());
-            let result = builder.named_shader([(c"src", input)], [1, 1, 1, count], &source)?;
+            let result = builder.named_shader_grid(
+                [(c"src", input)],
+                [1, 1, 1, count],
+                Some(grid),
+                &source,
+            )?;
             let packed = match storage {
                 1 => Some(WordFormat::Float16),
                 2 => Some(WordFormat::BFloat16),
@@ -164,9 +169,6 @@ impl Kernel for Dequantize {
 }
 
 use onnx_runtime_ir::packed_routed::{Op, Packing};
-
-pub(super) type CompilePacking =
-    unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn is_packing(node: &Node, opset: u64) -> bool {
     node.is_default_domain() && opset >= 29 && matches!(node.op_type.as_str(), "Pack" | "Unpack")
@@ -241,7 +243,10 @@ fn packing_geometry(
     checked_dims(&[outer, inner, count.div_ceil(packing.group), 4])?;
     checked_dims(&[outer, inner, count])?;
     checked_dims(&[outer, inner, packed])?;
-    checked_dims(&[count.div_ceil(packing.group), packing.bits])?;
+    let stream_bits = count.div_ceil(packing.group).checked_mul(packing.bits)?;
+    if stream_bits > (i32::MAX - 32) as usize {
+        return None;
+    }
     Some([
         outer as i32,
         inner as i32,
@@ -321,11 +326,7 @@ impl Kernel for PackingKernel {
         let mut error = [0; 1024];
         let mut cache = self.graph.lock().map_err(|_| invalid())?;
         if !cache.as_ref().is_some_and(|(key, _)| *key == geometry) {
-            // SAFETY: the native descriptor reads eleven initialized dimensions.
-            let handle = unsafe {
-                (self.backend.compile_packing)(geometry.as_ptr(), error.as_mut_ptr(), error.len())
-            };
-            let handle = NonNull::new(handle).ok_or_else(|| diagnostic(self.op.name(), &error))?;
+            let handle = compile_packing(&self.backend, geometry)?;
             *cache = Some((
                 geometry,
                 DeviceGraph {
@@ -493,10 +494,6 @@ fn decode_program(format: i32) -> String {
 }
 
 const DECODE_START: &str = r#"
-MAIN_FUNCTION($0) {
-  int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.output.Slices()) return;
-
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {
     int index = slice * 4 + lane;
@@ -570,4 +567,294 @@ const Q6K: &str = r#"
     int digit = ucl::Convert<int>(q | (high << 4u)) - 32;
     int coefficient = ucl::Convert<int>(coeff_byte ^ 128u) - 128;
     result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
+"#;
+
+fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
+    let mut code = FLAT_START
+        .to_owned()
+        .replace("args.grid_x", &x.to_string())
+        .replace("args.grid_y", &y.to_string());
+    for part in parts {
+        code.push_str(part);
+    }
+    code
+}
+
+fn compile_packing(backend: &Backend, geometry: PackingGeometry) -> Result<NonNull<c_void>> {
+    let [
+        outer,
+        inner,
+        count,
+        words,
+        word_bits,
+        group_size,
+        bits,
+        radix,
+        unpack,
+        limit_hi,
+        limit_lo,
+    ] = geometry;
+    let unpack = unpack != 0;
+    let groups = (count - 1) / group_size + 1;
+    let group_count = outer * groups * inner;
+    let code_count = outer * count * inner;
+    let word_count = outer * words * inner;
+    let words_per_buffer_word = 32 / word_bits;
+    let buffer_words = |elements, lanes| (elements - 1) / lanes + 1;
+    let input_words = if unpack {
+        buffer_words(word_count, words_per_buffer_word)
+    } else {
+        buffer_words(code_count, 4)
+    };
+    let flat = |words| [1, 1, 1, words];
+    let mut builder = Builder::new(&backend.builder_api)?;
+    let input = builder.word_input(flat(input_words))?;
+    let group_words = group_count * 4;
+    let grid = word_grid(group_words as usize);
+    let input_word = if word_bits == 8 {
+        packed_byte("index")
+    } else {
+        "ucl::Reinterpret<int, uint>(args.src.Read(0, 0, index / 4)[index % 4])".to_owned()
+    };
+    let packed_input = packed_byte("index");
+    let (begin, read, finish) = if unpack {
+        (READ_GROUP_START, input_word.as_str(), READ_GROUP_END)
+    } else {
+        (WRITE_GROUP_START, packed_input.as_str(), WRITE_GROUP_END)
+    };
+    let specialize = |mut source: String, fields: &[(&str, i32)]| {
+        for (token, value) in fields {
+            source = source.replace(token, &format!("({value})"));
+        }
+        source
+    };
+    let source = specialize(
+        flat_program(grid, &[GROUP_START, begin, read, finish, GROUP_END]),
+        &[
+            ("args.inner", inner),
+            ("args.groups", groups),
+            ("args.count", count),
+            ("args.words", words),
+            ("args.word_bits", word_bits),
+            ("args.radix", radix),
+            ("args.group_size", group_size),
+            ("args.bits", bits),
+            ("args.limit_hi", limit_hi),
+            ("args.limit_lo", limit_lo),
+        ],
+    );
+    let group_data =
+        builder.named_word_shader([(c"src", input)], flat(group_words), Some(grid), &source)?;
+
+    let grid = word_grid(group_count as usize);
+    let flags = builder.named_shader_grid(
+        [(c"groups", group_data)],
+        flat(group_count),
+        Some(grid),
+        &flat_program(grid, &[VALIDATE]),
+    )?;
+    let status = builder.reduce(flags, ReductionPrimitive::Maximum, 1 << 3)?;
+
+    let (lanes, result_count) = if unpack {
+        (4, code_count)
+    } else {
+        (words_per_buffer_word, word_count)
+    };
+    let output_words = buffer_words(result_count, lanes);
+    let grid = word_grid(output_words as usize);
+    let group_program = if unpack { DECODE_GROUP } else { ENCODE_GROUP };
+    let source = specialize(
+        flat_program(grid, &[OUTPUT_START, group_program, OUTPUT_END]),
+        &[
+            ("args.groups_count", groups),
+            ("args.inner", inner),
+            ("args.count", count),
+            ("args.words", words),
+            ("args.word_bits", word_bits),
+            ("args.radix", radix),
+            ("args.group_size", group_size),
+            ("args.bits", bits),
+            ("args.lanes", lanes),
+            ("args.result_count", result_count),
+        ],
+    );
+    let result = builder.named_word_shader(
+        [(c"groups", group_data)],
+        flat(output_words),
+        Some(grid),
+        &source,
+    )?;
+    builder.finish(&[result, status])
+}
+
+const FLAT_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  if (slice >= args.output.Slices()) return;
+"#;
+
+const GROUP_START: &str = r#"
+  int suffix = slice % args.inner;
+  int group_index = (slice / args.inner) % args.groups;
+  int prefix = slice / args.inner / args.groups;
+  uint lo = 0u;
+  uint hi = 0u;
+  int invalid_code = 0;
+"#;
+
+const READ_GROUP_START: &str = r#"
+  int group_start = group_index * args.bits;
+  int remaining = args.bits;
+  int written = 0;
+  while (remaining > 0) {
+    int start = group_start + written;
+    int word_offset = start % args.word_bits;
+    int index = (prefix * args.words + start / args.word_bits) * args.inner + suffix;
+    uint value = "#;
+
+const READ_GROUP_END: &str = r#";
+    int take = min(args.word_bits - word_offset, remaining);
+    uint segment = value >> ucl::Convert<uint>(word_offset);
+    if (take < 32) {
+      segment &= (1u << ucl::Convert<uint>(take)) - 1u;
+    }
+    if (written < 32) {
+      lo |= segment << ucl::Convert<uint>(written);
+      if (written != 0 && written + take > 32) {
+        hi |= segment >> ucl::Convert<uint>(32 - written);
+      }
+    } else {
+      hi |= segment << ucl::Convert<uint>(written - 32);
+    }
+    written += take;
+    remaining -= take;
+  }
+  uint limit_hi = ucl::Reinterpret<int, uint>(args.limit_hi);
+  uint limit_lo = ucl::Reinterpret<int, uint>(args.limit_lo);
+  if (hi > limit_hi || (hi == limit_hi && lo >= limit_lo)) {
+    invalid_code = 1;
+  }
+"#;
+
+const WRITE_GROUP_START: &str = r#"
+  uint radix = ucl::Convert<uint>(args.radix);
+  for (int lane = args.group_size - 1; lane >= 0; --lane) {
+    uint digit = 0u;
+    int c = group_index * args.group_size + lane;
+    if (c < args.count) {
+      int index = (prefix * args.count + c) * args.inner + suffix;
+      digit = "#;
+
+const WRITE_GROUP_END: &str = r#";
+      if (digit >= radix) {
+        invalid_code = 1;
+        digit = 0u;
+      }
+    }
+    // Horner in two 32-bit words. Split low at 16 bits so the carry
+    // is exact even when the native shading language has no uint64.
+    uint low_product = (lo & 65535u) * radix + digit;
+    uint high_product = (lo >> 16u) * radix + (low_product >> 16u);
+    lo = (high_product << 16u) | (low_product & 65535u);
+    hi = hi * radix + (high_product >> 16u);
+  }
+"#;
+
+const GROUP_END: &str = r#"
+  int4 encoded = ucl::Init<int4>(0);
+  encoded.x = ucl::Reinterpret<uint, int>(lo);
+  encoded.y = ucl::Reinterpret<uint, int>(hi);
+  encoded.z = invalid_code;
+  args.output.Write(encoded, 0, 0, slice);
+}
+"#;
+
+const VALIDATE: &str = r#"
+  float4 flags = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.output.Channels()) {
+      flags[lane] = ucl::Convert<float>(args.groups.Read(0, 0, index).z);
+    }
+  }
+  args.output.Write(flags, 0, 0, slice);
+}
+"#;
+
+const OUTPUT_START: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int buffer_word = slice * 4 + lane;
+    if (buffer_word >= args.output.Channels()) continue;
+    uint assembled = 0u;
+    for (int part = 0; part < args.lanes; ++part) {
+      int index = buffer_word * args.lanes + part;
+      if (index >= args.result_count) continue;
+      int suffix = index % args.inner;
+"#;
+
+const DECODE_GROUP: &str = r#"
+      int axis = (index / args.inner) % args.count;
+      int prefix = index / args.inner / args.count;
+      int at = (prefix * args.groups_count + axis / args.group_size) * args.inner + suffix;
+      int4 data = args.groups.Read(0, 0, at);
+      uint lo = ucl::Reinterpret<int, uint>(data.x);
+      uint hi = ucl::Reinterpret<int, uint>(data.y);
+      uint radix = ucl::Convert<uint>(args.radix);
+      uint digit = 0u;
+      for (int step = 0; step <= axis % args.group_size; ++step) {
+        // Long division in 16-bit limbs. A remainder smaller than radix
+        // leaves room for the next limb in portable 32-bit arithmetic.
+        uint a = hi >> 16u;
+        uint b = ((a % radix) << 16u) | (hi & 65535u);
+        uint c = ((b % radix) << 16u) | (lo >> 16u);
+        uint d = ((c % radix) << 16u) | (lo & 65535u);
+        hi = ((a / radix) << 16u) | (b / radix);
+        lo = ((c / radix) << 16u) | (d / radix);
+        digit = d % radix;
+      }
+      assembled |= digit << ucl::Convert<uint>(part * 8);
+"#;
+
+const ENCODE_GROUP: &str = r#"
+      int axis = (index / args.inner) % args.words;
+      int prefix = index / args.inner / args.words;
+      int chunk_start = axis * args.word_bits;
+      int remaining = min(args.word_bits, args.groups_count * args.bits - chunk_start);
+      int written = 0;
+      while (remaining > 0) {
+        int start = chunk_start + written;
+        int at = (prefix * args.groups_count + start / args.bits) * args.inner + suffix;
+        int4 data = args.groups.Read(0, 0, at);
+        uint lo = ucl::Reinterpret<int, uint>(data.x);
+        uint hi = ucl::Reinterpret<int, uint>(data.y);
+        int offset = start % args.bits;
+        int take = min(args.bits - offset, remaining);
+        uint segment = 0u;
+        if (offset == 0) {
+          segment = lo;
+        } else if (offset < 32) {
+          segment = (lo >> ucl::Convert<uint>(offset)) |
+                    (hi << ucl::Convert<uint>(32 - offset));
+        } else {
+          segment = hi >> ucl::Convert<uint>(offset - 32);
+        }
+        if (take < 32) {
+          segment &= (1u << ucl::Convert<uint>(take)) - 1u;
+        }
+        assembled |= segment << ucl::Convert<uint>(part * args.word_bits + written);
+        remaining -= take;
+        written += take;
+      }
+"#;
+
+const OUTPUT_END: &str = r#"
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(assembled);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
 "#;
