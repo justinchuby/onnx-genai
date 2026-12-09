@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use onnx_runtime_ir::{
-    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN,
+    Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, WeightRef,
     dequantize_packed::{Format, Metadata},
     graph_rewrite::ClosedReplacement,
     packed_matmul,
@@ -89,7 +89,53 @@ pub(crate) fn projection(
     Some((removed, replacement))
 }
 
-/// Collect independent packed and half-weight projections with a common activation.
+/// Expose the unchanged storage of a vector reshaped to a single weight row.
+fn single_row_weight_view(
+    graph: &Graph,
+    matrix: ValueId,
+    width: usize,
+    depth: usize,
+) -> Option<(NodeId, ValueId)> {
+    if width != 1 {
+        return None;
+    }
+    let view = graph.node(graph.value(matrix).producer?);
+    if !view.is_default_domain()
+        || view.op_type != "Reshape"
+        || !view.overload.is_empty()
+        || view.has_runtime_artifact()
+        || view.outputs.as_slice() != [Some(matrix)]
+        || !view
+            .attributes
+            .iter()
+            .all(|(key, value)| key == "allowzero" && matches!(value.as_int(), Some(0 | 1)))
+    {
+        return None;
+    }
+    let [Some(vector), Some(shape)] = view.inputs.as_slice() else {
+        return None;
+    };
+    let value = graph.value(*vector);
+    if value.dtype != DataType::Float32
+        || value.tensor_shape()?.as_slice() != [Dim::Static(depth)]
+        || !graph.is_constant_initializer(*shape)
+    {
+        return None;
+    }
+    let WeightRef::Inline(target) = graph.initializers.get(shape)? else {
+        return None;
+    };
+    if target.dtype != DataType::Int64
+        || target.dims != [2]
+        || onnx_runtime_ir::read_vec_le::<i64>(&target.data).ok()?
+            != [1, i64::try_from(depth).ok()?]
+    {
+        return None;
+    }
+    Some((view.id, *vector))
+}
+
+/// Collect independent transposed-weight projections with a common activation.
 pub struct ParallelPackedMatMulFusion {
     accepts: fn(&Node) -> bool,
 }
@@ -119,56 +165,95 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                     source.op_type.as_str(),
                     packed_matmul::OP | packed_matmul::HALF_OP
                 ) {
-                (Vec::new(), source.clone())
+                Some((Vec::new(), source.clone()))
             } else if source.is_default_domain() && source.op_type == "MatMul" {
-                let Some(lowered) = projection(graph, source, &captured) else {
-                    continue;
-                };
-                lowered
+                projection(graph, source, &captured)
             } else {
                 continue;
             };
-            let (mut members, packed) = lowered;
-            let [Some(activation), Some(weight)] = packed.inputs.as_slice() else {
-                continue;
-            };
-            let [Some(output)] = packed.outputs.as_slice() else {
-                continue;
-            };
-            let ([width, depth], dtype) = if packed.op_type == packed_matmul::HALF_OP {
-                let Ok(metadata) = packed_matmul::half_metadata(&packed) else {
-                    continue;
+            let (mut members, ports, width, depth, dtype) = if let Some((members, packed)) = lowered
+            {
+                let ([width, depth], dtype) = if packed.op_type == packed_matmul::HALF_OP {
+                    let Ok(metadata) = packed_matmul::half_metadata(&packed) else {
+                        continue;
+                    };
+                    metadata
+                } else {
+                    let Ok(metadata) = Metadata::from_node(&packed) else {
+                        continue;
+                    };
+                    let &[width, depth] = metadata.shape() else {
+                        continue;
+                    };
+                    if packed.op_type != packed_matmul::OP
+                        || metadata.format() != Format::Q8_0
+                        || metadata.dtype() != DataType::Float32
+                    {
+                        continue;
+                    }
+                    ([width, depth], DataType::Uint8)
                 };
-                metadata
+                (members, packed.inputs, width, depth, dtype)
             } else {
-                let Ok(metadata) = Metadata::from_node(&packed) else {
+                let Some(proposal) = crate::transpose_matmul::recognize(graph, source) else {
                     continue;
                 };
-                let &[width, depth] = metadata.shape() else {
+                let [Some(activation), Some(weight)] = proposal.replacement.inputs.as_slice()
+                else {
                     continue;
                 };
-                if packed.op_type != packed_matmul::OP
-                    || metadata.format() != Format::Q8_0
-                    || metadata.dtype() != DataType::Float32
+                let Some([Dim::Static(width), Dim::Static(depth)]) =
+                    graph.value(*weight).tensor_shape().map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                if graph
+                    .value(*activation)
+                    .tensor_shape()
+                    .and_then(|shape| shape.last())
+                    != Some(&Dim::Static(*depth))
                 {
                     continue;
                 }
-                ([width, depth], DataType::Uint8)
+                (
+                    vec![proposal.source_nodes[0]],
+                    proposal.replacement.inputs,
+                    *width,
+                    *depth,
+                    DataType::Float32,
+                )
             };
-            if graph.value(*weight).producer.is_some() || source.has_runtime_artifact() {
+            let [Some(activation), Some(weight)] = ports.as_slice() else {
+                continue;
+            };
+            let [Some(output)] = source.outputs.as_slice() else {
+                continue;
+            };
+            let mut weight = *weight;
+            if dtype == DataType::Float32
+                && let Some((view, vector)) = single_row_weight_view(graph, weight, width, depth)
+            {
+                members.push(view);
+                weight = vector;
+            }
+            if graph.value(weight).producer.is_some() || source.has_runtime_artifact() {
                 continue;
             }
             members.push(source.id);
             by_activation
                 .entry((*activation, depth))
                 .or_default()
-                .push((members, *weight, *output, width, dtype));
+                .push((members, weight, *output, width, dtype));
         }
         let mut proposals = Vec::new();
         for ((activation, depth), siblings) in by_activation {
             // Bound the group to keep staging allocations proportional to one projection.
             for siblings in siblings.chunks(4) {
-                if siblings.len() < 2 {
+                if siblings.len() < 2
+                    || siblings
+                        .iter()
+                        .all(|(_, _, _, _, dtype)| *dtype == DataType::Float32)
+                {
                     continue;
                 }
                 let Some(depth) = i64::try_from(depth).ok() else {

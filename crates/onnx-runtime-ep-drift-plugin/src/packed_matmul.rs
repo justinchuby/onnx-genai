@@ -84,7 +84,7 @@ impl Matrix {
             }
             (k / block).checked_mul(bytes)
         } else {
-            k.checked_mul(2)
+            k.checked_mul(if weights == DataType::Float32 { 4 } else { 2 })
         };
         let row_bytes = row_bytes
             .filter(|&bytes| bytes != 0 && bytes <= WEIGHT_TILE_BYTES)
@@ -108,9 +108,10 @@ impl Matrix {
     fn weight_shape_matches<T>(&self, shape: &[T], extent: impl Fn(&T) -> Option<usize>) -> bool {
         match (self.weights, shape) {
             (DataType::Uint8, [bytes]) => extent(bytes) == Some(self.n * self.row_bytes),
-            (DataType::Float16 | DataType::BFloat16, [n, k]) => {
+            (DataType::Float16 | DataType::BFloat16 | DataType::Float32, [n, k]) => {
                 extent(n) == Some(self.n) && extent(k) == Some(self.k)
             }
+            (DataType::Float32, [k]) => self.n == 1 && extent(k) == Some(self.k),
             _ => false,
         }
     }
@@ -557,6 +558,39 @@ fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> S
     )
 }
 
+fn float_bank(depth: usize, bank: usize, column: &str) -> String {
+    let vectors = depth / 4;
+    let slice = bank / 16;
+    // The packed banks preceding this one guarantee eight-byte alignment.
+    let read = if bank.is_multiple_of(16) {
+        "int4 packed = args.weights.Read(0, 0, slice);"
+    } else {
+        "int4 lo = args.weights.Read(0, 0, slice);
+        int4 hi = args.weights.Read(0, 0, slice + 1);
+        int4 packed;
+        packed.x = lo.z; packed.y = lo.w; packed.z = hi.x; packed.w = hi.y;"
+    };
+    format!(
+        r#"
+    float4 accum = ucl::Init<float4>(0.0f);
+    for (int block = first_block; block < last_block; block += step) {{
+      for (int i = 0; i < 8; ++i) {{
+        int index = block * 8 + i;
+        int slice = {slice} + {column} * {vectors} + index;
+        {read}
+        float4 weight;
+        weight.x = ucl::Reinterpret<int, float>(packed.x);
+        weight.y = ucl::Reinterpret<int, float>(packed.y);
+        weight.z = ucl::Reinterpret<int, float>(packed.z);
+        weight.w = ucl::Reinterpret<int, float>(packed.w);
+        accum += args.x.Read(row, 0, index) * weight;
+      }}
+    }}
+    total = accum.x + accum.y + accum.z + accum.w;
+"#
+    )
+}
+
 fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str) -> String {
     let vectors = depth / 4;
     let words = bank / 4;
@@ -701,15 +735,15 @@ pub(super) mod parallel {
                 .filter(|&bytes| bytes <= WEIGHT_TILE_BYTES)
                 .ok_or_else(|| invalid("parallel banks must fit the shared 32 MiB tile"))?;
             let (block, _) = Format::Q8_0.block();
-            let has_half = banks.iter().any(|bank| bank.weights != DataType::Uint8);
+            let has_dense_bank = banks.iter().any(|bank| bank.weights != DataType::Uint8);
             if !depth.is_multiple_of(block)
-                || has_half
+                || has_dense_bank
                     && banks
                         .iter()
                         .any(|bank| !(bank.row_bytes * bank.n).is_multiple_of(8))
             {
                 return Err(invalid(
-                    "parallel banks need complete blocks and word-aligned half-vector inputs",
+                    "parallel banks need complete blocks and word-aligned dense vector inputs",
                 ));
             }
             Ok(Self {
@@ -752,6 +786,8 @@ pub(super) mod parallel {
                     let column = format!("(column - {start})");
                     let dot = if bank.weights == DataType::Uint8 {
                         q8_bank(bytes, bank.row_bytes, offset, &column)
+                    } else if bank.weights == DataType::Float32 {
+                        float_bank(self.depth, offset, &column)
                     } else {
                         half_bank(bank.weights, self.depth, offset, &column)
                     };

@@ -9,7 +9,7 @@ use crate::{OptimizationPass, PassContext, Result};
 
 pub struct TransposeMatMulFusion;
 
-fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacement> {
+pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacement> {
     if !matmul.is_default_domain()
         || matmul.op_type != "MatMul"
         || !matmul.attributes.is_empty()

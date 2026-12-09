@@ -51,7 +51,12 @@ pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<(usize, DataType)>),
                 value if value == DataType::Uint8 as i64 => DataType::Uint8,
                 value if value == DataType::Float16 as i64 => DataType::Float16,
                 value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
-                _ => return Err("parallel projection weight must be UINT8, FLOAT16 or BFLOAT16"),
+                value if value == DataType::Float32 as i64 => DataType::Float32,
+                _ => {
+                    return Err(
+                        "parallel projection weight must be UINT8, FLOAT16, BFLOAT16 or FLOAT32",
+                    );
+                }
             };
             Ok((width, dtype))
         })
