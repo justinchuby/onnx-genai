@@ -2528,15 +2528,19 @@ nxrt_drift_compile_typed_region_v3(
                                       right_shape.w, right_shape.c};
         NxrtDriftLoweringBuilder context{builder, {&left}, {&right}};
         const NxrtDriftLoweringValue *result = nullptr;
-        const NxrtDriftLoweringApi api{LoweringTile, LoweringBinary};
+        constexpr NxrtDriftLoweringApi api{LoweringTile, LoweringBinary};
         char lowering_error[1024] = {};
         if (lower_binary(&api, &context, node.op, &context.left, &context.right,
                          left_dims, right_dims, instruction.output, &result,
                          lowering_error, sizeof(lowering_error)) != 0) {
+          const auto end = std::find(lowering_error,
+                                     lowering_error + sizeof(lowering_error), '\0');
+          const std::string detail(lowering_error, end);
           throw std::invalid_argument(
               "ML Drift region binary instruction " + std::to_string(i) +
               " (opcode " + std::to_string(node.op) + ") failed to lower: " +
-              lowering_error);
+              (detail.empty() ? "no callback diagnostic; load a matching plugin and backend"
+                              : detail));
         }
         if (!context.result || result != &context.result_view) {
           throw std::invalid_argument(

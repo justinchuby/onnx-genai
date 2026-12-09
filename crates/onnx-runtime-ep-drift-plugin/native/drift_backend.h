@@ -152,6 +152,7 @@ typedef struct NxrtDriftLoweringValue NxrtDriftLoweringValue;
 
 // The builder and value handles are borrowed only for the lowering callback.
 // Tile and binary return builder-owned values valid until that callback returns.
+// A primitive returns null and writes a diagnostic on failure.
 typedef struct NxrtDriftLoweringApi {
   const NxrtDriftLoweringValue *(*tile)(
       NxrtDriftLoweringBuilder *, const NxrtDriftLoweringValue *,
@@ -161,6 +162,8 @@ typedef struct NxrtDriftLoweringApi {
       const NxrtDriftLoweringValue *, char *, size_t);
 } NxrtDriftLoweringApi;
 
+// Return zero and publish the result from binary on success. Otherwise return
+// nonzero and write a diagnostic to the supplied error buffer.
 typedef int32_t (*NxrtDriftLowerRegionBinary)(
     const NxrtDriftLoweringApi *, NxrtDriftLoweringBuilder *, uint32_t op,
     const NxrtDriftLoweringValue *, const NxrtDriftLoweringValue *,
