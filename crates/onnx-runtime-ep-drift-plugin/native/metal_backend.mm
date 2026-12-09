@@ -463,6 +463,9 @@ std::optional<ImportedInput> ImportFlatInput(
 // Restore the graph's own descriptor before the borrowed mapping expires.
 // A failed rebind leaves the graph unusable instead of reusing stale arguments.
 struct ScopedInputBinding {
+  ScopedInputBinding(ml_drift::metal::InferenceContext &inference, bool &valid)
+      : inference(inference), valid(valid) {}
+
   ml_drift::metal::InferenceContext &inference;
   bool &valid;
   ml_drift::ValueId id{};
@@ -572,7 +575,7 @@ public:
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
     RunMapped(input_ports, output_ports, input_ids, output_ids, inputs, outputs,
-              nullptr);
+              {});
   }
 
   void *WritableInput(const TensorPort &port, ml_drift::ValueId id,
@@ -593,7 +596,7 @@ public:
                  const std::vector<ml_drift::ValueId> &input_ids,
                  const std::vector<ml_drift::ValueId> &output_ids,
                  const void *const *inputs, void *const *outputs,
-                 const NxrtDriftInputMapping *mapping) override {
+                 std::span<const NxrtDriftInputMapping> mappings) override {
     @autoreleasepool {
       if (!bindings_valid_)
         throw std::runtime_error("ML Drift Metal input binding is invalid; recreate the graph");
@@ -608,7 +611,8 @@ public:
       std::vector<bool> has_staged_output(output_ids.size(), false);
       std::vector<std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter>>
           flat_outputs(output_ids.size());
-      ScopedInputBinding binding{inference_, bindings_valid_};
+      std::vector<std::unique_ptr<ScopedInputBinding>> borrowed_inputs;
+      borrowed_inputs.reserve(mappings.size());
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
@@ -638,15 +642,22 @@ public:
           }
         }
       }
+      auto next_mapping = mappings.begin();
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
+        const auto *mapping =
+            next_mapping != mappings.end() && next_mapping->input_index == i
+                ? &*next_mapping++
+                : nullptr;
         const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
         if (auto external = external_inputs_.find(input_ids[i]);
             external != external_inputs_.end()) {
           auto &idle = *external->second;
           auto descriptor = idle.GetDescriptor();
-          if (mapping && mapping->input_index == i) {
+          if (mapping) {
             if (auto imported = ImportFlatInput(device_->device, *mapping, inputs[i], bytes)) {
+              auto &binding = *borrowed_inputs.emplace_back(
+                  std::make_unique<ScopedInputBinding>(inference_, bindings_valid_));
               Check("Create borrowed ML Drift Metal input",
                     ml_drift::metal::CreateTensorSharedBuffer(
                         imported->buffer, descriptor, &binding.borrowed, imported->offset));
@@ -665,7 +676,9 @@ public:
           throw std::runtime_error(
               "ML Drift Metal has no allocated tensor for an input");
         }
-        if (auto shared = LookupSharedTensor(inputs[i])) {
+        // An immutable host import may alias a larger registered allocation.
+        // If it could not be borrowed directly, upload exactly this port.
+        if (auto shared = mapping ? nullptr : LookupSharedTensor(inputs[i])) {
           shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
                                                     tensor, port, true));
           continue;
@@ -786,7 +799,9 @@ public:
             std::string("Execute ML Drift Metal graph: ") +
             (detail ? detail : "command did not complete"));
       }
-      Check("Restore ML Drift Metal input after borrowed run", binding.Restore());
+      for (auto &binding : borrowed_inputs) {
+        Check("Restore ML Drift Metal input after borrowed run", binding->Restore());
+      }
       for (const auto &copy : shared_inputs)
         copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
       for (const auto &copy : shared_outputs)
