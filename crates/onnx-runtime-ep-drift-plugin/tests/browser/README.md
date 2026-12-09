@@ -70,8 +70,9 @@ checks the exact output order. It loads a serialized ONNX model with a
 canonical SumToShape function and verifies the retained GPU partition. It
 checks value gradients of real exported ONNX attention models, including
 NaN propagation through the causal additive mask and dynamic BOOL masks.
-It verifies packed BF16 and exact UINT64 TopK values and tie order, and
-checks a subnormal FP16 LogSoftmax output and NaN propagation. It also
+It verifies packed BF16 and exact UINT64 TopK values and tie order, exact
+fixed-width Trilu bits for odd shapes and dynamic diagonals, and checks a
+subnormal FP16 LogSoftmax output and NaN propagation. It also
 checks FP16 RMSNormalization with a BF16 scale and BF16 output. It decodes
 PPM and CMYK JPEG 2000 and checks the runtime HWC shapes and exact RGB
 pixels. The GPU graphs submit hardware WebGPU work and map output buffers

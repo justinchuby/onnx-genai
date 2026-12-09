@@ -825,3 +825,22 @@ or a total process/device memory ceiling.
 
 The scoped CPU and actual Metal evidence is in
 [`native-arena-capacity-20261208`](../validation/native-arena-capacity-20261208/README.md).
+
+## Original-model cached expert target execution
+
+The current Native HybridExperts path has been exercised on the original full
+Qwen4-35B-A3B-Q4_K_M checkpoint with an explicit 8 MiB encoded cache per exporting
+operation, CPU miss share 0.5 and maximum cached batch rows 8. The CPU-primary
+graph retains its 120 packed grouped projections. Four complete vocabulary rows
+match a fresh same-binary CPU run within the declared tolerance, with actual MLX
+source imports and 5,244 target applications. All applications report three-node
+internal packed capture regions, including 3,084 capture hits. These are internal
+capture hits, not expert-LRU or measured CPU-route counts.
+
+This qualifies the existing live cached-target path, not the standalone CUDA
+double-buffer strategy. The candidate still crosses thousands of small target
+boundaries and has not qualified a throughput gain. Grouping target work,
+CPU/GPU overlap and bounded backend source retention remain follow-ups. The
+per-operation encoded limit, native arenas and process-wide MLX free-buffer cache
+are distinct controls; none alone proves total physical residency. See the
+[complete vectors, raw trace and fixed protocol](../validation/full-model-hybrid-mlx-20261208/README.md).

@@ -338,6 +338,90 @@ fn run_packed_top_k(
     Ok(())
 }
 
+fn run_packed_trilu(
+    provider: Arc<PluginExecutionProvider>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shape = [3, 5];
+    for dtype in [
+        DataType::Int8,
+        DataType::Float16,
+        DataType::Float32,
+        DataType::Int64,
+        DataType::Complex128,
+    ] {
+        let width = dtype.byte_size();
+        let mut bytes: Vec<u8> = (0..15 * width)
+            .map(|index| (index.wrapping_mul(37).wrapping_add(129)) as u8)
+            .collect();
+        if dtype == DataType::Float16 {
+            for (bytes, bits) in bytes
+                .chunks_exact_mut(2)
+                .zip([0x8000_u16, 0x7e35, 0x0001, 0xfc00])
+            {
+                bytes.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let input = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
+        for upper in [false, true] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 14);
+            let x = graph.create_named_value("x", dtype, static_shape(shape));
+            let k = graph.create_named_value("k", DataType::Int64, static_shape([]));
+            let y = graph.create_named_value("y", dtype, static_shape(shape));
+            graph.add_input(x);
+            graph.add_input(k);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), "Trilu", vec![Some(x), Some(k)], vec![y]);
+            node.attributes
+                .insert("upper".into(), Attribute::Int(i64::from(upper)));
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(WeightStore::new()))
+                .execution_provider(provider.clone())
+                .build()?;
+            if session.graph().nodes.len() != 1
+                || !session
+                    .graph()
+                    .nodes
+                    .values()
+                    .all(|node| node.op_type == "NativePluginFused")
+            {
+                return Err(
+                    format!("expected one strict browser Trilu partition for {dtype:?}").into(),
+                );
+            }
+            for diagonal in [-1_i64, 0, 1] {
+                let k = Tensor::from_i64(&[], &[diagonal])?;
+                let result = session.run(&[("x", &input), ("k", &k)])?;
+                let expected: Vec<u8> = bytes
+                    .chunks_exact(width)
+                    .enumerate()
+                    .flat_map(|(index, bytes)| {
+                        let difference = (index % shape[1]) as i64 - (index / shape[1]) as i64;
+                        let keep = if upper {
+                            difference >= diagonal
+                        } else {
+                            difference <= diagonal
+                        };
+                        bytes.iter().map(move |byte| if keep { *byte } else { 0 })
+                    })
+                    .collect();
+                if result[0].dtype != dtype
+                    || result[0].shape != shape
+                    || result[0].as_bytes() != expected
+                {
+                    return Err(format!(
+                        "strict browser Trilu changed {dtype:?} bits for upper={upper}, k={diagonal}"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    println!("PASS strict browser Trilu for packed and fixed-width dtypes");
+    Ok(())
+}
+
 fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -536,6 +620,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_sum_to_shape(provider.clone())?;
     run_onnax_attention_dv(provider.clone())?;
     run_packed_top_k(provider.clone())?;
+    run_packed_trilu(provider.clone())?;
     run_packed_log_softmax(provider.clone())?;
     run_packed_rms_normalization(provider.clone())?;
     run_image_decoder(provider)
