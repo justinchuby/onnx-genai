@@ -237,7 +237,6 @@ struct Backend {
     compile_instance_normalization: layer_normalization::Compile,
     compile_group_normalization: layer_normalization::Compile,
     compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
-    compile_sum_to_shape: sum_to_shape::Compile,
     compile_det: det::Compile,
     compile_varlen_conv: packed_ssm::Compile,
     compile_gated_delta: packed_ssm::Compile,
@@ -255,7 +254,6 @@ struct Backend {
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
-    cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     run_mapped: Option<RunMapped>,
@@ -421,9 +419,6 @@ impl Backend {
                 compile_attention_vjp: *library
                     .get(b"nxrt_drift_compile_attention_vjp")
                     .map_err(symbol_error)?,
-                compile_sum_to_shape: *library
-                    .get(b"nxrt_drift_compile_sum_to_shape")
-                    .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
                     .map_err(symbol_error)?,
@@ -501,9 +496,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
-                    .map_err(symbol_error)?,
-                cast_i64: *library
-                    .get(b"nxrt_drift_compile_i64_to_f32")
                     .map_err(symbol_error)?,
                 cast_numeric: *library
                     .get(b"nxrt_drift_compile_numeric_cast")
@@ -4147,12 +4139,12 @@ impl CastF32Kernel {
                 "ML Drift cast output {output_shape:?} does not match the input element count"
             )));
         }
-        let mut error = [0; 1024];
-        // SAFETY: count is positive and was checked against the backend's bound.
-        let handle = unsafe { (backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
+        let mut builder = region::builder::Builder::new(&backend.builder_api)?;
+        let cast = builder.i64_import([1, 1, count, 1])?;
+        let handle = builder.finish(&[cast])?;
         Ok(Box::new(Self {
             graph: DeviceGraph {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                handle,
                 backend: Arc::clone(backend),
             },
             shape: shapes[0].clone(),

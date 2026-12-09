@@ -347,11 +347,6 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size);
 
-// Positive BHWC input and output sizes with resolved first indices and strides.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
-                             size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
                                 char *error, size_t error_size);
@@ -525,10 +520,6 @@ nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
 // exporter dV arithmetic.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_attention_vjp(const int32_t geometry[16], char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_sum_to_shape(const int32_t geometry[3], const int32_t *stages,
-                               size_t stage_count, char *error, size_t error_size);
 
 // Packed row-major matrices, or one zero INT32 word for order zero.
 // Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.

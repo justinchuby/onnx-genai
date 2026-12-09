@@ -1,16 +1,13 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, usize, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, ReductionPrimitive, WordFormat},
+    word_buffer::with_word_buffers,
+};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "pkg.onnax" && node.op_type == "SumToShape" && opset == 1
@@ -20,11 +17,11 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift SumToShape: {reason}"))
 }
 
-fn storage(dtype: DataType) -> Option<i32> {
+fn storage(dtype: DataType) -> Option<Option<WordFormat>> {
     match dtype {
-        DataType::Float32 => Some(0),
-        DataType::Float16 => Some(1),
-        DataType::BFloat16 => Some(2),
+        DataType::Float32 => Some(None),
+        DataType::Float16 => Some(Some(WordFormat::Float16)),
+        DataType::BFloat16 => Some(Some(WordFormat::BFloat16)),
         _ => None,
     }
 }
@@ -62,13 +59,19 @@ pub(super) fn prepare(backend: Arc<Backend>) -> Box<dyn Kernel> {
 
 #[derive(PartialEq, Eq)]
 struct Plan {
-    geometry: [i32; 3],
+    input_count: i32,
+    output_count: i32,
+    packed: Option<WordFormat>,
     // Each reduction is the width axis of a contiguous [outer, reduce, inner] view.
     stages: Vec<[i32; 3]>,
 }
 
 impl Plan {
-    fn new(gradient: &TensorView<'_>, target: &[usize], dtype: i32) -> Result<Self> {
+    fn new(
+        gradient: &TensorView<'_>,
+        target: &[usize],
+        packed: Option<WordFormat>,
+    ) -> Result<Self> {
         let count = |dims: &[usize]| -> Result<usize> {
             if dims.contains(&0) {
                 return Ok(0);
@@ -105,8 +108,54 @@ impl Plan {
             }
         }
         Ok(Self {
-            geometry: [input_count as i32, output_count as i32, dtype],
+            input_count: input_count as i32,
+            output_count: output_count as i32,
+            packed,
             stages,
+        })
+    }
+
+    fn compile(&self, backend: &Arc<Backend>) -> Result<DeviceGraph> {
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let handle = if self.input_count == 0 {
+            // The empty input binds a single zero word supplied by with_word_buffers.
+            const FILL: &str = r#"
+MAIN_FUNCTION($0) {
+    int slice = ucl::GetGlobalId<2>();
+    if (slice >= args.output.Slices()) return;
+    args.output.Write(ucl::Init<VECTOR_TYPE>(args.placeholder.Read(0, 0, 0).x), 0, 0, slice);
+}
+"#;
+            let scalar = [1, 1, 1, 1];
+            let output = if self.packed.is_some() {
+                let placeholder = builder.word_input(scalar)?;
+                builder.named_word_shader(
+                    [(c"placeholder", placeholder)],
+                    [1, 1, 1, (self.output_count + 1) / 2],
+                    None,
+                    &FILL.replace("VECTOR_TYPE", "int4"),
+                )?
+            } else {
+                let placeholder = builder.float_input(scalar)?;
+                builder.named_shader(
+                    [(c"placeholder", placeholder)],
+                    [1, 1, 1, self.output_count],
+                    &FILL.replace("VECTOR_TYPE", "float4"),
+                )?
+            };
+            builder.finish(&[output])?
+        } else {
+            let mut value = builder.flat_float_input(self.input_count, self.packed)?;
+            for &[outer, reduced, inner] in &self.stages {
+                let view = builder.reshape(value, [1, outer, reduced, inner])?;
+                value = builder.reduce(view, ReductionPrimitive::Sum, 1 << 2)?;
+            }
+            let result = builder.reshape(value, [1, 1, 1, self.output_count])?;
+            builder.finish_flat_float(result, self.output_count, self.packed)?
+        };
+        Ok(DeviceGraph {
+            backend: Arc::clone(backend),
+            handle,
         })
     }
 }
@@ -173,7 +222,7 @@ impl Kernel for SumToShape {
             return Ok(());
         }
         let destination = output.data_ptr_mut::<u8>();
-        if plan.geometry[0] == plan.geometry[1] && plan.stages.is_empty() {
+        if plan.input_count == plan.output_count && plan.stages.is_empty() {
             // SAFETY: the validated gradient and output cover the same number of bytes.
             // This is an identity view, so the data preserve every original bit.
             unsafe { std::ptr::copy(gradient.data_ptr::<u8>(), destination, out_bytes) };
@@ -193,26 +242,8 @@ impl Kernel for SumToShape {
         let graph = match cache.as_ref() {
             Some((key, graph)) if *key == plan => graph,
             _ => {
-                // SAFETY: both live arrays match the descriptor understood by the native compiler.
-                let handle = unsafe {
-                    (self.backend.compile_sum_to_shape)(
-                        plan.geometry.as_ptr(),
-                        plan.stages.as_ptr().cast(),
-                        plan.stages.len(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
-                &cache
-                    .insert((
-                        plan,
-                        DeviceGraph {
-                            backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile SumToShape", &error))?,
-                        },
-                    ))
-                    .1
+                let graph = plan.compile(&self.backend)?;
+                &cache.insert((plan, graph)).1
             }
         };
         // SAFETY: the output is validated for this byte count; word staging handles alignment
