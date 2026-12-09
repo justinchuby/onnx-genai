@@ -25,6 +25,15 @@ pub struct NativePluginHostArenaCapacities {
     pub step_workspace: onnx_runtime_ep_api::CapacityRange,
 }
 
+/// Host ownership supplied to a native plugin session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativePluginHostResources {
+    /// Admit original external model mappings through the Engine's Host domain.
+    MappedWeights,
+    /// Admit original mappings and prepare the plugin's own Host arenas.
+    Arenas(NativePluginHostArenaCapacities),
+}
+
 /// Device requested for a native decode session.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum NativeDecodeDevice {
@@ -64,8 +73,8 @@ pub enum NativeDecodeDevice {
         /// Explicit model port, axis and extent bindings for fixed-shape decoder compilation.
         dimension_overrides: Vec<(String, usize, usize)>,
         /// None preserves the plugin's existing unscoped execution path.
-        /// Some requires actual governed Host resources and all three arenas.
-        host_arenas: Option<NativePluginHostArenaCapacities>,
+        /// Some admits original mappings under the Engine's governed Host domain.
+        plugin_host_resources: Option<NativePluginHostResources>,
     },
 }
 
@@ -117,7 +126,9 @@ pub(crate) fn hybrid_expert_execution_provider(
         );
     };
     validate_hybrid_expert_configuration(device)?;
-    let resources = prepare_plugin_host_arenas(cpu.as_ref(), library, Some(*host_arenas))?
+    let resources = prepare_plugin_host_resources(
+        cpu.as_ref(), library, Some(NativePluginHostResources::Arenas(*host_arenas)),
+    )?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
         library.clone(),
@@ -214,8 +225,8 @@ pub(crate) fn plugin_host_funding(
 )> {
     use anyhow::Context;
     use onnx_runtime_memory_api::DeviceKey;
-    let domain = cpu.resource_domain().context("explicit native plugin Host arenas require governed CPU Host resources; supply the Engine's actual Host resources or leave host_arenas unset for unscoped execution")?;
-    let funding = domain.funding(DeviceKey::HOST).context("explicit native plugin arenas require the same model domain's actual Host funding; register its original Host authority before loading")?;
+    let domain = cpu.resource_domain().context("native plugin Host resources require governed CPU Host resources; supply the Engine's actual Host resources or leave plugin_host_resources unset for unscoped execution")?;
+    let funding = domain.funding(DeviceKey::HOST).context("native plugin Host resources require the same model domain's actual Host funding; register its original Host authority before loading")?;
     if let Some(proof) = cpu.host_payload_funding() {
         anyhow::ensure!(
             funding.matches_host_payload(&proof),
@@ -229,20 +240,23 @@ pub(crate) fn plugin_host_funding(
 /// The unscoped path must not install an empty envelope: resource-enabled
 /// plugins interpret envelope presence as requiring their native scopes.
 #[cfg(feature = "native-backend")]
-pub(crate) fn prepare_plugin_host_arenas(
+pub(crate) fn prepare_plugin_host_resources(
     cpu: &dyn onnx_runtime_ep_api::ExecutionProvider,
     library: &std::path::Path,
-    capacities: Option<NativePluginHostArenaCapacities>,
+    selection: Option<NativePluginHostResources>,
 ) -> anyhow::Result<Option<onnx_runtime_ep_api::resources::ExecutionResources>> {
     use anyhow::Context;
     use onnx_runtime_ep_api::{
         abi::native_arena::NativeArenaFactory,
         resources::{ExecutionResources, ResourceClass},
     };
-    let Some(capacities) = capacities else {
+    let Some(selection) = selection else {
         return Ok(None);
     };
     let (domain, funding) = plugin_host_funding(cpu)?;
+    let NativePluginHostResources::Arenas(capacities) = selection else {
+        return Ok(Some(ExecutionResources::new(domain.clone(), vec![])?));
+    };
     let factory = NativeArenaFactory::load(library).with_context(||format!("load native arena factory from plugin '{}'; select a resource-enabled plugin exporting nxrt_get_native_arena_factory", library.display()))?;
     let scopes = factory.prepare_scopes(&funding, &[
         (ResourceClass::Weights, capacities.weights),
@@ -377,7 +391,7 @@ mod tests {
                     provider_name: "metal".into(),
                     require_full_graph: true,
                     dimension_overrides: dimensions,
-                    host_arenas: None,
+                    plugin_host_resources: None,
                 },
                 onnx_genai_metadata::DecoderAbi {
                     token_input: Some("input_ids".into()),
@@ -554,7 +568,7 @@ mod tests {
                     provider_name: "mlx".into(),
                     require_full_graph: true,
                     dimension_overrides: Vec::new(),
-                    host_arenas: None,
+                    plugin_host_resources: None,
                 },
                 None,
             ));
@@ -716,7 +730,7 @@ mod tests {
                 .iter()
                 .map(|(port, _, _)| (port.clone(), 0, 1))
                 .collect(),
-            host_arenas: None,
+            plugin_host_resources: None,
         };
         let mut external = if shared_backend.is_some() {
             Some(NativeExternalKvDecoder::new(
@@ -920,18 +934,20 @@ mod tests {
         );
         let missing = std::path::Path::new("/nonexistent/nxrt-arena-plugin.dylib");
         assert!(
-            prepare_plugin_host_arenas(&cpu, missing, None)
+            prepare_plugin_host_resources(&cpu, missing, None)
                 .unwrap()
                 .is_none()
         );
-        let result = prepare_plugin_host_arenas(
+        let result = prepare_plugin_host_resources(
             &cpu,
             missing,
-            Some(NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-            }),
+            Some(NativePluginHostResources::Arenas(
+                NativePluginHostArenaCapacities {
+                    weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                },
+            )),
         );
         let Err(error) = result else {
             panic!("ungoverned resources must never invent funding");
@@ -960,14 +976,26 @@ mod tests {
                 .unwrap(),
             CpuBackend::Generic,
         );
-        let result = prepare_plugin_host_arenas(
+        let missing = std::path::Path::new("/nonexistent/nxrt-arena-plugin.dylib");
+        let sources = prepare_plugin_host_resources(
             &cpu,
-            std::path::Path::new("/nonexistent/nxrt-arena-plugin.dylib"),
-            Some(NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-            }),
+            missing,
+            Some(NativePluginHostResources::MappedWeights),
+        )
+        .unwrap()
+        .expect("mapped weights require the existing Host resource envelope");
+        assert!(sources.uses_domain(plugin_host_funding(&cpu).unwrap().0));
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+        let result = prepare_plugin_host_resources(
+            &cpu,
+            missing,
+            Some(NativePluginHostResources::Arenas(
+                NativePluginHostArenaCapacities {
+                    weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                },
+            )),
         );
         let Err(error) = result else {
             panic!("an unavailable native factory must abort cold preparation");

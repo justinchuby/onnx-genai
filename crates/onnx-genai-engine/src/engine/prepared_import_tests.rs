@@ -1043,11 +1043,13 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
         provider_name: "test-plugin".into(),
         require_full_graph: false,
         dimension_overrides: vec![],
-        host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-        }),
+        plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
+            crate::NativePluginHostArenaCapacities {
+                weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+            },
+        )),
     });
     let options = SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));
     let selection = onnx_genai_ort::ModelPackageSelection {
@@ -1071,7 +1073,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
     for change in 0..3 {
         let mut changed = policy.clone();
         let Some(crate::NativeDecodeDevice::Plugin {
-            host_arenas,
+            plugin_host_resources,
             dimension_overrides,
             require_full_graph,
             ..
@@ -1080,7 +1082,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
             unreachable!()
         };
         match change {
-            0 => *host_arenas = None,
+            0 => *plugin_host_resources = None,
             1 => dimension_overrides.push(("input_ids".into(), 0, 1)),
             _ => *require_full_graph = true,
         }
@@ -1091,11 +1093,14 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
         );
     }
     let mut unscoped = policy;
-    let Some(crate::NativeDecodeDevice::Plugin { host_arenas, .. }) = &mut unscoped.native_device
+    let Some(crate::NativeDecodeDevice::Plugin {
+        plugin_host_resources,
+        ..
+    }) = &mut unscoped.native_device
     else {
         unreachable!()
     };
-    *host_arenas = None;
+    *plugin_host_resources = None;
     let prepared_unscoped = PreparedModel::resolve(
         &path,
         &unscoped,
@@ -1115,7 +1120,9 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
             .admission()
             .is_some()
     );
-    prepared_unscoped.validate_authority(&unscoped, None).unwrap();
+    prepared_unscoped
+        .validate_authority(&unscoped, None)
+        .unwrap();
 }
 
 #[test]

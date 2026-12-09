@@ -357,13 +357,13 @@ impl NativeDecodeSession {
             provider_name,
             require_full_graph,
             dimension_overrides,
-            host_arenas,
+            plugin_host_resources,
         } = device
         {
-            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_resources(
                 cpu.as_ref(),
                 &library,
-                host_arenas,
+                plugin_host_resources,
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
@@ -678,13 +678,13 @@ impl NativeDecodeSession {
             provider_name,
             require_full_graph,
             dimension_overrides,
-            host_arenas,
+            plugin_host_resources,
         } = device
         {
-            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_resources(
                 cpu.as_ref(),
                 &library,
-                host_arenas,
+                plugin_host_resources,
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }

@@ -113,7 +113,7 @@ struct ExternalKvModel {
     model_path: PathBuf,
     provider: Arc<PluginExecutionProvider>,
     cpu: Arc<dyn ExecutionProvider>,
-    host_arenas: Option<(PathBuf, crate::NativePluginHostArenaCapacities)>,
+    plugin_host_resources: Option<(PathBuf, crate::NativePluginHostResources)>,
     base_dimensions: Vec<(String, usize, usize)>,
     abi: DecoderAbi,
     shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
@@ -151,7 +151,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             provider_name,
             require_full_graph: true,
             dimension_overrides: base_dimensions,
-            host_arenas,
+            plugin_host_resources,
         } = device
         else {
             bail!(
@@ -166,11 +166,18 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             CpuExecutionProvider::initialized_with_resources(host_resources)
                 .context("initialize host services for the external KV decoder")?,
         );
-        if host_arenas.is_some() {
-            crate::native_decode_device::plugin_host_funding(cpu.as_ref())
-                .context("validate external KV decoder Host arenas before model admission")?;
-        }
-        let host_arenas = host_arenas.map(|capacities| (library.clone(), capacities));
+        let source_funding = match plugin_host_resources {
+            None => None,
+            Some(selection) => {
+                let (_, funding) = crate::native_decode_device::plugin_host_funding(cpu.as_ref())
+                    .context(
+                    "validate external KV decoder Host resources before model admission",
+                )?;
+                (selection == crate::NativePluginHostResources::MappedWeights).then_some(funding)
+            }
+        };
+        let plugin_host_resources =
+            plugin_host_resources.map(|selection| (library.clone(), selection));
         let provider = Arc::new(
             crate::native_decode_device::plugin_execution_provider(
                 library,
@@ -188,6 +195,11 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
         let mut builder = InferenceSession::builder()
             .model(&model)
             .execution_provider(provider.clone());
+        if let Some(funding) = source_funding {
+            builder = builder.external_weight_mapping_admission(Arc::new(
+                onnx_runtime_ep_api::sources::ResourceMappingAdmission::new(funding)?,
+            ));
+        }
         for file in super::load::native_decoder_weight_files(&model)? {
             builder = builder.keyed_weight_file(file);
         }
@@ -199,7 +211,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             model_path,
             provider,
             cpu,
-            host_arenas,
+            plugin_host_resources,
             base_dimensions,
             abi,
             shape_axes,
@@ -395,11 +407,11 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             .option("optimization", "basic")
             .execution_provider(self.source.provider.clone())
             .fallback_execution_provider(Arc::clone(&self.source.cpu));
-        if let Some((library, capacities)) = &self.source.host_arenas
-            && let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+        if let Some((library, selection)) = &self.source.plugin_host_resources
+            && let Some(resources) = crate::native_decode_device::prepare_plugin_host_resources(
                 self.source.cpu.as_ref(),
                 library,
-                Some(*capacities),
+                Some(*selection),
             )?
         {
             builder = builder.execution_resources(Arc::new(resources));
@@ -459,7 +471,7 @@ mod tests {
     use std::{ffi::c_void, ptr::NonNull};
 
     #[test]
-    fn explicit_host_arenas_require_funding_before_model_admission() {
+    fn explicit_plugin_host_resources_require_funding_before_model_admission() {
         enum Unallocated {}
 
         // SAFETY: this uninhabitable allocation is never constructed or bound.
@@ -480,11 +492,13 @@ mod tests {
             provider_name: "test-provider".into(),
             require_full_graph: true,
             dimension_overrides: vec![],
-            host_arenas: Some(crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(4096),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
-            }),
+            plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
+                crate::NativePluginHostArenaCapacities {
+                    weights: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                },
+            )),
         };
         let error = NativeExternalKvDecoder::<Unallocated>::new(
             "unused-model.onnx".into(),
