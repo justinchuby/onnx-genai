@@ -108,26 +108,32 @@ impl Module for GroupedRmsNorm {
     type Inputs = Value;
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
-        let (dtype, _) = layout(op, &input, self.width)?;
-        let shape = op.shape(&input)?;
+        let (dtype, rank) = layout(op, &input, self.width)?;
+        let groups = (self.width / self.group_width) as i64;
+        let width = self.group_width as i64;
+        let mut grouped_shape = vec![0; rank - 1];
+        grouped_shape.extend([groups, width]);
         let float = op.cast(&input, DataType::Float32)?;
-        let grouped = split_last(op, &float, self.width / self.group_width, self.group_width)?;
-        let squared = op.mul(&grouped, &grouped)?;
-        let variance = mean(op, &squared, -1, true)?;
-        let variance = op.onnx("Add", &[(&variance).into(), Input::F32(self.epsilon)], &[])?;
-        let root = op.unary("Sqrt", &variance)?;
-        let inverse = op.unary("Reciprocal", &root)?;
-        let normalized = op.mul(&grouped, &inverse)?;
-        let normalized = op.reshape(&normalized, &shape)?;
+        let grouped = op.reshape_to(&float, &grouped_shape)?;
         let scale = read_parameter(op, &self.scale, DataType::Float32)?;
-        let scale = op.reshape_to(&scale, &[self.width as i64])?;
+        let scale = op.reshape_to(&scale, &[groups, width])?;
         let scale = match self.convention {
             ScaleConvention::Effective => scale,
             ScaleConvention::OffsetOne => {
                 op.onnx("Add", &[(&scale).into(), Input::F32(1.)], &[])?
             }
         };
-        let output = op.mul(&normalized, &scale)?;
+        let normalized = op.onnx(
+            "RMSNormalization",
+            &[(&grouped).into(), (&scale).into()],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("epsilon", Attribute::Float(self.epsilon)),
+            ],
+        )?;
+        let mut flat_shape = vec![0; rank - 1];
+        flat_shape.push(self.width as i64);
+        let output = op.reshape_to(&normalized, &flat_shape)?;
         op.cast(&output, dtype)
     }
 }
