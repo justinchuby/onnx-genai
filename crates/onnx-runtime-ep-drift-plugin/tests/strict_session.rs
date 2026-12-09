@@ -16815,6 +16815,82 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn check_fused_add_broadcast(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    region_count: unsafe extern "C" fn() -> usize,
+) -> anyhow::Result<()> {
+    for (left_shape, left_data) in [
+        (vec![2, 1], vec![1.0, 4.0]),
+        (vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let left = graph.create_named_value(
+            "left",
+            DataType::Float32,
+            static_shape(left_shape.iter().copied()),
+        );
+        let right = graph.create_named_value("right", DataType::Float32, static_shape([1, 3]));
+        let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2, 3]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+        graph.add_input(left);
+        graph.add_input(right);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![sum],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Mul",
+            vec![Some(sum), Some(sum)],
+            vec![output],
+        ));
+
+        // SAFETY: the diagnostic symbol is backed by the live plugin library.
+        let before = unsafe { region_count() };
+        let mut session = build(graph)?;
+        anyhow::ensure!(
+            session.graph().nodes.len() == 1
+                && session
+                    .graph()
+                    .nodes
+                    .values()
+                    .all(|node| node.op_type == "NativePluginFused"),
+            "Add and Mul must be compiled into one strict Drift partition"
+        );
+        let a = Tensor::from_f32(&left_shape, &left_data)?;
+        let b = Tensor::from_f32(&[1, 3], &[10.0, 20.0, 30.0])?;
+        let expected = (0..6)
+            .map(|index| {
+                let lhs = if left_shape[1] == 1 {
+                    left_data[index / 3]
+                } else {
+                    left_data[index]
+                };
+                let sum = lhs + [10.0, 20.0, 30.0][index % 3];
+                sum * sum
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            let actual = session.run(&[("left", &a), ("right", &b)])?;
+            anyhow::ensure!(
+                actual[0].to_vec_f32() == expected,
+                "strict Drift broadcast Add differs from the CPU result"
+            );
+        }
+        // SAFETY: the diagnostic symbol is backed by the live plugin library.
+        anyhow::ensure!(
+            unsafe { region_count() } == before + 1,
+            "the region must compile exactly once across repeated runs"
+        );
+    }
+    println!("PASS: strict fused FP32 Add broadcasts and compiles once per region");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
@@ -16878,6 +16954,8 @@ fn strict_session() -> anyhow::Result<()> {
         check_metal_shared_tensor_handoff(build, &backend)?;
         check_metal_shared_tensor_batch(build, &backend)?;
     }
+
+    check_fused_add_broadcast(build, *region_count)?;
 
     for channels in [5, 16] {
         // SAFETY: diagnostic symbols remain backed by the live library.
