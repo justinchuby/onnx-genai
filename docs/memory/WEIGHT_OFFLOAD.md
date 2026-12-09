@@ -819,3 +819,16 @@ primitives from `onnx-genai-kv` only after removing KV-specific token, sequence,
 payload assumptions. Make fused MoE the paging boundary, preserve compressed blocks
 through all tiers, use leases for pointer lifetime, and let the Resource Governor
 coordinate weight, KV, activation, scratch, and EP budgets.
+
+### Double-buffer invocation boundary
+
+On successful completion of the scheduling loop, `drive_double_buffer` enqueues
+copy-stream waits for its final compute fences. This consumes the remaining
+event handles and orders the same EP's next call's first overwrite after the prior tail
+consumers, including one-expert and odd-sized calls. It does not host-synchronize
+or introduce quota operations. On errors, completion must be established before
+borrowed buffers are reused; provider deferred retirement governs release.
+The CPU regression checks consecutive invocations and bounded event state; the
+CUDA regression submits two complete rounds without an intervening host barrier.
+Live MoE integration remains separate; this does not establish measured overlap
+or a GPU result on a machine without CUDA.
