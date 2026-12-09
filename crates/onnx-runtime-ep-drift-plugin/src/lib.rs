@@ -235,7 +235,6 @@ struct Backend {
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
     compile_stable_unary: stable_unary::Compile,
-    compile_log_cum_sum_exp: axis_math::Compile,
     compile_lp_normalization: axis_math::CompilePackedNormalization,
     compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
@@ -466,9 +465,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_lp_normalization: *library
                     .get(b"nxrt_drift_compile_lp_normalization")
-                    .map_err(symbol_error)?,
-                compile_log_cum_sum_exp: *library
-                    .get(b"nxrt_drift_compile_log_cum_sum_exp")
                     .map_err(symbol_error)?,
                 compile_stable_unary: *library
                     .get(b"nxrt_drift_compile_stable_unary")
@@ -1872,6 +1868,14 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if axis_math::matches_scan(node) {
+            if self.backend.builder_api.add_multi_output_shader.is_none()
+                || dtypes != [DataType::Float32]
+                    && self.backend.builder_api.cast_float16_words.is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift LogCumSumExp requires the multi-output shader and packed float conversion primitives",
+                );
+            }
             if let Err(error) =
                 axis_math::validate_scan(node, opset, shapes.first().map_or(0, Vec::len), dtypes)
             {

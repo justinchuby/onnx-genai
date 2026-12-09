@@ -1487,6 +1487,9 @@ fn check_log_cum_sum_exp(
             let output = &outputs[0];
             assert_eq!(output.dtype, dtype);
             assert_eq!(output.shape, shape);
+            if shape[axis] == 1 {
+                assert_eq!(output.as_bytes(), raw);
+            }
             let actual = if dtype == DataType::Float32 {
                 output.to_vec_f32()
             } else {
@@ -1576,6 +1579,7 @@ fn check_log_cum_sum_exp(
         const INF: f32 = f32::INFINITY;
         const NINF: f32 = f32::NEG_INFINITY;
         const NAN: f32 = f32::NAN;
+        verify(&mut special, &[4, 1], 1, &[-0., NAN, NINF, INF])?;
         verify(
             &mut special,
             &[5, 4],

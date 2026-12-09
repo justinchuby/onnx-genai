@@ -11,11 +11,9 @@ use onnx_runtime_ir::{DataType, Graph, Node, checked_numel, standard_math::Math}
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    region::builder,
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) type CompilePackedNormalization =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
@@ -245,6 +243,18 @@ impl Kernel for AxisMath {
         } else {
             (input.shape[axis] as i32, extent(&input.shape[axis + 1..])?)
         };
+        if matches!(self.op, Operation::Scan(_)) && axis_length == 1 {
+            // A one-element prefix preserves the input representation.
+            // SAFETY: both dense byte spans have been validated.
+            unsafe {
+                std::ptr::copy(
+                    input.data_ptr::<u8>(),
+                    output.data_ptr_mut::<u8>(),
+                    input.byte_size(),
+                )
+            };
+            return Ok(());
+        }
         let geometry = Geometry {
             elements,
             axis_length,
@@ -260,44 +270,58 @@ impl Kernel for AxisMath {
         let graph = match cache.as_ref() {
             Some((key, graph)) if *key == geometry => graph,
             _ => {
-                // SAFETY: all geometry fits signed GPU indexing and diagnostics are writable.
-                let handle = unsafe {
-                    match self.op {
-                        Operation::Scan(_) => (self.backend.compile_log_cum_sum_exp)(
-                            geometry.elements,
-                            geometry.axis_length,
-                            geometry.inner,
-                            geometry.storage,
-                            diagnostics.as_mut_ptr(),
-                            diagnostics.len(),
-                        ),
-                        Operation::Lp { power, .. } => (self.backend.compile_lp_normalization)(
-                            geometry.elements,
-                            geometry.axis_length,
-                            geometry.inner,
-                            geometry.storage,
-                            power,
-                            diagnostics.as_mut_ptr(),
-                            diagnostics.len(),
-                        ),
-                        Operation::Softmax { logarithmic, .. } => (self.backend.compile_softmax)(
-                            geometry.elements,
-                            geometry.axis_length,
-                            geometry.inner,
-                            geometry.storage,
-                            i32::from(logarithmic),
-                            diagnostics.as_mut_ptr(),
-                            diagnostics.len(),
-                        ),
-                    }
+                let handle = if matches!(self.op, Operation::Scan(_)) {
+                    let packed = match geometry.storage {
+                        1 => Some(builder::WordFormat::Float16),
+                        2 => Some(builder::WordFormat::BFloat16),
+                        _ => None,
+                    };
+                    builder::log_prefix(
+                        &self.backend.builder_api,
+                        geometry.elements,
+                        geometry.axis_length,
+                        packed,
+                        |distance, tails| {
+                            scan_shader(geometry.axis_length, geometry.inner, distance, tails)
+                        },
+                        SCAN_FINISH,
+                    )?
+                } else {
+                    // SAFETY: all geometry fits signed GPU indexing and diagnostics are writable.
+                    let raw = unsafe {
+                        match self.op {
+                            Operation::Scan(_) => unreachable!(),
+                            Operation::Lp { power, .. } => (self.backend.compile_lp_normalization)(
+                                geometry.elements,
+                                geometry.axis_length,
+                                geometry.inner,
+                                geometry.storage,
+                                power,
+                                diagnostics.as_mut_ptr(),
+                                diagnostics.len(),
+                            ),
+                            Operation::Softmax { logarithmic, .. } => {
+                                (self.backend.compile_softmax)(
+                                    geometry.elements,
+                                    geometry.axis_length,
+                                    geometry.inner,
+                                    geometry.storage,
+                                    i32::from(logarithmic),
+                                    diagnostics.as_mut_ptr(),
+                                    diagnostics.len(),
+                                )
+                            }
+                        }
+                    };
+                    NonNull::new(raw).ok_or_else(|| {
+                        diagnostic(&format!("compile {}", self.op.name()), &diagnostics)
+                    })?
                 };
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic(&format!("compile {}", self.op.name()), &diagnostics)
-                            })?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -333,3 +357,94 @@ impl Kernel for AxisMath {
         }
     }
 }
+
+// Keep the maximum and remaining shifted sum separate so a large running
+// value does not erase small log1p corrections.
+fn scan_shader(length: i32, inner: i32, distance: i32, has_tail: bool) -> String {
+    let (right, left) = if has_tail {
+        (
+            "tail = args.src_tail.Read(0, 0, slice);",
+            "left_tail = args.src_tail.Read(0, 0, offset / 4)[offset % 4];",
+        )
+    } else {
+        ("", "")
+    };
+    r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= args.dst.Slices()) return;
+
+  float4 high = args.src.Read(0, 0, slice);
+  float4 tail = ucl::Init<float4>(0.0f);
+
+SCAN_RIGHT_TAIL
+
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.dst.Channels()) continue;
+    int position = (index / SCAN_INNER) % SCAN_LENGTH;
+    if (position < SCAN_DISTANCE) continue;
+    int offset = index - SCAN_DISTANCE * SCAN_INNER;
+    float left = args.src.Read(0, 0, offset / 4)[offset % 4];
+    float right = high[lane];
+    float left_tail = 0.0f;
+SCAN_LEFT_TAIL
+
+    uint left_bits = ucl::Reinterpret<float, uint>(left);
+    uint right_bits = ucl::Reinterpret<float, uint>(right);
+    uint left_abs = left_bits & 0x7fffffffu;
+    uint right_abs = right_bits & 0x7fffffffu;
+    // Test the encodings so backend fast math cannot hide NaNs or infinities.
+    if (left_abs > 0x7f800000u) {
+      high[lane] = left;
+      tail[lane] = 0.0f;
+    } else if (right_abs > 0x7f800000u) {
+      tail[lane] = 0.0f;
+    } else if (left_bits == 0x7f800000u || right_bits == 0xff800000u) {
+      high[lane] = left;
+      tail[lane] = left_tail;
+    } else if (right_bits == 0x7f800000u || left_bits == 0xff800000u) {
+      continue;
+    } else if (left >= right) {
+      high[lane] = left;
+      tail[lane] = left_tail + exp(right - left) * (1.0f + tail[lane]);
+    } else {
+      tail[lane] += exp(left - right) * (1.0f + left_tail);
+    }
+  }
+  args.dst.Write(high, 0, 0, slice);
+  args.dst_tail.Write(tail, 0, 0, slice);
+}
+
+"#
+    .replace("SCAN_RIGHT_TAIL", right)
+    .replace("SCAN_LEFT_TAIL", left)
+    .replace("SCAN_LENGTH", &length.to_string())
+    .replace("SCAN_INNER", &inner.to_string())
+    .replace("SCAN_DISTANCE", &distance.to_string())
+}
+
+const SCAN_FINISH: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+
+  float4 result = args.maximum.Read(0, 0, slice);
+  float4 tails = args.tail.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    float x = tails[lane];
+    if (x == 0.0f) continue;
+    float correction;
+    if (x <= 0.0625f) {
+      correction = x * (1.0f + x * (-0.5f + x * (0.333333333333f +
+          x * (-0.25f + x * (0.2f + x * (-0.166666666667f + x * 0.142857142857f))))));
+    } else {
+      float sum = 1.0f + x;
+      correction = log(sum) + (x - (sum - 1.0f)) / sum;
+    }
+    result[lane] += correction;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+
+"#;

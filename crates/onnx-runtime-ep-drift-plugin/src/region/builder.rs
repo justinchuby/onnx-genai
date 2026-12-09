@@ -770,6 +770,57 @@ impl Builder<'_> {
     }
 }
 
+pub(crate) fn log_prefix(
+    api: &Api,
+    elements: i32,
+    length: i32,
+    packed: Option<WordFormat>,
+    scan_shader: impl Fn(i32, bool) -> String,
+    finish_shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let shape = [1, 1, 1, elements];
+    let mut maximum = if let Some(format) = packed {
+        let words = builder.word_input([1, 1, 1, (elements + 1) / 2])?;
+        builder.cast_float16_words(words, elements, format, true)?
+    } else {
+        // SAFETY: the flat FP32 input has no bound storage at compile time.
+        unsafe { builder.input(shape, None)? }
+    };
+    let mut tail = None;
+    let mut distance = 1_i64;
+    while distance < i64::from(length) {
+        let mut inputs = vec![(c"src", maximum)];
+        if let Some(tail) = tail {
+            inputs.push((c"src_tail", tail));
+        }
+        let outputs = builder.multi_output_shader(
+            &inputs,
+            &[(c"dst", shape), (c"dst_tail", shape)],
+            [(elements + 3) / 4, 1, 1],
+            &scan_shader(distance as i32, tail.is_some()),
+        )?;
+        let [next_maximum, next_tail] = outputs.as_slice() else {
+            return Err(invalid("log prefix scan must emit its maximum and tail"));
+        };
+        maximum = *next_maximum;
+        tail = Some(*next_tail);
+        distance *= 2;
+    }
+    let tail = tail.ok_or_else(|| invalid("log prefix scan requires an axis longer than one"))?;
+    let result = builder.named_shader(
+        [(c"maximum", maximum), (c"tail", tail)],
+        shape,
+        finish_shader,
+    )?;
+    let result = if let Some(format) = packed {
+        builder.cast_float16_words(result, elements, format, false)?
+    } else {
+        result
+    };
+    builder.finish(&[result])
+}
+
 pub(crate) struct ShaderReadout<'a> {
     pub scale: Shape,
     pub gate: Shape,
