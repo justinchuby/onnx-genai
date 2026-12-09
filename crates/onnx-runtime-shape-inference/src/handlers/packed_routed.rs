@@ -148,4 +148,33 @@ pub fn register(reg: &mut InferenceRegistry) {
             Ok(())
         });
     }
+    reg.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP,
+        1,
+        |ctx| {
+            let Some([_, n, _]) = ctx
+                .node
+                .attr("down_shape")
+                .and_then(onnx_runtime_ir::Attribute::as_ints)
+            else {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: "down_shape must have three axes".into(),
+                });
+            };
+            if let Some([m, selections]) = ctx.input_shape(2) {
+                ctx.set_output(
+                    0,
+                    DataType::Float32,
+                    vec![
+                        m.mul(selections),
+                        DimExpr::constant(1),
+                        DimExpr::constant(*n),
+                    ],
+                );
+            }
+            Ok(())
+        },
+    );
 }

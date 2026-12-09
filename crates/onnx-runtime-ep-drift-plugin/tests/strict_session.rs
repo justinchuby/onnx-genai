@@ -263,15 +263,16 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     );
     for format in [Format::Q2K, Format::Q4K] {
         let (block, _) = format.block();
-        for (rows, route_dtype, columns, swiglu) in [
-            (1, DataType::Int32, 5, false),
-            (3, DataType::Int64, 5, false),
+        for (rows, route_dtype, columns, swiglu, mlp) in [
+            (1, DataType::Int32, 5, false, false),
+            (3, DataType::Int64, 5, false, false),
             // The two distinct experts exceed the Metal direct-fill threshold.
-            (1, DataType::Int32, 257, false),
-            (1, DataType::Int32, 257, true),
+            (1, DataType::Int32, 257, false, false),
+            (1, DataType::Int32, 257, true, false),
+            (3, DataType::Int64, 256, true, true),
         ] {
             let (groups, selections, k) = (4, 3, 2 * block);
-            let make_bank = |codec: Format, salt| {
+            let make_bank = |codec: Format, columns, k, salt| {
                 let (block, block_bytes) = codec.block();
                 let scales = if codec == Format::Q2K {
                     [80, 82]
@@ -289,9 +290,11 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 }
                 bank
             };
-            let packed = make_bank(format, 0);
+            let packed = make_bank(format, columns, k, 0);
             let up_format = Format::Q4K;
-            let packed_up = swiglu.then(|| make_bank(up_format, 37));
+            let packed_up = swiglu.then(|| make_bank(up_format, columns, k, 37));
+            let down_width = 7;
+            let packed_down = mlp.then(|| make_bank(Format::Q4K, down_width, columns, 63));
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 29);
             let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -396,6 +399,73 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             } else {
                 graph.insert_node(projection);
             }
+            if let Some(packed_down) = &packed_down {
+                let weights_down = graph.create_named_value(
+                    "weights_down",
+                    DataType::Uint8,
+                    static_shape([packed_down.len()]),
+                );
+                graph.add_input(weights_down);
+                let mut flatten = |data, dtype, width| -> anyhow::Result<_> {
+                    let shape = graph.create_value(DataType::Int64, static_shape([2]));
+                    let bytes = [-1_i64, width as i64]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect();
+                    graph.set_initializer(
+                        shape,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            DataType::Int64,
+                            vec![2],
+                            bytes,
+                        ))),
+                    );
+                    let lanes = Dim::Symbolic(graph.intern_symbol("lanes"));
+                    let result = graph.create_value(dtype, vec![lanes, Dim::Static(width)]);
+                    graph.insert_node(Node::new(
+                        NodeId(0),
+                        "Reshape",
+                        vec![Some(data), Some(shape)],
+                        vec![result],
+                    ));
+                    Ok((result, lanes))
+                };
+                let (flat_activation, lanes) = flatten(output, DataType::Float32, columns)?;
+                let (flat_ids, _) = flatten(indices, route_dtype, 1)?;
+                let decoded_down = graph.create_value(
+                    DataType::Float32,
+                    static_shape([groups, down_width, columns]),
+                );
+                let mut decode = Node::new(
+                    NodeId(0),
+                    "DequantizePacked",
+                    vec![Some(weights_down)],
+                    vec![decoded_down],
+                );
+                decode.attributes.insert(
+                    "format".into(),
+                    Attribute::String(Format::Q4K.name().into()),
+                );
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![groups as i64, down_width as i64, columns as i64]),
+                );
+                graph.insert_node(decode);
+                let result = graph.create_named_value(
+                    "down_result",
+                    DataType::Float32,
+                    vec![lanes, Dim::Static(1), Dim::Static(down_width)],
+                );
+                let mut down = Node::new(
+                    NodeId(0),
+                    "GroupedMatMul",
+                    vec![Some(flat_activation), Some(decoded_down), Some(flat_ids)],
+                    vec![result],
+                );
+                down.attributes.insert("transB".into(), Attribute::Int(1));
+                graph.insert_node(down);
+                graph.set_outputs(vec![result]);
+            }
             if rows == 1 && columns == 5 {
                 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
                 use onnx_runtime_ir::quantized_grouped::recognize_packed;
@@ -446,7 +516,14 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             )
             .context("missing plugin source graph")?;
             anyhow::ensure!(
-                source.nodes.len() == if swiglu { 6 } else { 2 }
+                source.nodes.len()
+                    == if mlp {
+                        10
+                    } else if swiglu {
+                        6
+                    } else {
+                        2
+                    }
                     && source
                         .nodes
                         .values()
@@ -488,6 +565,11 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 up = Tensor::from_raw(DataType::Uint8, vec![packed_up.len()], packed_up)?;
                 bindings.push(("weights_up", &up));
             }
+            let down;
+            if let Some(packed_down) = &packed_down {
+                down = Tensor::from_raw(DataType::Uint8, vec![packed_down.len()], packed_down)?;
+                bindings.push(("weights_down", &down));
+            }
             let expected = reference.run(&bindings)?[0].to_vec_f32();
             let before = unsafe { packed_runs() };
             let actual = session.run(&bindings)?[0].to_vec_f32();
@@ -495,7 +577,9 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 unsafe { packed_runs() } == before + 1,
                 "{format:?}: source rewrite did not execute the packed kernel"
             );
-            anyhow::ensure!(actual.len() == rows * selections * columns);
+            anyhow::ensure!(
+                actual.len() == rows * selections * if mlp { down_width } else { columns }
+            );
             for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
                 anyhow::ensure!(
                     (got - want).abs() <= 0.0001 * want.abs().max(1.0),

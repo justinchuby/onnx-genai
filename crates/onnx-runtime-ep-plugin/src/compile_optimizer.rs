@@ -154,10 +154,11 @@ pub(crate) fn rewritten_region_claims(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Vec<onnx_runtime_ep_api::SubgraphClaim>, String> {
+    let seeded = seed_metadata(original, metadata);
     let mut proposals = Vec::new();
     for pass in provider.custom_passes() {
         proposals.extend(
-            pass.closed_replacements(original)
+            pass.closed_replacements(seeded.as_ref())
                 .map_err(|error| format!("claim rewrite '{}': {error}", pass.name()))?,
         );
     }
@@ -209,7 +210,16 @@ pub(crate) fn rewritten_region_claims(
             }
         }
         let outputs = vec![*output];
-        if node.input_values().collect::<HashSet<_>>() != inputs.iter().copied().collect()
+        if node.input_values().any(|id| !inputs.contains(&id))
+            || inputs.iter().any(|&id| {
+                !node.input_values().any(|operand| operand == id)
+                    && !original.is_constant_initializer(id)
+                    && !original
+                        .value(id)
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| metadata.contains_key(name))
+            })
             || original
                 .nodes_between(&inputs, &outputs)
                 .into_iter()
