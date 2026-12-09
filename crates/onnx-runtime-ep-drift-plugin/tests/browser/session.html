@@ -49,6 +49,7 @@ const say = message => { output.textContent += message + '\n'; };
               if (!response.ok) throw Error('Could not fetch ' + asset + ' (HTTP ' + response.status + ')');
               Module.FS.writeFile('/' + asset, new Uint8Array(await response.arrayBuffer()), { canOwn: true });
             }
+            Module.FS.writeFile('/run-decoder', new Uint8Array());
             if (options.get('cpu') === '1') Module.FS.writeFile('/compare-decoder-cpu', new Uint8Array());
           }
           const code = await Module.ccall('nxrt_browser_session_smoke', 'number', [], [], {async: true});

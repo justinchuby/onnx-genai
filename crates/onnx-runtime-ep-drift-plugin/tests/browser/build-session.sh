@@ -11,7 +11,7 @@ repo=$(cd "$test_dir/../../../.." && pwd)
 mkdir -p "$2"
 output=$(cd "$2" && pwd)
 session_source="$test_dir/session_smoke.rs"
-maximum_memory=2147483648
+maximum_memory=4294967296
 if [[ $# -eq 3 ]]; then
   model_dir=$(cd "$3" && pwd)
   for asset in smollm2.onnx weights.data; do
@@ -23,8 +23,6 @@ if [[ $# -eq 3 ]]; then
       cp "$model_dir/$asset" "$output/$asset"
     fi
   done
-  session_source="$test_dir/decoder_smoke.rs"
-  maximum_memory=4294967296
 fi
 cd "$repo"
 

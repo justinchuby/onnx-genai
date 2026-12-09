@@ -107,7 +107,7 @@ fn forward(
     Ok(outputs.into_iter().zip(session.run(&refs)?).collect())
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+pub(super) fn run() -> Result<(), Box<dyn Error>> {
     // SAFETY: the fixture configures the single-threaded browser module before Session creation.
     unsafe {
         std::env::set_var(
@@ -215,15 +215,4 @@ fn run() -> Result<(), Box<dyn Error>> {
         ids = vec![token as i64];
     }
     Ok(())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C-unwind" fn nxrt_browser_session_smoke() -> i32 {
-    match run() {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("Strict browser SmolLM2 Session: {e}");
-            1
-        }
-    }
 }
