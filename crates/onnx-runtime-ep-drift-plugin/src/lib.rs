@@ -234,7 +234,6 @@ struct Backend {
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_label_encoder: label_encoder::Compile,
-    compile_stable_unary: stable_unary::Compile,
     compile_lp_normalization: axis_math::CompilePackedNormalization,
     compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
@@ -247,7 +246,6 @@ struct Backend {
     compile_det: det::Compile,
     compile_varlen_conv: packed_ssm::Compile,
     compile_gated_delta: packed_ssm::Compile,
-    compile_cdist: matrix_ops::Compile,
     compile_inverse: matrix_ops::Compile,
     compile_elementary_contrib: elementary_contrib::Compile,
     compile_deform_conv: deform_conv::Compile,
@@ -466,9 +464,6 @@ impl Backend {
                 compile_lp_normalization: *library
                     .get(b"nxrt_drift_compile_lp_normalization")
                     .map_err(symbol_error)?,
-                compile_stable_unary: *library
-                    .get(b"nxrt_drift_compile_stable_unary")
-                    .map_err(symbol_error)?,
                 compile_attention_vjp: *library
                     .get(b"nxrt_drift_compile_attention_vjp")
                     .map_err(symbol_error)?,
@@ -477,9 +472,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_det: *library
                     .get(b"nxrt_drift_compile_determinant")
-                    .map_err(symbol_error)?,
-                compile_cdist: *library
-                    .get(b"nxrt_drift_compile_cdist")
                     .map_err(symbol_error)?,
                 compile_inverse: *library
                     .get(b"nxrt_drift_compile_inverse")
@@ -1899,7 +1891,14 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if stable_unary::opcode(node, opset).is_some() {
+        if stable_unary::operation(node, opset).is_some() {
+            if matches!(dtypes, [DataType::Float16 | DataType::BFloat16])
+                && self.backend.builder_api.cast_float16_words.is_none()
+            {
+                return KernelMatch::unsupported(
+                    "ML Drift Expm1/Log1p packed inputs require the float16 word conversion primitive",
+                );
+            }
             return if matches!(dtypes, [dtype] if stable_unary::supports(*dtype)) {
                 KernelMatch::Supported {
                     workspace_planning: WorkspacePlanning::Metadata,
@@ -2586,7 +2585,7 @@ impl ExecutionProvider for DriftProvider {
         if fused_matmul::matches(node, opset) {
             return fused_matmul::prepare(node, Arc::clone(&self.backend));
         }
-        if let Some(op) = stable_unary::opcode(node, opset) {
+        if let Some(op) = stable_unary::operation(node, opset) {
             return Ok(stable_unary::prepare(op, Arc::clone(&self.backend)));
         }
         if qmoe::matches(node, opset) {
