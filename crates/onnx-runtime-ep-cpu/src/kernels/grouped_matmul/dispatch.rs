@@ -116,19 +116,19 @@ impl Bank<'_> {
 /// Read-only original dense bank; construction proves Host spans and the
 /// enclosing dispatcher proves contiguous exact source operands before reads.
 struct DenseBank<'a> {
-    weights: &'a TensorView<'a>,
-    bias: Option<&'a TensorView<'a>>,
+    weights: crate::strided::HostRead<'a, f32>,
+    bias: Option<crate::strided::HostRead<'a, f32>>,
     layout: GroupLayout,
 }
 impl<'a> DenseBank<'a> {
     fn new(inputs: &'a [TensorView<'a>], layout: GroupLayout) -> Result<Self> {
-        crate::strided::validate_host_storage::<f32>(OP, "dense weights input 1", &inputs[1])?;
-        let bias = layout.bias.then(|| &inputs[3]);
-        if let Some(bias) = bias {
-            crate::strided::validate_host_storage::<f32>(OP, "dense bias input 3", bias)?;
-        }
+        let weights = crate::strided::HostRead::new(OP, "dense weights input 1", &inputs[1])?;
+        let bias = layout
+            .bias
+            .then(|| crate::strided::HostRead::new(OP, "dense bias input 3", &inputs[3]))
+            .transpose()?;
         Ok(Self {
-            weights: &inputs[1],
+            weights,
             bias,
             layout,
         })
@@ -145,16 +145,12 @@ impl<'a> DenseBank<'a> {
                     };
                 // SAFETY: complete Host span/contiguous source proof and the
                 // validated route/column/depth bounds cover every scalar.
-                unsafe { self.weights.data_ptr::<f32>().add(index).read_unaligned() }
+                unsafe { self.weights.as_ptr().add(index).read_unaligned() }
             });
-            *value = if let Some(bias) = self.bias {
+            *value = if let Some(bias) = &self.bias {
                 // SAFETY: exact [experts,N] source geometry and the same Host
                 // span proof cover this post-MatMul scalar. No Y is yet written.
-                sum + unsafe {
-                    bias.data_ptr::<f32>()
-                        .add(expert * l.n + column)
-                        .read_unaligned()
-                }
+                sum + unsafe { bias.as_ptr().add(expert * l.n + column).read_unaligned() }
             } else {
                 sum
             };
@@ -261,6 +257,7 @@ struct Dispatched {
 }
 struct Plan {
     layout: WorkspaceLayout<11>,
+    parallel: Option<WorkspaceLayout<3>>,
     tile: usize,
     bound: WorkspaceRequirement,
 }
@@ -319,7 +316,16 @@ impl Dispatched {
             array::<bool>(l.groups)?,
             scratch,
         ])?;
+        let parallel = WorkspaceLayout::new([
+            Layout::from_size_align(layout.bytes(), layout.alignment()).map_err(error)?,
+            array::<f32>(l.lanes)?,
+            array::<f32>(l.k)?,
+        ])
+        .ok();
+        // Extra concurrency headroom is optional even when only the serial
+        // layout fits the platform address range. Required storage stays checked.
         Ok(Plan {
+            parallel,
             layout,
             tile,
             bound,
@@ -369,6 +375,13 @@ impl Dispatched {
         let bank = self.projection.prepare(inputs, l)?;
         let rows = Rows::new(OP, "X", &inputs[0])?;
         let route_source = RouteSource::new(Op::GroupedMatMul { transposed: true }, &inputs[2])?;
+        let (workspace, cpu_lane) = match (context.workspace(), plan.parallel) {
+            (Some(workspace), Some(parallel)) if workspace.bytes() >= parallel.bytes() => {
+                let [serial, output, row] = parallel.bind(Some(workspace))?;
+                (Some(serial), Some((output, row)))
+            }
+            (workspace, _) => (workspace, None),
+        };
         let [
             y,
             gather,
@@ -381,7 +394,7 @@ impl Dispatched {
             active,
             selected,
             scratch,
-        ] = plan.layout.bind(context.workspace())?;
+        ] = plan.layout.bind(workspace)?;
         // SAFETY: the operation lends one exclusive Host lane disjoint from all
         // input/output tensors. The complete checked layout is bound before any
         // initialization, and none of these slices escapes this synchronous call.
@@ -433,8 +446,14 @@ impl Dispatched {
                 selected.copy_from_slice(&self.eligible);
             }
             let bank = bank.read()?;
+            let has_target = routes.groups().any(|group| selected[group.expert()]);
+            let has_cpu = routes.groups().any(|group| !selected[group.expert()]);
+            let parallel =
+                cpu_lane.is_some() && has_cpu && has_target && rayon::current_num_threads() > 1;
             #[cfg(feature = "tracing")]
-            if let Some(trace) = crate::trace::expert_calibration_context() {
+            let trace = crate::trace::expert_calibration_context();
+            #[cfg(feature = "tracing")]
+            if let Some(trace) = &trace {
                 let target_groups = routes.groups().filter(|g| selected[g.expert()]).count();
                 trace.instant(
                     "cpu.expert.projection",
@@ -447,46 +466,79 @@ impl Dispatched {
                             .with("source_rows", l.routes / l.selections)
                             .with("route_occurrences", l.routes)
                             .with("cached", use_cache)
-                            .with("large_batch_bypass", !use_cache),
+                            .with("large_batch_bypass", !use_cache)
+                            .with("parallel", parallel),
                     ),
                 );
             }
-            for group in routes.groups() {
-                if !selected[group.expert()] {
+            let mut target = |y: &mut [f32], row_scratch: &mut [f32]| -> Result<()> {
+                #[cfg(feature = "tracing")]
+                let _span = trace
+                    .as_ref()
+                    .map(|trace| trace.span("cpu.expert.projection.target", "expert.calibration"));
+                for group in routes.groups().filter(|group| selected[group.expert()]) {
+                    for start in (0..group.len()).step_by(plan.tile) {
+                        let count = plan.tile.min(group.len() - start);
+                        for (local, task) in group.iter().skip(start).take(count).enumerate() {
+                            let x = rows.get(task.row, &mut row_scratch[..rows.scratch_len()])?;
+                            gather[local * l.k..(local + 1) * l.k].copy_from_slice(x);
+                        }
+                        self.foreign(
+                            inputs,
+                            group.expert(),
+                            l,
+                            count,
+                            &gather[..count * l.k],
+                            &mut result[..count * l.n],
+                            scratch,
+                            plan.bound,
+                            use_cache,
+                            context,
+                        )?;
+                        for (local, task) in group.iter().skip(start).take(count).enumerate() {
+                            let slot = task.slot;
+                            y[slot * l.n..(slot + 1) * l.n]
+                                .copy_from_slice(&result[local * l.n..(local + 1) * l.n]);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let cpu = |y: &mut [f32], row_scratch: &mut [f32]| -> Result<()> {
+                #[cfg(feature = "tracing")]
+                let _span = trace
+                    .as_ref()
+                    .map(|trace| trace.span("cpu.expert.projection.cpu", "expert.calibration"));
+                for group in routes.groups().filter(|group| !selected[group.expert()]) {
                     for task in group.iter() {
                         let x = rows.get(task.row, &mut row_scratch[..rows.scratch_len()])?;
-                        let slot = task.slot;
                         bank.project(
                             group.expert() * l.n,
                             x,
-                            &mut y[slot * l.n..(slot + 1) * l.n],
+                            &mut y[task.slot * l.n..(task.slot + 1) * l.n],
                         );
                     }
-                    continue;
                 }
-                for start in (0..group.len()).step_by(plan.tile) {
-                    let count = plan.tile.min(group.len() - start);
-                    for (local, task) in group.iter().skip(start).take(count).enumerate() {
-                        let x = rows.get(task.row, &mut row_scratch[..rows.scratch_len()])?;
-                        gather[local * l.k..(local + 1) * l.k].copy_from_slice(x);
+                Ok(())
+            };
+            if let Some((cpu_output, cpu_row)) = cpu_lane.filter(|_| parallel) {
+                let cpu_output = initialize(cpu_output, 0f32);
+                let cpu_row = initialize(cpu_row, 0f32);
+                run_projection_pair(|| cpu(cpu_output, cpu_row), || target(y, row_scratch))?;
+                // Both sides have completed successfully. Merge only CPU slots;
+                // no external output is published before this join.
+                for group in routes.groups().filter(|group| !selected[group.expert()]) {
+                    for task in group.iter() {
+                        let range = task.slot * l.n..(task.slot + 1) * l.n;
+                        y[range.clone()].copy_from_slice(&cpu_output[range]);
                     }
-                    self.foreign(
-                        inputs,
-                        group.expert(),
-                        l,
-                        count,
-                        &gather[..count * l.k],
-                        &mut result[..count * l.n],
-                        scratch,
-                        plan.bound,
-                        use_cache,
-                        context,
-                    )?;
-                    for (local, task) in group.iter().skip(start).take(count).enumerate() {
-                        let slot = task.slot;
-                        y[slot * l.n..(slot + 1) * l.n]
-                            .copy_from_slice(&result[local * l.n..(local + 1) * l.n]);
-                    }
+                }
+            } else {
+                if has_cpu {
+                    cpu(y, row_scratch)?;
+                }
+                if has_target {
+                    target(y, row_scratch)?;
                 }
             }
             crate::dtype::write_dense(&mut outputs[0], y)
@@ -593,6 +645,21 @@ impl Dispatched {
         }
     }
 }
+/// One CPU task per projection. The target stays on the caller thread because
+/// Kernel is Send, not Sync. Rayon joins the CPU reader even on target failure
+/// or unwind, before borrowed inputs and operation workspace can be released.
+fn run_projection_pair(
+    cpu: impl FnOnce() -> Result<()> + Send,
+    target: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut cpu_result = Ok(());
+    let target_result = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| cpu_result = cpu());
+        target()
+    });
+    target_result.and(cpu_result)
+}
+
 // SAFETY: caller owns exclusive live Host backing; each complete checked typed
 // layout proves alignment, exact extent and disjointness from the other lanes.
 unsafe fn initialize<'a, T: Copy>(view: WorkspaceView, value: T) -> &'a mut [T] {
@@ -665,7 +732,12 @@ impl Kernel for Dispatched {
         }
         let plan = self.plan(l)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.layout.bytes() as u64),
+            capacity: onnx_runtime_ep_api::CapacityRange::new(
+                plan.layout.bytes() as u64,
+                plan.parallel
+                    .map_or(plan.layout.bytes(), |layout| layout.bytes()) as u64,
+            )
+            .map_err(error)?,
             alignment: plan.layout.alignment(),
             ..WorkspaceRequirement::NONE
         }))
@@ -696,5 +768,119 @@ impl Kernel for Dispatched {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         self.execute(inputs, outputs, context)
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+
+    fn pool() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+    }
+    #[test]
+    fn cpu_and_target_overlap_without_sharing_the_target_kernel() {
+        pool().install(|| {
+            let caller = std::thread::current().id();
+            let target_state = Cell::new(0); // Deliberately not Sync.
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut output = [0; 2];
+            let output_ref = &mut output;
+            run_projection_pair(
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    output_ref[0] = 17;
+                    Ok(())
+                },
+                || {
+                    assert_eq!(std::thread::current().id(), caller);
+                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    target_state.set(23);
+                    release_tx.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(output[0], 17);
+            assert_eq!(target_state.get(), 23);
+        });
+    }
+    #[test]
+    fn target_failure_joins_cpu_before_borrowed_workspace_is_reused() {
+        pool().install(|| {
+            let mut output = [0; 4];
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let output_ref = &mut output;
+            let failure = run_projection_pair(
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    output_ref.fill(31);
+                    Ok(())
+                },
+                || {
+                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    release_tx.send(()).unwrap();
+                    Err(error("injected target failure"))
+                },
+            )
+            .unwrap_err();
+            assert!(failure.to_string().contains("injected target failure"));
+            assert_eq!(output, [31; 4]);
+            output.fill(47);
+            run_projection_pair(
+                || {
+                    output.fill(53);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(output, [53; 4]);
+        });
+    }
+    #[test]
+    fn cpu_failure_is_returned_after_target_completion() {
+        let target_finished = Cell::new(false);
+        let failure = run_projection_pair(
+            || Err(error("injected CPU failure")),
+            || {
+                target_finished.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(target_finished.get());
+        assert!(failure.to_string().contains("injected CPU failure"));
+    }
+    #[test]
+    fn target_unwind_joins_cpu_before_input_and_workspace_borrows_end() {
+        let mut workspace = [0; 8];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool().install(|| {
+                let (release_tx, release_rx) = mpsc::channel();
+                let workspace_ref = &mut workspace;
+                run_projection_pair(
+                    move || {
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        workspace_ref.fill(7);
+                        Ok(())
+                    },
+                    || {
+                        release_tx.send(()).unwrap();
+                        panic!("injected target unwind")
+                    },
+                )
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(workspace, [7; 8]);
     }
 }

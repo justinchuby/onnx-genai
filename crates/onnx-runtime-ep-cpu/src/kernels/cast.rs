@@ -619,12 +619,24 @@ macro_rules! impl_lane {
     };
 }
 
-impl_lane!(
-    lane::F32,
-    4,
-    |b| Num::F(f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64),
-    |n, o| o.copy_from_slice(&n.to_f32().to_le_bytes())
-);
+// The generic f32 -> f64 intermediate quiets signalling NaNs. Make that
+// representation rule explicit before promotion: LLVM can otherwise fold a
+// fused f32 -> f64 -> f32 round trip into a bit copy, changing NaN payload bits
+// relative to the strided/staged path. Finite values, infinities and signs stay
+// unchanged. Both decoders consume this one classification.
+#[inline]
+fn decode_f32(bytes: &[u8]) -> Num {
+    let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let bits = if bits & 0x7fff_ffff > 0x7f80_0000 {
+        bits | 0x0040_0000
+    } else {
+        bits
+    };
+    Num::F(f32::from_bits(bits) as f64)
+}
+
+impl_lane!(lane::F32, 4, decode_f32, |n, o| o
+    .copy_from_slice(&n.to_f32().to_le_bytes()));
 impl_lane!(
     lane::F64,
     8,
@@ -1016,7 +1028,7 @@ fn decode(dtype: DataType, buf: &[u8; 8]) -> Result<Num> {
         return Ok(Num::F(format.decode(buf[0])));
     }
     Ok(match dtype {
-        DataType::Float32 => Num::F(f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as f64),
+        DataType::Float32 => decode_f32(buf),
         DataType::Float64 => Num::F(f64::from_le_bytes(*buf)),
         DataType::Float16 => Num::F(half::f16::from_le_bytes([buf[0], buf[1]]).to_f64()),
         DataType::BFloat16 => Num::F(half::bf16::from_le_bytes([buf[0], buf[1]]).to_f64()),
@@ -1591,6 +1603,54 @@ mod contiguous_fast_path_tests {
         .execute(&[input.view()], &mut [output.view_mut()])
         .unwrap();
         output.bytes
+    }
+
+    #[test]
+    fn fused_float32_quiets_signalling_nan_without_changing_other_payload_bits() {
+        let input = [
+            0x7f80_0001u32,
+            0xff81_2345,
+            0x7fc1_2345,
+            0xffc0_0001,
+            0x7f80_0000,
+            0xff80_0000,
+            0x0000_0001,
+            0x8000_0000,
+        ];
+        let expected = [
+            0x7fc0_0001u32,
+            0xffc1_2345,
+            0x7fc1_2345,
+            0xffc0_0001,
+            0x7f80_0000,
+            0xff80_0000,
+            0x0000_0001,
+            0x8000_0000,
+        ];
+        let source = input
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut fused = vec![0; source.len()];
+        assert!(cast_contiguous_float(
+            DataType::Float32,
+            DataType::Float32,
+            &source,
+            &mut fused
+        ));
+        assert_eq!(fused, expected);
+        assert_eq!(
+            run_kernel(DataType::Float32, DataType::Float32, &source),
+            expected
+        );
+        assert_eq!(
+            reference_bytes(DataType::Float32, DataType::Float32, &source),
+            expected
+        );
     }
 
     const TARGETS: [DataType; 13] = [

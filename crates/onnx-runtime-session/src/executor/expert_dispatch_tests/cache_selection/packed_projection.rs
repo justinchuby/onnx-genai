@@ -387,3 +387,156 @@ fn packed_hybrid_cache_q4k_resolves_dynamic_source_rows_and_selection_axes() {
         }
     }
 }
+
+#[test]
+fn packed_hybrid_projection_minimum_and_parallel_workspace_preserve_output_and_recovery() {
+    use onnx_runtime_ep_api::{OutputMetadata, TensorMetadata};
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for unaligned in [false, true] {
+            let f = fixture(3, 2);
+            let x = activation(3, false);
+            let routes = Tensor::from_i64(&[3, 2], &[0, 1, 1, 2, 2, 0]).unwrap();
+            let mut oracle = crate::InferenceSession::from_graph(f.oracle).unwrap();
+            let expected = oracle.run(&[("x", &x), ("routes", &routes)]).unwrap()[0].to_vec_f32();
+            let host = provider(Arc::new(WeightStore::new()));
+            let observation = Arc::new(Observation::default());
+            let target = Arc::new(Target {
+                reference: true,
+                inner: host.clone(),
+                observation: observation.clone(),
+            });
+            let cpu = host
+                .fork_with_all_expert_body_provider(
+                    target,
+                    ExpertPlacementPolicy::Cached(
+                        ExpertCachePolicy::new(CACHE_BYTES, 0., 3).unwrap(),
+                    ),
+                )
+                .unwrap();
+            let node = f.graph.topological_order().unwrap()[0];
+            let kernel = compile(&f.graph, node, &cpu);
+            let WeightRef::Inline(bank) = &f.graph.initializers[&f.bank_id] else {
+                panic!("inline fixture")
+            };
+            let mut unaligned_x = vec![0u8; x.as_bytes().len() + 1];
+            unaligned_x[1..].copy_from_slice(x.as_bytes());
+            let xv = if unaligned {
+                TensorView::new(
+                    DevicePtr(unaligned_x[1..].as_ptr().cast()),
+                    DataType::Float32,
+                    &[3, DEPTH],
+                    &[DEPTH as i64, 1],
+                    onnx_runtime_ir::DeviceId::cpu(),
+                )
+            } else {
+                view(&x, &[DEPTH as i64, 1])
+            };
+            let bank_shape = [bank.data.len()];
+            let inputs = [
+                xv,
+                TensorView::new(
+                    DevicePtr(bank.data.as_ptr().cast()),
+                    DataType::Uint8,
+                    &bank_shape,
+                    &[1],
+                    onnx_runtime_ir::DeviceId::cpu(),
+                ),
+                view(&routes, &[2, 1]),
+            ];
+            let metadata = inputs
+                .iter()
+                .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                .collect::<Vec<_>>();
+            let request = kernel
+                .workspace_requirement(
+                    &metadata,
+                    &[OutputMetadata::tensor(DataType::Float32, &[3, 2, WIDTH])],
+                )
+                .unwrap()
+                .require_ready()
+                .unwrap();
+            assert!(request.capacity.preferred() > request.capacity.minimum());
+            for size in [request.capacity.minimum(), request.capacity.preferred()] {
+                let mut backing = vec![0u128; (size as usize).div_ceil(16)];
+                let workspace =
+                    WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), size as usize);
+                for fail in [false, true, false] {
+                    observation.failures.store(fail, Ordering::Relaxed);
+                    let mut output = vec![123.; 3 * 2 * WIDTH];
+                    let result = kernel.execute_in_context(
+                        &inputs,
+                        &mut [TensorMut::new(
+                            DevicePtrMut(output.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &[3, 2, WIDTH],
+                            &[(2 * WIDTH) as i64, WIDTH as i64, 1],
+                            onnx_runtime_ir::DeviceId::cpu(),
+                        )],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(workspace),
+                            None,
+                        ),
+                    );
+                    if fail {
+                        let error = result.unwrap_err();
+                        assert!(error.to_string().contains("injected cached expert failure"));
+                        assert_eq!(output, vec![123.; 3 * 2 * WIDTH]);
+                        observation.failures.store(false, Ordering::Relaxed);
+                    } else {
+                        result.unwrap();
+                        for (a, b) in output.iter().zip(&expected) {
+                            assert!((a - b).abs() <= 0.0002 * (1. + b.abs()), "{a} vs {b}");
+                        }
+                    }
+                }
+            }
+            assert!(observation.calls.load(Ordering::Relaxed) > 0);
+        }
+    });
+}
+
+#[cfg(feature = "expert-cost-calibration")]
+#[test]
+#[ignore = "requires resource-enabled compatible MLX plugin and actual Apple GPU"]
+fn packed_hybrid_gpu_overlaps_cpu_misses_with_target_applications() {
+    use onnx_runtime_tracer::{TraceContext, TraceVerbosity};
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let f = fixture(32, 2);
+        let mut oracle = crate::InferenceSession::from_graph(f.oracle).unwrap();
+        let (mut session, observation) = configured_impl(f.graph, CACHE_BYTES, 0., 32, true);
+        let (trace, collector) = TraceContext::in_memory();
+        trace.set_enabled(true);
+        trace.set_verbosity(TraceVerbosity::Full);
+        session.set_trace_context(trace);
+        let ids = (0..64).map(|i| (i % 3) as i64).collect::<Vec<_>>();
+        for _ in 0..2 { compare(&mut session, &mut oracle, 32, 2, &ids, false, None); }
+        let events = collector.events();
+        let cpus = events.iter().filter(|e| e.name == "cpu.expert.projection.cpu").collect::<Vec<_>>();
+        let targets = events.iter().filter(|e| e.name == "cpu.expert.projection.target").collect::<Vec<_>>();
+        let overlaps = cpus.iter().filter(|cpu| targets.iter().any(|target| {
+            cpu.tid != target.tid && cpu.ts < target.ts + target.dur.unwrap()
+                && target.ts < cpu.ts + cpu.dur.unwrap()
+        })).count();
+        let parallel = events.iter().filter(|e| e.name == "cpu.expert.projection"
+            && e.args.as_ref().is_some_and(|a| a["parallel"] == true && a["cpu_groups"] == 1 && a["target_groups"] == 2)).count();
+        assert_eq!(cpus.len(), 2);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(parallel, 2, "both requests must execute mixed parallel placement");
+        assert!(overlaps > 0, "real CPU work and synchronous MLX applications must overlap across threads");
+        assert_eq!(observation.calls.load(Ordering::Relaxed), 4);
+        eprintln!("hybrid_projection_overlap={}", serde_json::json!({
+            "cpu_spans": cpus.len(), "target_spans":targets.len(), "overlapping_cpu_spans": overlaps,
+            "parallel_mixed_projections":parallel, "actual_target_calls":observation.calls.load(Ordering::Relaxed),
+            "scope":"CPU projection work versus synchronous target applications; no device timeline or throughput claim",
+            "cpu":cpus,"target":targets
+        }));
+    });
+}

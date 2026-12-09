@@ -133,6 +133,36 @@ impl HostStorageGeometry {
     }
 }
 
+/// Read-only Host origin certified for a live tensor borrow. Only immutable
+/// reads may use this pointer; output publication must wait for every reader.
+/// Unlike TensorView, this carries no provider state or retained-owner callbacks
+/// across threads. The caller's tensor/backing borrow remains live throughout.
+pub(crate) struct HostRead<'a, T> {
+    origin: *const T,
+    borrow: std::marker::PhantomData<&'a T>,
+}
+// SAFETY: construction proves Host accessibility and addressable geometry. The
+// TensorView input contract supplies immutable live backing for the borrow;
+// this type exposes no mutation, ownership callback or device access.
+unsafe impl<T: Sync> Send for HostRead<'_, T> {}
+unsafe impl<T: Sync> Sync for HostRead<'_, T> {}
+impl<'a, T: crate::dtype::NumericElem> HostRead<'a, T> {
+    pub(crate) fn new(
+        op: &str,
+        name: &str,
+        view: &'a onnx_runtime_ep_api::TensorView<'_>,
+    ) -> Result<Self> {
+        validate_host_storage::<T>(op, name, view)?;
+        Ok(Self {
+            origin: view.data_ptr::<T>(),
+            borrow: std::marker::PhantomData,
+        })
+    }
+    pub(crate) fn as_ptr(&self) -> *const T {
+        self.origin
+    }
+}
+
 /// Validate fixed-width numeric Host storage before raw scalar/row reads.
 /// Returns checked logical count and byte-span geometry. Allocation bounds and
 /// lifetime remain the owning EP's contract. No payload is read or allocated.
@@ -379,5 +409,35 @@ mod host_geometry_tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn readonly_host_origin_shares_unaligned_reversed_storage_with_scoped_readers() {
+        let values = [3.5f32, -2., 7.];
+        let mut bytes = vec![0u8; 13];
+        for (chunk, value) in bytes[1..].chunks_exact_mut(4).zip(values) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        let view = TensorView::new(
+            DevicePtr(bytes[1..].as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[-1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(8);
+        let read = HostRead::<f32>::new("read test", "reversed input", &view).unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                // SAFETY: this validated three-element reversed view keeps its
+                // unaligned backing immutable until both scoped readers join.
+                unsafe {
+                    read.as_ptr().read_unaligned() + read.as_ptr().offset(-1).read_unaligned()
+                }
+            });
+            let second = scope.spawn(|| unsafe { read.as_ptr().offset(-2).read_unaligned() });
+            assert_eq!(first.join().unwrap() + second.join().unwrap(), 8.5);
+        });
+        assert_eq!(bytes[0], 0);
     }
 }

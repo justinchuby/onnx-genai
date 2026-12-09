@@ -1,5 +1,5 @@
 //! Validated borrowed/snapshotted Host f32 rows, independent of an operator.
-use crate::{dtype::to_dense_into, strided::validate_host_storage};
+use crate::{dtype::to_dense_into, strided::HostRead};
 use onnx_runtime_ep_api::{DevicePtr, EpError, Result, TensorView};
 fn fail(op: &str, detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{op}: {detail}"))
@@ -8,8 +8,9 @@ fn fail(op: &str, detail: impl std::fmt::Display) -> EpError {
 /// depends on row contiguity, not contiguity of the complete tensor.
 pub(super) struct Rows<'a> {
     op: &'static str,
-    view: &'a TensorView<'a>,
-    origin: *const f32,
+    dtype: onnx_runtime_ir::DataType,
+    device: onnx_runtime_ir::DeviceId,
+    origin: HostRead<'a, f32>,
     outer: [isize; 2],
     leading_last: usize,
     count: usize,
@@ -24,7 +25,7 @@ impl<'a> Rows<'a> {
         name: &'static str,
         view: &'a TensorView<'a>,
     ) -> Result<Self> {
-        validate_host_storage::<f32>(op, name, view)?;
+        let origin = HostRead::<f32>::new(op, name, view)?;
         if !(2..=3).contains(&view.shape.len()) || view.shape.contains(&0) {
             return Err(fail(
                 op,
@@ -49,11 +50,11 @@ impl<'a> Rows<'a> {
         } else {
             ([step(0), step(1)], view.shape[1])
         };
-        let origin = view.data_ptr::<f32>();
-        let borrowed = origin.is_aligned() && (width == 1 || view.strides[rank - 1] == 1);
+        let borrowed = origin.as_ptr().is_aligned() && (width == 1 || view.strides[rank - 1] == 1);
         Ok(Self {
             op,
-            view,
+            dtype: view.dtype,
+            device: view.device,
             origin,
             outer,
             leading_last,
@@ -88,7 +89,7 @@ impl<'a> Rows<'a> {
             + (row % self.leading_last) as isize * self.outer[1];
         // SAFETY: callers check row bounds; Host span validation bounds all
         // row offsets, and the tensor owner supplies live backing.
-        unsafe { self.origin.offset(offset) }
+        unsafe { self.origin.as_ptr().offset(offset) }
     }
     pub(super) fn get<'r>(&'r self, row: usize, scratch: &'r mut [f32]) -> Result<&'r [f32]> {
         if row >= self.count || scratch.len() != self.scratch_len() {
@@ -108,10 +109,10 @@ impl<'a> Rows<'a> {
         } else {
             let view = TensorView::new(
                 DevicePtr(self.row_origin(row).cast()),
-                self.view.dtype,
+                self.dtype,
                 &self.shape,
                 &self.stride,
-                self.view.device,
+                self.device,
             );
             to_dense_into(self.op, &view, scratch)?;
             Ok(scratch)

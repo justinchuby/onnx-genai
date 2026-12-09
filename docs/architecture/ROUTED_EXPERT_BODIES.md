@@ -839,8 +839,41 @@ capture hits, not expert-LRU or measured CPU-route counts.
 
 This qualifies the existing live cached-target path, not the standalone CUDA
 double-buffer strategy. The candidate still crosses thousands of small target
-boundaries and has not qualified a throughput gain. Grouping target work,
-CPU/GPU overlap and bounded backend source retention remain follow-ups. The
+boundaries and has not qualified a throughput gain. MLX
+[PR #192](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/192) bounds backend
+source-cache ownership by current input positions; escaped device data retains
+its backing independently. Grouping target work remains a follow-up. The
 per-operation encoded limit, native arenas and process-wide MLX free-buffer cache
 are distinct controls; none alone proves total physical residency. See the
 [complete vectors, raw trace and fixed protocol](../validation/full-model-hybrid-mlx-20261208/README.md).
+
+
+## Coarse CPU/target overlap for independent projections
+
+Packed, affine and dense grouped projection dispatch can run CPU misses alongside
+the synchronous target EP applications. Placement still consumes the same
+completed route snapshot; neither side reruns routing. One CPU task covers the
+whole projection, rather than issuing a task or resource grant per expert.
+The target kernel remains on the caller thread: `Kernel` is Send, not Sync, and
+its mutable compilation/cache state is never shared with the CPU task.
+
+The operation declares a minimum/preferred Host workspace range. The minimum
+retains serial execution. The preference adds one output-sized CPU staging lane
+and one activation-row scratch lane. If that preference is not admitted, either
+side has no selected work, or only one Rayon worker is available, execution uses
+the serial path. No runtime setting or provider implementation change is needed.
+This is optional concurrency headroom, not another mandatory memory limit.
+
+The CPU task borrows validated read-only Host origins and immutable geometry;
+it carries no provider callbacks, source-retain calls or resource envelope across
+threads. Both sides have disjoint output and row scratch. Rayon joins the CPU
+task before returning an error or propagating an unwind from the target. Only a
+successful join permits merging CPU slots and publishing the external output.
+The same borrowed backing and operation workspace remain live through the join.
+This preserves failed-output publication and healthy retries without a host
+completion claim about unrelated asynchronous backend work.
+
+This implementation does not batch multiple target experts into one EP call or
+connect the standalone CUDA double-buffer strategy. A callback overlap is not a
+measured device-utilization or throughput improvement; those need actual target
+traces and matched measurement on each hardware tier.

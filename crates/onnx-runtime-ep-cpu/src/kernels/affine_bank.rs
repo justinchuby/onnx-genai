@@ -1,6 +1,7 @@
 //! Borrowed affine expert-bank storage. No decoded bank or parameter payload.
 
 use crate::dtype::NumericElem;
+use crate::strided::HostRead;
 use onnx_runtime_ep_api::{EpError, Result, TensorMetadata, TensorView};
 use onnx_runtime_ir::DataType;
 use std::marker::PhantomData;
@@ -10,18 +11,17 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 }
 
 struct Storage<'a, T> {
-    origin: *const T,
+    origin: HostRead<'a, T>,
     strides: [isize; 3],
     width: usize,
     columns: usize,
     rows: usize,
     dense: bool,
-    source: PhantomData<&'a T>,
 }
 impl<'a, T: NumericElem> Storage<'a, T> {
     fn new(name: &str, view: &'a TensorView<'_>) -> Result<Self> {
-        let count = crate::strided::validate_host_storage::<T>("Affine expert bank", name, view)?
-            .elements();
+        let origin = HostRead::new("Affine expert bank", name, view)?;
+        let empty = view.shape.contains(&0);
         let &[experts, width, columns] = view.shape else {
             return Err(error(format!(
                 "{name} shape {:?} must have rank three [experts, rows, columns]",
@@ -36,20 +36,19 @@ impl<'a, T: NumericElem> Storage<'a, T> {
         // The span proof bounds every active stride to isize; unused strides
         // on singleton/empty axes need not be representable.
         let strides = std::array::from_fn(|axis| {
-            if count == 0 || view.shape[axis] == 1 {
+            if empty || view.shape[axis] == 1 {
                 0
             } else {
                 view.strides[axis] as isize
             }
         });
         Ok(Self {
-            origin: view.data_ptr::<T>(),
+            origin,
             strides,
             width,
             columns,
             rows,
             dense: view.is_contiguous(),
-            source: PhantomData,
         })
     }
     fn row(&self, row: usize) -> Row<'_, T> {
@@ -58,9 +57,9 @@ impl<'a, T: NumericElem> Storage<'a, T> {
         // element/byte offsets fit. Owner supplies backing bounds and lifetime.
         let origin = unsafe {
             if self.dense {
-                self.origin.add(row * self.columns)
+                self.origin.as_ptr().add(row * self.columns)
             } else {
-                self.origin.offset(
+                self.origin.as_ptr().offset(
                     (row / self.width) as isize * self.strides[0]
                         + (row % self.width) as isize * self.strides[1],
                 )
@@ -107,12 +106,13 @@ impl Storage<'_, f32> {
         if self.columns == 0 {
             return None;
         }
-        if self.dense && self.origin.is_aligned() {
+        if self.dense && self.origin.as_ptr().is_aligned() {
             // SAFETY: validated contiguous aligned Host f32 storage with a
             // checked complete extent. This temporary borrow ends before any
             // output publication; no reference is retained in the bank.
-            let values =
-                unsafe { std::slice::from_raw_parts(self.origin, self.rows * self.columns) };
+            let values = unsafe {
+                std::slice::from_raw_parts(self.origin.as_ptr(), self.rows * self.columns)
+            };
             values
                 .iter()
                 .copied()
